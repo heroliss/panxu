@@ -436,6 +436,40 @@ class DuplicateBacklog:
     token: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
+def _read_reason(exc: OSError) -> str:
+    code = getattr(exc, 'winerror', None)
+    if code in (32, 33) or exc.errno == 16:
+        return 'busy'
+    if code == 5 or isinstance(exc, PermissionError):
+        return 'denied'
+    if code in (2, 3) or isinstance(exc, FileNotFoundError):
+        return 'missing'
+    return 'unreadable'
+
+
+def _mismatch_reason(st, size):
+    if (not stat.S_ISREG(st.st_mode) or fsops.st_is_link(st)
+            or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES):
+        return 'protected'
+    return 'size' if st.st_size != size else 'mtime'
+
+
+@dataclass
+class _ReadIssues:
+    """Only counts travel with coverage. Keep a few paths in the local tool for inspection."""
+    counts: Counter = field(default_factory=Counter)
+    examples: list = field(default_factory=list)
+
+    def add(self, stage, path, reason):
+        self.counts[stage + ':' + reason] += 1
+        if len(self.examples) < 30:
+            self.examples.append({'stage': stage, 'reason': reason, 'path': path})
+
+    def extend(self, other):
+        self.counts.update(other.counts)
+        self.examples.extend(other.examples[:30 - len(self.examples)])
+
+
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
@@ -459,7 +493,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     paired_assets = set()
     files_seen = 0
     truncated = False
-    read_errors = 0
+    issues = _ReadIssues()
     containers = {paths.key(r) for r in container_roots if r}
     listing_done = False
 
@@ -468,9 +502,8 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             progress({'phase': phase, 'files': files_seen, 'elapsed': time.time() - started, **extra})
 
     def unreadable(path, exc):
-        nonlocal read_errors
         if not skip or not skip(path):
-            read_errors += 1
+            issues.add('directory', path, _read_reason(exc))
 
     for root in roots:
         if listing_done:
@@ -502,8 +535,8 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    read_errors += 1
+                except OSError as exc:
+                    issues.add('entry', file_path, _read_reason(exc))
                     continue
                 if not stat.S_ISREG(st.st_mode) or st.st_size < min_size:
                     continue
@@ -532,11 +565,11 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             try:
                 st = os.lstat(fsops.long_path(item[0]))
                 if not _matches(st, bucket[0], item[1]):
-                    read_errors += 1
+                    issues.add('identity', item[0], _mismatch_reason(st, bucket[0]))
                     continue
                 ident = (st.st_dev, st.st_ino) if st.st_ino else None
-            except OSError:
-                read_errors += 1
+            except OSError as exc:
+                issues.add('identity', item[0], _read_reason(exc))
                 continue
             if ident and ident in ids:
                 continue
@@ -565,11 +598,11 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     queue.homes, queue.near = homes, near
     queue.containers, queue.paired_assets = containers, paired_assets
     stats = {'files': files_seen, 'roots': list(roots), 'min_size': min_size, 'file_limit': max_files,
-             'file_limit_reached': truncated, 'candidates': total_candidates, 'read_errors': read_errors,
+             'file_limit_reached': truncated, 'candidates': total_candidates, 'read_errors': sum(issues.counts.values()),
              'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
     result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
                       ref_skip, max_reference_bytes, max_reference_seconds,
-                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds)
+                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues)
     if backlog is None:
         result['stats'].pop('continuation_id', None)
     result['stats']['seconds'] = round(time.time() - started, 1)
@@ -590,8 +623,9 @@ def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=N
         if progress:
             progress({'phase': phase, 'elapsed': time.time() - started, 'files': stats['files'], **extra})
 
+    issues = _ReadIssues(Counter(stats.get('read_issue_counts', {})), list(previous.get('read_examples', ())))
     result = _compare(backlog.batches, remaining, stats, previous['groups'], cancel, report,
-                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip)
+                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues)
     stats['seconds'] = round(stats['seconds'] + time.time() - started, 1)
     return result, remaining if remaining.batches else None
 
@@ -602,16 +636,30 @@ def _matches(st, size, mtime):
             and st.st_size == size and st.st_mtime == mtime)
 
 
-def _candidate_present(item, size, resuming, skip):
+def _candidate_issue(item, size, resuming, skip):
     path, mtime, _, identity, mtime_ns = item
-    if fsops.has_reparse_ancestor(path) or (resuming and skip and skip(path)):
-        return False
+    if resuming and skip and skip(path):
+        return 'protected'
+    if fsops.has_reparse_ancestor(path):
+        # The guard also fails closed for a missing leaf. Diagnose only if
+        # its parent chain is safe. Never retry the actual content read.
+        if not fsops.has_reparse_ancestor(os.path.dirname(os.path.abspath(path))):
+            try:
+                os.lstat(fsops.long_path(path))
+            except OSError as exc:
+                return _read_reason(exc)
+        return 'protected'
     try:
         st = os.lstat(fsops.long_path(path))
-    except OSError:
-        return False
-    return (_matches(st, size, mtime) and st.st_mtime_ns == mtime_ns
-            and (identity is None or identity == (st.st_dev, st.st_ino)))
+    except OSError as exc:
+        return _read_reason(exc)
+    if fsops.st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+        return 'protected'
+    if identity is not None and identity != (st.st_dev, st.st_ino):
+        return 'replaced'
+    if not _matches(st, size, mtime) or st.st_mtime_ns != mtime_ns:
+        return _mismatch_reason(st, size)
+    return None
 
 
 def _read_cost(size):
@@ -635,6 +683,7 @@ class _Comparison:
             self.upper = min(self.upper, limit)
         self.deadline = time.monotonic() + seconds if seconds is not None else None
         self.read = self.sampled = self.completed = self.errors = 0
+        self.issues = _ReadIssues()
         self.next_report = 0
         self.probe_left = (limit or 0) // 64
         self.groups = []
@@ -653,13 +702,14 @@ class _Comparison:
             self.report('full', bytes_done=self.read, bytes_total=self.upper, completed_files=self.completed,
                         total_files=self.total, confirmed=len(self.groups))
 
-    def matching(self, items, size, *, full):
+    def matching(self, items, size, issues, *, full):
         buckets = {}
-        errors = 0
+        stage = 'full' if full else 'sample'
         for item in items:
             self.check()
-            if not _candidate_present(item, size, self.resuming, self.skip):
-                errors += 1
+            reason = _candidate_issue(item, size, self.resuming, self.skip)
+            if reason:
+                issues.add(stage, item[0], reason)
                 continue
             if full:
                 digest = _hash_full(item[0], self.cancel, self.on_bytes, expected_size=size, deadline=self.deadline)
@@ -671,11 +721,12 @@ class _Comparison:
                     self.report('quick', done=self.sampled, total=self.total, completed_files=self.completed,
                                 total_files=self.total, confirmed=len(self.groups), bytes_done=self.read)
             self.check()
-            if digest is not None and _candidate_present(item, size, self.resuming, self.skip):
+            reason = _candidate_issue(item, size, self.resuming, self.skip)
+            if digest is not None and not reason:
                 buckets.setdefault(digest, []).append(item)
             else:
-                errors += 1
-        return [(digest, matches) for digest, matches in buckets.items() if len(matches) > 1], errors
+                issues.add(stage, item[0], reason or 'unreadable')
+        return [(digest, matches) for digest, matches in buckets.items() if len(matches) > 1]
 
     def group(self, size, digest, items):
         files = []
@@ -707,25 +758,27 @@ class _Comparison:
                 self.queue.batches.append((size, items))
                 return
             self.probe_left -= probe
-        quick, errors = self.matching(items, size, full=False)
+        issues = _ReadIssues()
+        quick = self.matching(items, size, issues, full=False)
         verified, pending = [], []
         for prefix, peers in quick:
             if size <= 2 * EDGE:
                 verified.append(self.group(size, prefix, peers))
             elif self.fits(size * len(peers)):
-                complete, failed = self.matching(peers, size, full=True)
-                errors += failed
+                complete = self.matching(peers, size, issues, full=True)
                 verified.extend(self.group(size, digest, group) for digest, group in complete)
             else:
                 pending.append((size, peers))
         self.groups.extend(verified)
         self.queue.batches.extend(pending)
-        self.errors += errors
+        # A stopped batch will be retried. Publish its diagnostics only on commit.
+        self.issues.extend(issues)
+        self.errors += sum(issues.counts.values())
         self.completed += len(items) - sum(len(peers) for _, peers in pending)
 
 
 def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_reference_bytes,
-             max_reference_seconds, *, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None):
+             max_reference_seconds, *, issues, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None):
     reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds)
     timed_out = paused = False
     for index, (size, items) in enumerate(batches):
@@ -784,7 +837,9 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
                         f['ref_key'] = ref_tokens[root]
     pending = sum(len(items) for _, items in queue.batches)
     failed = stats.get('candidate_errors', 0) + reader.errors
+    issues.extend(reader.issues)
     stats.update(
+        read_issue_counts=dict(issues.counts),
         groups=len(groups), wasted=sum(g['wasted'] for g in groups),
         truncated=bool(stats['file_limit_reached'] or pending), timed_out=timed_out, paused=paused,
         sampled_files=stats.get('sampled_files', 0) + reader.sampled, read_errors=stats['read_errors'] + reader.errors,
@@ -804,7 +859,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         stats['continuation_id'] = queue.token
     else:
         stats.pop('continuation_id', None)
-    return {'groups': groups, 'stats': stats}
+    return {'groups': groups, 'stats': stats, 'read_examples': issues.examples}
 
 
 def verify_unchanged(path: str, size: int, mtime: float) -> bool:

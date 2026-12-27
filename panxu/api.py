@@ -1212,6 +1212,8 @@ class Backend:
     # ------------------------------------------------------------------ duplicates
     def _forget_dup_backlog(self):
         self.dup_backlog = None
+        if self.dups:
+            self.dups.pop('read_examples', None)
         for group in (self.dups or {}).get('groups', []):
             for f in group['files']:
                 f.pop('ref_key', None)
@@ -2093,6 +2095,9 @@ class Backend:
         """Sync in-memory plan and residue items when excluded_paths changes so the UI reflects it without rescanning."""
         policy = self.policy()
         default_threshold = self.settings.get().get('checkup', {}).get('auto_threshold', checkup.DEFAULT_THRESHOLD)
+        if self.dups and self.dups.get('read_examples'):
+            self.dups['read_examples'] = [row for row in self.dups['read_examples']
+                                          if not policy.reason(row['path'])]
         if self.dup_backlog and self.dup_backlog.excluded != frozenset(paths.key(p) for p in policy.excluded):
             self._forget_dup_backlog()
         plan = self.plan

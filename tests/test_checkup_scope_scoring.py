@@ -512,8 +512,52 @@ class DuplicateScopeTest(TempDirTest):
         with patch('panxu.duplicates._hash_full', return_value=None):
             result = duplicates.find_duplicates([os.path.join(self.tmp, 'pool')], min_size=1)
         self.assertEqual(result['stats']['read_errors'], 2)
+        self.assertEqual(result['stats']['read_issue_counts'], {'full:unreadable': 2})
+        self.assertEqual(len(result['read_examples']), 2)
+        self.assertNotIn('read_examples', result['stats'])
         self.assertFalse(result['stats']['truncated'])
         self.assertFalse(result['groups'])
+
+    def test_listing_and_changed_metadata_are_separate_from_comparison_failures(self):
+        root = os.path.join(self.tmp, 'pool')
+        for name in ('a', 'b', 'c'):
+            self.make('pool/' + name, 10)
+        walk = fsops.walk_files
+
+        def mixed(folder, cancel, on_error):
+            on_error(os.path.join(folder, 'locked'), PermissionError('no'))
+            on_error(os.path.join(folder, 'ignored'), FileNotFoundError('gone'))
+            yield from walk(folder, cancel)
+            os.utime(os.path.join(folder, 'c'), (101000, 101000))
+
+        queue = duplicates.DuplicateBacklog(frozenset())
+        with patch('panxu.duplicates.fsops.walk_files', side_effect=mixed):
+            initial = duplicates.find_duplicates([root], min_size=1, skip=lambda p: p.endswith('ignored'),
+                                                 backlog=queue, max_hash_bytes=0)
+        self.assertEqual(initial['stats']['read_issue_counts'], {'directory:denied': 1, 'identity:mtime': 1})
+        self.assertEqual(initial['stats']['candidate_errors'], 0)
+        self.assertEqual(initial['stats']['deferred_files'], 2)
+        os.remove(os.path.join(root, 'a'))
+        final, _ = duplicates.continue_duplicates(initial, queue)
+        self.assertEqual(final['stats']['read_errors'], 3)
+        self.assertEqual(final['stats']['candidate_errors'], 1)
+        self.assertEqual(final['stats']['read_issue_counts']['sample:missing'], 1)
+        self.assertEqual(len(final['read_examples']), 3)
+        self.assertEqual(len(initial['read_examples']), 2)
+        self.assertNotIn('sample:missing', initial['stats']['read_issue_counts'])
+        self.assertFalse(final['groups'])
+
+    def test_error_examples_are_bounded_and_only_in_local_result(self):
+        def denied(root, cancel, on_error):
+            for n in range(64):
+                on_error(os.path.join(root, str(n)), PermissionError('sensitive message'))
+            return iter(())
+
+        with patch('panxu.duplicates.fsops.walk_files', side_effect=denied):
+            result = duplicates.find_duplicates([self.tmp])
+        self.assertEqual(result['stats']['read_issue_counts'], {'directory:denied': 64})
+        self.assertEqual(len(result['read_examples']), 30)
+        self.assertNotIn('sensitive message', repr(result))
 
     def test_subsecond_changes_invalidate_a_duplicate(self):
         a = self.make('a', 10)

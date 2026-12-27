@@ -64,6 +64,8 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
             reason = '已达到本次体检的文件数上限'
         follow = '可在本次会话继续比对' if dup_scope.get('continuation_id') else '可按文件夹继续查找'
         add('warn', f'重复文件没有全部比对。{reason}，{follow}')
+    if 'read_issue_counts' in dup_scope and sum(dup_scope['read_issue_counts'].values()) != dup_scope.get('read_errors', 0):
+        add('severe', '查重异常明细与总数不符')
     if dup_scope.get('read_errors'):
         add('warn', f'查重时有 {dup_scope["read_errors"]:,} 处无法读取或文件发生变化，未作为重复依据')
     if dup_scope.get('references_complete') is False:
@@ -154,7 +156,8 @@ def summary(plan: dict) -> dict:
         c['size'] += item['size'] or 0
     duplicates = (plan.get('coverage') or {}).get('duplicates') or {}
     return {'time': time.time(), 'categories': cats,
-            'duplicates': {k: v for k, v in duplicates.items() if isinstance(v, (bool, int, float))},
+            'duplicates': {k: v for k, v in duplicates.items()
+                           if isinstance(v, (bool, int, float)) or k in ('read_issue_counts', 'reference_issue_counts')},
             'auto': sorted(item['id'] + ' ' + item['title'] for item in plan['items'] if item['selected'])}
 
 
@@ -198,6 +201,12 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                      f'{dups.get("candidate_errors", 0):,} 个已变化或无法读取。')
         lines.append(f'内容比对读取 {dups.get("hashed_bytes", 0) / GB:.2f} GiB，'
                      f'确认 {dups.get("groups", 0):,} 组相同文件。副本占用不计入自动清理。')
+        stages = {'directory': '列目录', 'entry': '读属性', 'identity': '核对文件信息', 'sample': '抽样', 'full': '全文比对'}
+        reasons = {'denied': '拒绝访问', 'busy': '被占用', 'missing': '已不存在', 'size': '大小变化',
+                   'mtime': '修改时间不一致', 'protected': '受保护或离线', 'replaced': '文件已替换', 'unreadable': '读取失败'}
+        for code, count in sorted(dups.get('read_issue_counts', {}).items()):
+            stage, _, reason = code.partition(':')
+            lines.append(f'  {stages.get(stage, "其他")} · {reasons.get(reason, "未能核实")} {count:,} 处')
         if dups.get('review_in_tool'):
             lines.append(f'首轮有 {dups["review_in_tool"]:,} 组涉及程序或工程，单独列在重复文件页。')
         if 'initial_pending' in dups:
