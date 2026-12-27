@@ -40,6 +40,7 @@ from .settings import Settings
 from .startup import StartupManager
 
 log = logging.getLogger(__name__)
+REF_CONTINUOUS_SLICES = 12
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
@@ -1271,65 +1272,83 @@ class Backend:
         for group in result['groups']:
             for f in group['files']:
                 key = f.get('ref_key')
-                if (key in by_key and f.get('place') in ('project', 'near') and not f.get('account')
+                if (key in by_key and f.get('place') in ('project', 'near')
                         and not (f.get('refs') or {}).get('complete')):
                     by_key[key].append(f)
         if not all(by_key.values()):
             raise UserError('工程位置已失效，请重新查找。')
-        targets = {}
+        targets, omitted = {}, {}
         for key, copies in by_key.items():
-            root = copies[0]['place_root']
+            root = next((f['place_root'] for f in copies if not f.get('account')), None)
+            if not root:
+                continue
             if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
                     or skip(root) or fsops.has_reparse_ancestor(root) or policy.reason(root)
                     or not os.path.isdir(fsops.long_path(root))):
                 continue
             rows = [{'path': f['path'], 'place_root': root} for f in copies
-                    if paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
+                    if not f.get('account') and paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
                     and not skip(f['path']) and not policy.reason(f['path'])]
             if rows:
                 targets[key] = rows
-        return targets
+                omitted[key] = len(copies) - len(rows)
+        return targets, omitted
 
-    def m_dup_references(self, ref_key: str = '', ref_keys=None, resume_id: str = ''):
+    def m_dup_references(self, ref_key: str = '', ref_keys=None, resume_id: str = '', continuous: bool = False,
+                         slice_limit: int | None = None):
         """Read explicitly chosen scanned locations. Never accept paths or change the check-up."""
         result = self.dups
         keys = ref_keys if ref_keys is not None else [ref_key]
-        if (not result or not isinstance(keys, list) or not 1 <= len(keys) <= 64
+        limit = 256 if continuous is True else 64
+        slices = REF_CONTINUOUS_SLICES if continuous else 1
+        if slice_limit is not None:
+            if type(slice_limit) is not int or not 1 <= slice_limit <= slices:
+                raise UserError('补查轮数不在允许范围内。')
+            slices = slice_limit
+        if (not result or not isinstance(continuous, bool) or not isinstance(keys, list) or not 1 <= len(keys) <= limit
                 or not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys)
                 or (ref_key and ref_keys is not None) or not isinstance(resume_id, str)):
-            raise UserError('请在本次结果中选择 1 至 64 个不同的工程位置。')
+            raise UserError(f'请在本次结果中选择 1 至 {limit} 个不同的工程位置。')
         saved = self._reference_session
         if resume_id and (not saved or saved['token'] != resume_id or saved['keys'] != keys):
             raise UserError('这次补查的进度已失效，请重新补查。')
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
-        targets = self._reference_targets(result, keys, policy, skip)
+        targets, omitted = self._reference_targets(result, keys, policy, skip)
         if not targets and ref_keys is None:
             raise UserError('该位置受保护、已排除或不可访问，无法补查。')
         if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
             raise UserError('可查范围已变化，请重新补查。')
         scan = saved['scan'] if resume_id else ReferenceScan(targets)
+        for key, count in omitted.items():
+            if count:
+                scan.locations[key].issues.add('excluded')
         session = {'keys': keys, 'excluded': policy.excluded, 'targets': targets, 'scan': scan, 'token': ''}
 
         def run(job):
             self._reference_session = session
-            before = scan.searched
-            stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p), skip=skip, follow_up=True,
-                                 max_seconds=45, max_files=REF_MAX_FILES, max_bytes=REF_MAX_BYTES)
-            if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
-                raise UserError('结果或排除范围已更改，请重新核对。')
+            before, steps = scan.searched, scan.visited
+            for batch in range(1, slices + 1):
+                checkpoint = scan.visited
+                stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p, batch=batch, batches=slices),
+                                     skip=skip, follow_up=True, max_seconds=45, max_files=REF_MAX_FILES,
+                                     max_bytes=REF_MAX_BYTES)
+                if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
+                    raise UserError('结果或排除范围已更改，请重新核对。')
+                if not scan.pending or scan.paused or scan.visited == checkpoint:
+                    break
             reports = {}
             for key, files in targets.items():
                 loc = scan.locations[key]
-                reports[key] = {'root': loc.root, 'searched': loc.searched, 'bytes': loc.bytes,
-                                'complete': loc.finished and not loc.issues, 'finished': loc.finished,
+                reports[key] = {'root': loc.root, **loc.coverage(), 'omitted': omitted[key],
                                 'copies': {f['path']: scan.evidence(key, f['path']) for f in files}}
             if scan.pending:
                 session['token'] = uuid.uuid4().hex
             else:
                 self._reference_session = None
             common = {'resume_id': session['token'], 'paused': scan.paused, 'passes': scan.passes,
-                      'added_files': scan.searched - before, 'remaining': len(scan.pending)}
+                      'slices': batch, 'added_steps': scan.visited - steps, 'added_files': scan.searched - before,
+                      'remaining': scan.unfinished}
             if ref_keys is None:
                 return {**reports[ref_key], **common}
             return {**stats, **common, 'complete': stats['complete'] and len(targets) == len(keys),

@@ -59,6 +59,9 @@ class _Location:
         self.hits = Counter()
         self.examples = {}
         self.self_hits = set()
+        self.children = []
+        self.parents = ()
+        self.pause_reason = 'timeout'
         # Common suffixes eliminate most substring searches in asset-heavy projects.
         self.suffixes = {}
         for name in {os.path.basename(f['path']).lower() for f in files}:
@@ -68,10 +71,30 @@ class _Location:
     def finished(self):
         return not self.directories and not self.sources
 
-    def _list(self, skip, cancel):
+    def scope(self):
+        """Include a child only after actually reaching it through this location's safe walk."""
+        stack = [self]
+        while stack:
+            loc = stack.pop()
+            yield loc
+            stack.extend(loc.children)
+
+    def coverage(self):
+        locations = list(self.scope())
+        finished = all(loc.finished for loc in locations)
+        return {'searched': sum(loc.searched for loc in locations), 'bytes': sum(loc.bytes for loc in locations),
+                'finished': finished, 'complete': finished and not any(loc.issues for loc in locations)}
+
+    def _list(self, skip, cancel, shared):
         folder = self.directories[-1]
+        child = shared.get(os.path.normcase(os.path.abspath(folder))) if shared else None
         if skip and skip(folder):
             self.issues.add('excluded')
+        elif child is not None and self in child.parents:
+            if fsops.has_reparse_ancestor(folder):
+                self.issues.add('link')
+            else:
+                self.children.append(child)
         elif fsops.has_reparse_ancestor(os.path.dirname(os.path.abspath(folder))):
             self.issues.add('link')
         else:
@@ -155,9 +178,9 @@ class _Location:
             if os.path.basename(path).lower() == name:
                 self.self_hits.add(paths.key(path))
 
-    def step(self, skip, cancel, decode, allowance, limited):
+    def step(self, skip, cancel, decode, allowance, limited, shared):
         if not self.sources:
-            self._list(skip, cancel)
+            self._list(skip, cancel, shared)
             return None
         path, stamp = self.sources[0]
         if limited and (self.searched >= REF_MAX_FILES or self.bytes + stamp[0] > REF_MAX_BYTES):
@@ -168,13 +191,19 @@ class _Location:
         self.sources.popleft()
         return None
 
-    def evidence(self, path, reason):
+    def evidence(self, path):
         name, mine = os.path.basename(path).lower(), paths.key(path)
-        found = [p for p in self.examples.get(name, []) if paths.key(p) != mine]
-        issues = self.issues if self.finished else self.issues | {reason}
+        found, issues, count, searched = [], set(), 0, 0
+        for loc in self.scope():
+            if len(found) < 5:
+                found.extend(p for p in loc.examples.get(name, ()) if paths.key(p) != mine)
+            count += loc.hits[name] - int(mine in loc.self_hits)
+            searched += loc.searched
+            issues.update(loc.issues)
+            if not loc.finished:
+                issues.add(loc.pause_reason)
         result = {'found': [os.path.relpath(p, self.root) for p in found[:5]],
-                  'count': self.hits[name] - int(mine in self.self_hits),
-                  'searched': self.searched, 'complete': self.finished and not issues}
+                  'count': count, 'searched': searched, 'complete': not issues}
         if issues:
             result['issues'] = sorted(issues)
         return result
@@ -190,13 +219,43 @@ class ReferenceScan:
         self.paused = False
         self.reasons = {}
         self.passes = 0
+        self.visited = 0
+        self.shared = {}
+
+    def _share_nested(self):
+        # Explicit reviews have one global per-round budget. Keep first-pass
+        # location limits independent. A selected child may run before its
+        # parent reaches it, so match candidate names up front. No source text
+        # is retained. The parent only gets results if its own walk reaches
+        # the child (e.g. never through node_modules, a link or an exclusion).
+        roots = {os.path.normcase(os.path.abspath(loc.root)): loc for loc in self.locations.values()}
+        for root, loc in roots.items():
+            ancestors, folder = [], root
+            while (parent := os.path.dirname(folder)) != folder:
+                if os.path.basename(folder).lower() in REF_SKIP_DIRS:
+                    break
+                if parent in roots:
+                    ancestors.append(roots[parent])
+                folder = parent
+            if ancestors:
+                loc.parents = tuple(ancestors)
+                self.shared[root] = loc
+                for ancestor in ancestors:
+                    for suffix, names in ancestor.suffixes.items():
+                        loc.suffixes[suffix] = list(dict.fromkeys([*loc.suffixes.get(suffix, ()), *names]))
+
+    @property
+    def unfinished(self):
+        return sum(any(not part.finished for part in loc.scope()) for loc in self.locations.values())
 
     def evidence(self, key, path):
-        return self.locations[key].evidence(path, self.reasons.get(key, 'timeout'))
+        return self.locations[key].evidence(path)
 
     def advance(self, *, skip=None, cancel=None, progress=None, max_bytes=None, max_files=None,
                 max_seconds=None, follow_up=False, decode=decode_source):
         self.passes += 1
+        if self.passes == 1 and follow_up and len(self.locations) > 1:
+            self._share_nested()
         self.reasons.clear()
         self.paused = False
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
@@ -231,8 +290,8 @@ class ReferenceScan:
                             loc.sources.clear()
                             loc.directories.clear()
                 if progress and now >= next_report:
-                    progress({'phase': 'refs', 'done': count - len(self.pending) - len(delayed), 'total': count,
-                              'current': loc.root, 'searched': self.searched, 'bytes': self.bytes})
+                    progress({'phase': 'refs', 'done': count - self.unfinished, 'total': count,
+                              'current': loc.root, 'searched': self.searched, 'bytes': self.bytes, 'steps': self.visited})
                     fsops.check_cancel(cancel)
                     next_report = now + REF_SLICE_SECONDS
                 if not rotate_at:
@@ -241,7 +300,10 @@ class ReferenceScan:
                 if not loc.finished:
                     old_b, old_n = loc.bytes, loc.searched
                     try:
-                        blocked = loc.step(skip, cancel, decode, left, not follow_up)
+                        blocked = loc.step(skip, cancel, decode, left, not follow_up, self.shared)
+                        if not blocked:
+                            # A large tree may consume an entire slice before the next eligible source.
+                            self.visited += 1
                     finally:
                         self.bytes += loc.bytes - old_b
                         self.searched += loc.searched - old_n
@@ -264,7 +326,7 @@ class ReferenceScan:
             reason = 'stopped'
         self.pending.extend(delayed)
         for key in self.pending:
-            self.reasons.setdefault(key, reason)
-        completed = sum(loc.finished and not loc.issues for loc in self.locations.values())
+            self.locations[key].pause_reason = self.reasons.setdefault(key, reason)
+        completed = sum(loc.coverage()['complete'] for loc in self.locations.values())
         return {'bytes': self.bytes, 'searched': self.searched, 'locations': count,
                 'completed': completed, 'complete': completed == count}

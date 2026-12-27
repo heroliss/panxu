@@ -256,35 +256,45 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
 
 def follow_references(bridge, groups, max_passes=40) -> dict:
     """Exercise the same bounded, cancellable review used by the UI. Never log source text or paths."""
+    from panxu.api import REF_CONTINUOUS_SLICES
+    if type(max_passes) is not int or not 1 <= max_passes <= 240:
+        raise ValueError('reference passes must be 1..240')
     retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed'}
     keys = list(dict.fromkeys(f['ref_key'] for g in groups for f in g['files']
                               if f.get('ref_key') and not f.get('blocked') and not f.get('account')
                               and retry.intersection((f.get('refs') or {}).get('issues', ()))))
     total = dict(requested=len(keys), complete=0, partial=0, skipped=0, pending=len(keys), files=0,
-                 hits=0, copies=0, bytes=0, passes=0)
+                 hits=0, copies=0, bytes=0, passes=0, omitted=0)
     gaps = Counter()
-    for i in range(0, len(keys), 64):
+    for i in range(0, len(keys), 256):
         if total['passes'] >= max_passes:
             break
-        chosen = keys[i:i + 64]
+        chosen = keys[i:i + 256]
         cursor = ''
         while True:
-            job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor})
+            job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor, 'continuous': True,
+                              'slice_limit': min(REF_CONTINUOUS_SLICES, max_passes - total['passes'])})
             if not job['ok']:
                 raise RuntimeError('无法启动工程引用补查')
+            last_progress = 0.0
             while True:
                 state = bridge.call('job', {'job_id': job['data']})['data']
                 if state['status'] != 'running':
                     break
+                p = state.get('progress') or {}
+                if p.get('batch') and time.monotonic() - last_progress >= 20:
+                    last_progress = time.monotonic()
+                    print(f'工程补查第 {total["passes"] + p["batch"]} 轮，本批已查阅 {p.get("searched", 0):,} 个文件，'
+                          f'已访问完 {p.get("done", 0)} / {len(chosen)} 个位置。', file=sys.stderr, flush=True)
                 time.sleep(0.25)
             if state['status'] != 'done':
                 raise RuntimeError('工程引用补查未完成')
             current = state['result']
             cursor = current['resume_id']
-            total['passes'] += 1
-            print(f'工程补查第 {total["passes"]} 轮，本轮新增 {current["added_files"]:,} 个文件，'
+            total['passes'] += current['slices']
+            print(f'工程补查第 {total["passes"]} 轮，最近 {current["slices"]} 轮新增 {current["added_files"]:,} 个文件，'
                   f'本批剩余 {current["remaining"]} 个位置。', file=sys.stderr, flush=True)
-            if not cursor or not current['added_files'] or total['passes'] >= max_passes:
+            if not cursor or current['paused'] or not current['added_steps'] or total['passes'] >= max_passes:
                 break
         total['files'] += current['searched']
         total['bytes'] += current['bytes']
@@ -294,6 +304,7 @@ def follow_references(bridge, groups, max_passes=40) -> dict:
             total['complete'] += int(row['complete'])
             total['partial'] += int(row['finished'] and not row['complete'])
             total['copies'] += len(row['copies'])
+            total['omitted'] += row.get('omitted', 0)
             total['hits'] += sum(bool(entry['count']) for entry in row['copies'].values())
             gaps.update({reason for entry in row['copies'].values() for reason in entry.get('issues', ())})
     total['issues'] = dict(gaps)
@@ -312,7 +323,9 @@ def main(argv=None) -> int:
     duplicate_mode.add_argument('--continue-duplicates', action='store_true',
                                 help='also compare pending batches locally, without the initial read or time limit')
     parser.add_argument('--continue-references', action='store_true',
-                        help='review unfinished project locations locally (up to 40 rounds, no AI)')
+                        help='review unfinished project locations locally (40 rounds by default, no AI)')
+    parser.add_argument('--reference-passes', type=int, metavar='N',
+                        help='maximum 45-second rounds for --continue-references (1..240)')
     parser.add_argument('--exclude', action='append', default=[], metavar='DIR',
                         help='exclude a directory in this temporary profile (repeatable)')
     parser.add_argument('--out', help='also write the report to this file')
@@ -323,6 +336,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.continue_references and args.no_dups:
         parser.error('--continue-references requires duplicate checking')
+    if args.reference_passes is not None and (not args.continue_references or not 1 <= args.reference_passes <= 240):
+        parser.error('--reference-passes requires --continue-references and a value in 1..240')
 
     from panxu.api import Backend, Bridge
     from panxu.app import default_data_dir
@@ -425,7 +440,7 @@ def main(argv=None) -> int:
                                               for g in groups for f in g['files'])
         if args.continue_references:
             before = json.dumps(plan, sort_keys=True)
-            review = follow_references(bridge, bridge.call('dup_result')['data']['groups'])
+            review = follow_references(bridge, bridge.call('dup_result')['data']['groups'], args.reference_passes or 40)
             if (json.dumps(bridge.call('plan')['data'], sort_keys=True) != before or
                     sum(review[k] for k in ('complete', 'partial', 'skipped', 'pending')) != review['requested']):
                 print('严重异常，引用补查修改了原体检或统计不匹配。', file=sys.stderr)

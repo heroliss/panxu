@@ -144,6 +144,12 @@ class SandboxRunTest(TempDirTest):
             self.assertEqual(summary['complete'], 1)
             self.assertEqual(summary['pending'], 0)
             self.assertNotIn('PrivateWorkspace', repr(summary))
+            with patch('panxu.api.REF_MAX_FILES', 1), redirect_stderr(io.StringIO()):
+                short = real_check.follow_references(Bridge(backend), backend.dups['groups'], max_passes=2)
+            self.assertEqual((short['passes'], short['files'], short['pending']), (2, 2, 1))
+            for limit in (0, False, -1, 241):
+                with self.assertRaises(ValueError):
+                    real_check.follow_references(Bridge(backend), backend.dups['groups'], max_passes=limit)
         finally:
             sandbox.deactivate()
 

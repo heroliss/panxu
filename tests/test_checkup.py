@@ -179,6 +179,32 @@ class CheckupTest(TempDirTest):
         self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'resume_id': first['resume_id']})['ok'])
         self.assertEqual(before, json.dumps(self.backend.dups))
         self.assertFalse(self.model.requests)
+        with patch('panxu.api.REF_MAX_FILES', 1), patch('panxu.api.REF_CONTINUOUS_SLICES', 3):
+            batch = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+            self.assertEqual((batch['slices'], batch['added_files']), (3, 3))
+            self.assertTrue(batch['resume_id'])
+        with patch('panxu.api.REF_MAX_FILES', 1):
+            finish = self.wait(self.call('dup_references', ref_keys=keys, continuous=True, resume_id=batch['resume_id']))
+        self.assertEqual(finish['added_files'], 3)
+        self.assertEqual(finish['searched'], 6)
+        self.assertTrue(finish['complete'])
+        self.assertEqual(before, json.dumps(self.backend.dups))
+        with patch('panxu.api.REF_MAX_FILES', 0):
+            stalled = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+        self.assertEqual((stalled['slices'], stalled['added_steps']), (1, 0))
+        own = files[0]
+        foreign = dict(own, account='Another profile', path=os.path.join(roots[0], 'private.bin'))
+        files.append(foreign)
+        scoped = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+        self.assertEqual(scoped['completed'], 1)
+        self.assertEqual(scoped['reports']['0']['omitted'], 1)
+        self.assertNotIn(foreign['path'], repr(scoped))
+        self.assertFalse(scoped['reports']['0']['complete'])
+        files.pop()
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': 'yes'})['ok'])
+        for cap in (0, True, '1', 1.5, 13):
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': True,
+                                                                  'slice_limit': cap})['ok'])
         with patch('panxu.api.REF_MAX_FILES', 1):
             more = self.wait(self.call('dup_references', ref_keys=keys))
         self.call('exclude_path', path=roots[0])

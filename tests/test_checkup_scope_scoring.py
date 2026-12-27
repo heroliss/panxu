@@ -343,6 +343,51 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(scan.evidence('b', b['path'])['count'], 9)
         self.assertEqual(scan.evidence('a', a['path'])['count'], 2)
 
+    def test_nested_reviews_read_once_and_keep_each_scope_and_its_gaps(self):
+        from panxu.references import ReferenceScan, decode_source
+        top = self.reference_project('top', 1)
+        sub = self.reference_project('top/sub', 2)
+        inner = self.reference_project('top/sub/deep', 2)
+        top['path'] = self.make('top/outer.jpg', 8)
+        with open(self.make('top/sub/deep/last.js'), 'wb') as out:
+            out.write(b'outer.jpg')
+        for order in (['a', 'b', 'c'], ['c', 'a', 'b']):
+            targets = {'a': [top], 'b': [sub], 'c': [inner]}
+            scan = ReferenceScan({key: targets[key] for key in order})
+            reads = []
+
+            def record(raw):
+                reads.append(len(raw))
+                return decode_source(raw)
+            for _ in range(9):
+                info = scan.advance(follow_up=True, max_files=1, decode=record)
+                if not scan.pending:
+                    break
+                self.assertGreaterEqual(scan.unfinished, len(scan.pending))
+                self.assertFalse(scan.evidence('a', top['path'])['complete'])
+            self.assertTrue(info['complete'])
+            self.assertEqual((info['searched'], len(reads), info['bytes']), (6, 6, sum(reads)))
+            self.assertEqual([scan.locations[k].coverage()['searched'] for k in 'abc'], [6, 5, 3])
+            self.assertEqual(scan.evidence('a', top['path'])['found'], [os.path.join('sub', 'deep', 'last.js')])
+            self.assertEqual(scan.evidence('b', sub['path'])['count'], 4)
+            self.assertEqual(scan.evidence('c', inner['path'])['count'], 2)
+        scan = ReferenceScan(targets)
+        final = scan.advance(follow_up=True, skip=lambda path: path.endswith('last.js'))
+        self.assertEqual(final['searched'], 5)
+        self.assertEqual((scan.unfinished, final['completed']), (0, 0))
+        self.assertEqual(scan.evidence('a', top['path'])['issues'], ['excluded'])
+
+    def test_nested_review_never_imports_matches_across_ignored_or_excluded_folders(self):
+        from panxu.references import ReferenceScan
+        top = self.reference_project('root', 1)
+        hidden = self.reference_project('root/node_modules/dep', 2)
+        other = self.reference_project('root/ignored/sub', 3)
+        scan = ReferenceScan({'a': [top], 'b': [hidden], 'c': [other]})
+        final = scan.advance(follow_up=True, skip=lambda path: os.path.basename(path) == 'ignored')
+        self.assertEqual(final['searched'], 6)
+        a = scan.evidence('a', top['path'])
+        self.assertEqual((a['count'], a['searched'], a['issues']), (1, 1, ['excluded']))
+
     def test_explicit_reference_scan_rechecks_parents_and_changed_sources_after_pause(self):
         from panxu.references import ReferenceScan
         f = self.reference_project('work', 4)
