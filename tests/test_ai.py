@@ -3,6 +3,7 @@ import os
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
 
 from helpers import TempDirTest
 
@@ -67,6 +68,57 @@ class ClientTest(unittest.TestCase):
     def setUp(self):
         FakeHandler.replies = []
         FakeHandler.seen = []
+
+    def test_local_model_discovery_before_selection_and_no_proxy(self):
+        with patch('urllib.request.getproxies', side_effect=AssertionError('never use a proxy')):
+            for preset in ('ollama', 'lmstudio', 'local'):
+                ai = {'preset': preset, 'base_url': self.base.replace('127.0.0.1', 'localhost'), 'model': ''}
+                client = ai_client.client_from_settings(ai, '', purpose='models')
+                self.assertEqual(client.base_url, self.base)
+                self.assertEqual(client.list_models(), ['m1', 'm2'])
+                with self.assertRaisesRegex(AIError, '选择模型'):
+                    client.complete('sys', 'user')
+                FakeHandler.replies = [chat('{"ok":true}')]
+                client = ai_client.client_from_settings({**ai, 'model': 'm1'}, '')
+                self.assertTrue(client.complete_json('sys', 'user')['ok'])
+                self.assertIsNone(FakeHandler.seen[-1]['auth'])
+
+    def test_local_endpoints_are_literal_loopback_only(self):
+        self.assertEqual(ai_client.endpoint('http://[::1]:8080/v1/', True), ('http://[::1]:8080/v1', True))
+        for url in ['https://example.com', 'file:///C:/models', 'http://localhost@evil.test',
+                    'http://localhost.evil.test', 'http://127.0.0.1:65536', 'http://127.0.0.1?secret',
+                    'http://[::1]evil', 'http://127.0.0.1\\@evil', 'https://localhost/a#b',
+                    'http://127.0.0.1\r\n/', 'http://user:pass@localhost/']:
+            with self.subTest(url=url), self.assertRaises(AIError):
+                ai_client.client_from_settings({'preset': 'ollama', 'base_url': url, 'model': 'm'}, '')
+        with self.assertRaisesRegex(AIError, 'HTTPS'):
+            Client('http://api.example.invalid', 'm', 'fake').list_models()
+
+    def test_redirect_stops_before_any_second_request(self):
+        hits = []
+
+        class Redirect(FakeHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(302)
+                self.send_header('Location', '/never')
+                self.end_headers()
+
+        with HTTPServer(('127.0.0.1', 0), Redirect) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with self.assertRaisesRegex(AIError, '跳转'):
+                    Client(f'http://127.0.0.1:{server.server_port}', 'm', 'fake').list_models()
+                self.assertEqual(hits, ['/models'])
+            finally:
+                server.shutdown()
+
+    def test_model_service_errors_never_echo_credentials(self):
+        for code in (400, 401, 429, 500):
+            FakeHandler.replies = [(code, {'error': {'message': '不能回显 private-key'}})]
+            with self.assertRaises(AIError) as ctx:
+                Client(self.base, 'm', 'private-key').complete('s', 'u')
+            self.assertNotIn('private-key', str(ctx.exception))
 
     def test_json_mode_fallback_and_usage(self):
         FakeHandler.replies = [(400, {'error': {'message': 'response_format unsupported'}}), chat('{"ok": true}')]
@@ -140,7 +192,7 @@ class ClientTest(unittest.TestCase):
     def test_from_settings_requires_key(self):
         with self.assertRaises(AIError):
             ai_client.client_from_settings({'preset': 'deepseek', 'base_url': 'x', 'model': 'm'}, '')
-        ai_client.client_from_settings({'preset': 'ollama', 'base_url': 'x', 'model': 'm'}, '')
+        ai_client.client_from_settings({'preset': 'ollama', 'base_url': self.base, 'model': 'm'}, '')
 
 
 class ScriptedClient:

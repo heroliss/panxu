@@ -157,7 +157,8 @@ class Backend:
     def _probe_ai(self, ai, key):
         if self.sandbox is not None:
             return self.sandbox.ai_probe(ai, key)
-        timeout = 30 if ai.get('preset') == 'ollama' else min(12, float(ai.get('timeout') or 12))
+        preset = ai_client.PRESET_BY_ID.get(ai.get('preset'), {})
+        timeout = 30 if preset.get('local') or preset.get('requires_login') else min(12, float(ai.get('timeout') or 12))
         client = ai_client.client_from_settings({**ai, 'timeout': timeout}, key)
         client.max_tokens = 64
         reply = ai_client.extract_json(client.complete('你是连接测试助手。只输出 JSON。', '请回复 {"ok": true}', want_json=True))
@@ -2241,7 +2242,7 @@ class Backend:
 
     def m_ai_models(self):
         try:
-            return self._client().list_models()
+            return self._client('models').list_models()
         except ai_client.AIError as exc:
             raise UserError(str(exc)) from None
 
