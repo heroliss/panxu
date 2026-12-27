@@ -985,6 +985,8 @@ class CheckupTest(TempDirTest):
         self.assertEqual(len(self.model.requests), before)
         copies = self.wait(self.call('dup_ai_review', group_ids=[fonts['id']]))['copies']
         self.assertEqual(copies[mentioned[0]['path']]['verdict'], 'careful', 'the scripted model said delete: overruled')
+        reopened = next(g for g in self.call('dup_result')['groups'] if g['id'] == fonts['id'])
+        self.assertEqual([f['ai'] for f in reopened['files']], [copies[f['path']] for f in reopened['files']])
         again = self.wait(self.call('dup_scan', roots=[docs], min_size_mb=1))
         same = next(g for g in again['groups'] if g['id'] == fonts['id'])
         self.assertTrue(all(f['ai'] for f in same['files']), 'a new search shows the advice already given')

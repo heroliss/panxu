@@ -1207,7 +1207,7 @@ class Backend:
             for g in self.dups['groups']:
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
-                    f['ai'] = answers.get(f['path'])
+                    f['ai'] = self.dup_ai.get(f['path'])
         return self.dups
 
     def m_dup_default_roots(self):
