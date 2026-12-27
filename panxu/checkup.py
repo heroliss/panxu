@@ -239,17 +239,26 @@ def ordered_roots(env: dict, settings: dict, chosen: list[str]) -> list[str]:
 def space_skip(env: dict, policy, app_dirs=()):
     """Space totals may include Windows/app data, but never another account or an exclusion."""
     personal = [p for p in (env.get('USERPROFILE'), env.get('PUBLIC')) if p] + personal_roots(env, {})
+    personal_keys = {paths.key(p) for p in personal}
     excluded = {paths.key(p) for p in list(policy.excluded) + list(app_dirs)}
+    allowed = {paths.key(p) for p in policy.allowed_roots}
+    native_drives = not policy.drive_roots
 
     def skip(path):
-        if policy.allowed_roots and not any(paths.is_within(path, r) for r in policy.allowed_roots):
+        k = paths.key(path)
+        if allowed and not paths.key_within_any(k, allowed):
             return True
-        if paths.within_any(path, excluded):
+        if paths.key_within_any(k, excluded):
             return True
-        _, parts = policy._split_root(path)
-        under_users = (len(parts) > 1 and parts[0].lower() == 'users') or any(
-            paths.is_within(path, p) and paths.key(path) != p for p in policy.users_dirs)
-        return under_users and not any(paths.is_within(path, p) or paths.is_within(p, path) for p in personal)
+        if native_drives and k[1:3] == ':\\':
+            under_users = k.startswith('users\\', 3)
+        else:
+            _, parts = policy._split_root(path)
+            under_users = len(parts) > 1 and parts[0].lower() == 'users'
+        if not under_users:
+            under_users = any(k.startswith(p + '\\') for p in policy.users_dirs)
+        return under_users and not any(k == p or k.startswith(p + '\\') or p.startswith(k + '\\')
+                                       for p in personal_keys)
     return skip
 
 

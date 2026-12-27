@@ -10,6 +10,20 @@ from panxu.scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, No
 
 
 class ScopeTest(TempDirTest):
+    def test_normalized_ancestor_checks_keep_drive_and_folder_boundaries(self):
+        for base, child, expected in (
+                ('C:\\', r'c:\users\alice', True),
+                (r'D:\work', r'\\?\d:\WORK\build\a.bin', True),
+                (r'D:\work', r'D:\working\a.bin', False),
+                (r'C:\work', r'C:\work\..\public\a', False),
+                (r'C:\work', r'D:\work\a', False),
+                (r'\\host\share', r'\\host\share\dir\path', True),
+                (r'\\host\share', r'\\host\share2\dir', False),
+                ('/home/test', '/home/test/data', True)):
+            with self.subTest(base=base, child=child):
+                self.assertIs(paths.within_any(child, {paths.key(base)}), expected)
+                self.assertIs(paths.key_within_any(paths.key(child), {paths.key(base)}), expected)
+
     def test_multiple_disks_have_one_tree_unique_ids_and_correct_deletion_updates(self):
         a = self.make('C/Data/a.bin', 20)
         b = self.make('D/Stuff/b.bin', 30)

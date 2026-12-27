@@ -124,9 +124,23 @@ def is_within(path: str, base: str) -> bool:
 def within_any(path: str, keys: set[str]) -> bool:
     """Is ``path`` one of ``keys`` (``key()`` values) or inside one of them? Looks up the path's parent folders,
     so it costs the folder depth, not the number of keys (deleting 20 000 files must not take n x n steps)."""
+    return bool(keys) and key_within_any(key(path), keys)
+
+
+def key_within_any(k: str, keys: set[str]) -> bool:
+    """Like within_any, with both arguments already normalized by key()."""
     if not keys:
         return False
-    k = key(path)
+    # Re-normalizing each parent on every file dominates scans on deep trees.
+    # Only slice ordinary absolute drive paths. Preserve dirname's treatment of
+    # UNC shares, POSIX fixtures and drive-relative paths in the fallback.
+    if k[1:3] == ':\\':
+        while k not in keys:
+            i = k.rfind('\\')
+            if i < 0:
+                return False
+            k = k[:i]
+        return True
     while True:
         if k in keys:
             return True
