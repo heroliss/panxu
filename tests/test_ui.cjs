@@ -185,6 +185,16 @@ assert.strictEqual(partial.find((r) => r.page === 'mine').status, '部分完成'
 assert.strictEqual(partial.find((r) => r.page === 'dups').status, '部分完成');
 assert.match(partial.find((r) => r.page === 'dups').note, /同一磁盘/);
 const refs = { references_complete: false, reference_completed: 7, reference_locations: 12 };
+assert.deepStrictEqual(PX.comparisonRatio({ candidates: 10001, checked_files: 10000 }).text, '99%');
+assert.strictEqual(PX.comparisonRatio({ candidates: 10001, checked_files: 1 }).text, '<1%');
+assert.strictEqual(PX.comparisonRatio({ candidates: 100, checked_files: 100 }).text, '100%');
+assert.strictEqual(PX.comparisonRatio({ candidates: 0, checked_files: 0 }), null);
+assert.strictEqual(PX.comparisonRatio({ candidates: 6, checked_files: 9 }), null);
+const diagnostic = { read_errors: 8, candidate_errors: 1, checked_files: 10,
+  read_issue_counts: { 'identity:mtime': 6, 'directory:denied': 1, 'sample:missing': 1 } };
+assert.strictEqual(PX.readIssues(diagnostic).length, 3);
+assert.match(PX.duplicateLimits(diagnostic), /修改时间不一致 6 处.*拒绝访问 1 处/);
+assert.doesNotMatch(PX.duplicateLimits(diagnostic), /已不存在/);
 assert.match(PX.duplicateLimits({ truncated: true, hash_limit: 16 * 1024 ** 3, deferred_files: 1238 }),
   /16\.0 GB.*1,238 个候选/);
 assert.match(PX.duplicateLimits({ read_errors: 2 }), /2 处无法读取/);
@@ -200,6 +210,13 @@ assert.match(PX.referenceNote({ references_complete: false }), /未核对完/);
 assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
 const skippedRef = { ref_key: 'session', place_root: 'D:\\code', refs: { complete: false, issues: ['timeout', 'large'] } };
 assert(PX.canReviewRefs(skippedRef));
+assert(PX.canReviewRefs({ ...skippedRef, refs: { complete: false, issues: ['location_limit'] } }));
+const locationReview = PX.reviewLocations([{ files: [skippedRef, { ...skippedRef, blocked: '排除' }] },
+  { files: [{ ...skippedRef, ref_key: 'other', account: 'other' }] }]);
+assert.strictEqual(locationReview.length, 2);
+assert.strictEqual(locationReview[0].files.length, 2);
+assert.strictEqual(locationReview[0].file, skippedRef);
+assert(!locationReview[1].file);
 assert(!PX.canReviewRefs({ ...skippedRef, account: 'other' }));
 assert(!PX.canReviewRefs({ ...skippedRef, blocked: '已排除' }));
 assert(!PX.canReviewRefs({ ...skippedRef, ref_key: undefined }));

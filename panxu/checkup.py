@@ -1447,7 +1447,9 @@ def duplicate_reporter(part):
         value, label, count = dup_progress(p)
         if value is not None:
             high = max(high or 0, value)
-        part(high, detail=label, count=count)
+        meter = {k: p[k] for k in ('phase', 'completed_files', 'total_files', 'bytes_done', 'confirmed',
+                                   'candidate_errors', 'searched', 'done', 'total') if k in p}
+        part(high, detail=label, count=count, dup_meter=meter)
     return report
 
 

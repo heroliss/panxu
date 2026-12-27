@@ -287,9 +287,14 @@
           manual_reason: '可能是数据库或配套文件。请保留整套数据，先在所属应用中确认用途和备份。' },
         { path: 'D:\\工作资料\\笔记\\library.sqlite.backup', mtime: now - 4 * day,
           manual_reason: '可能是恢复用的备份。即使与当前文件相同，也请先确认是否还需要回退。' }] },
+    ], read_examples: [
+      { stage: 'directory', reason: 'denied', path: 'C:\\示例软件\\受保护目录' },
+      { stage: 'identity', reason: 'mtime', path: 'D:\\演示资料\\编辑中的文件.db' },
+      { stage: 'sample', reason: 'missing', path: 'E:\\临时导出\\预览.tmp' },
     ], stats: { files: 18233, groups: 6, wasted: 1.4 * GB + 719 * MB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
       hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
       candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
+      read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },
       deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
         { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
       references_complete: false, reference_completed: 1, reference_locations: 2 } });
@@ -718,9 +723,12 @@
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
     dup_references: (p) => job(6, () => {
-      const file = duplicateResult.groups.flatMap((g) => g.files).find((f) => f.ref_key === p.ref_key);
-      return { root: file.place_root, searched: 312, bytes: 4 * MB, complete: true,
-        copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched: 312, complete: true } } };
+      const file = duplicateResult.groups.flatMap((g) => g.files).find((f) => f.ref_key === (p.ref_keys?.[0] || p.ref_key));
+      const done = !!p.resume_id, searched = done ? 312 : 210;
+      const report = { root: file.place_root, searched, bytes: 4 * MB, complete: done, finished: done,
+        copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched, complete: done, issues: done ? [] : ['timeout'] } } };
+      return { reports: { [file.ref_key]: report }, skipped: [], remaining: done ? 0 : 1,
+        added_files: done ? 102 : 210, resume_id: done ? '' : 'resume-example' };
     }, (f) => ({ phase: 'refs', searched: Math.floor(f * 312) })),
     dup_continue: () => job(12, () => {
       duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [

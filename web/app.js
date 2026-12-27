@@ -52,12 +52,13 @@
     const init = PX.state.init || {};
     const foot = h('div.rail-foot');
     if (init.sandbox) {
-      foot.appendChild(h('div.admin-ok', PX.icon('shield'), '演练环境'));
+      foot.appendChild(h('div.admin-ok', { title: '演练环境' }, PX.icon('shield'), h('span', '演练环境'), h('b.rail-short', { 'aria-hidden': 'true' }, '演练')));
     } else if (init.admin) {
-      foot.appendChild(h('div.admin-ok', PX.icon('shield'), '管理员模式'));
+      foot.appendChild(h('div.admin-ok', { title: '管理员模式' }, PX.icon('shield'), h('span', '管理员模式'), h('b.rail-short', { 'aria-hidden': 'true' }, '管理员')));
     } else {
-      foot.appendChild(h('div.admin-basic', { title: '部分系统目录需要管理员权限' }, PX.icon('shield'), '普通权限'));
-      foot.appendChild(h('button.btn.small', { type: 'button', id: 'nav-elevate', onclick: PX.restartAsAdmin }, '以管理员身份重启'));
+      foot.appendChild(h('div.admin-basic', { title: '普通权限，部分系统目录需要管理员权限' }, PX.icon('shield'), h('span', '普通权限'), h('b.rail-short', { 'aria-hidden': 'true' }, '普通')));
+      foot.appendChild(h('button.btn.small', { type: 'button', id: 'nav-elevate', title: '以管理员身份重启',
+        'aria-label': '以管理员身份重启', onclick: PX.restartAsAdmin }, h('span', '以管理员身份重启'), h('b.rail-short', { 'aria-hidden': 'true' }, '提权')));
     }
     rail.appendChild(foot);
     if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
@@ -83,7 +84,8 @@
     const ok = await PX.confirm({
       title: '以管理员身份重启',
       body: h('div', 'Windows 会询问是否允许。已完成的检查结果、AI 结论和勾选会保留。重启后只补查系统垃圾和应用使用记录，新增项目由你勾选。',
-        dups?.can_continue ? h('p', `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null),
+        dups?.can_continue ? h('p', `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null,
+        PX.dupReferences?.count() ? h('p', '重启后将清除本次工程引用补查进度和报告。') : null),
       ok: '保留结果并重启',
     });
     if (!ok) return;

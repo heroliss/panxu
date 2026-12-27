@@ -358,6 +358,50 @@
     return first.concat(rest);
   };
   PX.duplicatePreviewSize = 6;
+  // The denominator is the candidate list. Reaching a read limit is not 100%.
+  PX.comparisonRatio = (stats) => {
+    const n = stats?.candidates, done = stats?.checked_files;
+    if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(done) || done < 0 || done > n) return null;
+    const pct = 100 * done / n;
+    return { fraction: done / n, text: pct > 0 && pct < 1 ? '<1%' : `${Math.floor(pct)}%` };
+  };
+  PX.comparisonDial = (stats) => {
+    const value = PX.comparisonRatio(stats);
+    if (!value) return PX.icon('copy');
+    const detail = `已核对 ${PX.fmt.count(stats.checked_files)} / ${PX.fmt.count(stats.candidates)} 个候选文件`;
+    return h('span.check-dial' + (value.fraction === 1 ? '.full' : ''), { title: detail, role: 'img',
+      'aria-label': detail, style: { '--ratio': String(value.fraction) } }, h('b.num', value.text));
+  };
+  const ISSUE_PHASE = { directory: '列出目录', entry: '读取属性', identity: '核对文件信息', sample: '抽样比对', full: '完整比对' };
+  const ISSUE_CAUSE = {
+    denied: ['拒绝访问', '保留目录权限。若为软件的保护目录，无需处理。'],
+    busy: ['正在占用', '先保存工作，正常退出相关应用后再查。'],
+    missing: ['位置已不存在', '文件可能已移动或临时文件已被清理。'],
+    mtime: ['修改时间不一致', '可能仍在写入，或目录记录尚未更新。文件大小相同也会跳过。'],
+    size: ['文件大小变化', '等待写入完成后再查。'],
+    protected: ['受保护或离线', '可能经过链接、未下载到本地或无法确认位置。请保留。'],
+    replaced: ['原文件已被替换', '路径相同，但文件标识变了。下次查找会重新核对。'],
+    unreadable: ['未能读完', '无法确认内容相同，建议先保留。'],
+  };
+  PX.readIssues = (stats) => Object.entries(stats?.read_issue_counts || {}).flatMap(([key, n]) => {
+    const [stage, code] = key.split(':');
+    if (!Object.hasOwn(ISSUE_PHASE, stage) || !Object.hasOwn(ISSUE_CAUSE, code) || !Number.isInteger(n) || n < 1) return [];
+    const [label, help] = ISSUE_CAUSE[code];
+    return [{ stage, phase: ISSUE_PHASE[stage], code, label, help, n, inBatch: ['sample', 'full'].includes(stage) }];
+  }).sort((a, b) => b.n - a.n);
+  PX.reviewLocations = (groups) => {
+    const locations = new Map();
+    for (const group of groups) for (const f of group.files) {
+      if (!f.place_root || f.refs?.complete !== false) continue;
+      const id = f.ref_key || f.place_root.toLowerCase();
+      if (!locations.has(id)) locations.set(id, { root: f.place_root, key: f.ref_key, files: [], issues: new Set() });
+      const row = locations.get(id);
+      row.files.push(f);
+      if (!row.file && PX.canReviewRefs(f)) row.file = f;
+      for (const reason of f.refs.issues || []) row.issues.add(reason);
+    }
+    return [...locations.values()].sort((a, b) => Number(!!b.file) - Number(!!a.file) || b.files.length - a.files.length);
+  };
   PX.duplicateCoverage = (stats, showPending = true) => {
     if (!Number.isFinite(stats?.checked_files)) return '';
     const count = PX.fmt.count;
@@ -386,7 +430,12 @@
     }
     if (stats.truncated && !parts.length) parts.push('部分内容未比对');
     const other = (stats.read_errors || 0) - (counted ? stats.candidate_errors || 0 : 0);
-    if (other > 0) parts.push(`${PX.fmt.count(other)} 处无法读取或文件已变化`);
+    if (other > 0) {
+      const rows = PX.readIssues(stats).filter((r) => !counted || !r.inBatch);
+      parts.push(rows.length && rows.reduce((a, r) => a + r.n, 0) === other
+        ? rows.map((r) => `${r.phase}时${r.label} ${PX.fmt.count(r.n)} 处`).join('、')
+        : `${PX.fmt.count(other)} 处无法读取或文件已变化`);
+    }
     return parts.join(' · ');
   };
   PX.referenceNote = (stats) => {
@@ -395,12 +444,12 @@
     return `查重时的工程引用检查完成了 ${PX.fmt.count(stats.reference_completed)} / ${PX.fmt.count(stats.reference_locations)} 个位置`;
   };
   const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
-    excluded: '跳过了排除位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
+    excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
     offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MB',
     location_limit: '达到单个位置的读取上限' };
   PX.referenceGaps = (refs) => (refs?.issues || []).map((code) => REF_GAPS[code]).filter(Boolean).join('、');
   PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
-    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'stopped', 'changed', 'unreadable'].includes(code)));
+    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'changed', 'unreadable'].includes(code)));
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
   PX.duplicateProgress = (p, previous = 0, resuming = false) => {
     const count = PX.fmt.count, part = p.total ? Math.min(1, (p.done || 0) / p.total) : 0;

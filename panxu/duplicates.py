@@ -645,7 +645,9 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         _deferred_locations(items, queue.homes, queue.near, queue.containers, locations,
                             None if resuming else cancel)
     try:
-        refs = check_references(added, cancel, lambda p: report(**p), skip=ref_skip,
+        refs = check_references(added, cancel, lambda p: report(**p, completed_files=reader.completed,
+                                total_files=reader.total, candidate_errors=reader.errors, confirmed=len(added)),
+                                skip=ref_skip,
                                 max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
     except fsops.Cancelled:
         if not resuming:

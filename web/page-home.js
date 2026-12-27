@@ -508,17 +508,29 @@
       list.appendChild(h('li' + (n < at ? '.done' : n === at ? '.on' : ''), n < at ? PX.icon('check')
         : h('span.n', n === at ? { style: { animationDelay: -(performance.now() % 1600) + 'ms' } } : null, String(n)), s.label));
     });
+    box.appendChild(h('div.work-legend', prog.local ? '当前步骤进度' : '整体预计进度'));
     box.appendChild(PX.progressBar(p.stage ? prog.fraction : null, 'checkup'));
     box.appendChild(h('div.work-meta',
       h('span.work-count', p.count || (p.stage ? '' : '准备中…')),
       h('span.work-time', `已用 ${fmt.clock(prog.elapsed)}`, prog.left !== null ? ` · 参考上次，预计${fmt.left(prog.left)}`
         : p.stage ? (prog.known ? ' · 已超出上次用时' : ' · 暂无历史用时') : '')));
     box.appendChild(h('div.cur', p.detail ? PX.displayPath(p.detail) : ''));
+    const meter = p.stage === 'dups' && p.dup_meter;
+    if (meter?.total_files) {
+      const left = Math.max(0, meter.total_files - (meter.completed_files || 0));
+      const isRefs = meter.phase === 'refs';
+      const metric = (key, value) => h('div', h('span.small.muted', key), h('b.num', value));
+      box.appendChild(h('div.work-measures', metric('同大小候选', fmt.count(meter.total_files)),
+        metric(isRefs ? '可在结果页继续比对' : '尚未比对完', fmt.count(left)),
+        metric('已确认内容相同', fmt.count(meter.confirmed || 0) + ' 组'),
+        isRefs ? metric('已检查工程位置', `${fmt.count(meter.done || 0)} / ${fmt.count(meter.total || 0)}`)
+          : metric('已读取内容', fmt.bytes(meter.bytes_done || 0))));
+    }
     const hints = {
       junk: '程序占用中的缓存会保留。检查结束后可保存工作、退出程序再复查。',
       space: '统计文件实际占用。云端占位文件不会主动下载，访问受限的位置会在结果中说明。',
       insights: '个人文件只给整理建议。以后要跳过的目录，可以在设置中排除。',
-      dups: '同名不一定相同。只有完整内容校验一致的副本才列入结果。整盘比对有读取上限。',
+      dups: '首次体检限制读盘量。未查完的候选可以接着比对，工程引用单独核对。只读文件，不会自动处理副本。',
       apps: '只检查应用占用、使用线索与启动方式。卸载和服务更改都需要单独确认。',
       ai: '只提交已开启类别的摘要。AI 建议不能绕过文件保护，也不能执行操作。',
       plan: '即将生成清理方案。先核对已选项，再决定是否处理。',
@@ -630,14 +642,13 @@
     const incomplete = rows.filter((row) => row.status !== '已检查' && row.status !== '正在比对');
     const scan = p.personal_scan || p.extra?.personal_scan;
     const lines = [];
-    if (space?.denied) lines.push(`${fmt.count(space.denied)} 处无法读取`);
-    if (space?.cloud_files) lines.push(`跳过 ${fmt.count(space.cloud_files)} 个云端占位文件`);
-    if (!pending && dups?.read_errors) lines.push(`查重时有 ${fmt.count(dups.read_errors)} 处未能读取或已变化`);
+    if (space?.denied) lines.push(`空间统计跳过 ${fmt.count(space.denied)} 处`);
+    if (space?.cloud_files) lines.push(`${fmt.count(space.cloud_files)} 个云端占位文件未下载`);
     if (scan?.truncated) lines.push('个人文件已达数量上限');
     if (scan?.accounts_denied?.length) lines.push('部分账户目录无法读取');
     const label = space ? `已统计 ${fmt.count(space.files)} 个文件` : '未检查空间占用';
     const summary = h('div.coverage-lead', h('div', h('b', '本次检查'), h('span', label),
-      h('span', incomplete.length ? `${incomplete.length} 类检查有遗漏或未启用` : continuing ? '正在继续查重' : '已完成各项检查')),
+      h('span', incomplete.length ? `${incomplete.length} 类有待核对` : continuing ? '正在继续查重' : '已完成各项检查')),
     lines.length ? h('div.coverage-gaps', lines.join(' · ')) : null);
     const panel = c.appendChild(h('section.checkup-coverage', { 'aria-label': '检查范围与下一步' }));
     const disclosureBox = disclosure('coverage', summary, 'coverage-detail');
@@ -662,7 +673,7 @@
       panel.appendChild(h('div.coverage-follow', PX.icon('copy'),
         h('div.grow', h('b', '重复文件已单独重新查找'), h('span.small.muted', '本页保留原体检记录，清理方案未追加新分组')),
         h('button.btn.small', { type: 'button', onclick: () => openTool('dups') }, '查看新结果', PX.icon('chev'))));
-    } else if (pending || extra || inTool || dups?.file_limit_reached) {
+    } else if (pending || extra || inTool || dups?.file_limit_reached || dups?.read_errors || dups?.references_complete === false) {
       const title = continuing ? '正在继续比对候选文件' : pending ? `还有 ${fmt.count(pending)} 个候选文件待比对`
         : dups.file_limit_reached ? '查重已达到文件数量上限' : extra ? `续查新增 ${fmt.count(extra)} 组相同文件`
           : `已确认 ${fmt.count(dups.groups)} 组内容相同`;
@@ -673,8 +684,14 @@
       const next = continuing ? '可以回到重复文件页查看进度或暂停' : pending && !dups.continuation_id ? '原清单已失效，可重新查找'
         : pending ? (inTool ? `${fmt.count(inTool)} 组涉及程序或工程，已单独列出` : '大小相同，内容待确认')
           : extra ? '原方案和勾选保持不变' : '请先确认用途';
-      panel.appendChild(h('div.coverage-follow', PX.icon('copy'),
-        h('div.grow', h('b', title), h('span.small.muted', `${reason} · ${next}`)),
+      const checked = Number.isInteger(dups.checked_files) && dups.candidates > 0
+        ? `已核对 ${fmt.count(dups.checked_files)} / ${fmt.count(dups.candidates)} 个` : '';
+      const status = [checked, pending && inTool ? `${fmt.count(inTool)} 组涉及程序或工程` : '',
+        dups.read_errors ? `查重跳过 ${fmt.count(dups.read_errors)} 处` : '',
+        dups.references_complete === false ? '工程引用待核实' : ''].filter(Boolean);
+      panel.appendChild(h('div.coverage-follow.has-meter', PX.comparisonDial(dups),
+        h('div.grow', h('div.follow-title', h('b', title), h('span.small.muted', reason)),
+          h('span.small.muted', status.length ? status.join(' · ') : next)),
         h('button.btn.small', { type: 'button', onclick: () => openTool('dups') },
           continuing ? '查看比对进度' : dups.continuation_id ? '查看并继续比对' : '查看重复文件', PX.icon('chev'))));
     }
@@ -694,20 +711,29 @@
   function overview(c) {
     const selected = selectedItems();
     const impact = PX.planImpact(selected);
-    const section = c.appendChild(h('section.impact', { 'aria-label': '已选项目的影响' }));
-    section.appendChild(h('div.impact-head', h('h2', `已选 ${selected.length} 项`),
-      h('span.small.muted', '确认后才会执行'), h('button.btn.small.quiet', { type: 'button',
-        disabled: !selected.length, onclick: () => showFilter('selected', true) }, '核对已选项', PX.icon('arrow'))));
-    const effects = section.appendChild(h('div.impact-figures'));
-    const figure = (icon, text, number, note, cls = '') => h('div.impact-effect' + cls, PX.icon(icon),
-      h('div', h('span', text), h('b.num', number), h('p', note)));
-    effects.append(
-      figure('broom', '预计直接释放', PX.directEstimate(impact), impact.directCount
-        ? `${impact.directCount} 项永久清理，无法从回收站还原` : '未选择永久清理项目', '.direct'),
-      figure('trash', '移到回收站', fmt.bytes(impact.bin), impact.binCount
-        ? `${impact.binCount} 项，移入时不释放空间` : '清空回收站后才释放空间'),
-      figure('sliders', '系统设置变更', `${impact.changes} 项`,
-        impact.changes ? '启动项与服务，可从操作记录改回' : '不改动启动项或服务'));
+    const section = c.appendChild(h('section.impact.result-impact', { 'aria-label': '已选项目的影响' }));
+    const roots = state.plan.coverage?.space?.roots || [];
+    const measured = (PX.state.init.drives || []).filter((d) => roots.includes(d.root) && d.total > 0 && Number.isFinite(d.free));
+    section.appendChild(h('div.release-total',
+      h('span.small', PX.icon('broom'), '预计直接释放'),
+      h('strong.num', PX.directEstimate(impact)),
+      h('div.small', impact.directCount ? `${impact.directCount} 项永久清理，不能从回收站还原` : '没有选择永久清理项目')));
+    const effects = section.appendChild(h('div.effects-list'));
+    effects.appendChild(h('button.impact-choice', { type: 'button', disabled: !selected.length,
+      onclick: () => showFilter('selected', true) }, PX.icon('shield'), `核对已选 ${selected.length} 项`, PX.icon('arrow')));
+    effects.appendChild(h('span', PX.icon('trash'), '移入回收站', h('b.num', fmt.bytes(impact.bin))));
+    effects.appendChild(h('span', PX.icon('sliders'), '系统设置变更', h('b.num', `${impact.changes} 项`)));
+    effects.appendChild(h('div.small.muted', impact.binCount ? '移入时不释放空间' : '确认后才会执行'));
+    if (measured.length) {
+      const capacity = section.appendChild(h('div.disk-snapshot', h('div.small', '磁盘已用比例', h('span', '可用空间'))));
+      for (const d of measured) {
+        const used = Math.max(0, Math.min(100, 100 * (1 - d.free / d.total)));
+        const detail = `${driveName(d)} 已用 ${Math.round(used)}%，可用 ${fmt.bytes(d.free)}，共 ${fmt.bytes(d.total)}`;
+        capacity.appendChild(h('div.drive-share', { title: detail, role: 'img', 'aria-label': detail },
+          h('b.num', driveName(d)), h('span.capacity-gauge' + (used > 90 ? '.low' : ''),
+            h('i', { style: { width: used + '%' } })), h('span.num', fmt.bytes(d.free))));
+      }
+    }
   }
 
   const fitsFilter = (it) => state.filter === 'all' || (state.filter === 'selected' ? isSel(it)
