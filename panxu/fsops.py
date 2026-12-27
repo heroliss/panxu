@@ -308,8 +308,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
 
     Links are reported in neither list, so callers never cross them.
     ``skip_dirs`` holds lower-case folder names that are never entered.
-    prune sees the direct child names (even excluded markers) and whether this is
-    the root before anything in a directory is yielded. True protects its subtree.
+    prune sees direct child names (even excluded markers), a root flag and the
+    directory's name before anything is yielded. True protects its subtree.
     """
     stack = [root]
     while stack:
@@ -346,7 +346,7 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
             if on_error:
                 on_error(current, exc)
             continue
-        if prune and prune(names, current == root):
+        if prune and prune(names, current == root, os.path.basename(current)):
             continue
         yield current, files, dirs
         if recursive:

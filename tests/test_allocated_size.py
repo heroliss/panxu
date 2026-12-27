@@ -134,12 +134,15 @@ class RecycleBinSizeTest(TempDirTest):
         after = {'C:\\': 1700, 'D:\\': 1800, 'E:\\': 999999}
         with patch.object(junk, 'free_by_drive', side_effect=[before, after]) as snapshot, \
                 patch.object(winapi, 'empty_recycle_bin', return_value=True) as empty, \
-                patch.object(winapi, 'recycle_bin_info', return_value=(64 * 1024 ** 3, 1)) as shell:
-            result = self.engine().clean(['recycle_bin'])
+                patch.object(winapi, 'recycle_bin_info', side_effect=[(64 * 1024 ** 3, 1), (0, 0)]) as shell:
+            result = self.engine().clean(['recycle_bin'], reviews={'recycle_bin': {'bin': [64 * 1024 ** 3, 1]}})
         self.assertEqual(result['freed'], 500)
+        row = result['rules'][0]
+        self.assertEqual(row['files'], 1)
+        self.assertEqual(row['recycle']['free_delta'], {'C:\\': 700, 'D:\\': -200})
         self.assertEqual(snapshot.call_args_list[1].args, (list(before),))
         empty.assert_called_once_with(None)
-        shell.assert_not_called()
+        self.assertEqual(shell.call_count, 2)
 
     def test_missing_snapshots_and_failed_empty_never_use_shell_estimate(self):
         for snapshots, emptied in (([{}, {}], True), ([{'C:\\': 1000}, {}], True),
@@ -148,10 +151,40 @@ class RecycleBinSizeTest(TempDirTest):
             with self.subTest(snapshots=snapshots, emptied=emptied):
                 with patch.object(junk, 'free_by_drive', side_effect=snapshots), \
                         patch.object(winapi, 'empty_recycle_bin', return_value=emptied), \
-                        patch.object(winapi, 'recycle_bin_info', return_value=(64 * 1024 ** 3, 1)) as shell:
-                    result = self.engine().clean(['recycle_bin'])
+                        patch.object(winapi, 'recycle_bin_info', side_effect=[(64 * 1024 ** 3, 1), (0, 0)]) as shell:
+                    result = self.engine().clean(['recycle_bin'], reviews={'recycle_bin': {'bin': [64 * 1024 ** 3, 1]}})
                 self.assertEqual(result['freed'], 0)
-                shell.assert_not_called()
+                self.assertEqual(shell.call_count, 2 if emptied else 1)
+
+    def test_changed_or_unknown_bin_cannot_be_emptied_from_old_review(self):
+        for original, current in (((40, 1), (41, 1)), ((40, 1), (40, 2)), ((40, 1), None), (None, (40, 1))):
+            with self.subTest(original=original, current=current), \
+                    patch.object(winapi, 'recycle_bin_info', side_effect=[original, current]), \
+                    patch.object(winapi, 'empty_recycle_bin') as empty:
+                eng = self.engine()
+                scan = eng.scan(['recycle_bin'])[0]
+                self.assertEqual(scan['scope_blocked'], original is None)
+                self.assertTrue(eng.clean(['recycle_bin'])['rules'][0]['skipped'])
+                empty.assert_not_called()
+
+    def test_shell_success_without_confirmed_empty_is_partial(self):
+        for remaining in (None, (30, 1)):
+            with self.subTest(remaining=remaining), \
+                    patch.object(junk, 'free_by_drive', side_effect=[{'C:\\': 15}, {'C:\\': 24}]), \
+                    patch.object(winapi, 'recycle_bin_info', side_effect=[(80, 2), remaining]), \
+                    patch.object(winapi, 'empty_recycle_bin', return_value=True):
+                row = self.engine().clean(['recycle_bin'], reviews={'recycle_bin': {'bin': [80, 2]}})['rules'][0]
+                self.assertEqual(row['freed'], 9)
+                self.assertTrue(row['partial_reason'])
+                self.assertEqual(row['files'], 0)
+
+    def test_recycle_bin_always_requires_a_previous_review(self):
+        with patch.object(winapi, 'recycle_bin_info', return_value=(100, 1)), \
+                patch.object(winapi, 'empty_recycle_bin') as empty:
+            for reviews in (None, {}, {'recycle_bin': {}}):
+                row = self.engine().clean(['recycle_bin'], reviews=reviews)['rules'][0]
+                self.assertTrue(row['rescan'])
+            empty.assert_not_called()
 
     def test_snapshot_uses_injected_sandbox_drives_and_usage(self):
         first = os.path.join(self.tmp, 'sim', 'C')

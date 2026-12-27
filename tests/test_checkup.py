@@ -430,7 +430,8 @@ class CheckupTest(TempDirTest):
     def test_bold_selection(self):
         plan = self.checkup(use_ai=False, auto_threshold=5)  # explicit 积极 selection remains supported
         by_id = {i['id']: i for i in plan['items']}
-        for rule in ('npm', 'pip', 'uv', 'gradle', 'shader_cache', 'adobe_media_cache', 'thumbcache'):
+        self.assertNotIn('rule:uv', by_id, 'uv manages its own shared cache')
+        for rule in ('npm', 'pip', 'gradle', 'shader_cache', 'adobe_media_cache', 'thumbcache'):
             self.assertTrue(by_id['rule:' + rule]['selected'], rule)
             self.assertIn('勾选门槛（5 分）', by_id['rule:' + rule]['basis'][-1])
         for rule in ('recycle_bin', 'windows_old', 'component_store'):

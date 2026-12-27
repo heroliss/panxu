@@ -306,24 +306,24 @@ def recycled_since(root: str, since: float) -> set[str] | None:
     return found if readable else None
 
 
-def recycle_bin_info(root: str | None = None) -> tuple[int, int]:
-    """(bytes, item count) in the Recycle Bin of a drive, or all drives."""
+def recycle_bin_info(root: str | None = None) -> tuple[int, int] | None:
+    """(estimated bytes, item count) or None if the query failed. Unknown is not empty."""
     if _sim is not None:
-        return _sim.recycle_bin_info()
+        return _sim.recycle_bin_info(root)
     if not IS_WINDOWS:
-        return 0, 0
+        return None
     co_initialize()
     info = SHQUERYRBINFO()
     info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
     hr = _shell32.SHQueryRecycleBinW(root, ctypes.byref(info))
-    if hr != 0:
-        return 0, 0
+    if hr != 0 or info.i64Size < 0 or info.i64NumItems < 0:
+        return None
     return int(info.i64Size), int(info.i64NumItems)
 
 
 def empty_recycle_bin(root: str | None = None) -> bool:
     if _sim is not None:
-        return _sim.empty_recycle_bin()
+        return _sim.empty_recycle_bin(root)
     if not IS_WINDOWS:
         return False
     co_initialize()

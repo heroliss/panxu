@@ -16,6 +16,10 @@ ENV_KEYS = ('SystemRoot', 'SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'P
             'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'PUBLIC')
 # Per-user keys that an elevated relaunch carries over from the original user.
 USER_ENV_KEYS = ('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP')
+# These are untrusted hints, never paths to wipe. devcache verifies a fixed
+# local drive, the resolved location and the cache format before using them.
+CACHE_ENV_KEYS = ('PIP_CACHE_DIR', 'NPM_CONFIG_CACHE', 'NUGET_HTTP_CACHE_PATH',
+                  'NUGET_PACKAGES', 'UV_CACHE_DIR', 'UPM_CACHE_ROOT')
 
 _env_override: dict[str, str] = {}
 _sim_env: dict[str, str] = {}
@@ -84,6 +88,8 @@ def environment() -> dict[str, str]:
     if 'LOCALAPPDATA' in env:
         env.setdefault('TEMP', ntpath.join(env['LOCALAPPDATA'], 'Temp'))
         env['LOCALLOW'] = ntpath.join(ntpath.dirname(env['LOCALAPPDATA']), 'LocalLow')
+    if not is_foreign_user():
+        env.update({k: os.environ[k] for k in CACHE_ENV_KEYS if os.environ.get(k)})
     return env
 
 

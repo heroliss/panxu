@@ -352,8 +352,9 @@ class JunkScopeTest(TempDirTest):
             run.assert_not_called()
 
     def test_rule_counts_old_and_recent_allocated_bytes(self):
-        self.make('Users/alice/AppData/Local/pip/cache/old', 80, 100)
-        self.make('Users/alice/AppData/Local/pip/cache/new', 20, 1)
+        base = 'Users/alice/AppData/Local/pip/cache/http-v2/a/b/c/d/e/abcde'
+        self.make(base + '0' * 51, 80, 100)
+        self.make(base + '1' * 51, 20, 2)
         row = junk.JunkEngine(self.env, admin=False, processes=set()).scan(['pip'])[0]
         self.assertEqual((row['size'], row['stale_bytes'], row['recent_bytes']), (100, 80, 20))
 

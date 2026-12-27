@@ -217,6 +217,17 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F(f'{L}/Temp/chrome_installer.log', 1 * MB, age=20))
     add(F(f'{L}/Temp/VSCodeSetup-x64-1.95.3/payload.bin', 84 * MB, age=5))
     add(F(f'{L}/Temp/still_in_use.tmp', 31 * MB, age=0.05))
+    add(F(f'{L}/Temp/build-session/.rustc_info.json', data=b'{}', age=12))
+    add(F(f'{L}/Temp/build-session/debug/.cargo-lock', data=b'', age=12))
+    add(F(f'{L}/Temp/build-session/debug/incremental/editor/dep-graph.bin', 355 * MB, age=12))
+    add(F(f'{L}/Temp/build-session/debug/build/editor/out/editor.pdb', 1100 * MB, age=12))
+    add(F(f'{L}/Temp/work/pyproject.toml', data=b'[project]', age=30))
+    add(F(f'{L}/Temp/work/main.py', data=b'print(1)', age=30))
+    add(F(f'{L}/Temp/test-browser/Local State', data=b'{}', age=12))
+    add(F(f'{L}/Temp/test-browser/Default/Cache/Cache_Data/data_1', 85 * MB, age=12))
+    add(F(f'{L}/Temp/qa/session.sqlite', 4 * MB, age=30))
+    add(F(f'{L}/Temp/qa/session.sqlite-wal', 2 * MB, age=30))
+    add(F(f'{L}/Temp/qa/screenshots/report.png', 2 * MB, age=30))
     for i in range(1, 41):
         add(F(f'{L}/Google/Chrome/User Data/Default/Cache/Cache_Data/f_{i:06x}', 6 * MB + i * 997, age=1 + i % 9))
     add(F(f'{L}/Google/Chrome/User Data/Default/Code Cache/js/index-dir/the-real-index', 52 * MB, age=2))
@@ -245,9 +256,27 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F(f'{teams}/Cookies', data=b'fake account data to preserve', age=1))
     add(F(f'{teams}/Local Storage/leveldb/000001.log', data=b'fake settings to preserve', age=1))
     add(F(f'{L}/OldSmallEditor/settings.bin', 18 * MB, age=300))
-    add(F(f'{L}/npm-cache/_cacache/content-v2/sha512/ab/cd/0123456789', 655 * MB, age=30))
-    add(F(f'{L}/pip/cache/http-v2/a/b/c/wheel.body', 233 * MB, age=60))
+    add(F(f'{L}/npm-cache/_cacache/content-v2/sha512/ab/cd/' + 'e' * 124, 655 * MB, age=30))
+    add(F(f'{L}/pip/cache/http-v2/a/b/c/d/e/abcde' + 'f' * 51 + '.body', 233 * MB, age=60))
+    add(F('D/ToolCache/pip/http-v2/a/b/c/d/e/abcde' + '0' * 51 + '.body', 180 * MB, age=10))
+    add(F('D/ToolCache/pip/wheels/local-1.0-py3-none-any.whl', 40 * MB, age=10))
+    add(F('D/ToolCache/npm/_cacache/index-v5/ca/01/' + '8' * 60, 940, age=10))
+    add(F('D/ToolCache/npm/_npx/tool/main.js', data=b'// installed', age=40))
+    add(F('D/ToolCache/NuGet/http/' + '0' * 40 + '$api.example.org/nupkg_example.1.0.dat', 65 * MB, age=14))
+    add(F('D/ToolCache/NuGet/packages/example/1.0/example.dll', 36 * MB, age=22))
+    add(F('D/ToolCache/NuGet/packages/example/1.0/.nupkg.metadata', data=b'{}', age=22))
+    add(F('D/ToolCache/Unity/db/packages.bin', 203 * MB, age=31))
+    add(F('D/Projects/ExampleRust/Cargo.toml', data=b'[workspace]', age=60))
+    add(F('D/Projects/ExampleRust/target/.rustc_info.json', data=b'{}', age=30))
+    add(F('D/Projects/ExampleRust/target/CACHEDIR.TAG', data=b'cache', age=30))
+    add(F('D/Projects/ExampleRust/target/debug/.cargo-lock', data=b'', age=30))
+    add(F('D/Projects/ExampleRust/target/debug/deps/example.pdb', 350 * MB, age=30))
+    add(F('D/Projects/ExampleRust/target/release/app.exe', 12 * MB, age=30))
+    add(F('D/Projects/ExampleGame/Assets/sample.unity', data=b'scene', age=62))
+    add(F('D/Projects/ExampleGame/ProjectSettings/ProjectVersion.txt', data=b'2022', age=61))
+    add(F('D/Projects/ExampleGame/Library/Artifacts/part', 190 * MB, age=35))
     add(F(f'{L}/uv/cache/archive-v0/torch-2.5.1/torch_cpu.dll', 305 * MB, age=45))
+    add(F(f'{L}/uv/cache/CACHEDIR.TAG', data=b'cache', age=45))
     add(F(f'{R}/Code/Cache/Cache_Data/data_1', 41 * MB, age=3))
     add(F(f'{R}/Code/CachedData/a1b2c3/chrome/js/index.js', 122 * MB, age=3))
     add(F(f'{R}/Code/logs/20260801T101010/main.log', 11 * MB, age=90))
@@ -655,6 +684,10 @@ class Sandbox:
             'USERPROFILE': home, 'LOCALAPPDATA': local, 'APPDATA': os.path.join(home, 'AppData', 'Roaming'),
             'TEMP': os.path.join(local, 'Temp'), 'PUBLIC': os.path.join(c, 'Users', 'Public'),
             'LOCALLOW': os.path.join(home, 'AppData', 'LocalLow'),
+            'PIP_CACHE_DIR': self.native('D/ToolCache/pip'), 'NPM_CONFIG_CACHE': self.native('D/ToolCache/npm'),
+            'NUGET_HTTP_CACHE_PATH': self.native('D/ToolCache/NuGet/http'),
+            'NUGET_PACKAGES': self.native('D/ToolCache/NuGet/packages'),
+            'UPM_CACHE_ROOT': self.native('D/ToolCache/Unity'),
         }
 
     # -- lifecycle --------------------------------------------------------------------
