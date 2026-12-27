@@ -55,6 +55,16 @@ if IS_WINDOWS:
     _ole32 = ctypes.WinDLL('ole32', use_last_error=True)
     _user32 = ctypes.WinDLL('user32', use_last_error=True)
 
+    # The DLL caches its ctypes argtypes. Reuse the *same class object* on every call,
+    # including calls made concurrently or after an earlier query returned no holders.
+    class _RmUniqueProcess(ctypes.Structure):
+        _fields_ = [('dwProcessId', wintypes.DWORD), ('ProcessStartTime', wintypes.FILETIME)]
+
+    class _RmProcessInfo(ctypes.Structure):
+        _fields_ = [('Process', _RmUniqueProcess), ('strAppName', wintypes.WCHAR * 256),
+                    ('strServiceShortName', wintypes.WCHAR * 64), ('ApplicationType', ctypes.c_int),
+                    ('AppStatus', wintypes.ULONG), ('TSSessionId', wintypes.DWORD), ('bRestartable', wintypes.BOOL)]
+
     class SHFILEOPSTRUCTW(ctypes.Structure):
         # pshpack1 applies on 32-bit Windows only; x64 uses natural alignment.
         if ctypes.sizeof(ctypes.c_void_p) == 4:
@@ -475,15 +485,6 @@ def programs_using(files: list[str]) -> list[str] | None:
     if not IS_WINDOWS:
         return None
     global _restart_manager
-    from ctypes import wintypes
-
-    class UniqueProcess(ctypes.Structure):
-        _fields_ = [('dwProcessId', wintypes.DWORD), ('ProcessStartTime', wintypes.FILETIME)]
-
-    class ProcessInfo(ctypes.Structure):
-        _fields_ = [('Process', UniqueProcess), ('strAppName', wintypes.WCHAR * 256),
-                    ('strServiceShortName', wintypes.WCHAR * 64), ('ApplicationType', ctypes.c_int),
-                    ('AppStatus', wintypes.ULONG), ('TSSessionId', wintypes.DWORD), ('bRestartable', wintypes.BOOL)]
     try:
         if _restart_manager is None:
             rm = ctypes.WinDLL('rstrtmgr', use_last_error=True)
@@ -493,7 +494,7 @@ def programs_using(files: list[str]) -> list[str] | None:
                                                wintypes.UINT, ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p]
             rm.RmRegisterResources.restype = wintypes.DWORD
             rm.RmGetList.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
-                                     ctypes.POINTER(ProcessInfo), ctypes.POINTER(wintypes.DWORD)]
+                                     ctypes.POINTER(_RmProcessInfo), ctypes.POINTER(wintypes.DWORD)]
             rm.RmGetList.restype = wintypes.DWORD
             rm.RmEndSession.argtypes = [wintypes.DWORD]
             rm.RmEndSession.restype = wintypes.DWORD
@@ -519,7 +520,7 @@ def programs_using(files: list[str]) -> list[str] | None:
             if rc != 234:  # ERROR_MORE_DATA
                 return None
             alloc = max(1, needed.value)
-            infos = (ProcessInfo * alloc)()
+            infos = (_RmProcessInfo * alloc)()
             count = wintypes.UINT(alloc)
             rc = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), infos, ctypes.byref(reasons))
             if rc == 0:
