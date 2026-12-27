@@ -317,6 +317,8 @@
       } catch (e) { /* a tool-only session has no home plan */ }
       PX.sel.restore(resume.selection);
       PX.junk.state.touched = true;
+      if (PX.home.state.plan) PX.junk.syncRail(PX.home.state.plan);
+      else await PX.junk.reload();
     }
     await PX.startActivity();
     PX.go(resume?.restored ? resume.page : 'home');
@@ -325,7 +327,10 @@
     if (resume) PX.toast(resume.message, !resume.restored);
     if (resume?.refresh_pending) {
       PX.api.run('admin_refresh', {}).then((plan) => {
-        if (plan) PX.home.adopt(plan);
+        if (plan) {
+          PX.home.adopt(plan);
+          PX.junk.syncRail(plan);
+        } else PX.junk.reload();
         PX.refresh(PX.currentPage());
         PX.toast('管理员项目已补查，新发现的项目请手动勾选。');
       }).catch(PX.fail);

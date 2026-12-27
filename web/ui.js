@@ -342,13 +342,20 @@
   // What the navigation says next to a tool: [mark, tooltip, kind]. mark: a short figure, true (checked, nothing
   // to put a number on) or null (no results yet). Only 垃圾清理's figure is space you get back (green); the others
   // are 「found, worth a look」 and stay quiet. ``junkTicked``: the junk page's own total of what is ticked.
+  PX.planRuleBytes = (plan, rules) => plan.items.reduce((sum, it) =>
+    it.kind === 'rule' && it.status === 'pending' && !it.blocked && rules.has(it.rule)
+      ? sum + (it.size || 0) : sum, 0);
   PX.navMark = (id, info, junkTicked) => {
     if (!info) return [null, '', ''];
     const size = (n) => (n >= 1024 * 1024 ? PX.fmt.bytes(n) : null);
     const items = (n) => (n ? `${n} 项` : null);
     if (id === 'junk') {
-      const ticked = junkTicked !== undefined && junkTicked !== null ? junkTicked : info.size;
-      return size(ticked) ? [size(ticked), `已检查 · 建议清理 ${size(ticked)}` + (info.found > ticked ? `，共发现 ${PX.fmt.bytes(info.found)}` : ''), 'gain']
+      const explicit = junkTicked != null;
+      const ticked = explicit ? junkTicked : info.size;
+      const label = explicit ? '已选' : '建议清理';
+      if (explicit && !ticked && info.found) return [true, `已检查 · 发现 ${PX.fmt.bytes(info.found)}，当前未选中可估算的清理项`, ''];
+      if (ticked && !size(ticked)) return [true, `已检查 · ${label} ${PX.fmt.bytes(ticked)}`, ''];
+      return size(ticked) ? [size(ticked), `已检查 · ${label} ${size(ticked)}` + (info.found > ticked ? `，共发现 ${PX.fmt.bytes(info.found)}` : ''), 'gain']
         : [true, size(info.found) ? `已检查 · 发现 ${size(info.found)}，都需要你确认` : '已检查 · 没有发现可清理的垃圾', ''];
     }
     if (id === 'mine') return size(info.size) ? [size(info.size), `已整理 · ${info.count} 个文件值得看看，共 ${size(info.size)}`, '']

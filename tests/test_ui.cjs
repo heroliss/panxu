@@ -212,6 +212,20 @@ assert.deepStrictEqual(PX.navMark('mine', undefined), [null, '', '']);
 assert.deepStrictEqual(PX.navMark('junk', { size: 3 * 1024 ** 3, found: 5 * 1024 ** 3 }).filter((x, i) => i !== 1), ['3.0 GB', 'gain']);
 assert.strictEqual(PX.navMark('junk', { size: 3 * 1024 ** 3, found: 5 * 1024 ** 3 }, 1024 ** 3)[0], '1.0 GB');
 assert.strictEqual(PX.navMark('junk', { size: 0, found: 0 })[0], true);
+const nav = { size: 4 * 1024 ** 3, found: 16 * 1024 ** 3 };
+const pending = { kind: 'rule', status: 'pending', size: 3 * 1024 ** 3 };
+const restored = { items: [
+  { ...pending, rule: 'temp' }, { ...pending, rule: 'done', status: 'done' },
+  { ...pending, rule: 'locked', blocked: '请关闭' }, { ...pending, kind: 'paths', rule: 'x' },
+  { ...pending, rule: 'new-admin' },
+] };
+const resumedRules = new Set(['done', 'locked', 'x']);
+assert.strictEqual(PX.navMark('junk', nav, PX.planRuleBytes(restored, resumedRules))[0], true);
+resumedRules.add('temp');
+assert.strictEqual(PX.planRuleBytes(restored, resumedRules), pending.size);
+assert.match(PX.navMark('junk', nav, pending.size)[1], /已选 3.0 GB/);
+assert.match(PX.navMark('junk', nav)[1], /建议清理 4.0 GB/);
+assert.match(PX.navMark('junk', nav, 1024)[1], /已选 1 KB/);
 assert.strictEqual(PX.navMark('mine', { size: 2 * 1024 ** 3, count: 4 })[2], '');
 assert.strictEqual(PX.navMark('dups', { size: 10, count: 0 })[0], true);
 assert.strictEqual(PX.navMark('startup', { count: 2 })[0], '2 项');

@@ -12,7 +12,7 @@
   // what a row is, as an icon in front of its title, when it is not a file or folder with an icon of its own
   const KIND_ICON = { rule: 'broom', startup: 'power', service: 'gear', app: 'apps' };
   const GROUP = {
-    safe: ['g-safe', '已经替你勾好：可以重建的缓存（直接删除），以及很可能没用的残留（进回收站，可以还原）。'],
+    safe: ['g-safe', '只处理勾选的项目。缓存会直接删除，软件残留会移到回收站。'],
     review: ['g-review', '可能可以清理，但需要你看一眼再决定。你的文件只会移到回收站。'],
     info: ['g-info', '体积较大但不能直接删除的东西，以及应该怎么处理。'],
   };
@@ -68,7 +68,7 @@
     PX.sel.set(it, on);
     if (it.kind === 'rule' && PX.junk) {
       PX.junk.state.touched = true;  // 垃圾清理 keeps this choice
-      PX.junk.syncRail?.();
+      PX.junk.syncRail?.(state.plan);
     }
   }
   function selectedItems() { return items().filter(isSel); }
@@ -81,7 +81,7 @@
       PX.sel.rules.clear(); PX.sel.paths.clear(); PX.sel.items.clear();
       for (const it of plan.items) if (it.selected && selectable(it)) PX.sel.set(it, true);
       if (PX.junk) PX.junk.state.touched = true;
-      PX.state.junkTotal = null;
+      PX.junk?.syncRail(plan);
       state.planId = plan.id;
       state.open = new Set();
       state.planOpen = false;
@@ -896,6 +896,7 @@
     for (const it of fresh.items) {
       if (changed.includes(it.id)) PX.sel.set(it, !!(now === null ? it.selected : PX.scoreTick(it, now, state.withMine)) && selectable(it));
     }
+    PX.junk?.syncRail(fresh);
     draw(true);
   }
   const waitingForPrograms = () => items().some((it) => it.status === 'pending' && it.blocked && it.blocked.startsWith('请先关闭'));

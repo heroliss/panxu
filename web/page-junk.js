@@ -60,8 +60,11 @@
     return sum;
   }
 
-  function syncRail() {
-    PX.state.junkTotal = Object.keys(state.results).length ? selectedSize() : null;
+  function syncRail(plan) {
+    // Home can restore or change ticks before this tool has loaded any rows.
+    const total = plan ? PX.planRuleBytes(plan, state.selected) : Object.keys(state.results).length ? selectedSize() : null;
+    if (PX.state.junkTotal === total) return;
+    PX.state.junkTotal = total;
     PX.renderRail();
   }
 
