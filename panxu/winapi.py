@@ -121,6 +121,9 @@ if IS_WINDOWS:
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
     _kernel32.GetVolumeInformationW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
                                                 ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
                                                 ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD]
@@ -469,6 +472,24 @@ class SingleInstance:
 
 
 _restart_manager = None
+
+
+def can_open_exclusive(path: str) -> bool | None:
+    """Can we briefly open this existing local file without sharing?
+
+    No contents are read. Metadata-only access would miss open WebView files.
+    This is an advisory check, not a lock across a subsequent operation.
+    """
+    if _sim is not None:
+        return not _sim.programs_using([path])
+    if not IS_WINDOWS:
+        return True
+    # FILE_READ_DATA, no sharing, OPEN_EXISTING, OPEN_REPARSE_POINT | OPEN_NO_RECALL
+    handle = _kernel32.CreateFileW(path, 1, 0, None, 3, 0x00300000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return False if ctypes.get_last_error() in (32, 33) else None
+    _kernel32.CloseHandle(handle)
+    return True
 
 
 def programs_using(files: list[str]) -> list[str] | None:

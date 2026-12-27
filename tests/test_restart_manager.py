@@ -20,6 +20,7 @@ class RestartManagerTest(TempDirTest):
                               creationflags=winapi.CREATE_NO_WINDOW) as proc:
             try:
                 self.assertEqual(proc.stdout.readline().strip(), 'ready')
+                self.assertIs(winapi.can_open_exclusive(path), False)
                 first = winapi.programs_using([path])
                 if first is None:
                     self.skipTest('Restart Manager unavailable on this host')
@@ -27,3 +28,4 @@ class RestartManagerTest(TempDirTest):
                 self.assertEqual(winapi.programs_using([path]), first)
             finally:
                 proc.communicate('x', timeout=15)
+        self.assertTrue(winapi.can_open_exclusive(path))
