@@ -61,6 +61,20 @@ class HandoffTest(TempDirTest):
             self.assertIs(it, next(i for i in replacement.plan['items'] if i['id'] == it['id']))
         self.assertEqual(replacement.jobs.running(), [])
 
+    def test_handoff_keeps_counts_but_never_restores_an_outstanding_path_queue(self):
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            plan = self.wait(self.b, self.b.m_checkup({'use_ai': False}))
+        old = plan['coverage']['duplicates']
+        self.assertTrue(old.get('continuation_id'))
+        ticket = handoff.save(self.b)
+        replacement = Backend(self.b.data_dir, sandbox=self.sb)
+        handoff.consume(replacement, ticket)
+        self.assertIsNone(replacement.dup_backlog)
+        for stats in (replacement.dups['stats'], replacement.plan['coverage']['duplicates']):
+            self.assertNotIn('continuation_id', stats)
+            self.assertEqual(stats['deferred_files'], old['deferred_files'])
+        self.assertTrue(old.get('continuation_id'))
+
     def test_invalid_checksum_expired_identity_version_and_oversize_are_rejected(self):
         for mode in ('checksum', 'created', 'identity', 'version', 'large'):
             ticket = handoff.save(self.b)

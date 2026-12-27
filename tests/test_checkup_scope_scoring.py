@@ -90,6 +90,173 @@ class ScopeTest(TempDirTest):
 
 
 class DuplicateScopeTest(TempDirTest):
+    def test_many_managed_groups_remain_available_without_flooding_the_home_plan(self):
+        policy = paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp])
+        builder = checkup.PlanBuilder(policy)
+        groups = [{'size': 100, 'files': [{'path': os.path.join(self.tmp, str(i), letter), 'place': 'program',
+                                         'place_root': self.tmp, 'mtime': 1} for letter in ('a', 'b')]}
+                  for i in range(50)]
+        groups.append({'size': 120, 'files': [{'path': os.path.join(self.tmp, n), 'mtime': 1}
+                                              for n in ('ordinary', 'second')]})
+        result = {'groups': groups, 'stats': {}}
+        builder.add_duplicates(result)
+        self.assertEqual(result['stats']['review_in_tool'], 50)
+        self.assertEqual(len(result['groups']), 51)
+        self.assertEqual(len(builder.items), 1)
+        self.assertFalse(builder.items[0]['selected'])
+        self.assertTrue(builder._taken(groups[32]['files'][0]['path']))
+
+    def test_unity_generated_artifacts_and_sources_have_different_guards(self):
+        self.make('game/ProjectSettings/ProjectVersion.txt', 12)
+        self.make('game/Assets/Build/hero.png', 600)
+        self.make('game/Library/Bee/artifacts/Android/main/lib.so', 600)
+        self.make('game/Library/Bee/artifacts/Android/output/obj/lib.so', 600)
+        self.make('game/Library/Bee/artifacts/Android/output/obj/editor.dll', 8)
+        self.make('game/UserSettings/PlayerFeedback-test/frame.cache.bin', 600)
+        self.make('project/package.json', 12)
+        self.make('project/Library/Bee/artifacts/assets/original.png', 600)
+        result = duplicates.find_duplicates([self.tmp], min_size=500)
+        copies = {os.path.relpath(f['path'], self.tmp).replace('\\', '/'): f for f in result['groups'][0]['files']}
+        for rel, f in copies.items():
+            if rel.startswith('game/Library/'):
+                self.assertEqual(f['place'], 'build')
+                self.assertIn('Unity', f['manual_reason'])
+                self.assertNotIn('refs', f)
+            else:
+                self.assertEqual(f['place'], 'project')
+        self.assertIn('诊断', copies['game/UserSettings/PlayerFeedback-test/frame.cache.bin']['manual_reason'])
+
+    def test_a_pause_during_reference_search_keeps_verified_content_but_no_unused_claim(self):
+        self.make('project/package.json', 2)
+        self.make('project/a.png', 200000)
+        self.make('project/b.png', 200000)
+        backlog = duplicates.DuplicateBacklog()
+        first = duplicates.find_duplicates([self.tmp], min_size=100, max_hash_bytes=0, backlog=backlog)
+        stop = threading.Event()
+
+        def progress(event):
+            if event['phase'] == 'refs':
+                stop.set()
+
+        resumed, queue = duplicates.continue_duplicates(first, backlog, cancel=stop, progress=progress)
+        self.assertIsNone(queue)
+        self.assertTrue(resumed['stats']['paused'])
+        self.assertEqual(resumed['stats']['deferred_files'], 0)
+        self.assertEqual(resumed['stats']['groups'], 1)
+        self.assertFalse(resumed['stats']['references_complete'])
+        for f in resumed['groups'][0]['files']:
+            self.assertFalse(f['refs']['complete'])
+            self.assertLess(duplicates.removal_score(f)[0], 50)
+
+    def test_an_oversize_batch_can_be_ruled_out_with_a_small_bounded_probe(self):
+        for name in ('one', 'two', 'three'):
+            self.make('large/' + name, 400000)
+        with open(os.path.join(self.tmp, 'large', 'one'), 'r+b') as f:
+            f.write(b'?')
+        queue = duplicates.DuplicateBacklog()
+        # Simulate much larger files while fixing the real read size at a small test value.
+        with patch('panxu.duplicates.EDGE', 1024):
+            result = duplicates.find_duplicates([self.tmp], min_size=1, max_hash_bytes=500000, backlog=queue)
+            self.assertEqual(result['stats']['checked_files'], 1)
+            self.assertEqual(result['stats']['deferred_files'], 2)
+            self.assertEqual(result['stats']['hashed_bytes'], 6144)
+            self.assertFalse(result['groups'])
+            final, pending = duplicates.continue_duplicates(result, queue)
+        self.assertIsNone(pending)
+        self.assertEqual(len(final['groups'][0]['files']), 2)
+
+    def test_bounded_project_pass_checks_small_batches_first_within_the_same_priority(self):
+        home = os.path.join(self.tmp, 'code')
+        homes = {paths.key(home): ('project', home)}
+        candidates = {(size, ''): [(os.path.join(home, name),) for name in ('a', 'b')]
+                      for size in (360 * 1024**2, 4 * 1024**2, 3 * 1024**2)}
+        ordered = duplicates._candidate_batches(candidates, homes, True, None, 16 * 1024**3)
+        self.assertEqual([key[0] // 1024**2 for key, _ in ordered], [4, 3, 360])
+        self.assertEqual(duplicates._candidate_batches(candidates, homes, False, None), list(candidates.items()))
+
+    def test_resume_only_pending_batches_preserves_ids_and_requires_full_match(self):
+        root = os.path.join(self.tmp, 'queue')
+        for name in ('a', 'b'):
+            self.make('queue/' + name, 200000)
+            self.make('queue/' + name + '.txt', 30000)
+        collision = self.make('queue/different.bin', 200000)
+        with open(collision, 'r+b') as f:
+            f.seek(100000)
+            f.write(b'?')
+        queue = duplicates.DuplicateBacklog()
+        first = duplicates.find_duplicates([root], min_size=1, max_hash_bytes=70000, backlog=queue)
+        self.assertEqual(first['stats']['checked_files'], 2)
+        self.assertEqual(first['stats']['deferred_files'], 3)
+        self.assertEqual(first['stats']['read_upper_bytes'], 3 * (200000 + 2 * duplicates.EDGE))
+        self.assertTrue(first['stats']['continuation_id'])
+        with patch('panxu.duplicates.fsops.walk_files', side_effect=AssertionError('no new directory scan')), \
+                patch('panxu.duplicates._hash_partial', wraps=duplicates._hash_partial) as sampled:
+            final, pending = duplicates.continue_duplicates(first, queue)
+        self.assertIsNone(pending)
+        self.assertEqual(sampled.call_count, 3)
+        self.assertEqual([(g['size'], g['id']) for g in final['groups']], [(200000, 1), (30000, 0)])
+        self.assertEqual(len(final['groups'][0]['files']), 2)
+        self.assertNotIn(collision, {f['path'] for g in final['groups'] for f in g['files']})
+        self.assertEqual(final['stats']['checked_files'], 5)
+        self.assertFalse(final['stats']['truncated'])
+        self.assertFalse(final['stats'].get('continuation_id'))
+        self.assertEqual(first['stats']['deferred_files'], 3)  # published only on success
+
+    def test_pause_in_a_full_read_saves_finished_batches_and_resumes_the_rest(self):
+        for name in ('a', 'b'):
+            for size in (500000, 400000, 300000):
+                self.make(f'queue/{size}/{name}', size)
+        queue = duplicates.DuplicateBacklog()
+        first = duplicates.find_duplicates([self.tmp], min_size=1, max_hash_seconds=0, backlog=queue)
+        self.assertEqual(first['stats']['deferred_files'], 6)
+        stop = threading.Event()
+        original = duplicates._hash_full
+
+        def pause(path, *args, **kwargs):
+            if kwargs.get('expected_size') == 400000:
+                stop.set()
+            return original(path, *args, **kwargs)
+
+        with patch('panxu.duplicates._hash_full', side_effect=pause):
+            partial, pending = duplicates.continue_duplicates(first, queue, cancel=stop)
+        self.assertEqual([g['size'] for g in partial['groups']], [500000])
+        self.assertEqual(partial['stats']['deferred_files'], 4)
+        self.assertTrue(partial['stats']['paused'])
+        self.assertNotEqual(first['stats']['continuation_id'], partial['stats']['continuation_id'])
+        with patch('panxu.duplicates._hash_full', wraps=original) as reads:
+            final, pending = duplicates.continue_duplicates(partial, pending)
+        self.assertEqual(reads.call_count, 4)
+        self.assertIsNone(pending)
+        self.assertFalse(final['stats']['paused'])
+        self.assertFalse(final['stats']['timed_out'])
+        self.assertEqual(len(final['groups']), 3)
+        self.assertEqual(final['stats']['candidate_errors'], 0)
+
+    def test_resume_revalidates_files_and_preserves_original_drive_partition(self):
+        drives = [os.path.join(self.tmp, letter) for letter in ('C', 'E')]
+        for letter in ('C', 'E'):
+            for name in ('a', 'b', 'c', 'd'):
+                self.make(f'{letter}/{name}', 180000)
+        queue = duplicates.DuplicateBacklog()
+        first = duplicates.find_duplicates(drives, min_size=1, max_hash_bytes=0, backlog=queue,
+                                           cross_drives=False, drive_roots=drives)
+        replaced = os.path.join(drives[0], 'a')
+        before = os.stat(replaced)
+        os.rename(replaced, replaced + '.old')
+        self.make('C/a', 180000)
+        os.utime(replaced, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with open(os.path.join(drives[1], 'a'), 'ab') as changed:
+            changed.write(b'!')
+        with patch('panxu.duplicates.fsops.has_reparse_ancestor', side_effect=lambda p: p.endswith('b')), \
+                patch('panxu.duplicates._hash_partial', wraps=duplicates._hash_partial) as sampled:
+            final, _ = duplicates.continue_duplicates(first, queue)
+        self.assertEqual(sampled.call_count, 4)
+        self.assertEqual(final['stats']['candidate_errors'], 4)
+        self.assertEqual(final['stats']['checked_files'], 4)
+        self.assertEqual(len(final['groups']), 2)
+        for g in final['groups']:
+            self.assertEqual(len({os.path.dirname(f['path']) for f in g['files']}), 1)
+
     def reference_project(self, name, files):
         duplicate = self.make(name + '/asset.bin', 8)
         for i in range(files):

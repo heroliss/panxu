@@ -22,7 +22,7 @@ from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
-from .duplicates import find_duplicates, verify_group
+from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
 from .ai_health import AIHealth
@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
-SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan app_residues_scan
+SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue app_residues_scan
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh'''.split())
@@ -103,6 +103,7 @@ class Backend:
         self.scan: SpaceScan | None = None
         self.ai_results: dict[int, dict] = {}
         self.dups: dict | None = None
+        self.dup_backlog: DuplicateBacklog | None = None
         self.junk_rows: list[dict] | None = None
         self.startup_ai: dict = {}
         self.app_ai: dict = {}       # program id -> the model's advice (the check-up or 「AI 解释这些程序」)
@@ -1201,6 +1202,38 @@ class Backend:
         return sorted(suggestions, key=lambda r: r['size'], reverse=True)
 
     # ------------------------------------------------------------------ duplicates
+    def _forget_dup_backlog(self):
+        self.dup_backlog = None
+        coverage = (self.plan or {}).get('coverage') or {}
+        for stats in ((self.dups or {}).get('stats'), coverage.get('duplicates')):
+            if stats:
+                stats.pop('continuation_id', None)
+
+    def m_dup_continue(self, continuation_id: str):
+        """Use the private queue, never client-supplied paths or a new search scope."""
+        previous, backlog = self.dups, self.dup_backlog
+        policy = self.policy()
+        excluded = frozenset(paths.key(p) for p in policy.excluded)
+        if (not previous or not backlog or not backlog.batches or backlog.excluded != excluded
+                or continuation_id != backlog.token or previous['stats'].get('continuation_id') != backlog.token):
+            raise UserError('本次待比对清单已失效，请重新查找。')
+        skip = checkup.system_skip(self.env, policy, previous['stats']['roots'])
+        protected = excluded | {paths.key(p) for p in self.app_dirs if p}
+
+        def run(job):
+            result, pending = continue_duplicates(
+                previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
+                skip=skip, ref_skip=lambda p: paths.within_any(p, protected))
+            if self.dup_backlog is not backlog or previous is not self.dups:
+                raise UserError('查找范围已变化，请重新查找。')
+            self.dups, self.dup_backlog = result, pending
+            coverage = (self.plan or {}).get('coverage') or {}
+            if (coverage.get('duplicates') or {}).get('continuation_id') == continuation_id:
+                # Only coverage changes. Confirmed additions stay in the tool for manual review.
+                coverage['duplicates'] = result['stats']
+            return self.m_dup_result()
+        return self.jobs.start('dup_continue', run, group='dups')
+
     def m_dup_result(self):
         if self.dups:
             policy = self.policy()
@@ -1241,7 +1274,8 @@ class Backend:
                                            for r in roots) else {}
 
         def run(job):
-            result = find_duplicates(ordered, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
+            backlog = DuplicateBacklog(frozenset(paths.key(p) for p in policy.excluded))
+            result = find_duplicates(ordered, backlog=backlog, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
                                      ref_skip=ref_skip, container_roots=containers, **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
             # Only restore previously displayed advice. A local-only search never starts an AI request.
@@ -1252,8 +1286,10 @@ class Backend:
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
                     f['ai'] = advice.get(f['path'])
+            self._forget_dup_backlog()
             self.dup_ai = advice
             self.dups = result
+            self.dup_backlog = backlog if backlog.batches else None
             return result
         return self.jobs.start('dup_scan', run, group='dups')
 
@@ -1645,6 +1681,7 @@ class Backend:
 
         def run(job):
             old_plan, old_rows = self.plan, self.junk_rows
+            old_duplicates = self.dups, self.dup_ai, self.dup_backlog
             try:
                 return checkup.run(self, job, options if isinstance(options, dict) else {})
             finally:
@@ -1652,6 +1689,8 @@ class Backend:
                 # the plan. Do not let old ticks refer to that intermediate scope.
                 if self.plan is old_plan and (old_rows is not None or old_plan is not None):
                     self.junk_rows = old_rows
+                if self.plan is old_plan and (old_plan or old_duplicates[0]):
+                    self.dups, self.dup_ai, self.dup_backlog = old_duplicates
         return self.jobs.start('checkup', run, group='checkup')
 
     def m_plan(self):
@@ -1938,6 +1977,7 @@ class Backend:
             sb.reset()
         except (RuntimeError, OSError) as exc:
             raise UserError(f'重建失败：{exc}') from None
+        self._forget_dup_backlog()
         self.scan, self.ai_results, self.dups, self.junk_rows = None, {}, None, None
         self.large_ai = {}
         self.startup_ai, self.app_ai, self.service_ai = {}, {}, {}
@@ -2004,6 +2044,8 @@ class Backend:
         """Sync in-memory plan and residue items when excluded_paths changes so the UI reflects it without rescanning."""
         policy = self.policy()
         default_threshold = self.settings.get().get('checkup', {}).get('auto_threshold', checkup.DEFAULT_THRESHOLD)
+        if self.dup_backlog and self.dup_backlog.excluded != frozenset(paths.key(p) for p in policy.excluded):
+            self._forget_dup_backlog()
         plan = self.plan
         if plan and self._refresh_item_exclusions(plan.get('items', []), policy, plan.get('threshold', default_threshold)):
             plan['summary'] = checkup.summarize(plan)

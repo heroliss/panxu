@@ -13,7 +13,9 @@ import os
 import re
 import stat
 import time
+import uuid
 from collections import Counter, deque
+from dataclasses import dataclass, field
 
 from . import fsops, paths, winapi
 from .insights import DISK_IMAGES, IMAGE_ADVICE, is_program_dir, is_project_dir
@@ -101,12 +103,34 @@ def place_of(path: str, homes: dict, near: dict | None = None) -> dict | None:
     a code project (the nearest one); 'near' for one elsewhere in the folder that holds a project
     (萍萍瑜伽故事\\audio next to 萍萍瑜伽故事\\代码工程: often the project's source material); None for a loose
     file. ``homes``: folder key -> (kind, folder); ``near``: key of a folder holding a project -> folder."""
+    # An intermediate output may contain its own DLLs or generated project files.
+    # Only a known Unity root and a precise relative layout can override those inner markers.
+    if 'bee' in path.lower() or 'playerfeedback' in path.lower():
+        probe = os.path.dirname(path)
+        while probe and probe != os.path.dirname(probe):
+            parent, name = os.path.split(probe)
+            if name.lower() in ('library', 'usersettings'):
+                evidence = homes.get(paths.key(parent))
+                if evidence and evidence[0] == 'unity':
+                    parts = os.path.relpath(path, parent).lower().split(os.sep)
+                    if parts[:3] == ['library', 'bee', 'artifacts']:
+                        return {'place': 'build', 'place_root': parent,
+                                'manual_reason': 'Unity 构建产物。请通过对应工程重建或清理，不建议逐个移除。'}
+                    if parts[0] == 'usersettings' and parts[1].startswith('playerfeedback'):
+                        return {'place': 'project', 'place_root': parent,
+                                'manual_reason': '可能是 Unity 诊断记录。先确认是否还要排查问题。'}
+            probe = parent
     d, below, beside = os.path.dirname(path), [], None
     while True:
         k = paths.key(d)
         found = homes.get(k)
         if found:
             kind, root = found
+            if kind == 'unity':
+                # Names like Assets/Build or UserSettings/Debug are not proof of generated content.
+                kind = 'project'
+                if below and below[-1].lower() in ('assets', 'projectsettings', 'usersettings', 'packages'):
+                    return {'place': kind, 'place_root': root}
             if kind == 'project' and any(p.lower() in BUILD_DIRS for p in below):
                 kind = 'build'
             return {'place': kind, 'place_root': root}
@@ -129,9 +153,13 @@ def _hash_partial(path: str, size: int) -> bytes | None:
                     return None
                 h.update(block)  # small file: this covers all of it
             else:
-                h.update(fh.read(EDGE))
+                head = fh.read(EDGE)
                 fh.seek(size - EDGE)
-                h.update(fh.read(EDGE))
+                tail = fh.read(EDGE)
+                if len(head) != EDGE or len(tail) != EDGE:
+                    return None
+                h.update(head)
+                h.update(tail)
             return h.digest()
     except OSError:
         return None
@@ -213,6 +241,8 @@ def _search_names(root, names, result, totals, cancel, skip, max_bytes, deadline
             return True
         return False
 
+    if fsops.has_reparse_ancestor(root):
+        return
     for dirpath, files, dirs in fsops.walk_files(root, cancel, skip_dirs=frozenset(REF_SKIP_DIRS),
                                                  skip=excluded, on_error=unreadable):
         if deadline is not None and time.monotonic() >= deadline:
@@ -328,7 +358,7 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
     return {**totals, 'completed': completed, 'complete': completed == len(wanted)}
 
 
-def _candidate_batches(candidates, homes, bounded, cancel):
+def _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes=None):
     """Prefer batches that can help with loose files before comparing only app/project internals.
 
     Keep equal-size files together, including mixed groups across directories or drives.
@@ -351,6 +381,14 @@ def _candidate_batches(candidates, homes, bounded, cancel):
             if rank == 0:
                 break
         buckets[rank].append(batch)
+    if max_hash_bytes:
+        # Give many smaller project batches a chance before a few very large files consume
+        # the whole pass. An impossible pair can still be ruled out by a cheap edge probe.
+        def costly(batch):
+            (size, _), peers = batch
+            return 2 * size <= max_hash_bytes and _read_cost(size) * len(peers) > max_hash_bytes // 256
+        for bucket in buckets[1:]:
+            bucket.sort(key=costly)
     return [batch for bucket in buckets for batch in bucket]
 
 
@@ -381,10 +419,22 @@ def _deferred_locations(items, homes, near, containers, counter, cancel):
                 counter[(root,)] += count
 
 
+@dataclass
+class DuplicateBacklog:
+    """A private, session-only list of unverified batches. Never accept paths from the UI."""
+    excluded: frozenset = field(default_factory=frozenset)
+    batches: list = field(default_factory=list)
+    homes: dict = field(default_factory=dict)
+    near: dict = field(default_factory=dict)
+    containers: set = field(default_factory=set)
+    paired_assets: set = field(default_factory=set)
+    token: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
-                    cross_drives: bool = True, drive_roots=()) -> dict:
+                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None) -> dict:
     """Return {'groups': [...], 'stats': {...}}.
 
     ``skip(path) -> bool`` excludes directories (system folders, user exclusions).
@@ -404,8 +454,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     paired_assets = set()
     files_seen = 0
     truncated = False
-    deferred = hashed_bytes = read_errors = 0
-    deferred_locations = Counter()
+    read_errors = 0
     containers = {paths.key(r) for r in container_roots if r}
     listing_done = False
 
@@ -436,7 +485,9 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 dirs.clear()  # a 演练环境: its look-alike system files are 盘序's own test data, not the user's copies
                 continue
             if paths.key(dirpath) not in containers:
-                kind = 'program' if is_program_dir(files, dirs) else 'project' if is_project_dir(files, dirs) else None
+                unity = {'assets', 'projectsettings'} <= {d.name.lower() for d in dirs}
+                kind = ('unity' if unity else 'program' if is_program_dir(files, dirs)
+                        else 'project' if is_project_dir(files, dirs) else None)
                 if kind:
                     homes[paths.key(dirpath)] = (kind, dirpath)
             sidecars = {e.name[:-5].lower() for e in files if e.name.lower().endswith('.meta')}
@@ -474,7 +525,10 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
         for item in items:
             fsops.check_cancel(cancel)
             try:
-                st = os.stat(fsops.long_path(item[0]))
+                st = os.lstat(fsops.long_path(item[0]))
+                if not _matches(st, bucket[0], item[1]):
+                    read_errors += 1
+                    continue
                 ident = (st.st_dev, st.st_ino) if st.st_ino else None
             except OSError:
                 read_errors += 1
@@ -483,63 +537,15 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 continue
             if ident:
                 ids.add(ident)
-            unique.append(item)
+            unique.append((*item, ident, st.st_mtime_ns))
         if len(unique) > 1:
             candidates[bucket] = unique
         else:
             del candidates[bucket]
 
     total_candidates = sum(len(v) for v in candidates.values())
-    batches = _candidate_batches(candidates, homes, max_hash_seconds is not None or max_hash_bytes is not None, cancel)
-    deadline = time.monotonic() + max_hash_seconds if max_hash_seconds is not None else None
-    timed_out = False
-    done = 0
-
-    def defer(items):
-        nonlocal deferred
-        deferred += len(items)
-        if len(items) >= 2:
-            _deferred_locations(items, homes, near, containers, deferred_locations, cancel)
-
-    def partial_groups():
-        # Verify each size batch fully before visiting the next. A slow drive
-        # must not spend its entire budget on quick hashes and return nothing.
-        nonlocal done, hashed_bytes, timed_out, read_errors
-        for (size, _volume), items in batches:
-            fsops.check_cancel(cancel)
-            # No pair in this batch can be verified within the remaining allowance.
-            # Save its edge reads for smaller files that can still be compared.
-            min_pair = 2 * (size + (2 * EDGE if size > 2 * EDGE else 0))
-            if max_hash_bytes is not None and hashed_bytes + min_pair > max_hash_bytes:
-                defer(items)
-                continue
-            groups: dict[bytes, list] = {}
-            for index, item in enumerate(items):
-                fsops.check_cancel(cancel)
-                if deadline is not None and time.monotonic() >= deadline:
-                    timed_out = True
-                    break
-                cost = min(size, 2 * EDGE)
-                if max_hash_bytes is not None and hashed_bytes + cost > max_hash_bytes:
-                    defer(items[index:])
-                    break
-                if not verify_unchanged(item[0], size, item[1]):
-                    read_errors += 1
-                    continue
-                digest = _hash_partial(item[0], size)
-                hashed_bytes += cost
-                done += 1
-                if digest is not None and verify_unchanged(item[0], size, item[1]):
-                    groups.setdefault(digest, []).append(item)
-                else:
-                    read_errors += 1
-                if done % 200 == 0:
-                    report('quick', done=done, total=total_candidates)
-            for prefix, group in groups.items():
-                if len(group) > 1:
-                    yield size, prefix, group
-            if timed_out:
-                break
+    bounded = max_hash_seconds is not None or max_hash_bytes is not None
+    batches = _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes)
 
     # folders that hold a code project (never a folder the user chose to search, one of the user's own folders such
     # as Documents, nor a drive): what else lies in them is often the project's material
@@ -547,83 +553,233 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     near = {}
     for kind, home in homes.values():
         parent = os.path.dirname(home)
-        if kind == 'project' and paths.key(parent) not in chosen and os.path.dirname(parent) != parent:
+        if kind in ('project', 'unity') and paths.key(parent) not in chosen and os.path.dirname(parent) != parent:
             near[paths.key(parent)] = parent
 
-    bytes_total = sum(size * len(g) for (size, _volume), g in candidates.items() if size > 2 * EDGE)
-    if max_hash_bytes is not None:
-        bytes_total = min(bytes_total, max_hash_bytes)
-    hashed = [0]
+    queue = backlog if backlog is not None else DuplicateBacklog()
+    queue.homes, queue.near = homes, near
+    queue.containers, queue.paired_assets = containers, paired_assets
+    stats = {'files': files_seen, 'roots': list(roots), 'min_size': min_size, 'file_limit': max_files,
+             'file_limit_reached': truncated, 'candidates': total_candidates, 'read_errors': read_errors,
+             'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
+    result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
+                      ref_skip, max_reference_bytes, max_reference_seconds,
+                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds)
+    if backlog is None:
+        result['stats'].pop('continuation_id', None)
+    result['stats']['seconds'] = round(time.time() - started, 1)
+    return result
 
-    def on_bytes(n):
-        nonlocal hashed_bytes
-        hashed_bytes += n
-        hashed[0] += n
-        if hashed[0] % (64 * CHUNK) < n:
-            report('full', bytes_done=hashed[0], bytes_total=bytes_total)
 
-    groups_out = []
-    for size, prefix, items in partial_groups():
-        if deadline is not None and time.monotonic() >= deadline:
-            timed_out = True
-            break
-        cost = size * len(items) if size > 2 * EDGE else 0
-        if max_hash_bytes is not None and hashed_bytes + cost > max_hash_bytes:
-            defer(items)
-            continue
-        if size <= 2 * EDGE:
-            # the partial hash already covered the whole file
-            full_groups = {prefix: items}
-        else:
-            full_groups = {}
-            for item in items:
-                fsops.check_cancel(cancel)
-                if deadline is not None and time.monotonic() >= deadline:
-                    timed_out = True
-                    break
-                if not verify_unchanged(item[0], size, item[1]):
-                    read_errors += 1
-                    continue
-                digest = _hash_full(item[0], cancel, on_bytes, expected_size=size, deadline=deadline)
-                if digest is not None and verify_unchanged(item[0], size, item[1]):
-                    full_groups.setdefault(digest, []).append(item)
-                elif deadline is None or time.monotonic() < deadline:
-                    read_errors += 1
-        for digest, group in full_groups.items():
-            if len(group) < 2:
+def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=None, ref_skip=None,
+                        max_reference_bytes=1024 ** 3, max_reference_seconds=120):
+    """Compare only outstanding batches. Publish fresh results and a new token atomically."""
+    stats = previous['stats'].copy()
+    if not backlog.batches or stats.get('continuation_id') != backlog.token:
+        raise ValueError('重复文件结果已变化，请重新查找')
+    started = time.time()
+    remaining = DuplicateBacklog(backlog.excluded, homes=backlog.homes, near=backlog.near,
+                                 containers=backlog.containers, paired_assets=backlog.paired_assets)
+
+    def report(phase, **extra):
+        if progress:
+            progress({'phase': phase, 'elapsed': time.time() - started, 'files': stats['files'], **extra})
+
+    result = _compare(backlog.batches, remaining, stats, previous['groups'], cancel, report,
+                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip)
+    stats['seconds'] = round(stats['seconds'] + time.time() - started, 1)
+    return result, remaining if remaining.batches else None
+
+
+def _matches(st, size, mtime):
+    return (stat.S_ISREG(st.st_mode) and not fsops.st_is_link(st)
+            and not getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES
+            and st.st_size == size and st.st_mtime == mtime)
+
+
+def _candidate_present(item, size, resuming, skip):
+    path, mtime, _, identity, mtime_ns = item
+    if fsops.has_reparse_ancestor(path) or (resuming and skip and skip(path)):
+        return False
+    try:
+        st = os.lstat(fsops.long_path(path))
+    except OSError:
+        return False
+    return (_matches(st, size, mtime) and st.st_mtime_ns == mtime_ns
+            and (identity is None or identity == (st.st_dev, st.st_ino)))
+
+
+def _read_cost(size):
+    return size + (2 * EDGE if size > 2 * EDGE else 0)
+
+
+class _HashDeadline(Exception):
+    pass
+
+
+class _Comparison:
+    """Read one size / volume batch at a time. Never publish half of a batch."""
+
+    def __init__(self, batches, queue, cancel, report, resuming, skip, limit, seconds):
+        self.queue, self.cancel, self.report = queue, cancel, report
+        self.resuming, self.skip = resuming, skip
+        self.limit = limit
+        self.total = sum(len(items) for _, items in batches)
+        self.upper = sum(_read_cost(size) * len(items) for size, items in batches)
+        if limit is not None:
+            self.upper = min(self.upper, limit)
+        self.deadline = time.monotonic() + seconds if seconds is not None else None
+        self.read = self.sampled = self.completed = self.errors = 0
+        self.next_report = 0
+        self.probe_left = (limit or 0) // 64
+        self.groups = []
+
+    def check(self):
+        fsops.check_cancel(self.cancel)
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise _HashDeadline
+
+    def fits(self, cost):
+        return self.limit is None or self.read + cost <= self.limit
+
+    def on_bytes(self, n):
+        self.read += n
+        if self.read % (64 * CHUNK) < n:
+            self.report('full', bytes_done=self.read, bytes_total=self.upper, completed_files=self.completed,
+                        total_files=self.total, confirmed=len(self.groups))
+
+    def matching(self, items, size, *, full):
+        buckets = {}
+        errors = 0
+        for item in items:
+            self.check()
+            if not _candidate_present(item, size, self.resuming, self.skip):
+                errors += 1
                 continue
-            group.sort(key=lambda it: it[1])
-            groups_out.append({
-                'id': len(groups_out), 'content_id': digest.hex(),
-                'size': size,
-                'wasted': sum(used for _, _, used in group[1:]),
-                'files': [{'path': p, 'mtime': m, 'size': used, 'logical_size': size,
-                           **(place_of(p, homes, near) or {})} for p, m, used in group],
-            })
-    groups_out.sort(key=lambda g: g['wasted'], reverse=True)
-    for index, g in enumerate(groups_out):
-        g['id'] = index
-        for f in g['files']:
-            warning = copy_caution(f['path'], f['path'] in paired_assets)
+            if full:
+                digest = _hash_full(item[0], self.cancel, self.on_bytes, expected_size=size, deadline=self.deadline)
+            else:
+                digest = _hash_partial(item[0], size)
+                self.read += min(size, 2 * EDGE)
+                self.sampled += 1
+                if self.sampled % 200 == 0:
+                    self.report('quick', done=self.sampled, total=self.total, completed_files=self.completed,
+                                total_files=self.total, confirmed=len(self.groups), bytes_done=self.read)
+            self.check()
+            if digest is not None and _candidate_present(item, size, self.resuming, self.skip):
+                buckets.setdefault(digest, []).append(item)
+            else:
+                errors += 1
+        return [(digest, matches) for digest, matches in buckets.items() if len(matches) > 1], errors
+
+    def group(self, size, digest, items):
+        files = []
+        for p, mtime, used, *_ in sorted(items, key=lambda it: it[1]):
+            copy = {'path': p, 'mtime': mtime, 'size': used, 'logical_size': size,
+                    **(place_of(p, self.queue.homes, self.queue.near) or {})}
+            warning = copy_caution(p, p in self.queue.paired_assets or
+                                   (self.resuming and os.path.lexists(fsops.long_path(p + '.meta'))))
             if warning:
-                f['manual_reason'] = warning
-    if deadline is not None and time.monotonic() >= deadline:
-        timed_out = True
-    refs = check_references(groups_out, cancel, lambda p: report(**p), skip=ref_skip,
-                            max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
-    return {'groups': groups_out, 'stats': {
-        'files': files_seen, 'groups': len(groups_out), 'wasted': sum(g['wasted'] for g in groups_out),
-        'roots': list(roots), 'min_size': min_size, 'truncated': truncated or deferred > 0 or timed_out, 'file_limit': max_files,
-        'file_limit_reached': truncated, 'candidates': total_candidates, 'sampled_files': done, 'read_errors': read_errors,
-        'cross_drives': cross_drives,
-        'timed_out': timed_out, 'hash_seconds_limit': max_hash_seconds,
-        'hash_limit': max_hash_bytes, 'hashed_bytes': hashed_bytes, 'deferred_files': deferred,
-        'deferred_scopes': [{'roots': list(folders), 'files': count}
-                            for folders, count in deferred_locations.most_common(3)],
-        'reference_bytes': refs['bytes'], 'references_complete': refs['complete'],
-        'reference_files': refs['searched'], 'reference_locations': refs['locations'],
-        'reference_completed': refs['completed'],
-        'seconds': round(time.time() - started, 1)}}
+                copy['manual_reason'] = warning
+            files.append(copy)
+        return {'content_id': digest.hex(), 'size': size, 'files': files,
+                'wasted': sum(f['size'] for f in files[1:])}
+
+    def compare(self, size, items):
+        self.check()
+        if self.resuming and time.monotonic() >= self.next_report:
+            self.next_report = time.monotonic() + 0.35
+            self.report('quick', completed_files=self.completed, total_files=self.total,
+                        confirmed=len(self.groups), bytes_done=self.read, batch_files=len(items))
+            self.check()
+        # Sampling only part of the batch could strand a lone peer in the next pass.
+        minimum = len(items) * min(size, 2 * EDGE) + (2 * size if size > 2 * EDGE else 0)
+        if self.limit is not None and not self.fits(minimum):
+            probe = len(items) * 2 * EDGE
+            if (size <= 2 * EDGE or 2 * size <= self.limit or probe > self.probe_left
+                    or not self.fits(probe)):
+                self.queue.batches.append((size, items))
+                return
+            self.probe_left -= probe
+        quick, errors = self.matching(items, size, full=False)
+        verified, pending = [], []
+        for prefix, peers in quick:
+            if size <= 2 * EDGE:
+                verified.append(self.group(size, prefix, peers))
+            elif self.fits(size * len(peers)):
+                complete, failed = self.matching(peers, size, full=True)
+                errors += failed
+                verified.extend(self.group(size, digest, group) for digest, group in complete)
+            else:
+                pending.append((size, peers))
+        self.groups.extend(verified)
+        self.queue.batches.extend(pending)
+        self.errors += errors
+        self.completed += len(items) - sum(len(peers) for _, peers in pending)
+
+
+def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_reference_bytes,
+             max_reference_seconds, *, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None):
+    reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds)
+    timed_out = paused = False
+    for index, (size, items) in enumerate(batches):
+        try:
+            reader.compare(size, items)
+        except (_HashDeadline, fsops.Cancelled) as exc:
+            paused = isinstance(exc, fsops.Cancelled)
+            if paused and not resuming:
+                raise
+            timed_out = not paused
+            # The in-flight batch was never published, even if some reads finished.
+            queue.batches.extend(batches[index:])
+            break
+
+    added = sorted(reader.groups, key=lambda g: g['wasted'], reverse=True)
+    first_id = max((g['id'] for g in existing), default=-1) + 1
+    for index, group in enumerate(added, start=first_id):
+        group['id'] = index
+    locations = Counter()
+    for _, items in queue.batches:
+        _deferred_locations(items, queue.homes, queue.near, queue.containers, locations,
+                            None if resuming else cancel)
+    try:
+        refs = check_references(added, cancel, lambda p: report(**p), skip=ref_skip,
+                                max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
+    except fsops.Cancelled:
+        if not resuming:
+            raise
+        paused = True
+        # Leave every interrupted reference check explicitly unknown, including on first read.
+        refs = check_references(added, max_bytes=0)
+
+    groups = sorted([*existing, *added], key=lambda g: g['wasted'], reverse=True)
+    checked = {}
+    for group in groups:
+        for f in group['files']:
+            if f.get('place') in ('project', 'near'):
+                root = paths.key(f['place_root'])
+                checked[root] = checked.get(root, True) and bool((f.get('refs') or {}).get('complete'))
+    pending = sum(len(items) for _, items in queue.batches)
+    failed = stats.get('candidate_errors', 0) + reader.errors
+    stats.update(
+        groups=len(groups), wasted=sum(g['wasted'] for g in groups),
+        truncated=bool(stats['file_limit_reached'] or pending), timed_out=timed_out, paused=paused,
+        sampled_files=stats.get('sampled_files', 0) + reader.sampled, read_errors=stats['read_errors'] + reader.errors,
+        checked_files=stats['candidates'] - pending - failed, candidate_errors=failed,
+        hashed_bytes=stats.get('hashed_bytes', 0) + reader.read, deferred_files=pending,
+        read_upper_bytes=sum(_read_cost(size) * len(items) for size, items in queue.batches),
+        deferred_scopes=[{'roots': list(folders), 'files': count} for folders, count in locations.most_common(3)],
+        reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'], references_complete=all(checked.values()),
+        reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
+        reference_completed=sum(checked.values()))
+    if resuming:
+        stats['added_groups'] = len(added)
+        stats['supplemental_groups'] = stats.get('supplemental_groups', 0) + len(added)
+    if pending:
+        stats['continuation_id'] = queue.token
+    else:
+        stats.pop('continuation_id', None)
+    return {'groups': groups, 'stats': stats}
 
 
 def verify_unchanged(path: str, size: int, mtime: float) -> bool:
@@ -631,8 +787,7 @@ def verify_unchanged(path: str, size: int, mtime: float) -> bool:
         st = os.lstat(fsops.long_path(path))
     except OSError:
         return False
-    return (not fsops.st_is_link(st) and not getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES
-            and st.st_size == size and st.st_mtime == mtime)
+    return _matches(st, size, mtime)
 
 
 def verify_group(files: list[dict], size: int, content_id: str | None, cancel=None) -> bool:

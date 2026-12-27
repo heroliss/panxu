@@ -77,6 +77,38 @@ class CheckupTest(TempDirTest):
     def checkup(self, **options):
         return self.wait(self.call('checkup', options=options))
 
+    def test_continuation_is_bound_to_public_result_and_does_not_change_plan_choices(self):
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            plan = self.checkup(use_ai=False)
+        proposed = json.dumps(plan['items'], sort_keys=True)
+        first = plan['coverage']['duplicates']
+        self.assertGreater(first['deferred_files'], 0)
+        token = first['continuation_id']
+        self.assertNotIn('batches', json.dumps(self.call('dup_result')))
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': 'wrong'})['ok'])
+        with patch.object(self.backend.analyst, 'review_duplicates', side_effect=AssertionError('no AI')):
+            result = self.wait(self.call('dup_continue', continuation_id=token))
+        self.assertGreater(result['stats']['added_groups'], 0)
+        self.assertEqual(result['stats']['deferred_files'], 0)
+        after = self.call('plan')
+        self.assertEqual(after['coverage']['duplicates'], result['stats'])
+        self.assertEqual(json.dumps(after['items'], sort_keys=True), proposed)
+        self.assertIsNone(self.backend.dup_backlog)
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': token})['ok'])
+
+    def test_exclusions_and_independent_search_retire_the_old_continuation(self):
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            plan = self.checkup(use_ai=False)
+            old = plan['coverage']['duplicates']['continuation_id']
+            new = self.wait(self.call('dup_scan', roots=self.sb.drive_roots))['stats']['continuation_id']
+        self.assertNotEqual(old, new)
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': old})['ok'])
+        self.assertFalse(self.call('plan')['coverage']['duplicates'].get('continuation_id'))
+        self.call('exclude_path', path=self.backend.env['USERPROFILE'])
+        self.assertIsNone(self.backend.dup_backlog)
+        self.assertFalse(self.call('dup_result')['stats'].get('continuation_id'))
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': new})['ok'])
+
     def test_careful_selection(self):
         plan = self.checkup(auto_select='careful')
         selected = [i for i in plan['items'] if i['selected']]
@@ -430,8 +462,10 @@ class CheckupTest(TempDirTest):
         self.assertEqual(r['plan_changed'], ['rule:edge'])
         edge = next(i for i in self.call('plan')['items'] if i['id'] == 'rule:edge')
         self.assertIsNone(edge['blocked'])
-        self.assertEqual((edge['group'], edge['selected']), ('safe', True), 'a default rule goes back to 放心清理')
-        self.assertTrue(edge['basis'][-1].startswith('自动勾选'))
+        self.assertEqual((edge['group'], edge['selected']), ('safe', False), 'unlock without expanding permanent deletion')
+        self.assertIn('解除占用', edge['basis'][-1])
+        self.assertFalse(next(row for row in self.call('junk_result') if row['id'] == 'edge')['selected'])
+        self.assertFalse(self.call('running_check')['plan_changed'])
         self.assertEqual(sum(1 for b in edge['basis'] if b.startswith(('自动勾选', '没有'))), 1)
         self.sb.state['processes'] = ['msedge.exe']  # opened again
         self.assertEqual(self.call('running_check')['plan_changed'], ['rule:edge'])
@@ -622,14 +656,16 @@ class CheckupTest(TempDirTest):
         self.assertEqual(by_title['hero.png']['score'], 50, 'only the build output goes: a build writes it again')
         self.assertIn('assets', by_title['hero.png']['keep'])
         wav = by_title['score.wav']
-        self.assertEqual((wav['score'], len(wav['paths'])), (85, 1))
+        self.assertEqual((wav['score'], len(wav['paths'])), (40, 1))
+        self.assertTrue(wav['manual_only'])
+        self.assertTrue(any('独立副本' in line for line in wav['basis']))
         self.assertIn('下载', wav['paths'][0], 'the loose copy goes, the project keeps its own')
         self.assertEqual(by_title['a.jpg']['score'], 85)
         mix = by_title['mix.wav']
         self.assertEqual(mix['score'], 50, 'the project keeps its copy; the one next to it may be its material')
         self.assertTrue(any('素材来源' in line for line in mix['basis']))
         take = by_title['take.wav']
-        self.assertEqual((take['score'], take['keep']), (85, os.path.join(docs, '故事', 'audio', 'take.wav')),
+        self.assertEqual((take['score'], take['keep']), (40, os.path.join(docs, '故事', 'audio', 'take.wav')),
                          'the copy next to the project stays, the one in 下载 goes')
 
     def test_duplicates_follow_what_the_project_mentions_and_the_ai(self):

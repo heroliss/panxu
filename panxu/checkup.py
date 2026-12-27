@@ -28,7 +28,7 @@ import uuid
 
 from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
 from .analyst import DUP_BATCH, FILE_BATCH, newer_sibling
-from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, find_duplicates, must_stay, place_label, removal_score,
+from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
@@ -384,6 +384,8 @@ def decision_note(item: dict, threshold: int) -> list[str]:
     pts = points(item['score'])
     if item['selected']:
         return [f'自动勾选：{item.get("auto_reason") or "可以清理"}，{pts} 分达到勾选门槛（{threshold} 分）']
+    if item.get('released'):
+        return ['没有自动勾选：程序已解除占用，请核对本项后自行勾选']
     if item.get('personal'):
         return ['没有自动勾选：你的文件只由你决定']
     if item.get('eligible'):
@@ -794,8 +796,22 @@ class PlanBuilder:
 
         def ai(f):
             return (dup_ai or {}).get(f['path'])
-        for g in (dups or {}).get('groups', []):
+        groups = (dups or {}).get('groups', [])
+
+        def all_managed(group):
+            return all(f.get('place') for f in group['files'])
+
+        # Large collections of matched components belong in the dedicated comparison
+        # tool. Never propose hundreds of individual changes to a working installation.
+        managed = sum(all_managed(g) for g in groups)
+        tool_only = managed if managed > 40 else 0
+        if dups and 'stats' in dups:
+            dups['stats']['review_in_tool'] = tool_only
+        for g in groups:
             files = g['files']
+            if tool_only and all_managed(g):
+                self._claim(f['path'] for f in files)
+                continue
             if any(self._taken(f['path']) for f in files):
                 continue  # already offered elsewhere (e.g. as a version); two "keep one" rules could remove both
             stay = [f for f in files if must_stay(f, ai(f))]
@@ -998,7 +1014,12 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
             'score': min(score, ALL_COPIES_SCORE), 'manual_only': True,
             'basis': basis + [f'你选了全部 {len(copies)} 份：「{name}」一份都不剩，只能从回收站还原']
                      + list(dict.fromkeys(why for _, _, why in rated if why))[:3]}
-    if all(f.get('place') in IN_USE for f in copies) and any(f.get('place') != 'build' for f in copies):
+    loses_independent = (any(not f.get('place') and not f.get('manual_reason') for f in remove)
+                         and all(f.get('place') or f.get('manual_reason') for f in keepers))
+    if loses_independent:
+        score = min(score, 40)
+        basis.append('只剩程序、工程或需保护的素材。卸载程序、更新工程或重新构建后，可能失去独立副本。建议另留一份。')
+    elif all(f.get('place') in IN_USE for f in copies) and any(f.get('place') != 'build' for f in copies):
         # e.g. the same font in two projects' lib folders: each project may load its own copy
         basis.append('每一份都在程序文件夹或代码工程里：它们可能各自引用自己的那一份，删掉一份可能让那个程序或工程出问题')
     elif all(why is None for _, _, why in rated):
@@ -1021,7 +1042,8 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
         'effect': '内容还在保留的那份里，但用到被删那份的程序或工程可能会找不到它。' if score < 85 else '',
         'confidence': 0.9 if score >= 85 else 0.4, 'paths': [f['path'] for f in remove], 'keep': first,
         'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis,
-        'manual_only': any(f.get('place') or f.get('manual_reason') or must_stay(f, f.get('ai')) for f in remove)}
+        'manual_only': loses_independent or any(f.get('place') or f.get('manual_reason') or must_stay(f, f.get('ai'))
+                                               for f in remove)}
 
 
 def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, scan=None,
@@ -1053,8 +1075,8 @@ def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, sca
 def refresh_running(plan: dict, running: dict[str, list[str]]) -> list[str]:
     """Re-evaluate 「请先关闭」 on rule items after programs were opened or closed.
 
-    A rule that is no longer blocked goes back to where the check-up would have put it (a default
-    rule: 放心清理, ticked). Other blocks (administrator rights) are left alone. Returns changed ids."""
+    A released rule becomes selectable again. Background polling must never enlarge
+    an existing selection. Other blocks (administrator rights) are left alone."""
     changed = []
     for item in plan['items']:
         if item.get('kind') != 'rule' or item['status'] != 'pending' or item['rule'] not in running:
@@ -1068,7 +1090,7 @@ def refresh_running(plan: dict, running: dict[str, list[str]]) -> list[str]:
             continue
         threshold = plan.get('threshold', DEFAULT_THRESHOLD)
         safe = bool(item.get('eligible')) and not blocked and points(item['score']) >= threshold
-        item.update(blocked=blocked, group='safe' if safe else 'review', selected=safe)
+        item.update(blocked=blocked, group='safe' if safe else 'review', selected=False, released=not blocked)
         item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))] \
             + decision_note(item, threshold)
         changed.append(item['id'])
@@ -1185,7 +1207,8 @@ def run(backend, job, options: dict | None = None) -> dict:
         stage('dups')
         min_mb = float(settings.get('duplicates', {}).get('min_size_mb', 1))
         excl_keys = {paths.key(p) for p in policy.excluded}
-        dups = find_duplicates(broad_roots, min_size=int(min_mb * 1024 * 1024),
+        backlog = DuplicateBacklog(frozenset(excl_keys))
+        dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024),
                                cross_drives=opts.get('cross_drive_duplicates', True), drive_roots=[d['root'] for d in drives],
                                skip=system_skip(env, policy, broad_roots),
                                ref_skip=(lambda p: paths.within_any(p, excl_keys)) if excl_keys else None,
@@ -1198,6 +1221,7 @@ def run(backend, job, options: dict | None = None) -> dict:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
         backend.dups = dups
+        backend.dup_backlog = backlog if backlog.batches else None
         backend.dup_ai = {}  # a new scan must not reuse AI judgments when the user turned review off
         ready('dups')
 

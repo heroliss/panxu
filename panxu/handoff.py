@@ -148,6 +148,7 @@ def consume(backend, ticket):
         backend.scan = scan
         for k, v in results.items():
             setattr(backend, k, v)
+        backend._forget_dup_backlog()  # only this process can own a pending read queue
         if backend.app_residues and backend.plan:
             by_id = {i['id']: i for i in backend.plan['items']}
             backend.app_residues['items'] = [by_id.get(i['id'], i) for i in backend.app_residues['items']]
