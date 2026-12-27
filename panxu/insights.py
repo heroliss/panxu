@@ -274,6 +274,8 @@ def content_excerpt(path: str, limit: int = 1200) -> str | None:
     """The first ``limit`` characters of a document's text, or None if unsupported.
 
     Cloud placeholders are never read (that would download them)."""
+    if fsops.has_reparse_ancestor(path):
+        return None
     try:
         st = os.stat(fsops.long_path(path))
     except OSError:

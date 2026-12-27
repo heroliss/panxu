@@ -1236,7 +1236,8 @@ def run(backend, job, options: dict | None = None) -> dict:
         budget = max(1, int(settings['ai'].get('max_requests', 8)))
         files = backend.files_for_ai([f['id'] for f in findings], include_content=False)[:budget * FILE_BATCH] if scopes['files'] else []
         # duplicates that need judging: a copy in a program, a project or next to one (loose copies are clear)
-        unclear = [g for g in (backend.dups or {}).get('groups', []) if any(f.get('place') for f in g['files'])] \
+        unclear = [g for g in (backend.dups or {}).get('groups', []) if any(f.get('place') for f in g['files'])
+                   and not any(f.get('blocked') for f in g['files'])] \
             if opts.get('duplicates', True) and scopes['duplicates'] else []
         enabled = [i for i in startup_items if i['enabled']] if scopes['startup'] else []
         # programs (not runtimes or drivers: those stay) and third-party services, with what 盘序 checked about them

@@ -91,6 +91,12 @@ class BridgeTest(TempDirTest):
                                                             'min_size_mb': 0.001})['data'])
         self.assertEqual(len(s['result']['groups']), 1)
 
+    def test_duplicate_scope_does_not_silently_drop_a_missing_folder(self):
+        root = os.path.dirname(self.make('area/good/file.bin', 20))
+        rejected = self.bridge.call('dup_scan', {'roots': [root, os.path.join(root, 'missing')]})
+        self.assertFalse(rejected['ok'])
+        self.assertIn('核对查找范围', rejected['error'])
+
     def test_reveal_opens_the_nearest_folder_that_is_still_there(self):
         from unittest import mock
         from panxu import winapi
@@ -207,6 +213,10 @@ class BridgeTest(TempDirTest):
         self.backend.settings.update({'ai': {'max_requests': 1}})
         model = self.scripted_model(lambda r: {'id': r['id'], 'verdict': 'review', 'what': 'x', 'reason': 'y'})
         self.backend._client = lambda purpose='classify': model
+        page = self.bridge.call('large_files', {'min_mb': 1, 'limit': 10})['data']
+        self.assertEqual(len(page['files']), 10)
+        self.assertTrue(page['more'])
+        self.assertFalse(self.bridge.call('large_files', {'min_mb': 1, 'limit': 32})['data']['more'])
         rows = self.bridge.call('large_files', {'min_mb': 1})['data']['files']
         paths_all = [r['path'] for r in rows]
         wait(self.bridge, self.bridge.call('large_ai_review', {'files': paths_all})['data'])

@@ -275,11 +275,14 @@ class Backend:
             self.dups['groups'] = groups
             self.dups['stats'].update(groups=len(groups), wasted=sum(g['wasted'] for g in groups))
 
-    def files_for_ai(self, finding_ids: list, include_content: bool) -> list[dict]:
+    def files_for_ai(self, finding_ids: list, include_content: bool, file_paths: list | None = None) -> list[dict]:
         """「我的文件」 findings flattened into what analyst.review_files sends."""
         if not self.insights:
             raise UserError('请先整理一次「我的文件」')
         wanted = {str(i) for i in finding_ids or []}
+        allowed = None if file_paths is None else {p for p in file_paths if isinstance(p, str)}
+        policy = self.policy()
+        seen = set()
         out = []
         for f in self.insights['findings']:
             if f['id'] not in wanted or f['kind'] == 'empty_folders':
@@ -287,6 +290,10 @@ class Backend:
             for x in f['files']:
                 if x.get('account'):
                     continue  # another account's file: not even its name is ours to send to a model
+                path = x['path']
+                if path in seen or (allowed is not None and path not in allowed) or policy.reason(path):
+                    continue
+                seen.add(path)
                 row = {'path': x['path'], 'name': x['name'], 'size': x['size'],
                        'logical_size': x.get('logical_size', x['size']), 'mtime': x['mtime'],
                        'category': x.get('category', 'other'), 'group': f['kind_label'], 'note': x.get('note', ''),
@@ -970,7 +977,8 @@ class Backend:
         scan = self._require_scan()
         policy = self.policy()
         cutoff = time.time() - older_days * 86400 if older_days else None
-        rows = []
+        rows, more = [], False
+        limit = max(1, int(limit))
         for f in scan.top_files:
             if f['size'] < min_mb * 1024 * 1024:
                 break
@@ -979,12 +987,13 @@ class Backend:
                 continue
             if cutoff and f['mtime'] > cutoff:
                 continue
+            if len(rows) >= limit:
+                more = True
+                break
             rows.append({**f, 'name': os.path.basename(f['path']), 'category': cat,
                          'category_label': paths.category_label(cat), 'blocked': policy.reason(f['path']),
                          'note': self.knowledge.annotate(f['path']), 'ai': self.file_ai.get(f['path'])})
-            if len(rows) >= limit:
-                break
-        return {'files': rows, 'scanned_root': scan.root_path or scan.root.name, 'scanned_at': scan.finished_at}
+        return {'files': rows, 'more': more, 'scanned_root': scan.root_path or scan.root.name, 'scanned_at': scan.finished_at}
 
     def large_files_for_ai(self, files: list) -> list[dict]:
         """Files of the 大文件 list in what analyst.review_files sends. Only files the scan listed, and none
@@ -1207,9 +1216,10 @@ class Backend:
         return checkup.space_roots(self.env, settings, drives, whole_drives=whole)
 
     def m_dup_scan(self, roots: list, min_size_mb: float = 1):
-        roots = [r for r in roots or [] if isinstance(r, str) and os.path.isdir(r)]
-        if not roots:
+        if not isinstance(roots, list) or not roots:
             raise UserError('请至少选择一个存在的文件夹')
+        if any(not isinstance(r, str) or not r or fsops.has_reparse_ancestor(r) or not os.path.isdir(r) for r in roots):
+            raise UserError('有位置不存在、无法读取或经过链接。请核对查找范围后再试。')
         policy = self.policy()
         drives = self.m_drives()
         # your own folders inside the chosen places go first, as in the check-up: within the bounds they are
@@ -1243,12 +1253,15 @@ class Backend:
             return result
         return self.jobs.start('dup_scan', run, group='dups')
 
-    def m_dup_ai_review(self, group_ids: list):
+    def m_dup_ai_review(self, group_ids: list, file_paths: list | None = None):
         """Ask the model which copy of these groups is safer to delete (paths and 盘序's findings only)."""
         if not self.dups:
             raise UserError('请先查找重复文件')
         wanted = {int(i) for i in group_ids or [] if isinstance(i, (int, str)) and str(i).isdigit()}
-        groups = [g for g in self.dups['groups'] if g['id'] in wanted]
+        allowed = None if file_paths is None else {p for p in file_paths if isinstance(p, str)}
+        policy = self.policy()
+        groups = [g for g in self.dups['groups'] if g['id'] in wanted and all(
+            (allowed is None or f['path'] in allowed) and not policy.reason(f['path']) for f in g['files'])]
         if not groups:
             raise UserError('没有可以发送的重复文件')
         s = self.settings.get()['ai']
@@ -1580,9 +1593,9 @@ class Backend:
         # the Recycle Bin
         return self._delete(chosen, 'recycle', 'insights')
 
-    def m_ai_review_preview(self, finding_ids: list):
+    def m_ai_review_preview(self, finding_ids: list, file_paths: list | None = None):
         """What would be sent: the confirmation dialog lists it, content files separately."""
-        files = self.files_for_ai(finding_ids, include_content=False)
+        files = self.files_for_ai(finding_ids, include_content=False, file_paths=file_paths)
         readable = [f for f in files if os.path.splitext(f['path'])[1].lower() in
                     insights.TEXT_EXTS | set(insights.OFFICE)]
         s = self.settings.get()['ai']
@@ -1590,11 +1603,11 @@ class Backend:
                 'content_files': [{'path': f['path'], 'name': f['name']} for f in readable],
                 'content_allowed': bool(s.get('send_file_content')), 'anonymize': bool(s.get('anonymize_paths', True))}
 
-    def m_ai_review_files(self, finding_ids: list, include_content: bool = False):
+    def m_ai_review_files(self, finding_ids: list, include_content: bool = False, file_paths: list | None = None):
         s = self.settings.get()
         if include_content and not s['ai'].get('send_file_content'):
             raise UserError('设置中没有允许读取文档内容')
-        files = self.files_for_ai(finding_ids, include_content=False)
+        files = self.files_for_ai(finding_ids, include_content=False, file_paths=file_paths)
         if not files:
             raise UserError('没有可以发送的文件')
         client = self._client()

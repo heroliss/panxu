@@ -789,6 +789,33 @@ class CheckupTest(TempDirTest):
         log = next(h for h in self.call('history') if h['kind'] == 'ai')
         self.assertTrue(log['details']['content_files'], 'the log records which documents were read')
 
+    def test_file_review_intersects_search_results_with_current_permission_and_preview(self):
+        self.checkup(use_ai=False)
+        self.backend.settings.update({'ai': {'send_file_content': True}})
+        ids = [f['id'] for f in self.call('insights_result')['findings']]
+        docs = self.call('ai_review_preview', finding_ids=ids)['content_files']
+        self.assertGreater(len(docs), 1)
+        one = docs[0]
+        allowed = [one['path'], 'not-in-the-scan']
+        preview = self.call('ai_review_preview', finding_ids=ids, file_paths=allowed)
+        self.assertEqual(preview['content_files'], [one])
+        self.assertEqual([f['path'] for f in preview['files']], [one['path']])
+        self.assertFalse(self.call('ai_review_preview', finding_ids=ids, file_paths=[])['files'])
+        with patch('panxu.insights.content_excerpt', return_value='ok') as excerpt:
+            result = self.wait(self.call('ai_review_files', finding_ids=ids, file_paths=allowed, include_content=True))
+            excerpt.assert_called_once_with(one['path'], 800)
+        self.assertEqual(list(result['files']), [one['path']])
+        self.assertEqual([r['name'] for batch in self.model.requests for r in batch], [one['name']])
+        self.backend.settings.update({'excluded_paths': [one['path']]})
+        self.assertFalse(self.bridge.call('ai_review_files', {'finding_ids': ids, 'file_paths': allowed})['ok'])
+
+    def test_excerpt_skips_a_replaced_or_redirected_path(self):
+        from panxu import insights
+        path = self.make('article.txt', 100)
+        with patch.object(fsops, 'has_reparse_ancestor', return_value=True), \
+                patch('builtins.open', side_effect=AssertionError('unexpected file read')):
+            self.assertIsNone(insights.content_excerpt(path))
+
     def test_my_files_page_scores_follow_the_same_rule(self):
         self.checkup(use_ai=False)
         versions = next(f for f in self.call('insights_result')['findings'] if f['kind'] == 'name_versions'
@@ -913,6 +940,10 @@ class CheckupTest(TempDirTest):
         fonts = next(g for g in result['groups'] if g['files'][0]['path'].endswith('NotoSerifJP-600.woff'))
         mentioned = [f for f in fonts['files'] if (f.get('refs') or {}).get('count')]
         self.assertEqual(len(mentioned), 1, 'one project loads the font from its CSS')
+        before = len(self.model.requests)
+        rejected = self.bridge.call('dup_ai_review', {'group_ids': [fonts['id']], 'file_paths': [mentioned[0]['path']]})
+        self.assertFalse(rejected['ok'], 'a changed set of copies must not send an unreviewed path')
+        self.assertEqual(len(self.model.requests), before)
         copies = self.wait(self.call('dup_ai_review', group_ids=[fonts['id']]))['copies']
         self.assertEqual(copies[mentioned[0]['path']]['verdict'], 'careful', 'the scripted model said delete: overruled')
         again = self.wait(self.call('dup_scan', roots=[docs], min_size_mb=1))
