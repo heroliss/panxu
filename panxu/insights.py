@@ -39,7 +39,7 @@ IMAGE_ADVICE = '可能是系统备份或虚拟磁盘。请先核实恢复用途�
 DATABASE_SUFFIXES = ('.vscdb', '.db', '.db3', '.sqlite', '.sqlite3', '.mdb', '.accdb', '.mdf', '.ldf')
 SIDECAR_SUFFIXES = tuple(db + suffix for db in ('.vscdb', '.db', '.db3', '.sqlite', '.sqlite3')
                          for suffix in ('-wal', '-shm', '-journal'))
-SOURCE_FORMATS = ('.prefab', '.unity', '.asset', '.uasset', '.umap', '.tscn', '.tres', '.blend',
+SOURCE_FORMATS = ('.prefab', '.unity', '.unitypackage', '.asset', '.uasset', '.umap', '.tscn', '.tres', '.blend',
                   '.psd', '.psb', '.kra', '.xcf', '.aep', '.prproj', '.fbx', '.tga', '.indd')
 SKIP_DIRS = {'.git', '.svn', '.hg', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages', '$recycle.bin',
              'system volume information', '.idea', '.vs'}
@@ -88,11 +88,27 @@ KIND_SCORE = {'incomplete_download': 90, 'installer_installed': 85, 'installer_o
               'name_versions': 35, 'stale_large': 30, 'old_downloads': 25, 'empty_folders': 30}
 
 
+_STEAM_CONTENT = re.compile(
+    r'(?:^|[\\/])steamapps[\\/](?:common[\\/][^\\/]+|workshop[\\/]content[\\/]\d+[\\/]\d+'
+    r'|(?:downloading|shadercache)[\\/]\d+)(?=[\\/]|$)', re.I)
+
+
+def steam_content_root(directory: str) -> str:
+    """Independent of the library's name, scan root and the presence of a game executable."""
+    if 'steamapps' in directory.lower():
+        match = _STEAM_CONTENT.search(directory)
+        if match:
+            return directory[:match.end()]
+    return ''
+
+
 def file_caution(path: str, *, loose: bool = True) -> str:
     """A duplicate may be a separate recovery point, app state or a source asset.
 
-    Match only the filename. Seeing a folder or an earlier suffix named "backup" is insufficient.
+    Check a precise installation layout, otherwise only the filename. A folder called "backup" is insufficient.
     """
+    if loose and steam_content_root(ntpath.dirname(path)):
+        return 'Steam 管理的游戏或创意工坊资源，可能按路径加载。请通过 Steam 管理，保留各位置的副本。'
     name = ntpath.basename(path).lower().rstrip(' .')
     if name.endswith(DISK_IMAGES):
         return IMAGE_ADVICE
@@ -619,7 +635,7 @@ class Insights:
                     dir_has_files[dirpath] = True
                     dirs.clear()
                     continue
-                if not container(dirpath) and is_program_dir(files, dirs):
+                if steam_content_root(dirpath) or (not container(dirpath) and is_program_dir(files, dirs)):
                     self.program_dirs.append(dirpath)
                     program_keys.add(k)
                     if any(paths.key(r) != k and paths.key(r) in visited and paths.is_within(r, dirpath)

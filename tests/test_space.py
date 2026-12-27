@@ -66,6 +66,28 @@ class ScannerTest(TempDirTest):
 
 
 class DuplicatesTest(TempDirTest):
+    def test_game_assets_keep_their_paths_even_in_a_narrow_scan_and_after_resume(self):
+        from panxu import checkup, duplicates, insights, paths
+        root = 'Library_2/StEaMaPpS/common/Game/data/textures'
+        for side in ('left', 'right'):
+            self.make(f'{root}/pad_{side}.png', 801)
+        queue = duplicates.DuplicateBacklog()
+        first = find_duplicates([os.path.join(self.tmp, root)], min_size=1, backlog=queue, max_hash_bytes=0)
+        result, _ = duplicates.continue_duplicates(first, queue)
+        copies = result['groups'][0]['files']
+        self.assertEqual([c['place'] for c in copies], ['program', 'program'])
+        self.assertTrue(all(duplicates.must_stay(c, {'verdict': 'delete'}) for c in copies))
+        self.assertTrue(all(os.path.basename(c['place_root']) == 'Game' for c in copies))
+        builder = checkup.PlanBuilder(paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp]), threshold=0)
+        builder.add_duplicates(result)
+        self.assertEqual(result['stats']['review_in_tool'], 1)
+        self.assertFalse(builder.items)
+        self.assertIn('Steam', insights.file_caution(r'E:\custom\steamapps\workshop\content\42\731\a.png'))
+        self.assertIn('工程', insights.file_caution('plugin.UnityPackage'))
+        for path in ('/common/Game/f.png', '/steamapps/common-pics/game/f.png',
+                     '/mysteamapps/common/D/f.png', '/steamapps/workshop/content/art/123/x.png'):
+            self.assertFalse(insights.file_caution(path))
+
     def test_app_state_backups_and_ambiguous_assets_need_individual_review_after_resume(self):
         from panxu import checkup, duplicates, paths
         for size, names in enumerate((('state.VSCDB', 'state.vscdb.backup'), ('room.obj', 'extra.OBJ'),

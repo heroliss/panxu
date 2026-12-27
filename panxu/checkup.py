@@ -805,12 +805,16 @@ class PlanBuilder:
         # Large collections of matched components belong in the dedicated comparison
         # tool. Never propose hundreds of individual changes to a working installation.
         managed = sum(all_managed(g) for g in groups)
-        tool_only = managed if managed > 40 else 0
+        def in_tool(group):
+            # A pair of required assets is still in use even if it is the only match on the drive.
+            return (managed > 40 and all_managed(group)) or all(f.get('place') == 'program' for f in group['files'])
+
+        tool_only = sum(in_tool(g) for g in groups)
         if dups and 'stats' in dups:
             dups['stats']['review_in_tool'] = tool_only
         for g in groups:
             files = g['files']
-            if tool_only and all_managed(g):
+            if in_tool(g):
                 self._claim(f['path'] for f in files)
                 continue
             if any(self._taken(f['path']) for f in files):

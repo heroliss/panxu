@@ -18,7 +18,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from . import fsops, paths, winapi
-from .insights import file_caution, is_program_dir, is_project_dir
+from .insights import file_caution, is_program_dir, is_project_dir, steam_content_root
 from .references import BUILD_DIRS, REF_MAX_FILE, ReferenceScan, decode_source as _decode_source
 
 CHUNK = 1024 * 1024
@@ -98,6 +98,10 @@ def place_of(path: str, homes: dict, near: dict | None = None) -> dict | None:
     a code project (the nearest one); 'near' for one elsewhere in the folder that holds a project
     (萍萍瑜伽故事\\audio next to 萍萍瑜伽故事\\代码工程: often the project's source material); None for a loose
     file. ``homes``: folder key -> (kind, folder); ``near``: key of a folder holding a project -> folder."""
+    # Resource-only installations and workshop content often have no DLL or executable marker.
+    game = steam_content_root(os.path.dirname(path))
+    if game:
+        return {'place': 'program', 'place_root': game}
     # An intermediate output may contain its own DLLs or generated project files.
     # Only a known Unity root and a precise relative layout can override those inner markers.
     if 'bee' in path.lower() or 'playerfeedback' in path.lower():
