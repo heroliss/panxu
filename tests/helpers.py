@@ -28,9 +28,28 @@ def age(path, days):
 class TempDirTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='panxu-test-')
+        # Registered first, run last, after each test's jobs and patches have stopped.
+        self.addCleanup(self._remove_fixture, self.tmp, os.lstat(self.tmp))
 
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    @staticmethod
+    def _remove_fixture(root, identity):
+        from panxu import fsops
+        # Windows indexers can briefly hold a sparse file during teardown.
+        for delay in (0, 0.05, 0.2):
+            if not os.path.lexists(root):
+                return
+            if delay:
+                time.sleep(delay)
+            if (not os.path.basename(root).startswith('panxu-test-') or fsops.path_is_link(root)
+                    or os.path.dirname(os.path.realpath(root)) != os.path.realpath(tempfile.gettempdir())
+                    or not os.path.samestat(identity, os.lstat(root))):
+                raise RuntimeError('test directory changed during cleanup')
+            if delay:
+                fsops.delete_path(root)
+            else:
+                shutil.rmtree(root, ignore_errors=True)
+        if os.path.lexists(root):
+            raise RuntimeError('test directory is still in use: ' + root)
 
     def make(self, rel, size=10, age_days=0):
         path = os.path.join(self.tmp, *rel.split('/'))
