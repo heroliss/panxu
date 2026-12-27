@@ -204,8 +204,11 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
             lines.append(f'从首轮剩余的 {dups["initial_pending"]:,} 个候选继续检查，'
                          f'新增 {dups["supplemental_groups"]:,} 组，保持原方案勾选。')
         if dups.get('reference_locations'):
-            lines.append(f'工程引用：查阅 {dups["reference_files"]:,} 个文件，完整核对 '
-                         f'{dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置。')
+            lines.append(f'为核对工程引用，查阅了 {dups["reference_files"]:,} 个文件，'
+                         f'已完成 {dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置的限定范围检查。')
+            if dups.get('reference_cut_short') or dups.get('reference_skipped'):
+                lines.append(f'其中 {dups.get("reference_cut_short", 0):,} 个位置因本轮上限或暂停而未查完，'
+                             f'{dups.get("reference_skipped", 0):,} 个位置有跳过项或局部上限，两类可能重叠。')
     titles = {'safe': '会自动勾选（放心清理）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]

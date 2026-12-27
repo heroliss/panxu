@@ -351,6 +351,11 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(result['stats']['reference_completed'], 0)
         self.assertEqual(result['stats']['reference_files'], 2)
         self.assertFalse(result['stats']['references_complete'])
+        f = next(f for g in result['groups'] for f in g['files'] if f.get('refs'))
+        self.assertEqual(f['refs']['issues'], ['large'])
+        self.assertEqual(result['stats']['reference_skipped'], 1)
+        self.assertEqual(result['stats']['reference_cut_short'], 0)
+        self.assertTrue(f['ref_key'])
 
     def test_within_drive_mode_skips_cross_disk_only_candidates_before_hashing(self):
         a = self.make('C/Docs/a.bin', 200000)
@@ -401,12 +406,14 @@ class DuplicateScopeTest(TempDirTest):
         stats = duplicates.check_references([{'files': [f]}], max_bytes=1)
         self.assertFalse(stats['complete'])
         self.assertFalse(f['refs']['complete'])
+        self.assertEqual(f['refs']['issues'], ['budget'])
         self.assertEqual(duplicates.removal_score(f)[0], 30)
         with open(code, 'w', encoding='utf-8') as out:
             out.write('load("asset.bin")')
         stats = duplicates.check_references([{'files': [f]}], skip=lambda p: p == code)
         self.assertFalse(stats['complete'])
         self.assertFalse(f['refs']['complete'])
+        self.assertEqual(f['refs']['issues'], ['excluded'])
 
     def test_cross_disk_duplicates_and_overlapping_roots(self):
         a = self.make('C/Data/first.txt', 200)

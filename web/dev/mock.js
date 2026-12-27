@@ -271,7 +271,7 @@
         { path: 'E:\\工程\\萍萍瑜伽故事\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 60 * day, place: 'project', place_root: 'E:\\工程\\萍萍瑜伽故事\\代码工程',
           refs: { found: ['src\\styles\\fonts.css'], count: 1, searched: 214, complete: true } },
         { path: 'E:\\工程\\动画短片\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 40 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
-          refs: { found: [], count: 0, searched: 96, complete: false } }] },
+          ref_key: 'demo-ref', refs: { found: [], count: 0, searched: 96, complete: false, issues: ['timeout'] } }] },
       { id: 4, content_id: 'sample-4', size: 8 * MB, wasted: 8 * MB, files: [
         { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
         { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
@@ -705,6 +705,11 @@
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
+    dup_references: (p) => job(6, () => {
+      const file = duplicateResult.groups.flatMap((g) => g.files).find((f) => f.ref_key === p.ref_key);
+      return { root: file.place_root, searched: 312, bytes: 4 * MB, complete: true,
+        copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched: 312, complete: true } } };
+    }, (f) => ({ phase: 'refs', searched: Math.floor(f * 312) })),
     dup_continue: () => job(12, () => {
       duplicateResult.groups.push({ id: 5, content_id: 'sample-5', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },

@@ -32,7 +32,9 @@
     for (const [section, entries] of NAV) {
       if (section) rail.appendChild(h('div.nav-section', section));
       for (const [id, label, icon] of entries) {
-        const [badge, tip, kind] = PX.navMark(id, (PX.state.nav || {})[id], PX.state.junkTotal);
+        const [badge, tip, kind] = id === 'dups' && PX.activeJob?.() === 'dup_continue'
+          ? ['比对中', '正在继续比对，点击查看进度或暂停', '']
+          : PX.navMark(id, (PX.state.nav || {})[id], PX.state.junkTotal);
         const since = arrived && arrived.id === id ? Date.now() - arrived.at : null;
         const lit = since !== null && since < ARRIVE_MS;
         // a re-render of the rail (a badge changed) continues the animation instead of restarting it

@@ -567,6 +567,10 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
 .dup-file { grid-template-columns: 22px minmax(0, 1fr) 140px auto; padding: 6px; border-bottom: 0; align-items: center; }
 .dup-note { padding: 0 6px 6px; }
 .dup-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 3px; }
+.dup-ref-action.btn.small { padding: 3px 6px; min-height: 26px; }
+.dup-ref-root, .dup-ref-result .mono-path { white-space: normal; overflow-wrap: anywhere; user-select: text; }
+.dup-ref-root { padding: 10px 12px; margin-bottom: 12px; border-radius: var(--r-m); background: var(--rule-2); }
+.row.dup-ref-result { display: block; line-height: 1.6; }
 .dup-file.keep .name::after { content: "保留"; flex: none; margin-left: 8px; font-size: 11.5px; color: var(--verdigris); font-weight: 600; }
 
 /* ---------- startup & services ---------- */

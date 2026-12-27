@@ -117,6 +117,39 @@ class CheckupTest(TempDirTest):
         self.assertFalse(self.call('nav_summary')['dups']['can_continue'])
         self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': new})['ok'])
 
+    def test_local_reference_review_is_bound_to_one_scanned_project_and_keeps_the_plan(self):
+        roots = [os.path.join(self.sb.drive_roots[0], 'Example' + n) for n in ('One', 'Two')]
+        for root in roots:
+            os.makedirs(root)
+            for leaf, body in [('package.json', b'{}'), ('main.js', b'/*secret text*/ load("wall.bin")'),
+                               ('wall.bin', b'w' * 1200000), ('tiles.bin', b't' * 1100000)]:
+                with open(os.path.join(root, leaf), 'wb') as out:
+                    out.write(body)
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_reference_bytes=0):
+            self.checkup(use_ai=False)
+        initial = self.call('dup_result')
+        by_path = {f['path']: f for g in initial['groups'] for f in g['files']}
+        wall, other = [os.path.join(root, 'wall.bin') for root in roots]
+        key = by_path[wall]['ref_key']
+        self.assertNotEqual(key, by_path[other]['ref_key'])
+        self.assertGreaterEqual(initial['stats']['reference_cut_short'], 2)
+        self.assertEqual(by_path[wall]['refs']['issues'], ['budget'])
+        before = json.dumps([self.call('plan'), initial], sort_keys=True)
+        self.assertFalse(self.bridge.call('dup_references', {'ref_key': roots[0]})['ok'])
+        report = self.wait(self.call('dup_references', ref_key=key))
+        self.assertTrue(report['complete'])
+        self.assertEqual(report['root'], roots[0])
+        self.assertEqual(set(report['copies']), {wall, os.path.join(roots[0], 'tiles.bin')})
+        self.assertEqual(report['copies'][wall]['found'], ['main.js'])
+        self.assertEqual(report['copies'][os.path.join(roots[0], 'tiles.bin')]['count'], 0)
+        self.assertNotIn('secret text', json.dumps(report))
+        self.assertEqual(json.dumps([self.call('plan'), self.call('dup_result')], sort_keys=True), before)
+        self.assertFalse(self.model.requests)
+        self.call('exclude_path', path=roots[0])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_key': key})['ok'])
+        self.backend._forget_dup_backlog()
+        self.assertNotIn('ref_key', json.dumps(self.call('dup_result')))
+
     def test_careful_selection(self):
         plan = self.checkup(auto_select='careful')
         selected = [i for i in plan['items'] if i['selected']]

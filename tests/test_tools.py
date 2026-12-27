@@ -98,7 +98,7 @@ class CheckPlanTest(unittest.TestCase):
         stats.update(reference_files=1453, reference_completed=2, reference_locations=5)
         text = real_check.render({'items': [], 'coverage': {'duplicates': stats}}, warnings, WIN_ENV,
                                  0, False, None, False)
-        self.assertIn('工程引用：查阅 1,453 个文件，完整核对 2 / 5 个位置', text)
+        self.assertIn('核对工程引用，查阅了 1,453 个文件，已完成 2 / 5 个位置', text)
         errors = real_check.check_plan({'coverage': {'duplicates': {'read_errors': 3}}}, WIN_ENV)
         self.assertIn('3 处无法读取', errors[0]['text'])
 

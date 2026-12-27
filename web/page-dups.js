@@ -100,6 +100,7 @@
         drawDups(true);
       }, (id) => { dup.jobId = id; drawDups(true); });
       const cleared = PX.reconcileCopies(previous, dup.result, dup.selected);
+      PX.dupReferences.clear();
       if (cleared) PX.toast(`有 ${cleared} 份副本的内容、分组或可用状态发生变化。请重新核对后再勾选。`);
       resetView();
       await PX.home?.reload();
@@ -201,7 +202,8 @@
       n && !resume ? '待比对清单已失效，需重新查找' : '',
       stats.file_limit_reached ? '文件数量已达上限，可缩小范围补查' : '',
       skipped ? `另有 ${fmt.count(skipped)} 处无法读取` : '',
-      refNote ? (referencesStopped ? '引用检查已停止。' : '') + refNote + '，其余位置仍可能使用副本' : '',
+      refNote ? (referencesStopped ? '引用检查已停止。' : '') + refNote : '',
+      refNote && PX.dupReferences.count() ? `另外补查过 ${fmt.count(PX.dupReferences.count())} 个位置，可在「引用补查」中查看` : '',
       stats.cross_drives === false ? '仅比较同一磁盘内的文件，重新查找会合并范围' : '',
     ].filter(Boolean);
     if (notes.length) panel.appendChild(h('div.small.dup-cautions', notes.join(' · ')));
@@ -218,6 +220,7 @@
     program: ['程序目录', '不同程序可能需要自己的组件。建议保留，卸载程序时由卸载器处理。'],
     caution: ['特别留意', '涉及受保护位置、素材或磁盘映像等文件，请逐项核对。'],
     cross: ['跨盘', '这些文件分布在不同磁盘，可能是刻意保存的备份。'],
+    refs: ['引用补查', '这些组在查重时未查完工程引用。可按位置补查，查看引用文件名。无法补查或仍有疑问的副本建议保留。'],
     continued: ['续查新增', '这里汇总各轮续查新增、目前仍在列表中的分组。没有把新分组加入原体检方案。'],
     selected: ['已选', '同时列出每组中未勾选的文件，便于核对保留的副本。'],
   };
@@ -272,7 +275,7 @@
       total > PAGE_SIZE ? h('button.btn.quiet.small', { type: 'button', disabled: end >= total, onclick: () => changePage(dup.page + 1) }, '下一页') : null);
   }
 
-  function drawDups(soft, focusPath) {
+  function drawDups(soft, focusPath, focusReference = false) {
     if (!dupRoot || !PX.isCurrent('dups')) return;
     if (dupSearch.composing) return;
     const focusSel = dupSearch.captureFocus();
@@ -282,7 +285,7 @@
     const busy = dup.status === 'scanning';
     const refs = dup.resuming && dup.progress.references;
     c.appendChild(h('div.page-head.dup-title', h('div.grow', h('h1', '重复文件'),
-      h('div.sub', dup.result ? `已确认 ${fmt.count(dup.result.groups.length)} 组内容相同。每组保留一份时，其余副本占 ${fmt.bytes(dup.result.stats.wasted)}，实际能否移除要看用途。`
+      h('div.sub', dup.result ? `已确认 ${fmt.count(dup.result.groups.length)} 组内容相同。每组留一份，其余副本占 ${fmt.bytes(dup.result.stats.wasted)}。请先核对用途。`
         : '按文件内容比对，文件名不同也可以找到相同副本。')),
     !busy && dup.result?.groups.length ? h('div.dup-display',
       h('label.small', h('input', { type: 'checkbox', checked: dup.fullPaths, onchange: (e) => {
@@ -418,7 +421,8 @@
         grp.appendChild(h('div.row.dup-file' + (checked ? '' : '.keep'), box,
           h('div.cell-main.ic-cell', PX.fileIcon(f.path), h('div', h('div.name', PX.pathText(f.path)),
             f.blocked ? h('div.small.caution-text', f.blocked) : null,
-            f.place || f.manual_reason || f.ai || PX.sizeDifference(f) ? h('div.dup-facts', PX.copyFacts(f)) : null)),
+            f.place || f.manual_reason || f.ai || PX.sizeDifference(f)
+              ? h('div.dup-facts', PX.dupReferences.render(f, () => drawDups(true, f.path, true))) : null)),
           h('div.size.muted.small', '修改于 ' + fmt.date(f.mtime)),
           PX.rowActions({ path: f.path, ask: () => PX.ask({ type: 'file', path: f.path }, fileName(f.path)) })));
       }
@@ -434,7 +438,8 @@
     dupSearch.restoreFocus(focusSel);
     if (soft) main.scrollTop = top;
     if (focusPath) {
-      const target = focusBox || document.getElementById('dups-filter-' + dup.filter);
+      const action = focusReference && focusBox?.closest('.dup-file')?.querySelector('.dup-ref-action');
+      const target = action || focusBox || document.getElementById('dups-filter-' + dup.filter);
       target?.focus({ preventScroll: true });
       target?.scrollIntoView({ block: 'nearest' });
     }
@@ -518,12 +523,15 @@
           const found = await PX.api.call('dup_result');
           if (!current() || dup.status === 'scanning') return;
           if (found) {
-            if (dup.result?.stats.continuation_id !== found.stats.continuation_id || dup.result?.groups.length !== found.groups.length) resetView();
+            if (dup.result?.stats.continuation_id !== found.stats.continuation_id || dup.result?.groups.length !== found.groups.length) {
+              PX.dupReferences.clear();
+              resetView();
+            }
             dup.result = found;
             // the check-up looks in overlapping places (your folders first, then the disks they are on)
             if (followDefault && found.stats.roots) dup.roots = PX.topRoots(found.stats.roots);
             if (!dup.scopeOpen && found.stats.min_size) dup.min = Number((found.stats.min_size / 1048576).toFixed(1));
-          } else { dup.result = null; resetView(); }
+          } else { dup.result = null; PX.dupReferences.clear(); resetView(); }
         } catch (e) {
           if (!current()) return;
           dup.result = null;

@@ -22,7 +22,7 @@ from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
-from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
+from .duplicates import DuplicateBacklog, check_references, continue_duplicates, find_duplicates, verify_group
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
 from .ai_health import AIHealth
@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
-SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue app_residues_scan
+SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue dup_references app_residues_scan
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh'''.split())
@@ -1208,6 +1208,9 @@ class Backend:
     # ------------------------------------------------------------------ duplicates
     def _forget_dup_backlog(self):
         self.dup_backlog = None
+        for group in (self.dups or {}).get('groups', []):
+            for f in group['files']:
+                f.pop('ref_key', None)
         coverage = (self.plan or {}).get('coverage') or {}
         for stats in ((self.dups or {}).get('stats'), coverage.get('duplicates')):
             if stats:
@@ -1237,6 +1240,39 @@ class Backend:
                 coverage['duplicates'] = result['stats']
             return self.m_dup_result()
         return self.jobs.start('dup_continue', run, group='dups')
+
+    def m_dup_references(self, ref_key: str):
+        """Inspect one known location without changing the check-up or its AI advice."""
+        result = self.dups
+        if not result or not ref_key or not isinstance(ref_key, str):
+            raise UserError('请先在当前查重结果中选择一个工程位置。')
+        copies = [f for g in result['groups'] for f in g['files']
+                  if f.get('ref_key') == ref_key and f.get('place') in ('project', 'near')
+                  and not f.get('account') and not (f.get('refs') or {}).get('complete')]
+        if not copies:
+            raise UserError('这个工程位置已失效，请重新查找。')
+        root = copies[0]['place_root']
+        policy = self.policy()
+        skip = checkup.system_skip(self.env, policy)
+        if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
+                or skip(root) or policy.reason(root) or fsops.has_reparse_ancestor(root)
+                or not os.path.isdir(fsops.long_path(root))):
+            raise UserError('该位置受保护、已排除或不可访问，无法补查。')
+        targets = [{'path': f['path'], 'place': f['place'], 'place_root': root} for f in copies
+                   if paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
+                   and not skip(f['path']) and not policy.reason(f['path'])]
+        if not targets:
+            raise UserError('该位置没有可核对的副本。')
+
+        def run(job):
+            stats = check_references([{'files': targets}], cancel=job.cancel,
+                                     progress=lambda p: job.update(**p), skip=skip, max_seconds=45)
+            fsops.check_cancel(job.cancel)
+            if self.dups is not result or policy.excluded != self.policy().excluded:
+                raise UserError('结果或排除范围已更改，请重新核对。')
+            return {'root': root, 'searched': stats['searched'], 'bytes': stats['bytes'],
+                    'complete': stats['complete'], 'copies': {f['path']: f['refs'] for f in targets}}
+        return self.jobs.start('dup_references', run, group='dups')
 
     def m_dup_result(self):
         if self.dups:

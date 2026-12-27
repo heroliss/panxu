@@ -285,11 +285,12 @@
   PX.acrossDrives = (group) => new Set(group.files.map(driveOfCopy).filter(Boolean)).size > 1;
   PX.duplicateBuckets = (groups, selected) => {
     const out = { all: groups, loose: [], mixed: [], project: [], program: [], build: [], caution: [],
-      cross: [], continued: [], selected: [] };
+      cross: [], continued: [], refs: [], selected: [] };
     for (const g of groups) {
       out[PX.duplicateKind(g)].push(g);
       if (PX.acrossDrives(g)) out.cross.push(g);
       if (g.continued) out.continued.push(g);
+      if (g.files.some((f) => f.refs?.complete === false)) out.refs.push(g);
       if (g.files.some((f) => !f.blocked && selected.has(f.path))) out.selected.push(g);
     }
     return out;
@@ -345,8 +346,15 @@
   PX.referenceNote = (stats) => {
     if (stats?.references_complete !== false) return '';
     if (!stats.reference_locations || !Number.isInteger(stats.reference_completed)) return '部分工程引用未核对完';
-    return `工程引用检查在 ${PX.fmt.count(stats.reference_completed)} / ${PX.fmt.count(stats.reference_locations)} 个位置查完了支持的文件`;
+    return `查重时的工程引用检查完成了 ${PX.fmt.count(stats.reference_completed)} / ${PX.fmt.count(stats.reference_locations)} 个位置`;
   };
+  const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
+    excluded: '跳过了排除位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
+    offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MB',
+    location_limit: '达到单个位置的读取上限' };
+  PX.referenceGaps = (refs) => (refs?.issues || []).map((code) => REF_GAPS[code]).filter(Boolean).join('、');
+  PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
+    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'stopped', 'changed', 'unreadable'].includes(code)));
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
   PX.duplicateProgress = (p, previous = 0, resuming = false) => {
     const count = PX.fmt.count, part = p.total ? Math.min(1, (p.done || 0) / p.total) : 0;
@@ -969,7 +977,9 @@
     } else if (refs && refs.complete) {
       out.push(h('span.small.muted', { title: `按文件名搜索了 ${refs.searched} 个代码和设置文件；运行时拼出来的文件名搜不到` }, '已搜索的代码和设置中未找到同名引用，仍需确认'));
     } else if (refs) {
-      out.push(h('span.small.muted', refs.searched ? '工程引用只核对了一部分，请先保留' : '尚未核对工程引用，请先保留'));
+      const reason = PX.referenceGaps(refs);
+      out.push(h('span.small.muted', reason ? `工程引用未查完（${reason}），请先保留`
+        : refs.searched ? '工程引用只核对了一部分，请先保留' : '尚未核对工程引用，请先保留'));
     }
     if (f.ai) {
       out.push(PX.tag('AI：' + f.ai.verdict_label, AI_KIND[f.ai.verdict] || '', 'spark'));

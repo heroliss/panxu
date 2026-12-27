@@ -47,6 +47,7 @@ web/              界面（原生 JS，无构建步骤；启动时内联成一�
   guide.js        工具与帮助检索、键盘导航和设置入口
   ui.js           共享选择、容量估计、对话框和列表控件
   page-dups.js    查重范围、待比对清单、暂停和分组复核
+  dup-references.js  单个工程位置的本地补查与结果核对
   app.css         主题、窗口和各工具布局
   checkup.css     首页体检、检查覆盖、确认清单
 web/dev/mock.js   浏览器预览用的假后端，不会打包
@@ -63,6 +64,7 @@ node tests/test_ui.cjs                                              # 界面的�
 python tools/build_preview.py preview.html --page home              # 用假数据生成某个页面的预览（加 #sandbox 显示演练提示条）
 python tools/ui_harness.py                                          # 浏览器里把真实界面接到演练环境的真实后端：http://127.0.0.1:8766/
 python tools/ui_harness.py --dup-budget-mb 4 --stage-delay 0.5       # 缩小演练盘首轮预算，复现待比对、暂停与续查
+python tools/ui_harness.py --ref-budget-mb 0                         # 首轮不查工程引用，模拟用户选择一个位置补查
 python tools/ui_harness.py --native --stage-delay 2                  # 同一演练后端的原生窗口；阶段延时便于验证跨页进度
 python tools/ui_harness.py --resume-demo                             # 模拟普通体检后提权交接与补查，不请求真实 UAC
 python tools/ui_harness.py --ai-status-demo missing                  # 缺配置提示；error/ready 模拟失败/成功，不联网

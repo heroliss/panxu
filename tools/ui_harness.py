@@ -49,6 +49,7 @@ def main():
     parser.add_argument('--native', action='store_true', help='open an isolated native window instead of a browser server')
     parser.add_argument('--stage-delay', type=float, default=0, help='development only: pause at each checkup stage (0-2 seconds)')
     parser.add_argument('--dup-budget-mb', type=int, help='simulate a low first-pass hash allowance in this sandbox')
+    parser.add_argument('--ref-budget-mb', type=int, help='simulate a low first-pass reference allowance in this sandbox')
     parser.add_argument('--resume-demo', action='store_true', help='simulate a completed normal checkup handed to an admin process (no UAC)')
     parser.add_argument('--ai-status-demo', choices=('missing', 'error', 'ready'), help='simulate model readiness without networking')
     args = parser.parse_args()
@@ -62,6 +63,11 @@ def main():
             parser.error('--dup-budget-mb must be nonnegative')
         from panxu import checkup
         checkup.DUP_BOUNDS['max_hash_bytes'] = args.dup_budget_mb * 1024 ** 2
+    if args.ref_budget_mb is not None:
+        if args.ref_budget_mb < 0:
+            parser.error('--ref-budget-mb must be nonnegative')
+        from panxu import checkup
+        checkup.DUP_BOUNDS['max_reference_bytes'] = args.ref_budget_mb * 1024 ** 2
     sb = sandbox.Sandbox(args.sandbox or os.path.join(default_data_dir(), 'ui-harness'))
     sandbox.activate(sb)
     window_ref = {}
@@ -89,7 +95,7 @@ def main():
                 update = job.update
                 def progress(**values):
                     update(**values)
-                    if 'stage' in values or (kind == 'dup_continue' and 'phase' in values):
+                    if 'stage' in values or (kind in ('dup_continue', 'dup_references') and 'phase' in values):
                         time.sleep(max(0, min(args.stage_delay, 2)))
                 job.update = progress
                 return fn(job)

@@ -228,20 +228,19 @@ def _search_names(root, names, result, totals, cancel, skip, max_bytes, deadline
     No source contents, open file or directory handle survive a yield. An interrupted
     search stays incomplete even if it already found some references.
     """
-    complete = True
+    issues = result['issues']
 
     def unreadable(_path, _exc):
-        nonlocal complete
-        complete = False
+        issues.add('unreadable')
 
     def excluded(path):
-        nonlocal complete
         if skip and skip(path):
-            complete = False
+            issues.add('excluded')
             return True
         return False
 
     if fsops.has_reparse_ancestor(root):
+        issues.add('link')
         return
     for dirpath, files, dirs in fsops.walk_files(root, cancel, skip_dirs=frozenset(REF_SKIP_DIRS),
                                                  skip=excluded, on_error=unreadable):
@@ -260,29 +259,32 @@ def _search_names(root, names, result, totals, cancel, skip, max_bytes, deadline
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
-                complete = False
+                issues.add('unreadable')
                 continue
             if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-                complete = False
+                issues.add('offline')
                 continue
             if st.st_size > REF_MAX_FILE:
                 if low_name not in REF_IGNORE_BIG_FILES:
-                    complete = False
+                    issues.add('large')
                 continue
-            if (result['searched'] >= REF_MAX_FILES or result['bytes'] + st.st_size > REF_MAX_BYTES or
-                    (max_bytes is not None and totals['bytes'] + st.st_size > max_bytes)):
+            if result['searched'] >= REF_MAX_FILES or result['bytes'] + st.st_size > REF_MAX_BYTES:
+                issues.add('location_limit')
+                return
+            if max_bytes is not None and totals['bytes'] + st.st_size > max_bytes:
+                issues.add('budget')
                 return
             path = os.path.join(dirpath, entry.name)
             try:
                 with open(fsops.long_path(path), 'rb') as fh:
                     raw = fh.read(st.st_size + 1)
                     if len(raw) != st.st_size:
-                        complete = False
+                        issues.add('changed')
                         del raw
                         continue
                     text = _decode_source(raw).lower()
             except OSError:
-                complete = False
+                issues.add('unreadable')
                 continue
             result['searched'] += 1
             result['bytes'] += st.st_size
@@ -298,7 +300,8 @@ def _search_names(root, names, result, totals, cancel, skip, max_bytes, deadline
             del text, raw
             yield
         yield  # give other locations a turn even in trees without source files
-    result['complete'] = complete
+    result['finished'] = True
+    result['complete'] = not issues
 
 
 def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None) -> dict:
@@ -311,7 +314,8 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
                 root = f['place_root']
                 wanted.setdefault(paths.key(root), (root, set()))[1].add(os.path.basename(f['path']).lower())
     totals = {'bytes': 0, 'searched': 0, 'locations': len(wanted)}
-    results = {k: {'found': {}, 'searched': 0, 'bytes': 0, 'complete': False} for k in wanted}
+    results = {k: {'found': {}, 'searched': 0, 'bytes': 0, 'complete': False,
+                   'finished': False, 'issues': set()} for k in wanted}
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     pending = deque((root, _search_names(root, names, results[k], totals, cancel, skip, max_bytes, deadline))
                     for k, (root, names) in wanted.items())
@@ -345,6 +349,9 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
                             (quantum is not None and totals['bytes'] - start_size >= quantum)):
                 pending.append((root, search))
                 break
+    for result in results.values():
+        if not result['finished'] and not result['issues'].intersection({'link', 'location_limit', 'budget'}):
+            result['issues'].add('budget' if max_bytes is not None and totals['bytes'] >= max_bytes else 'timeout')
     for g in groups:
         for f in g['files']:
             r = results.get(paths.key(f.get('place_root') or '')) if f.get('place') in ('project', 'near') else None
@@ -354,6 +361,8 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
             found = [p for p in r['found'].get(os.path.basename(f['path']).lower(), []) if paths.key(p) != mine]
             f['refs'] = {'found': [os.path.relpath(p, f['place_root']) for p in found[:5]], 'count': len(found),
                          'searched': r['searched'], 'complete': r['complete']}
+            if r['issues']:
+                f['refs']['issues'] = sorted(r['issues'])
     completed = sum(r['complete'] for r in results.values())
     return {**totals, 'completed': completed, 'complete': completed == len(wanted)}
 
@@ -753,14 +762,29 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         paused = True
         # Leave every interrupted reference check explicitly unknown, including on first read.
         refs = check_references(added, max_bytes=0)
+        for group in added:
+            for f in group['files']:
+                if f.get('refs'):
+                    f['refs']['issues'] = ['stopped']
 
     groups = sorted([*existing, *added], key=lambda g: g['wasted'], reverse=True)
     checked = {}
+    ref_tokens = {paths.key(f['place_root']): f['ref_key'] for g in existing
+                  for f in g['files'] if f.get('ref_key')}
+    gap_reasons = {}
     for group in groups:
         for f in group['files']:
             if f.get('place') in ('project', 'near'):
                 root = paths.key(f['place_root'])
-                checked[root] = checked.get(root, True) and bool((f.get('refs') or {}).get('complete'))
+                evidence = f.get('refs') or {}
+                checked[root] = checked.get(root, True) and bool(evidence.get('complete'))
+                if not evidence.get('complete'):
+                    gap_reasons.setdefault(root, set()).update(evidence.get('issues', []))
+                    if group['id'] >= first_id:
+                        # Bind an on-demand check to a scanned location, never a UI-supplied path.
+                        if root not in ref_tokens:
+                            ref_tokens[root] = uuid.uuid4().hex
+                        f['ref_key'] = ref_tokens[root]
     pending = sum(len(items) for _, items in queue.batches)
     failed = stats.get('candidate_errors', 0) + reader.errors
     stats.update(
@@ -773,7 +797,9 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         deferred_scopes=[{'roots': list(folders), 'files': count} for folders, count in locations.most_common(3)],
         reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'], references_complete=all(checked.values()),
         reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
-        reference_completed=sum(checked.values()))
+        reference_completed=sum(checked.values()),
+        reference_cut_short=sum(bool(reasons & {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()),
+        reference_skipped=sum(bool(reasons - {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()))
     if resuming:
         stats['added_groups'] = len(added)
         stats['supplemental_groups'] = stats.get('supplemental_groups', 0) + len(added)

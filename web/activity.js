@@ -10,6 +10,7 @@
     space_scan: ['分析磁盘空间', 'space', '正在分析磁盘空间…'],
     insights_scan: ['整理我的文件', 'mine', '正在整理我的文件…'],
     dup_continue: ['继续比对候选文件', 'dups', '正在继续比对…'],
+    dup_references: ['补查工程引用', 'dups', '正在补查工程引用…'],
     dup_scan: ['查找重复文件', 'dups', '正在查找重复文件…'],
     app_residues_scan: ['查找软件残留', 'apps', '正在查找软件残留…'],
     ai_analyze: ['AI 分析目录', 'space', 'AI 正在分析目录…'],
@@ -27,7 +28,7 @@
     insights_delete: ['移到回收站', 'mine', '正在移到回收站…'],
     plan_execute: ['执行清理方案', 'home', '正在执行清理方案…'],
   };
-  const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers']);
+  const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'dup_references', 'insights_delete', 'app_leftovers']);
   const PAGES = { admin_refresh: ['home', 'junk', 'apps', 'startup'], checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
     junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups', 'home'], dup_continue: ['dups', 'home'],
     app_residues_scan: ['apps'], ai_analyze: ['space'], ai_review: ['mine', 'large'], ai_review_files: ['mine'], large_ai_review: ['large'],
@@ -65,6 +66,7 @@
     const prior = job;
     job = next;
     PX.renderActivity();
+    if (prior?.id !== next.id && next.kind === 'dup_continue') PX.renderRail?.();
     // a check-up stage just published its results: the rail marks that tool
     if (prior?.id !== next.id || (prior.progress?.completed || []).length !== (next.progress?.completed || []).length) PX.refreshNav?.();
     if (next.kind === 'checkup') {
@@ -79,6 +81,7 @@
     const origin = done.originPage || jobOrigin[done.id] || null;
     delete jobOrigin[done.id];
     if (job?.id === done.id) job = null;
+    if (done.kind === 'dup_continue') PX.renderRail?.();
     if (done.kind === 'checkup' && done.status === 'done' && done.result) PX.home.adopt(done.result);
     PX.renderActivity();
     PX.refreshNav?.();
