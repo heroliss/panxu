@@ -10,6 +10,19 @@ from panxu.scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, No
 
 
 class ScopeTest(TempDirTest):
+    def test_interleaved_hash_progress_explains_work_and_never_rewinds(self):
+        events = []
+        report = checkup.duplicate_reporter(lambda value, **kw: events.append((value, kw['count'])))
+        report({'phase': 'listing', 'files': 200})
+        report({'phase': 'full', 'bytes_done': 3 * 1024**3, 'bytes_total': 4 * 1024**3})
+        report({'phase': 'quick', 'done': 50, 'total': 200})
+        report({'phase': 'refs', 'done': 1, 'total': 2})
+        self.assertIsNone(events[0][0])
+        self.assertIn('3,072 MB', events[1][1])
+        self.assertEqual(events[1][0], events[2][0])
+        self.assertIn('50 / 200', events[2][1])
+        self.assertGreater(events[3][0], events[2][0])
+
     def test_normalized_ancestor_checks_keep_drive_and_folder_boundaries(self):
         for base, child, expected in (
                 ('C:\\', r'c:\users\alice', True),

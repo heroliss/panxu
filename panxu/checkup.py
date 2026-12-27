@@ -1127,7 +1127,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                                container_roots=personal_roots(env, {}) + [d['root'] for d in drives]
                                                + [env.get('USERPROFILE'), env.get('PUBLIC')],
                                **DUP_BOUNDS,
-                               progress=lambda p: (lambda f, label, count: part(f, detail=label, count=count))(*dup_progress(p)))
+                               progress=duplicate_reporter(part))
         for g in dups['groups']:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
@@ -1334,14 +1334,30 @@ DUP_PHASES = {'listing': ('列出文件', 0.0, 0.3), 'quick': ('快速比对', 0
               'refs': ('查看工程里有没有用到', 0.95, 1.0)}
 
 
+def duplicate_reporter(part):
+    """Quick and full hashes alternate by size bucket. Don't move the progress bar backwards."""
+    high = None
+
+    def report(p):
+        nonlocal high
+        value, label, count = dup_progress(p)
+        if value is not None:
+            high = max(high or 0, value)
+        part(high, detail=label, count=count)
+    return report
+
+
 def dup_progress(p: dict) -> tuple[float | None, str, str]:
     """find_duplicates' progress as (part of the stage, or None while listing has no total; what it does; a count)."""
     label, start, end = DUP_PHASES.get(p.get('phase'), ('', 0.0, 0.0))
     count = f'已找到 {p.get("files", 0):,} 个文件'
     if p.get('phase') == 'full' and p.get('bytes_total'):
         f = p.get('bytes_done', 0) / p['bytes_total']
+        count = f'已比对 {p.get("bytes_done", 0) / 1024**2:,.0f} MB 内容'
     elif p.get('total'):
         f = p.get('done', 0) / p['total']
+        unit = '个工程位置' if p.get('phase') == 'refs' else '个候选文件'
+        count = f'已检查 {p.get("done", 0):,} / {p["total"]:,} {unit}'
     else:
         return None, label, count
     return start + (end - start) * min(1.0, f), label, count
