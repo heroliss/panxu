@@ -1219,7 +1219,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024),
                                cross_drives=opts.get('cross_drive_duplicates', True), drive_roots=[d['root'] for d in drives],
                                skip=system_skip(env, policy, broad_roots),
-                               ref_skip=(lambda p: paths.within_any(p, excl_keys)) if excl_keys else None,
+                               ref_skip=system_skip(env, policy),
                                cancel=job.cancel,
                                container_roots=personal_roots(env, {}) + [d['root'] for d in drives]
                                                + [env.get('USERPROFILE'), env.get('PUBLIC')],

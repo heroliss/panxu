@@ -120,15 +120,44 @@ class CheckPlanTest(unittest.TestCase):
 
 
 class SandboxRunTest(TempDirTest):
+    def test_reference_review_counts_only_final_snapshots_and_keeps_private_paths_out(self):
+        from panxu import sandbox
+        from panxu.api import Backend, Bridge
+        sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        sandbox.activate(sb)
+        try:
+            backend = Backend(os.path.join(self.tmp, 'data'), sandbox=sb)
+            root = os.path.join(sb.drive_roots[0], 'PrivateWorkspace')
+            os.makedirs(root)
+            for n in range(5):
+                with open(os.path.join(root, f'{n}.js'), 'w') as fh:
+                    fh.write('font.bin')
+            row = {'path': os.path.join(root, 'font.bin'), 'ref_key': 'tok', 'place': 'project', 'place_root': root,
+                   'refs': {'complete': False, 'issues': ['timeout']}}
+            backend.dups = {'groups': [{'files': [row]}], 'stats': {'roots': [root]}}
+            with patch('panxu.api.REF_MAX_FILES', 2), redirect_stderr(io.StringIO()):
+                summary = real_check.follow_references(Bridge(backend), backend.dups['groups'])
+            self.assertEqual(summary['requested'], 1)
+            self.assertEqual(summary['passes'], 3)
+            self.assertEqual(summary['files'], 5)
+            self.assertEqual(summary['hits'], 1)
+            self.assertEqual(summary['complete'], 1)
+            self.assertEqual(summary['pending'], 0)
+            self.assertNotIn('PrivateWorkspace', repr(summary))
+        finally:
+            sandbox.deactivate()
+
     def test_deep_read_continues_the_same_session_and_preserves_selection(self):
         out, err = io.StringIO(), io.StringIO()
         save = os.path.join(self.tmp, 'deep.json')
         with redirect_stdout(out), redirect_stderr(err), patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
-            code = real_check.main(['--sandbox', os.path.join(self.tmp, 'deep'), '--save', save, '--continue-duplicates'])
+            code = real_check.main(['--sandbox', os.path.join(self.tmp, 'deep'), '--save', save,
+                                    '--continue-duplicates', '--continue-references'])
         self.assertIn(code, (0, 1), err.getvalue())
         with open(save, encoding='utf-8') as fh:
             stats = json.load(fh)['duplicates']
         self.assertEqual(stats['deferred_files'], 0)
+        self.assertIn('reference_review', stats)
         self.assertEqual(stats['initial_pending'], stats['candidates'])
         self.assertGreater(stats['supplemental_groups'], 0)
         self.assertIn('保持原方案勾选', out.getvalue())

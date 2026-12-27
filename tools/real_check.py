@@ -2,6 +2,7 @@
 
     python tools/real_check.py                    # no AI, report on screen
     python tools/real_check.py --continue-duplicates  # explicit deep read, can take considerable time
+    python tools/real_check.py --continue-duplicates --continue-references
     python tools/real_check.py --ai               # also ask the configured model (sends anonymised names)
     python tools/real_check.py --save base.json   # keep a summary to compare with later
     python tools/real_check.py --compare base.json
@@ -25,6 +26,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -157,7 +159,8 @@ def summary(plan: dict) -> dict:
     duplicates = (plan.get('coverage') or {}).get('duplicates') or {}
     return {'time': time.time(), 'categories': cats,
             'duplicates': {k: v for k, v in duplicates.items()
-                           if isinstance(v, (bool, int, float)) or k in ('read_issue_counts', 'reference_issue_counts')},
+                           if isinstance(v, (bool, int, float))
+                           or k in ('read_issue_counts', 'reference_issue_counts', 'reference_review')},
             'auto': sorted(item['id'] + ' ' + item['title'] for item in plan['items'] if item['selected'])}
 
 
@@ -218,6 +221,13 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
             if dups.get('reference_cut_short') or dups.get('reference_skipped'):
                 lines.append(f'其中 {dups.get("reference_cut_short", 0):,} 个位置因本轮上限或暂停而未查完，'
                              f'{dups.get("reference_skipped", 0):,} 个位置有跳过项或局部上限，两类可能重叠。')
+        review = dups.get('reference_review')
+        if review:
+            lines.append(f'另行补查 {review["requested"]:,} 个位置。范围内查完 {review["complete"]:,} 个，'
+                         f'有跳过项 {review["partial"]:,} 个，仍可继续 {review["pending"]:,} 个，'
+                         f'受保护或无法进入 {review["skipped"]:,} 个。')
+            lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有同名引用线索。'
+                         '仅作本地提示，原体检判断和勾选不变。')
     titles = {'safe': '会自动勾选（放心清理）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]
@@ -244,6 +254,52 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     return '\n'.join(lines)
 
 
+def follow_references(bridge, groups, max_passes=40) -> dict:
+    """Exercise the same bounded, cancellable review used by the UI. Never log source text or paths."""
+    retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed'}
+    keys = list(dict.fromkeys(f['ref_key'] for g in groups for f in g['files']
+                              if f.get('ref_key') and not f.get('blocked') and not f.get('account')
+                              and retry.intersection((f.get('refs') or {}).get('issues', ()))))
+    total = dict(requested=len(keys), complete=0, partial=0, skipped=0, pending=len(keys), files=0,
+                 hits=0, copies=0, bytes=0, passes=0)
+    gaps = Counter()
+    for i in range(0, len(keys), 64):
+        if total['passes'] >= max_passes:
+            break
+        chosen = keys[i:i + 64]
+        cursor = ''
+        while True:
+            job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor})
+            if not job['ok']:
+                raise RuntimeError('无法启动工程引用补查')
+            while True:
+                state = bridge.call('job', {'job_id': job['data']})['data']
+                if state['status'] != 'running':
+                    break
+                time.sleep(0.25)
+            if state['status'] != 'done':
+                raise RuntimeError('工程引用补查未完成')
+            current = state['result']
+            cursor = current['resume_id']
+            total['passes'] += 1
+            print(f'工程补查第 {total["passes"]} 轮，本轮新增 {current["added_files"]:,} 个文件，'
+                  f'本批剩余 {current["remaining"]} 个位置。', file=sys.stderr, flush=True)
+            if not cursor or not current['added_files'] or total['passes'] >= max_passes:
+                break
+        total['files'] += current['searched']
+        total['bytes'] += current['bytes']
+        total['skipped'] += len(current['skipped'])
+        total['pending'] -= len(chosen) - current['remaining']
+        for row in current['reports'].values():
+            total['complete'] += int(row['complete'])
+            total['partial'] += int(row['finished'] and not row['complete'])
+            total['copies'] += len(row['copies'])
+            total['hits'] += sum(bool(entry['count']) for entry in row['copies'].values())
+            gaps.update({reason for entry in row['copies'].values() for reason in entry.get('issues', ())})
+    total['issues'] = dict(gaps)
+    return total
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Read-only check-up of this PC (nothing is changed).')
     parser.add_argument('--ai', action='store_true', help='also ask the configured model (anonymised names are sent)')
@@ -255,6 +311,8 @@ def main(argv=None) -> int:
     duplicate_mode.add_argument('--no-dups', action='store_true', help='skip the duplicate search')
     duplicate_mode.add_argument('--continue-duplicates', action='store_true',
                                 help='also compare pending batches locally, without the initial read or time limit')
+    parser.add_argument('--continue-references', action='store_true',
+                        help='review unfinished project locations locally (up to 40 rounds, no AI)')
     parser.add_argument('--exclude', action='append', default=[], metavar='DIR',
                         help='exclude a directory in this temporary profile (repeatable)')
     parser.add_argument('--out', help='also write the report to this file')
@@ -263,6 +321,8 @@ def main(argv=None) -> int:
     parser.add_argument('--full-paths', action='store_true', help='do not replace the user name in paths')
     parser.add_argument('--sandbox', help=argparse.SUPPRESS)  # run against a 演练环境 (tests of this tool)
     args = parser.parse_args(argv)
+    if args.continue_references and args.no_dups:
+        parser.error('--continue-references requires duplicate checking')
 
     from panxu.api import Backend, Bridge
     from panxu.app import default_data_dir
@@ -363,6 +423,14 @@ def main(argv=None) -> int:
                                                  for f in g['files']) for g in groups)
             current['protected_builds'] = sum(f.get('place') == 'build' and bool(f.get('manual_reason'))
                                               for g in groups for f in g['files'])
+        if args.continue_references:
+            before = json.dumps(plan, sort_keys=True)
+            review = follow_references(bridge, bridge.call('dup_result')['data']['groups'])
+            if (json.dumps(bridge.call('plan')['data'], sort_keys=True) != before or
+                    sum(review[k] for k in ('complete', 'partial', 'skipped', 'pending')) != review['requested']):
+                print('严重异常，引用补查修改了原体检或统计不匹配。', file=sys.stderr)
+                return 2
+            plan['coverage']['duplicates']['reference_review'] = review
         env = backend.env
         findings = check_plan(plan, env, backend.insights, backend.junk_rows)
         drive = next((d for d in bridge.call('drives')['data'] if d['system']), None)

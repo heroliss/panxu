@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import nullcontext
 
 from . import APP_NAME, __version__, ai_client, checkup, fsops, insights, itemfacts, paths, winapi
@@ -22,7 +23,8 @@ from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
-from .duplicates import DuplicateBacklog, check_references, continue_duplicates, find_duplicates, verify_group
+from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
+from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
 from .ai_health import AIHealth
@@ -104,6 +106,7 @@ class Backend:
         self.ai_results: dict[int, dict] = {}
         self.dups: dict | None = None
         self.dup_backlog: DuplicateBacklog | None = None
+        self._reference_session = None
         self.junk_rows: list[dict] | None = None
         self.startup_ai: dict = {}
         self.app_ai: dict = {}       # program id -> the model's advice (the check-up or 「AI 解释这些程序」)
@@ -1212,6 +1215,7 @@ class Backend:
     # ------------------------------------------------------------------ duplicates
     def _forget_dup_backlog(self):
         self.dup_backlog = None
+        self._reference_session = None
         if self.dups:
             self.dups.pop('read_examples', None)
         for group in (self.dups or {}).get('groups', []):
@@ -1231,15 +1235,16 @@ class Backend:
                 or continuation_id != backlog.token or previous['stats'].get('continuation_id') != backlog.token):
             raise UserError('本次待比对清单已失效，请重新查找。')
         skip = checkup.system_skip(self.env, policy, previous['stats']['roots'])
-        protected = excluded | {paths.key(p) for p in self.app_dirs if p}
+        ref_skip = checkup.system_skip(self.env, policy)
 
         def run(job):
             result, pending = continue_duplicates(
                 previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
-                skip=skip, ref_skip=lambda p: paths.within_any(p, protected))
+                skip=skip, ref_skip=ref_skip)
             if self.dup_backlog is not backlog or previous is not self.dups:
                 raise UserError('查找范围已变化，请重新查找。')
             self.dups, self.dup_backlog = result, pending
+            self._reference_session = None
             coverage = (self.plan or {}).get('coverage') or {}
             if (coverage.get('duplicates') or {}).get('continuation_id') == continuation_id:
                 # Only coverage changes. Confirmed additions stay in the tool for manual review.
@@ -1247,37 +1252,74 @@ class Backend:
             return self.m_dup_result()
         return self.jobs.start('dup_continue', run, group='dups')
 
-    def m_dup_references(self, ref_key: str):
-        """Inspect one known location without changing the check-up or its AI advice."""
+    def _reference_targets(self, result, keys, policy, skip):
+        by_key = {key: [] for key in keys}
+        for group in result['groups']:
+            for f in group['files']:
+                key = f.get('ref_key')
+                if (key in by_key and f.get('place') in ('project', 'near') and not f.get('account')
+                        and not (f.get('refs') or {}).get('complete')):
+                    by_key[key].append(f)
+        if not all(by_key.values()):
+            raise UserError('工程位置已失效，请重新查找。')
+        targets = {}
+        for key, copies in by_key.items():
+            root = copies[0]['place_root']
+            if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
+                    or skip(root) or fsops.has_reparse_ancestor(root) or policy.reason(root)
+                    or not os.path.isdir(fsops.long_path(root))):
+                continue
+            rows = [{'path': f['path'], 'place_root': root} for f in copies
+                    if paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
+                    and not skip(f['path']) and not policy.reason(f['path'])]
+            if rows:
+                targets[key] = rows
+        return targets
+
+    def m_dup_references(self, ref_key: str = '', ref_keys=None, resume_id: str = ''):
+        """Read explicitly chosen scanned locations. Never accept paths or change the check-up."""
         result = self.dups
-        if not result or not ref_key or not isinstance(ref_key, str):
-            raise UserError('请先在当前查重结果中选择一个工程位置。')
-        copies = [f for g in result['groups'] for f in g['files']
-                  if f.get('ref_key') == ref_key and f.get('place') in ('project', 'near')
-                  and not f.get('account') and not (f.get('refs') or {}).get('complete')]
-        if not copies:
-            raise UserError('这个工程位置已失效，请重新查找。')
-        root = copies[0]['place_root']
+        keys = ref_keys if ref_keys is not None else [ref_key]
+        if (not result or not isinstance(keys, list) or not 1 <= len(keys) <= 64
+                or not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys)
+                or (ref_key and ref_keys is not None) or not isinstance(resume_id, str)):
+            raise UserError('请在本次结果中选择 1 至 64 个不同的工程位置。')
+        saved = self._reference_session
+        if resume_id and (not saved or saved['token'] != resume_id or saved['keys'] != keys):
+            raise UserError('这次补查的进度已失效，请重新补查。')
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
-        if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
-                or skip(root) or policy.reason(root) or fsops.has_reparse_ancestor(root)
-                or not os.path.isdir(fsops.long_path(root))):
+        targets = self._reference_targets(result, keys, policy, skip)
+        if not targets and ref_keys is None:
             raise UserError('该位置受保护、已排除或不可访问，无法补查。')
-        targets = [{'path': f['path'], 'place': f['place'], 'place_root': root} for f in copies
-                   if paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
-                   and not skip(f['path']) and not policy.reason(f['path'])]
-        if not targets:
-            raise UserError('该位置没有可核对的副本。')
+        if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
+            raise UserError('可查范围已变化，请重新补查。')
+        scan = saved['scan'] if resume_id else ReferenceScan(targets)
+        session = {'keys': keys, 'excluded': policy.excluded, 'targets': targets, 'scan': scan, 'token': ''}
 
         def run(job):
-            stats = check_references([{'files': targets}], cancel=job.cancel,
-                                     progress=lambda p: job.update(**p), skip=skip, max_seconds=45)
-            fsops.check_cancel(job.cancel)
-            if self.dups is not result or policy.excluded != self.policy().excluded:
+            self._reference_session = session
+            before = scan.searched
+            stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p), skip=skip, follow_up=True,
+                                 max_seconds=45, max_files=REF_MAX_FILES, max_bytes=REF_MAX_BYTES)
+            if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
                 raise UserError('结果或排除范围已更改，请重新核对。')
-            return {'root': root, 'searched': stats['searched'], 'bytes': stats['bytes'],
-                    'complete': stats['complete'], 'copies': {f['path']: f['refs'] for f in targets}}
+            reports = {}
+            for key, files in targets.items():
+                loc = scan.locations[key]
+                reports[key] = {'root': loc.root, 'searched': loc.searched, 'bytes': loc.bytes,
+                                'complete': loc.finished and not loc.issues, 'finished': loc.finished,
+                                'copies': {f['path']: scan.evidence(key, f['path']) for f in files}}
+            if scan.pending:
+                session['token'] = uuid.uuid4().hex
+            else:
+                self._reference_session = None
+            common = {'resume_id': session['token'], 'paused': scan.paused, 'passes': scan.passes,
+                      'added_files': scan.searched - before, 'remaining': len(scan.pending)}
+            if ref_keys is None:
+                return {**reports[ref_key], **common}
+            return {**stats, **common, 'complete': stats['complete'] and len(targets) == len(keys),
+                    'reports': reports, 'skipped': [k for k in keys if k not in targets]}
         return self.jobs.start('dup_references', run, group='dups')
 
     def m_dup_result(self):
@@ -1309,9 +1351,7 @@ class Backend:
         # searched before the rest of a disk
         ordered = checkup.ordered_roots(self.env, self.settings.get(), roots)
         skip = checkup.system_skip(self.env, policy, ordered)
-        excl = self.settings.get().get('excluded_paths', []) + self.app_dirs
-        excl_keys = {paths.key(p) for p in excl if p}
-        ref_skip = (lambda p: paths.within_any(p, excl_keys)) if excl_keys else None
+        ref_skip = checkup.system_skip(self.env, policy)
         containers = checkup.personal_roots(self.env, {}) + [d['root'] for d in drives] \
             + [self.env.get('USERPROFILE'), self.env.get('PUBLIC')]
         # a whole disk is searched with the check-up's bounds (reads, time); a chosen folder completely
@@ -1742,6 +1782,8 @@ class Backend:
                     self.junk_rows = old_rows
                 if self.plan is old_plan and (old_plan or old_duplicates[0]):
                     self.dups, self.dup_ai, self.dup_backlog = old_duplicates
+                if self.dups is not old_duplicates[0]:
+                    self._reference_session = None
         return self.jobs.start('checkup', run, group='checkup')
 
     def m_plan(self):
@@ -2094,6 +2136,7 @@ class Backend:
     def _refresh_exclusions(self):
         """Sync in-memory plan and residue items when excluded_paths changes so the UI reflects it without rescanning."""
         policy = self.policy()
+        self._reference_session = None
         default_threshold = self.settings.get().get('checkup', {}).get('auto_threshold', checkup.DEFAULT_THRESHOLD)
         if self.dups and self.dups.get('read_examples'):
             self.dups['read_examples'] = [row for row in self.dups['read_examples']

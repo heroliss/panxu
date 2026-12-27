@@ -321,6 +321,66 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(unbounded, stats)
         self.assertEqual(second['refs']['found'], ['ref-0.js'])
 
+    def test_explicit_reference_scan_continues_after_budgets_without_reopening_sources(self):
+        from panxu.references import ReferenceScan, decode_source
+        a, b = self.reference_project('small', 2), self.reference_project('big', 9)
+        scan = ReferenceScan({'a': [a], 'b': [b]})
+        seen = []
+
+        def record(raw):
+            seen.append(len(raw))
+            return decode_source(raw)
+
+        first = scan.advance(follow_up=True, max_files=3, max_bytes=1000, decode=record)
+        self.assertEqual(first['searched'], 3)
+        self.assertFalse(first['complete'])
+        self.assertEqual(scan.evidence('b', b['path'])['issues'], ['budget'])
+        final = scan.advance(follow_up=True, max_files=20, max_bytes=1000, decode=record)
+        self.assertTrue(final['complete'])
+        self.assertEqual(final['searched'], len(seen))
+        self.assertEqual(len(seen), 11)
+        self.assertEqual(len(scan.evidence('b', b['path'])['found']), 5)
+        self.assertEqual(scan.evidence('b', b['path'])['count'], 9)
+        self.assertEqual(scan.evidence('a', a['path'])['count'], 2)
+
+    def test_explicit_reference_scan_rechecks_parents_and_changed_sources_after_pause(self):
+        from panxu.references import ReferenceScan
+        f = self.reference_project('work', 4)
+        scan = ReferenceScan({'k': [f]})
+        scan.advance(follow_up=True, max_files=1)
+        path = scan.locations['k'].sources[0][0]
+        with open(path, 'ab') as fd:
+            fd.write(b'changed')
+        out = scan.advance(follow_up=True, max_files=1)
+        self.assertEqual(out['searched'], 2)
+        self.assertIn('changed', scan.evidence('k', f['path'])['issues'])
+        with patch('panxu.references.fsops.has_reparse_ancestor', return_value=True), \
+                patch('builtins.open', side_effect=AssertionError('escaped original scope')):
+            out = scan.advance(follow_up=True)
+        self.assertFalse(out['complete'])
+        self.assertFalse(scan.pending)
+        self.assertEqual(scan.evidence('k', f['path'])['issues'], ['changed', 'link'])
+
+    def test_reference_cancel_keeps_position_only_for_explicit_review(self):
+        from panxu.references import ReferenceScan
+        stop = threading.Event()
+        f = self.reference_project('read', 2)
+        scan = ReferenceScan({'k': [f]})
+        scan.advance(follow_up=True, cancel=stop, progress=lambda p: stop.set())
+        self.assertTrue(scan.paused)
+        self.assertEqual(scan.evidence('k', f['path'])['issues'], ['stopped'])
+        stop.clear()
+        self.assertEqual(scan.advance(follow_up=True, cancel=stop)['searched'], 2)
+        self.assertFalse(scan.paused)
+        self.assertFalse(scan.pending)
+
+    def test_reference_scope_distinguishes_ignored_dependencies_from_exclusions(self):
+        f = self.reference_project('bundle', 2)
+        self.make('bundle/node_modules/demo/package.json', 100)
+        out = duplicates.check_references([{'files': [f]}], skip=lambda p: 'node_modules' in p)
+        self.assertTrue(out['complete'])
+        self.assertEqual(out['searched'], 2)
+
     def test_reference_cancellation_stops_before_reading_the_next_source(self):
         project = self.reference_project('cancel', 8)
         stop = threading.Event()

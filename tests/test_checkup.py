@@ -150,6 +150,43 @@ class CheckupTest(TempDirTest):
         self.backend._forget_dup_backlog()
         self.assertNotIn('ref_key', json.dumps(self.call('dup_result')))
 
+    def test_batch_reference_review_resumes_once_and_cannot_expand_scope(self):
+        roots = [os.path.join(self.sb.drive_roots[0], 'Work' + n) for n in ('One', 'Two')]
+        files = []
+        for i, root in enumerate(roots):
+            os.makedirs(root)
+            for name in ('one.js', 'two.js', 'three.js'):
+                with open(os.path.join(root, name), 'wb') as out:
+                    out.write(b'load("wall.bin")')
+            files.append({'ref_key': str(i), 'path': os.path.join(root, 'wall.bin'), 'place_root': root,
+                          'place': 'project', 'refs': {'complete': False}})
+        self.backend.dups = {'stats': {'roots': roots}, 'groups': [{'files': files}]}
+        before = json.dumps(self.backend.dups)
+        keys = ['0', '1']
+        for bad in (['0', '0'], [], '0', ['0', roots[1]], [None], [[]]):
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': bad})['ok'])
+        with patch('panxu.api.REF_MAX_FILES', 2):
+            first = self.wait(self.call('dup_references', ref_keys=keys))
+        self.assertEqual(first['added_files'], 2)
+        self.assertTrue(first['resume_id'])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_key': '0', 'resume_id': first['resume_id']})['ok'])
+        last = self.wait(self.call('dup_references', ref_keys=keys, resume_id=first['resume_id']))
+        self.assertEqual(last['added_files'], 4)
+        self.assertEqual(last['searched'], 6)
+        self.assertTrue(last['complete'])
+        self.assertFalse(last['resume_id'])
+        self.assertEqual(last['reports']['1']['copies'][files[1]['path']]['count'], 3)
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'resume_id': first['resume_id']})['ok'])
+        self.assertEqual(before, json.dumps(self.backend.dups))
+        self.assertFalse(self.model.requests)
+        with patch('panxu.api.REF_MAX_FILES', 1):
+            more = self.wait(self.call('dup_references', ref_keys=keys))
+        self.call('exclude_path', path=roots[0])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'resume_id': more['resume_id']})['ok'])
+        current = self.wait(self.call('dup_references', ref_keys=keys))
+        self.assertEqual(current['skipped'], ['0'])
+        self.assertNotIn('0', current['reports'])
+
     def test_careful_selection(self):
         plan = self.checkup(auto_select='careful')
         selected = [i for i in plan['items'] if i['selected']]

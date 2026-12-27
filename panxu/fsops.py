@@ -323,13 +323,15 @@ def remove_link(path: str, stats: DeleteStats) -> bool:
 
 
 def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = frozenset(), skip=None, on_error=None,
-               prune=None):
+               prune=None, on_omitted=None):
     """Yield (dirpath, files, subdirs) top-down; files/subdirs are DirEntry lists.
 
     Links are reported in neither list, so callers never cross them.
     ``skip_dirs`` holds lower-case folder names that are never entered.
     prune sees direct child names (even excluded markers), a root flag and the
     directory's name before anything is yielded. True protects its subtree.
+    on_omitted receives a reason when an evidence search would silently lose
+    coverage to a link or an offline directory. Never descend to investigate it.
     """
     stack = [root]
     while stack:
@@ -341,6 +343,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
                 continue
             st = os.lstat(long_path(current))
             if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+                if on_omitted:
+                    on_omitted('link' if st_is_link(st) else 'offline')
                 continue
             names = set() if prune else None
             with os.scandir(long_path(current)) as it:
@@ -354,6 +358,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
                         if skip and skip(entry_path):
                             continue
                         if is_link(entry):
+                            if on_omitted:
+                                on_omitted('link')
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if entry.name.lower() not in skip_dirs:
@@ -361,6 +367,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
                         else:
                             files.append(entry)
                     except OSError:
+                        if on_omitted:
+                            on_omitted('unreadable')
                         continue
         except OSError as exc:
             if on_error:

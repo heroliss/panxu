@@ -14,16 +14,15 @@ import re
 import stat
 import time
 import uuid
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass, field
 
 from . import fsops, paths, winapi
 from .insights import file_caution, is_program_dir, is_project_dir
+from .references import BUILD_DIRS, REF_MAX_FILE, ReferenceScan, decode_source as _decode_source
 
 CHUNK = 1024 * 1024
 EDGE = 64 * 1024
-# a project's build output: the build writes it again
-BUILD_DIRS = {'out', 'dist', 'build', 'target', 'bin', 'obj', 'release', 'debug', '.next', '.nuxt', '.godot', 'coverage'}
 # A rebuild may wipe build outputs. Never rely on one as the only durable copy.
 PLACE_RANK = {'program': 0, 'project': 1, 'near': 2, None: 3, 'build': 4}
 IN_USE = ('program', 'project', 'build')  # inside a program's folder or a project: the copy it may load
@@ -189,178 +188,20 @@ def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadli
 # staticFile('mix_master.wav'), a Unity .meta, a Godot .tscn). Searching those for a copy's file name is read-only
 # and local, and tells far better than any guess whether deleting the copy breaks the project. A name built at run
 # time cannot be found, so 「not mentioned」 lowers the risk but does not prove the file unused.
-REF_EXTS = {
-    '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.json', '.css', '.scss', '.sass', '.less', '.html', '.htm', '.vue',
-    '.svelte', '.astro', '.md', '.mdx', '.txt', '.py', '.ipynb', '.rb', '.php', '.java', '.kt', '.kts', '.gradle',
-    '.cs', '.csproj', '.vb', '.c', '.cc', '.cpp', '.h', '.hpp', '.go', '.rs', '.swift', '.dart', '.lua', '.gd',
-    '.tscn', '.tres', '.godot', '.unity', '.prefab', '.asset', '.mat', '.meta', '.xml', '.yaml', '.yml', '.toml',
-    '.ini', '.cfg', '.conf', '.properties', '.plist', '.sh', '.bat', '.cmd', '.ps1', '.sql', '.csv', '.tex', '.svg',
-    '.ass', '.srt', '.vtt', '.cmake', '.mk'}
-REF_SKIP_DIRS = {'node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', '.cache'} | BUILD_DIRS
-REF_IGNORE_BIG_FILES = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'cargo.lock', 'composer.lock', 'poetry.lock'}
-REF_MAX_FILE = 2 * 1024 * 1024
-REF_MAX_FILES = 20000
-REF_MAX_BYTES = 200 * 1024 * 1024
-REF_SLICE_SECONDS = 0.15
-
-
-def _decode_source(raw: bytes) -> str:
-    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-        return raw.decode('utf-16', 'ignore')
-    if b'\x00' in raw[:512]:
-        try:
-            return raw.decode('utf-16-le')
-        except UnicodeDecodeError:
-            pass
-    try:
-        return raw.decode('utf-8')
-    except UnicodeDecodeError:
-        return raw.decode('gb18030', 'ignore')
-
-
-def _search_names(root, names, result, totals, cancel, skip, max_bytes, deadline):
-    """Yield between reads so a large project cannot consume the whole disk's allowance.
-
-    No source contents, open file or directory handle survive a yield. An interrupted
-    search stays incomplete even if it already found some references.
-    """
-    issues = result['issues']
-
-    def unreadable(_path, _exc):
-        issues.add('unreadable')
-
-    def excluded(path):
-        if skip and skip(path):
-            issues.add('excluded')
-            return True
-        return False
-
-    if fsops.has_reparse_ancestor(root):
-        issues.add('link')
-        return
-    for dirpath, files, dirs in fsops.walk_files(root, cancel, skip_dirs=frozenset(REF_SKIP_DIRS),
-                                                 skip=excluded, on_error=unreadable):
-        if deadline is not None and time.monotonic() >= deadline:
-            return
-        for index, entry in enumerate(files):
-            if index and index % 256 == 0:
-                yield
-            if deadline is not None and time.monotonic() >= deadline:
-                return
-            low_name = entry.name.lower()
-            if low_name.startswith(paths.PROFILE_REGISTRY_PREFIXES):
-                continue
-            if os.path.splitext(low_name)[1] not in REF_EXTS:
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                issues.add('unreadable')
-                continue
-            if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-                issues.add('offline')
-                continue
-            if st.st_size > REF_MAX_FILE:
-                if low_name not in REF_IGNORE_BIG_FILES:
-                    issues.add('large')
-                continue
-            if result['searched'] >= REF_MAX_FILES or result['bytes'] + st.st_size > REF_MAX_BYTES:
-                issues.add('location_limit')
-                return
-            if max_bytes is not None and totals['bytes'] + st.st_size > max_bytes:
-                issues.add('budget')
-                return
-            path = os.path.join(dirpath, entry.name)
-            try:
-                with open(fsops.long_path(path), 'rb') as fh:
-                    raw = fh.read(st.st_size + 1)
-                    if len(raw) != st.st_size:
-                        issues.add('changed')
-                        del raw
-                        continue
-                    text = _decode_source(raw).lower()
-            except OSError:
-                issues.add('unreadable')
-                continue
-            result['searched'] += 1
-            result['bytes'] += st.st_size
-            totals['searched'] += 1
-            totals['bytes'] += st.st_size
-            for i, name in enumerate(names):
-                if i and i % 128 == 0:
-                    fsops.check_cancel(cancel)
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return
-                if name in text:
-                    result['found'].setdefault(name, []).append(path)
-            del text, raw
-            yield
-        yield  # give other locations a turn even in trees without source files
-    result['finished'] = True
-    result['complete'] = not issues
-
-
 def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None) -> dict:
-    """Add ``refs`` to every copy in a code project or next to one: {'found': [files mentioning its name, relative
-    to the searched folder], 'count', 'searched', 'complete'}. Each folder is read once for all its names."""
-    wanted: dict[str, tuple[str, set[str]]] = {}
-    for g in groups:
-        for f in g['files']:
+    """Search once per location. Only publish evidence after a successful pass."""
+    targets = {}
+    for group in groups:
+        for f in group['files']:
             if f.get('place') in ('project', 'near'):
-                root = f['place_root']
-                wanted.setdefault(paths.key(root), (root, set()))[1].add(os.path.basename(f['path']).lower())
-    totals = {'bytes': 0, 'searched': 0, 'locations': len(wanted)}
-    results = {k: {'found': {}, 'searched': 0, 'bytes': 0, 'complete': False,
-                   'finished': False, 'issues': set()} for k in wanted}
-    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
-    pending = deque((root, _search_names(root, names, results[k], totals, cancel, skip, max_bytes, deadline))
-                    for k, (root, names) in wanted.items())
-    # Rotate only for a bounded scan. Reuse the suspended walk and give any
-    # remaining allowance to the locations still active when smaller ones finish.
-    quantum = min(2 * CHUNK, max(1, max_bytes // max(1, len(wanted)))) if max_bytes is not None else None
-    next_report = 0
-    while pending:
-        fsops.check_cancel(cancel)
-        now = time.monotonic()
-        if (deadline is not None and now >= deadline) or (max_bytes is not None and totals['bytes'] >= max_bytes):
-            break
-        root, search = pending.popleft()
-        rotate_at = now + REF_SLICE_SECONDS if deadline is not None and pending else None
-        start_size = totals['bytes']
-        while True:
-            if progress and now >= next_report:
-                progress({'phase': 'refs', 'done': len(wanted) - len(pending) - 1, 'total': len(wanted),
-                          'current': root, 'searched': totals['searched']})
-                next_report = now + REF_SLICE_SECONDS
-            try:
-                next(search)
-            except StopIteration:
-                break
-            fsops.check_cancel(cancel)
-            now = time.monotonic()
-            if deadline is not None and now >= deadline:
-                pending.clear()
-                break
-            if pending and ((rotate_at is not None and now >= rotate_at) or
-                            (quantum is not None and totals['bytes'] - start_size >= quantum)):
-                pending.append((root, search))
-                break
-    for result in results.values():
-        if not result['finished'] and not result['issues'].intersection({'link', 'location_limit', 'budget'}):
-            result['issues'].add('budget' if max_bytes is not None and totals['bytes'] >= max_bytes else 'timeout')
-    for g in groups:
-        for f in g['files']:
-            r = results.get(paths.key(f.get('place_root') or '')) if f.get('place') in ('project', 'near') else None
-            if r is None:
-                continue
-            mine = paths.key(f['path'])
-            found = [p for p in r['found'].get(os.path.basename(f['path']).lower(), []) if paths.key(p) != mine]
-            f['refs'] = {'found': [os.path.relpath(p, f['place_root']) for p in found[:5]], 'count': len(found),
-                         'searched': r['searched'], 'complete': r['complete']}
-            if r['issues']:
-                f['refs']['issues'] = sorted(r['issues'])
-    completed = sum(r['complete'] for r in results.values())
-    return {**totals, 'completed': completed, 'complete': completed == len(wanted)}
+                targets.setdefault(paths.key(f['place_root']), []).append(f)
+    scan = ReferenceScan(targets)
+    stats = scan.advance(skip=skip, cancel=cancel, progress=progress, max_bytes=max_bytes, max_seconds=max_seconds,
+                         decode=_decode_source)
+    for key, files in targets.items():
+        for f in files:
+            f['refs'] = scan.evidence(key, f['path'])
+    return stats
 
 
 def _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes=None):
@@ -850,6 +691,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'], references_complete=all(checked.values()),
         reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
         reference_completed=sum(checked.values()),
+        reference_issue_counts=dict(Counter(code for reasons in gap_reasons.values() for code in reasons)),
         reference_cut_short=sum(bool(reasons & {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()),
         reference_skipped=sum(bool(reasons - {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()))
     if resuming:
