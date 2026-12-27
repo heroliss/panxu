@@ -19,7 +19,7 @@ from .scanner import Node, SpaceScan
 MAX_BYTES = 256 * 1024 ** 2
 TTL = 600
 FIELDS = ('ai_results', 'dups', 'junk_rows', 'startup_ai', 'app_ai', 'service_ai',
-          'app_residues', 'insights', 'file_ai', 'dup_ai', 'plan')
+          'app_residues', 'insights', 'file_ai', 'large_ai', 'dup_ai', 'plan')
 PAGES = ('home', 'junk', 'space', 'mine', 'large', 'dups', 'apps', 'startup', 'history', 'settings')
 VALUES = ('name', 'size', 'logical_size', 'files', 'dirs', 'mtime', 'changed', 'flags')
 

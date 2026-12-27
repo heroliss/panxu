@@ -99,6 +99,8 @@
 .checkup-advanced[open] > summary > svg, .scope-details[open] > summary > svg, .checkup-next[open] > summary > svg { transform: rotate(90deg); }
 .checkup-advanced label, .scope-details label { display: flex; gap: 8px; font-size: 13px; align-items: flex-start; padding: 6px 0 3px; cursor: pointer; overflow-wrap: anywhere; }
 .checkup-advanced input, .scope-details input { flex: none; margin-top: 2px; }
+.option-words button.path-warning { display: inline-flex; align-items: center; text-align: left; gap: 5px; color: var(--amber); white-space: normal; }
+.path-warning svg { flex: none; width: 15px; height: 15px; }
 .checkup-ai-scopes { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 2px 12px; }
 .scope-details { border-top: 1px solid var(--rule-2); padding-block: 11px; }
 .scope-details summary { color: var(--ink-2); }

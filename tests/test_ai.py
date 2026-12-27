@@ -399,7 +399,8 @@ class AnalystTest(TempDirTest):
         self.assertEqual(out['copies'][yoga['path']]['verdict'], 'careful', 'its CSS loads it: never 「更推荐删除」')
         sent = json.dumps(client.calls, ensure_ascii=False)
         self.assertNotIn(self.env['USERPROFILE'], sent)
-        self.assertIn('src/style.css', sent, 'the model sees what 盘序 found')
+        self.assertNotIn('src/style.css', sent, 'a referencing file is not a reviewed copy')
+        self.assertEqual(client.calls[0][0]['copies'][0]['refs'], {'count': 1, 'searched': 30, 'complete': True})
         self.assertNotIn('local-content-id', sent)
         self.assertFalse(self.analyst().cached_duplicates({**group, 'content_id': 'different'}))
         yoga['refs']['found'] = ['src/other.css']

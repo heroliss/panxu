@@ -225,7 +225,11 @@ class CheckupTest(TempDirTest):
             with self.subTest(chosen=chosen), ExitStack() as stack:
                 spies = {method: stack.enter_context(patch.object(self.backend.analyst, method, wraps=getattr(self.backend.analyst, method)))
                          for method in set(methods.values())}
+                if chosen == 'duplicates':
+                    self.backend.settings.update({'ai': {'max_requests': 1}})
                 plan = self.checkup(ai_scopes={key: key == chosen for key in methods})
+                if chosen == 'duplicates':
+                    self.assertEqual(spies['review_duplicates'].call_args.kwargs['max_requests'], 1)
                 for method, spy in spies.items():
                     self.assertEqual(bool(spy.call_count), methods[chosen] == method, method)
                 if chosen in kinds:
@@ -579,7 +583,7 @@ class CheckupTest(TempDirTest):
             return {i['title']: i for i in builder.items}
         by_name = scores(said)
         self.assertEqual(by_name['delivery_notes.md']['score'], 35)
-        self.assertTrue(any('只看了文件名' in line for line in by_name['delivery_notes.md']['basis']))
+        self.assertTrue(any('没有读取文件内容' in line for line in by_name['delivery_notes.md']['basis']))
         self.assertEqual(by_name['notes - 副本.md']['score'], 85, 'an identical copy needs no content to be judged')
         self.assertEqual(scores({**said, 'with_content': True})['delivery_notes.md']['score'], 55)
         self.assertNotIn('pack.rar', by_name, 'an archive 盘序 could not check against its folder is not offered')
@@ -808,6 +812,41 @@ class CheckupTest(TempDirTest):
         self.assertEqual([r['name'] for batch in self.model.requests for r in batch], [one['name']])
         self.backend.settings.update({'excluded_paths': [one['path']]})
         self.assertFalse(self.bridge.call('ai_review_files', {'finding_ids': ids, 'file_paths': allowed})['ok'])
+
+    def test_review_of_one_copy_keeps_the_other_filename_and_group_fingerprint_local(self):
+        plan = self.checkup(use_ai=False)
+        original = '毕业论文_最终版.docx'
+        versions = next(f for f in self.backend.insights['findings'] if f['kind'] == 'name_versions'
+                        and any(x['name'] == original for x in f['files']))
+        copy = next(x for x in versions['files'] if original in x['note'])
+        path = copy['path']
+        self.wait(self.call('ai_review_files', finding_ids=[versions['id']], file_paths=[path]))
+        sent = [row for batch in self.model.requests for row in batch]
+        self.assertEqual([x['name'] for x in sent], [copy['name']])
+        self.assertIn('内容完全相同', sent[0]['note'])
+        self.assertNotIn(versions['id'], str(sent))
+        self.assertIsInstance(sent[0]['group_id'], int)
+        self.backend.file_ai[path]['reason'] = '保留' + original
+        item = next(i for i in plan['items'] if i.get('paths') == [path])
+        for payload in (sent, self.backend._ask_context({'type': 'file', 'path': path}, 'mine', False),
+                        self.backend._ask_context({'type': 'plan_item', 'id': item['id']}, 'home', False)):
+            self.assertNotIn(original, str(payload))
+        self.assertIn(original, copy['note'], 'local notes still identify the retained file')
+        self.assertNotIn(path, self.backend.large_ai)
+        previous = self.backend.file_ai
+        self.wait(self.call('insights_scan', roots=[os.path.dirname(path)]))
+        previous[path] = {'verdict': 'delete'}
+        self.assertNotIn(path, self.backend.file_ai, 'stale answers should not follow paths into a new scan')
+
+    def test_file_review_cache_depends_on_the_current_local_evidence(self):
+        self.checkup(use_ai=False)
+        x = {'name': '笔记.docx', 'path': self.make('笔记.docx', 120), 'mtime': 100, 'size': 120,
+             'group': '同一文件的多个版本', 'note': '与另一份内容完全相同'}
+        client = self.backend._client()
+        review = self.backend.analyst.review_files
+        self.assertEqual(review([x], client)['requests'], 1)
+        self.assertEqual(review([x], client)['requests'], 0)
+        self.assertEqual(review([{**x, 'note': '最新的一份'}], client)['requests'], 1)
 
     def test_excerpt_skips_a_replaced_or_redirected_path(self):
         from panxu import insights

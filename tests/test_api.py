@@ -173,6 +173,12 @@ class BridgeTest(TempDirTest):
         rows = self.bridge.call('large_files', {'min_mb': 1})['data']['files']
         self.assertEqual(rows[0]['ai']['verdict'], 'archive', 'the 大文件 list shows the answer')
         self.assertFalse(self.bridge.call('large_ai_review', {'files': [outside]})['ok'])
+        self.assertNotIn(big, self.backend.file_ai, 'different evidence from personal-file review')
+        previous = self.backend.large_ai
+        wait(self.bridge, self.bridge.call('space_scan', {'root': os.path.join(self.tmp, 'x')})['data'])
+        previous[big] = {'verdict': 'delete'}
+        current = self.bridge.call('large_files', {'min_mb': 1})['data']['files']
+        self.assertIsNone(current[0]['ai'])
 
     def scripted_model(self, answer):
         import json

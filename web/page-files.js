@@ -216,17 +216,19 @@
       if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
       return;
     }
+    const reviewed = dup.result;
     const copies = groups.flatMap((g) => g.files);
     const ok = await PX.confirm({ title: '让 AI 看看这些副本', ok: '发送', wide: true, body: h('div',
       h('div', `仅复核当前列表中的 ${groups.length} 组，共 ${copies.length} 个副本。每组都会包含所有副本，方便比较保留哪一份。`),
-      h('div.small.muted', `模型可收到路径${init.settings.ai.anonymize_paths !== false ? '（发送时隐藏用户名）' : ''}、修改日期、工程位置和引用线索。不会发送文件内容，达到请求上限后停止。`),
+      h('div.small.muted', `模型可收到路径${init.settings.ai.anonymize_paths !== false ? '（发送时隐藏用户名）' : ''}、大小、修改日期、工程位置和引用统计。不发送引用它的源码文件名或文件内容，达到请求上限后停止。`),
       PX.reviewList(copies, (f) => h('div.row', h('div.confirm-item.mono-path', PX.displayPath(f.path))))) });
     if (!ok) return;
+    if (reviewed !== dup.result) { PX.toast('查重结果已更新，请重新确认复核范围。'); return; }
     dup.aiBusy = true;
     drawDups(true);
     try {
       const r = await PX.api.run('dup_ai_review', { group_ids: groups.map((g) => g.id), file_paths: copies.map((f) => f.path) });
-      for (const g of dup.result.groups) for (const f of g.files) if (r.copies[f.path]) f.ai = r.copies[f.path];
+      for (const g of groups) for (const f of g.files) if (r.copies[f.path]) f.ai = r.copies[f.path];
       if (r.errors && r.errors.length) PX.toast(r.errors[0], true);
     } catch (e) { if (!e.cancelled) PX.fail(e); }
     dup.aiBusy = false;

@@ -110,6 +110,7 @@ class Backend:
         self.app_residues: dict | None = None
         self.insights: dict | None = None
         self.file_ai: dict[str, dict] = {}
+        self.large_ai: dict[str, dict] = {}  # space and personal-file scans have different evidence
         self.dup_ai: dict[str, dict] = {}   # duplicate copy -> the model's advice (Analyst.review_duplicates)
         self.plan: dict | None = None
         self._app_index: tuple[float, list] | None = None
@@ -296,7 +297,8 @@ class Backend:
                 seen.add(path)
                 row = {'path': x['path'], 'name': x['name'], 'size': x['size'],
                        'logical_size': x.get('logical_size', x['size']), 'mtime': x['mtime'],
-                       'category': x.get('category', 'other'), 'group': f['kind_label'], 'note': x.get('note', ''),
+                       'category': x.get('category', 'other'), 'group': f['kind_label'],
+                       'note': insights.review_note(f['kind'], x),
                        'group_id': f['id'] if f['kind'] == 'name_versions' else ''}
                 if include_content:
                     excerpt = insights.content_excerpt(x['path'], 800)
@@ -878,6 +880,7 @@ class Backend:
             scan.run(cancel=job.cancel, progress=lambda p: job.update(**p))
             self.scan = scan
             self.ai_results = {}
+            self.large_ai = {}
             return {'root': self._node_row(scan, scan.root), 'stats': scan.stats, 'scanned_at': scan.finished_at}
         return self.jobs.start('space_scan', run, group='space')
 
@@ -992,7 +995,7 @@ class Backend:
                 break
             rows.append({**f, 'name': os.path.basename(f['path']), 'category': cat,
                          'category_label': paths.category_label(cat), 'blocked': policy.reason(f['path']),
-                         'note': self.knowledge.annotate(f['path']), 'ai': self.file_ai.get(f['path'])})
+                         'note': self.knowledge.annotate(f['path']), 'ai': self.large_ai.get(f['path'])})
         return {'files': rows, 'more': more, 'scanned_root': scan.root_path or scan.root.name, 'scanned_at': scan.finished_at}
 
     def large_files_for_ai(self, files: list) -> list[dict]:
@@ -1018,6 +1021,7 @@ class Backend:
         """「让 AI 看看这些大文件」: names, folders, sizes and dates, as many as the request budget holds."""
         s = self.settings.get()
         budget = max(1, int(s['ai'].get('max_requests', 8)))
+        answers = self.large_ai  # a later scan replaces the dictionary, including while a request is in flight
         rows = self.large_files_for_ai(files)
         # answered files cost nothing; the budget bounds the ones the model has not seen yet
         known = [r for r in rows if self.analyst.cache.get(self.analyst._file_key(r))]
@@ -1030,7 +1034,7 @@ class Backend:
         def run(job):
             result = self.analyst.review_files(rows, client, s['ai'].get('anonymize_paths', True), max_requests=budget,
                                                cancel=job.cancel, progress=lambda p: job.update(**p))
-            self.file_ai.update(result['files'])
+            answers.update(result['files'])
             if result['requests']:
                 self.oplog.add('ai', f'AI 查看 {len(rows)} 个大文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
@@ -1203,7 +1207,7 @@ class Backend:
             for g in self.dups['groups']:
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
-                    f['ai'] = self.dup_ai.get(f['path'])
+                    f['ai'] = answers.get(f['path'])
         return self.dups
 
     def m_dup_default_roots(self):
@@ -1260,6 +1264,7 @@ class Backend:
         wanted = {int(i) for i in group_ids or [] if isinstance(i, (int, str)) and str(i).isdigit()}
         allowed = None if file_paths is None else {p for p in file_paths if isinstance(p, str)}
         policy = self.policy()
+        answers = self.dup_ai
         groups = [g for g in self.dups['groups'] if g['id'] in wanted and all(
             (allowed is None or f['path'] in allowed) and not policy.reason(f['path']) for f in g['files'])]
         if not groups:
@@ -1271,10 +1276,10 @@ class Backend:
             result = self.analyst.review_duplicates(groups, client, s.get('anonymize_paths', True),
                                                     max_requests=int(s.get('max_requests', 8)), cancel=job.cancel,
                                                     progress=lambda p: job.update(**p))
-            self.dup_ai.update(result['copies'])
+            answers.update(result['copies'])
             for g in groups:
                 for f in g['files']:
-                    f['ai'] = self.dup_ai.get(f['path'])
+                    f['ai'] = answers.get(f['path'])
             if result['requests']:
                 self.oplog.add('ai', f'AI 查看 {len(groups)} 组重复文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
@@ -1564,6 +1569,7 @@ class Backend:
                                 + checkup.account_containers(accounts),
                 accounts=accounts, progress=lambda p: job.update(**p))
             self.insights = {'findings': ins.findings(), 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
+            self.file_ai = {}
             return self.m_insights_result()
         return self.jobs.start('insights_scan', run, group='insights')
 
@@ -1607,6 +1613,7 @@ class Backend:
         s = self.settings.get()
         if include_content and not s['ai'].get('send_file_content'):
             raise UserError('设置中没有允许读取文档内容')
+        answers = self.file_ai
         files = self.files_for_ai(finding_ids, include_content=False, file_paths=file_paths)
         if not files:
             raise UserError('没有可以发送的文件')
@@ -1622,7 +1629,7 @@ class Backend:
             result = self.analyst.review_files(files, client, s['ai'].get('anonymize_paths', True),
                                                max_requests=int(s['ai'].get('max_requests', 8)), cancel=job.cancel,
                                                progress=lambda p: job.update(**p))
-            self.file_ai.update(result['files'])
+            answers.update(result['files'])
             if result['requests']:
                 sent = sum(1 for f in files if f.get('excerpt'))
                 self.oplog.add('ai', f'AI 查看 {len(files)} 个文件' + (f'（含 {sent} 个文档的开头内容）' if sent else ''),
@@ -1834,6 +1841,10 @@ class Backend:
             if len(item['paths']) == 1:
                 detail = (self._file_context(item['paths'][0], False) if item.get('personal')
                           else self._path_context(item['paths'][0]))
+                if item.get('source') == 'insight':
+                    # Local why/basis can name a keeper outside the question's scope.
+                    evidence = detail.get('found_as', {})
+                    ctx['about'].update(why=evidence.get('note', ''), basis=[evidence.get('group', item.get('category', ''))])
                 ctx['about']['detail'] = detail
             elif item.get('kind') in ('service', 'app'):
                 # the same facts as asking about it on its own page (whether it runs, which program it belongs to)
@@ -1869,11 +1880,12 @@ class Backend:
         for f in (self.insights or {}).get('findings', []):
             hit = next((x for x in f['files'] if paths.key(x['path']) == paths.key(path)), None)
             if hit:
-                ctx['found_as'] = {'group': f['kind_label'], 'reason': f['reason'], 'note': hit.get('note', '')}
+                ctx['found_as'] = {'group': f['kind_label'], 'note': insights.review_note(f['kind'], hit)}
                 break
-        if path in self.file_ai:
-            r = self.file_ai[path]
-            ctx['earlier_ai_verdict'] = {'verdict': r['verdict_label'], 'what': r['what'], 'reason': r['reason']}
+        earlier = (self.file_ai if 'found_as' in ctx else self.large_ai).get(path)
+        if earlier:
+            # A previous batch's free text can mention files outside this question.
+            ctx['earlier_ai_verdict'] = {'verdict': earlier['verdict_label']}
         if include_content:
             if not self.settings.get()['ai'].get('send_file_content'):
                 raise UserError('设置中没有允许读取文档内容')
@@ -1927,6 +1939,7 @@ class Backend:
         except (RuntimeError, OSError) as exc:
             raise UserError(f'重建失败：{exc}') from None
         self.scan, self.ai_results, self.dups, self.junk_rows = None, {}, None, None
+        self.large_ai = {}
         self.startup_ai, self.app_ai, self.service_ai = {}, {}, {}
         self.app_residues = None
         self.insights, self.file_ai, self.dup_ai, self.plan, self._app_index = None, {}, {}, None, None

@@ -36,6 +36,7 @@ class HandoffTest(TempDirTest):
         scan.remove_path(gone_path, victim.size, victim.files, victim.logical_size)
         self.b.ai_results = {2: {'reason': 'kept'}}
         self.b.dup_ai = {'a': {'rank': 'keep'}}
+        self.b.large_ai = {'a': {'verdict': 'archive'}}
         self.b.app_ai = {'a': {'reason': 'advice'}}
         self.b.restart_ui = handoff.ui_state({'rules': ['user_temp'], 'paths': ['x'], 'items': ['y']}, 'space')
         ticket = handoff.save(self.b)
@@ -47,6 +48,7 @@ class HandoffTest(TempDirTest):
         self.assertEqual(replacement.ai_results, self.b.ai_results)
         self.assertEqual(replacement.app_ai, self.b.app_ai)
         self.assertEqual(replacement.dup_ai, self.b.dup_ai)
+        self.assertEqual(replacement.large_ai, self.b.large_ai)
         self.assertEqual(replacement.resume['page'], 'space')
         self.assertEqual(replacement.resume['selection'], self.b.restart_ui['selection'])
         self.assertIsNone(replacement.scan.find(gone_path), 'removed children must not come back')

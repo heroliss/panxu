@@ -103,6 +103,28 @@ def file_score(kind: str, f: dict) -> int:
     return KIND_SCORE[kind]
 
 
+def review_note(kind: str, f: dict) -> str:
+    """Give the model evidence without naming sibling files, extracted folders or installed programs."""
+    if f.get('disk_image'):
+        return IMAGE_ADVICE
+    if kind == 'name_versions':
+        if f.get('remove'):
+            return '与另一份内容完全相同，处理前须确认另一份仍保留'
+        if f.get('note', '').startswith('最新'):
+            return '最新的一份，建议保留'
+        if f.get('note', '').startswith('与其他副本内容相同'):
+            return '与其他副本内容相同，保留这一份'
+        return '日期较早，可能是独立记录' if f.get('dated') else '较旧的版本，不能确定内容是否被替代'
+    if kind == 'archive_extracted':
+        return '已核对解压文件的大小和 CRC' if f.get('remove') else '旁边有同名文件夹，尚未完整核对内容'
+    if kind == 'installer_installed':
+        relation = {'newer': '安装包比已装版本新', 'older': '已装版本较新', 'same': '与已装版本相同'}
+        return relation.get(f.get('installed_version_comparison'), '已安装，版本关系未确认')
+    if kind in ('incomplete_download', 'installer_old', 'stale_large', 'old_downloads'):
+        return f"{f.get('age_days', 0)} 天未修改"
+    return ''
+
+
 def content_question(kind: str, f: dict) -> str | None:
     """What only a file's content can tell, when an offer rests on it. The model sees names (and 盘序's own
     note), so without the content its 「可以删除」 would only repeat 盘序's guess (see with_ai)."""

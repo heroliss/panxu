@@ -382,7 +382,8 @@
     create_shortcut: ({ where }) => ({ path: where === 'desktop' ? U + '\\Desktop\\盘序.lnk' : U + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\盘序.lnk', where }),
     ai_health: () => ({ state: hasKey ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
       message: !hasKey ? '请填写 API Key' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
-      help: '基础扫描仍可使用；配置并测试模型后，才能使用 AI 分析和问 AI。', notice_due: false }),
+      help: hasKey && mockAIState === 'ready' ? '当前为模拟连接，不会请求真实模型。' : '配置并测试模型后，可使用 AI 分析和问 AI。',
+      notice_due: false }),
     ai_health_check: () => { mockAIState = 'ready'; return handlers.ai_health(); },
     ai_health_ack: () => handlers.ai_health(),
     checkup: ({ options } = {}) => {

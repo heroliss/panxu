@@ -27,7 +27,7 @@ import time
 import uuid
 
 from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
-from .analyst import FILE_BATCH, newer_sibling
+from .analyst import DUP_BATCH, FILE_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
@@ -773,7 +773,7 @@ class PlanBuilder:
                 if ai:
                     basis.append(f'AI：{ai.get("verdict_label", "")}' + (f'——{ai["reason"]}' if ai.get('reason') else ''))
                     if question and ai.get('verdict') == 'delete' and not ai.get('with_content'):
-                        basis.append(f'AI 只看了文件名，没有看内容：{question}，所以分数不因此提高')
+                        basis.append(f'AI 没有读取文件内容。{question}，因此不提高分数')
                 self.add({
                     'id': _ident('file', x['path']), 'kind': 'paths', 'group': 'review', 'category': f['kind_label'],
                     'finding': f['id'], 'finding_kind': f['kind'], 'title': x['name'], 'size': x['size'],
@@ -1161,6 +1161,7 @@ def run(backend, job, options: dict | None = None) -> dict:
             count=f'已统计 {p.get("files", 0):,} 个文件'))
         backend.scan = scan
         backend.ai_results = {}
+        backend.large_ai = {}
         ready('space', 'large')
 
     broad_roots = insights_roots(env, settings, drives, whole_drives=whole_drives)
@@ -1177,9 +1178,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         progress=lambda p: part(None, detail=p.get('current', ''), count=f'已看过 {p.get("files", 0):,} 个文件'))
     findings = ins.findings()
     backend.insights = {'findings': findings, 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
-    for finding in findings:
-        for file in finding['files']:
-            backend.file_ai.pop(file['path'], None)
+    file_answers = backend.file_ai = {}
     ready('mine')
 
     if opts.get('duplicates', True):
@@ -1269,19 +1268,23 @@ def run(backend, job, options: dict | None = None) -> dict:
                 s['caution'] = policy.caution(s['path'])
             ai_info['errors'] += result['errors']
         if files:
-            ai_part('files', '我的文件（只发送文件名和大小）')
+            files_label = '我的文件（名称、位置、大小、日期、类别和判断依据）'
+            ai_part('files', files_label)
             result = backend.analyst.review_files(
                 files, client, anonymize, max_requests=int(settings['ai'].get('max_requests', 8)), cancel=job.cancel,
-                progress=lambda p: ai_part('files', '我的文件（只发送文件名和大小）', p.get('done', 0) / max(1, p.get('total', 1)),
+                progress=lambda p: ai_part('files', files_label, p.get('done', 0) / max(1, p.get('total', 1)),
                                            count=f'{p.get("done", 0)} / {p.get("total", 0)} 个文件'))
             file_ai = result['files']
-            backend.file_ai.update(file_ai)
+            file_answers.update(file_ai)
             ai_info['errors'] += result['errors']
         if unclear:
-            ai_part('dups', '重复文件（只发送路径）')
+            dups_label = '重复文件（路径、大小、日期、工程位置和引用统计）'
+            ai_part('dups', dups_label)
+            dup_budget = min(budget, (DUPS_FOR_AI + DUP_BATCH - 1) // DUP_BATCH)
             result = backend.analyst.review_duplicates(
-                unclear[:DUPS_FOR_AI], client, anonymize, max_requests=DUPS_FOR_AI // 12, cancel=job.cancel,
-                progress=lambda p: ai_part('dups', '重复文件（只发送路径）', p.get('done', 0) / max(1, p.get('total', 1))))
+                unclear[:min(DUPS_FOR_AI, dup_budget * DUP_BATCH)], client, anonymize,
+                max_requests=dup_budget, cancel=job.cancel,
+                progress=lambda p: ai_part('dups', dups_label, p.get('done', 0) / max(1, p.get('total', 1))))
             backend.dup_ai.update(result['copies'])
             ai_info['errors'] += result['errors']
         if enabled:

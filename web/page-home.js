@@ -382,10 +382,15 @@
       onchange: (e) => saveOption('cross_drive_duplicates', e.target.checked) }), '跨磁盘比较'));
     dupDetails.appendChild(h('p', '整盘查重有读取和时间上限。要深入检查某一处，可在“重复文件”中单选文件夹。'));
 
+    const hideUser = init.settings.ai.anonymize_paths !== false;
     const ai = toggle('use_ai', 'spark', 'AI 复核', aiReady
       ? (ck.use_ai === false || !PX.checkupAIEnabled(ck) ? '本轮不用模型，只做本地检查。'
         : init.settings.ai.preset === 'ollama' ? '使用已配置的 Ollama 模型复核摘要。' : '仅向模型发送选中类别的摘要，会消耗额度。')
       : '尚未配置模型，本地检查可正常使用。', !aiReady);
+    if (aiReady && !hideUser && PX.checkupAIEnabled(ck)) {
+      ai.appendChild(h('button.text-link.path-warning', { type: 'button', disabled: busy,
+        onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, PX.icon('info'), '原始路径可能含用户名。查看隐私设置'));
+    }
     if (!aiReady) ai.appendChild(h('button.text-link', { type: 'button', disabled: busy, onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, '配置模型'));
     const aiDetails = ai.appendChild(disclosure('ai', '选择发送内容'));
     const aiGrid = aiDetails.appendChild(h('div.checkup-ai-scopes'));
@@ -398,7 +403,9 @@
         onchange: (e) => saveOption('ai_scopes', { ...ck.ai_scopes, [key]: e.target.checked }, id) }),
         title + (parentOff ? `（${parent[1]}）` : '')));
     }
-    aiDetails.appendChild(h('p', '体检不上传文件内容。摘要可能包括名称、路径、大小、版本、发布者和使用情况等，默认隐藏用户名。启动连接检测可在设置中单独关闭。'));
+    aiDetails.appendChild(h('p', '体检不上传文件内容。摘要可含名称、路径、大小、日期、类别、判断依据、引用统计、版本、发布者和使用情况。',
+      hideUser ? '路径中的用户目录会替换为变量，文件名仍可见。' : '当前会发送原始路径。',
+      '启动连接检测可在设置中单独关闭。'));
     const names = init.other_accounts || [];
     const can = !!(init.admin || init.sandbox);
     const extra = analysis.appendChild(disclosure('scope', names.length ? '常规检查与其他账户' : '每次都会检查哪些内容', 'scope-details'));

@@ -191,7 +191,7 @@
     sec2.appendChild(field('最小文件夹', PX.seg(floors, ai.min_dir_mb,
       async (v) => { await save({ ai: { min_dir_mb: v } }); draw(); }), '空间分析发给 AI 的文件夹，从大到小一批批看。「不限」时小文件夹也看；设一个大小可以只看大的。'));
     sec2.appendChild(field('请求上限', PX.seg([[4, '4 次'], [8, '8 次'], [16, '16 次']], ai.max_requests,
-      async (v) => { await save({ ai: { max_requests: v } }); draw(); }), '每次分析最多向模型发送的请求数，每次请求最多包含 12 个文件夹。'));
+      async (v) => { await save({ ai: { max_requests: v } }); draw(); }), '体检按类别分别计算次数。每次请求最多复核 12 个文件夹、30 个文件或 12 组副本。体检时重复文件最多请求 3 次。'));
     sec2.appendChild(field('隐藏用户名', h('label.inline', PX.switchEl(ai.anonymize_paths, (e) => save({ ai: { anonymize_paths: e.target.checked } })),
       h('span.small.muted', '把 C:\\Users\\你的名字 替换成 %USERPROFILE% 后再发送'))));
     sec2.appendChild(field('分析缓存', h('button.btn', { type: 'button', onclick: async () => {
@@ -207,7 +207,7 @@
         PX.go('home', { top: true });
       } }, '去首页选择')));
     for (const [key, label, help] of [['space_scan', '分析磁盘空间', '统计体检范围内的磁盘占用，文件越多耗时越长；可随时停止'],
-      ['duplicates', '查找重复文件', '比较所选位置中的文件内容，整盘扫描设有读取上限'], ['use_ai', '使用 AI 复核', '配置了模型时，让 AI 判断文件夹、文件名和开机启动项']]) {
+      ['duplicates', '查找重复文件', '比较所选位置中的文件内容，整盘扫描设有读取上限'], ['use_ai', '使用 AI 复核', '配置模型后，按首页选定的类别复核摘要，不发送文件内容']]) {
       secCk.appendChild(field(label, h('label.inline', PX.switchEl(ck[key] !== false, (e) => save({ checkup: { [key]: e.target.checked } })),
         h('span.small.muted', help))));
     }
