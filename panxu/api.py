@@ -218,10 +218,15 @@ class Backend:
                     item.update(status='done', result='已处理', selected=False, paths=[])
                 elif len(surviving) != len(item['dup_files']):
                     item['dup_files'] = surviving
-                    kept_keys = {paths.key(k) for k in item.get('keep', [])}
+                    original = item.get('keeps') or ([item['keep']] if item.get('keep') else [])
+                    kept_keys = {paths.key(k) for k in original}
                     keep = {f['path'] for f in surviving if paths.key(f['path']) in kept_keys}
-                    if (not keep and not item.get('chosen')) or len(keep) == len(surviving):
+                    if len(keep) == len(surviving):
+                        item.update(status='done', result='已处理', selected=False, paths=[])
+                        continue
+                    if not keep and (original or not item.get('chosen')):
                         keep = checkup.default_keepers(surviving)
+                        item.update(chosen=False, selected=False)
                     item.update(checkup.dup_choice(item['dup_size'], surviving, keep))
                     reasons = [policy.reason(p) for p in item['paths'] if policy.reason(p)]
                     cautions = [policy.caution(p) for p in item['paths'] if policy.caution(p)]
@@ -1184,10 +1189,12 @@ class Backend:
             result = find_duplicates(ordered, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
                                      ref_skip=ref_skip, container_roots=containers, **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
+            # A path can point to a different version or acquire a project reference since the last scan.
+            self.dup_ai = {}
             for g in result['groups']:
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
-                    f['ai'] = self.dup_ai.get(f['path'])
+                    f['ai'] = None
             self.dups = result
             return result
         return self.jobs.start('dup_scan', run, group='dups')

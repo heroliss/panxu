@@ -405,6 +405,14 @@ class AnalystTest(TempDirTest):
         again = ScriptedClient(lambda g: {})
         self.assertEqual(self.analyst().review_duplicates([group], again)['copies'][film['path']]['source'], 'cache')
         self.assertEqual(again.calls, [])
+        film['refs']['complete'] = False
+        incomplete = self.analyst().review_duplicates([group], client)
+        self.assertEqual(incomplete['copies'][film['path']]['verdict'], 'careful')
+        film['refs']['complete'] = True
+        film['manual_reason'] = '工程素材需单独确认'
+        guarded = self.analyst().review_duplicates([group], client)
+        self.assertEqual(guarded['copies'][film['path']]['verdict'], 'careful')
+        self.assertEqual(guarded['copies'][film['path']]['reason'], film.pop('manual_reason'))
         film['refs'] = {**film['refs'], 'found': ['index.html'], 'count': 1}
         self.analyst().review_duplicates([group], again)
         self.assertEqual(len(again.calls), 1)

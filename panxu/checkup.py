@@ -783,7 +783,7 @@ class PlanBuilder:
                     'effect': '', 'action': 'recycle', 'source': 'insight',
                     'confidence': f['confidence'] if x.get('remove') else min(f['confidence'], 0.4),
                     'paths': [x['path']], 'ai': ai, 'personal': True, 'score': with_ai(base_score, ai, bool(question)),
-                    'account': x.get('account'), 'basis': basis})
+                    'account': x.get('account'), 'manual_only': bool(x.get('disk_image')), 'basis': basis})
 
     def add_duplicates(self, dups: dict | None, dup_ai: dict | None = None):
         """One item per group of identical files: keep what is (or may be) in use, offer the rest. Each copy's
@@ -806,7 +806,8 @@ class PlanBuilder:
                                                      AI_RANK.get((ai(f) or {}).get('verdict'), 1), *plain_first(f)))]
             # the group's copies with what is known about each: the item keeps them, so a later choice of the user
             # (api.m_plan_dup_choose) is scored by the same rules
-            copies = [{**{k: f[k] for k in ('path', 'mtime', 'size', 'logical_size', 'place', 'place_root', 'refs') if k in f}, 'ai': ai(f)}
+            copies = [{**{k: f[k] for k in ('path', 'mtime', 'size', 'logical_size', 'place', 'place_root', 'refs', 'manual_reason')
+                          if k in f}, 'ai': ai(f)}
                       for f in files]
             self._claim(f['path'] for f in keepers)  # what stays must not be offered by anything else
             self.add({
@@ -986,7 +987,7 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
     logical_size = size * len(remove)
     rated = [(f, *removal_score(f, f.get('ai'))) for f in remove]
     score = min(s for _, s, _ in rated)
-    basis = ['内容逐字节相同']
+    basis = ['文件长度相同，已核对完整内容的哈希值']
     if not keepers:
         # the user chose to let every copy go: the file itself goes, only the Recycle Bin still has it
         name = os.path.basename(copies[0]['path'])
@@ -994,7 +995,7 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
             'title': f'{name} 等 {len(copies)} 份', 'size': removed_size, 'logical_size': logical_size, 'count': len(remove),
             'why': f'这 {len(copies)} 份全部移到回收站', 'effect': '一份都不保留：这个文件只能从回收站还原了。',
             'confidence': 0.2, 'paths': [f['path'] for f in remove], 'keep': None, 'keeps': [],
-            'score': min(score, ALL_COPIES_SCORE),
+            'score': min(score, ALL_COPIES_SCORE), 'manual_only': True,
             'basis': basis + [f'你选了全部 {len(copies)} 份：「{name}」一份都不剩，只能从回收站还原']
                      + list(dict.fromkeys(why for _, _, why in rated if why))[:3]}
     if all(f.get('place') in IN_USE for f in copies) and any(f.get('place') != 'build' for f in copies):
@@ -1019,7 +1020,8 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
         'why': f'保留「{folder}」里的那份' + (f'等 {len(keepers)} 份' if len(keepers) > 1 else '') + f'，其余 {len(remove)} 份移到回收站',
         'effect': '内容还在保留的那份里，但用到被删那份的程序或工程可能会找不到它。' if score < 85 else '',
         'confidence': 0.9 if score >= 85 else 0.4, 'paths': [f['path'] for f in remove], 'keep': first,
-        'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis}
+        'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis,
+        'manual_only': any(f.get('place') or f.get('manual_reason') or must_stay(f, f.get('ai')) for f in remove)}
 
 
 def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, scan=None,
@@ -1526,9 +1528,9 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             files = {paths.key(f['path']): f for f in item['dup_files']}
             changed = [p for p in item['paths'] if paths.key(p) not in files
                        or not verify_unchanged(p, item['dup_size'], files[paths.key(p)]['mtime'])]
-            keeper_ok = not item['keep'] or (paths.key(item['keep']) in files
-                                             and verify_unchanged(item['keep'], item['dup_size'],
-                                                                  files[paths.key(item['keep'])]['mtime']))
+            keepers = item.get('keeps') or ([item['keep']] if item['keep'] else [])
+            keeper_ok = all(paths.key(k) in files and verify_unchanged(k, item['dup_size'],
+                                                                        files[paths.key(k)]['mtime']) for k in keepers)
             if changed or not keeper_ok:
                 done(item, 'skipped', '文件在体检后被修改过，请重新体检')
                 report['failures'].append({'title': item['title'], 'reason': '文件在体检后被修改过'})

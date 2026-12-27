@@ -792,7 +792,7 @@ class Analyst:
                     if f.get('refs') is not None:
                         row['refs'] = {'found': f['refs']['found'], 'searched': f['refs']['searched']}
                         if not f['refs']['complete']:
-                            row['refs']['note'] = '文件太多，只搜索了一部分'
+                            row['refs']['note'] = '只核对了部分引用，不能判断没有引用'
                     copies.append(row)
                 payload.append({'id': i + 1, 'size': _fmt_size(g.get('size') or 0), 'copies': copies})
             requests += 1
@@ -814,10 +814,14 @@ class Analyst:
                     if not c:
                         continue
                     verdict = c.get('verdict') if c.get('verdict') in DUP_VERDICTS else 'careful'
-                    if verdict == 'delete' and (f.get('place') == 'program' or (f.get('refs') or {}).get('count')):
-                        verdict = 'careful'  # 盘序 found it in use: the model's word does not overrule that
+                    refs = f.get('refs') or {}
+                    reason = str(c.get('reason') or '')[:80]
+                    if verdict == 'delete' and (f.get('place') == 'program' or refs.get('count')
+                                                or f.get('manual_reason') or refs.get('complete') is False):
+                        verdict = 'careful'
+                        reason = f.get('manual_reason') or '盘序检测到使用风险或未能完整核对引用，请保留并逐项确认。'
                     value = {'verdict': verdict, 'verdict_label': DUP_VERDICT_LABELS[verdict],
-                             'reason': str(c.get('reason') or '')[:80]}
+                             'reason': reason}
                     kept[paths.anonymize(f['path'], self.env)] = value
                     out[f['path']] = {**value, 'source': 'ai'}
                 if kept:
@@ -827,9 +831,10 @@ class Analyst:
 
     def _dup_key(self, g: dict) -> str:
         """A group as the model saw it: its copies, where they are and whether their projects mention them."""
-        rows = sorted(f'{paths.anonymize(f["path"], self.env)}|{f.get("place")}|{(f.get("refs") or {}).get("count")}'
+        rows = sorted(f'{paths.anonymize(f["path"], self.env)}|{f.get("place")}|{f.get("mtime")}|'
+                      f'{(f.get("refs") or {}).get("count")}|{(f.get("refs") or {}).get("complete")}|{f.get("manual_reason")}'
                       for f in g['files'])
-        return 'dup1:' + hashlib.md5('\n'.join(rows).encode('utf-8')).hexdigest() + f':{g.get("size", 0)}'
+        return 'dup2:' + hashlib.md5('\n'.join(rows).encode('utf-8')).hexdigest() + f':{g.get("size", 0)}'
 
     def _file_key(self, f: dict) -> str:
         content = 'c' if f.get('excerpt') else 'n'

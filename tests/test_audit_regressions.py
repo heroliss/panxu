@@ -279,6 +279,21 @@ class ApiAndConcurrencyAuditTest(TempDirTest):
         self.assertTrue(r['ok'], r)
         self.assertEqual(relaunch_called, [[]])
 
+    def test_partial_cleanup_preserves_multiple_user_chosen_keepers(self):
+        copies = [self.make(f'sb/C/Users/demo/Pictures/twin{i}.png', 1100) for i in range(4)]
+        builder = checkup.PlanBuilder(self.backend.policy())
+        builder.add_duplicates({'groups': [{'size': 1100, 'files': [
+            {'path': p, 'size': 1100, 'mtime': float(i)} for i, p in enumerate(copies)]}]})
+        item = builder.items[0]
+        self.backend.plan = builder.plan()
+        self.backend.m_plan_dup_choose(item['id'], [copies[0], copies[2]])
+        self.backend.forget_paths([copies[2]])
+        self.assertEqual(set(item['keeps']), {copies[1], copies[3]})
+        self.assertEqual(item['paths'], [copies[0]])
+        self.backend.forget_paths([copies[0]])
+        self.assertEqual(item['status'], 'done')
+        self.assertFalse(item['paths'])
+
     def test_forget_paths_updates_multi_copy_dup_plan_item_and_revert_syncs_plan(self):
         c1 = self.make('sb/C/Users/demo/Pictures/d1.png', 2 << 20)
         c2 = self.make('sb/C/Users/demo/Downloads/d1 (1).png', 2 << 20)

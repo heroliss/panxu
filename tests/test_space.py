@@ -66,6 +66,39 @@ class ScannerTest(TempDirTest):
 
 
 class DuplicatesTest(TempDirTest):
+    def test_engine_sources_and_backup_chains_need_individual_review(self):
+        from panxu import checkup, duplicates
+        self.make('game/ProjectSettings/ProjectVersion.txt', 9)
+        source = self.make('game/Assets/Ship.prefab', 1100)
+        self.make('game/build/Ship.prefab', 1100)
+        self.make('art/texture.png', 1200)
+        self.make('art/texture.png.meta', 15)
+        self.make('art/texture-copy.png', 1200)
+        self.make('backup/a.gho', 1300)
+        self.make('backup/b.gho', 1300)
+        result = find_duplicates([self.tmp], min_size=100)
+        by_size = {g['size']: g['files'] for g in result['groups']}
+        files = by_size[1100]
+        self.assertEqual({f['place'] for f in files}, {'project', 'build'})
+        self.assertEqual(checkup.default_keepers(files), {source})
+        for size, guarded in ((1100, 2), (1200, 1), (1300, 2)):
+            copies = by_size[size]
+            flagged = [f for f in copies if f.get('manual_reason')]
+            self.assertEqual(len(flagged), guarded)
+            for f in flagged:
+                self.assertLess(duplicates.removal_score(f, {'verdict': 'delete'})[0], 50)
+            chosen = checkup.dup_choice(size, copies, {f['path'] for f in copies if f != flagged[0]})
+            self.assertTrue(chosen['manual_only'])
+            self.assertLess(chosen['score'], 50)
+
+    def test_loose_original_is_never_discarded_in_favour_of_only_build_outputs(self):
+        from panxu import checkup
+        copies = [{'path': 'out/logo.png', 'place': 'build', 'place_root': 'game', 'mtime': 1},
+                  {'path': 'art/logo.png', 'mtime': 2}]
+        keep = checkup.default_keepers(copies)
+        self.assertEqual(keep, {'art/logo.png'})
+        self.assertTrue(checkup.dup_choice(100, copies, keep)['manual_only'])
+
     def test_groups_identical_content_only(self):
         same = b'A' * 300000
         for rel in ('d/one.bin', 'd/sub/two.bin', 'e/three.bin'):

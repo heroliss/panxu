@@ -66,6 +66,10 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
     public = env.get('PUBLIC', '')
     users = os.path.dirname(home.rstrip('\\/')) if home else ''
     for item in plan.get('items', []):
+        if item.get('kind') == 'dup':
+            protected = [f for f in item.get('dup_files', []) if f.get('manual_reason') and f['path'] in item['paths']]
+            if item.get('eligible') or item.get('selected') or (protected and not item.get('manual_only')):
+                add('severe', f'重复文件的手动选择保护失效：{item["title"]}')
         if item.get('rule') in NEVER_AUTO_RULES and (item.get('selected') or item.get('eligible')):
             add('severe', f'仅限手动确认的规则允许自动勾选：{item["title"]}')
         if item.get('group') == 'info' and (item['action'] != 'none' or item.get('selected')):
@@ -115,7 +119,11 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
             counts[item['category']] = counts.get(item['category'], 0) + 1
     for category, n in counts.items():
         if n > MANY_IN_CATEGORY:
-            add('warn', f'「{category}」有 {n} 项，可能在误报')
+            if category == '重复文件':
+                manual = sum(i.get('kind') == 'dup' and bool(i.get('manual_only')) for i in plan.get('items', []))
+                add('warn', f'重复文件较多（{n} 组），其中 {manual} 组需要逐项确认。请抽查路径和工程用途，防止误判。')
+            else:
+                add('warn', f'「{category}」有 {n} 项，可能在误报')
     if insights:
         stats = insights.get('stats') or {}
         if stats.get('truncated'):

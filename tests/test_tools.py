@@ -84,6 +84,10 @@ class CheckPlanTest(unittest.TestCase):
         self.assertEqual([level for level, _ in levels], ['severe'] * 3)
         warning, = self.levels([item(title='disk.GHO', personal=True, size=30 * real_check.GB)])
         self.assertIn('备份链', warning[1])
+        sample = item(kind='dup', category='重复文件', personal=True, eligible=False, selected=False,
+                      paths=['D:\\art.tga'], dup_files=[{'path': 'D:\\art.tga', 'manual_reason': '素材'}])
+        self.assertIn('重复文件的手动选择保护失效', self.levels([sample])[0][1])
+        self.assertFalse(self.levels([{**sample, 'manual_only': True}]))
 
     def test_content_budget_and_reference_coverage_are_distinct(self):
         stats = {'truncated': True, 'deferred_files': 1234, 'references_complete': False}

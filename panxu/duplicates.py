@@ -16,16 +16,27 @@ import time
 from collections import deque
 
 from . import fsops, paths, winapi
-from .insights import is_program_dir, is_project_dir
+from .insights import DISK_IMAGES, IMAGE_ADVICE, is_program_dir, is_project_dir
 
 CHUNK = 1024 * 1024
 EDGE = 64 * 1024
 # a project's build output: the build writes it again
 BUILD_DIRS = {'out', 'dist', 'build', 'target', 'bin', 'obj', 'release', 'debug', '.next', '.nuxt', '.godot', 'coverage'}
-# which copy of a group to keep first: a program's file, then a project's source, then a build output, then a
-# copy next to a project, then a loose copy
-PLACE_RANK = {'program': 0, 'project': 1, 'build': 2, 'near': 3, None: 4}
+# A rebuild may wipe build outputs. Never rely on one as the only durable copy.
+PLACE_RANK = {'program': 0, 'project': 1, 'near': 2, None: 3, 'build': 4}
 IN_USE = ('program', 'project', 'build')  # inside a program's folder or a project: the copy it may load
+SOURCE_FORMATS = ('.prefab', '.unity', '.asset', '.uasset', '.umap', '.tscn', '.tres', '.blend',
+                  '.psd', '.psb', '.kra', '.xcf', '.aep', '.prproj', '.fbx', '.tga', '.indd')
+
+
+def copy_caution(path: str, beside_meta: bool = False) -> str:
+    """An exported asset can be outside the project tree. Content identity alone is insufficient."""
+    name = path.lower()
+    if name.endswith(DISK_IMAGES):
+        return IMAGE_ADVICE
+    if beside_meta or name.endswith(SOURCE_FORMATS):
+        return '可能是工程素材或可编辑的源文件。请核对工程引用和原始路径，保留需要的副本。'
+    return ''
 
 
 def place_label(f: dict) -> str:
@@ -46,7 +57,8 @@ AI_RANK = {'keep': 0, 'careful': 1, None: 1, 'delete': 2}
 def must_stay(f: dict, ai: dict | None = None) -> bool:
     """A copy a group keeps whatever else goes: a program's own, one its project's files mention, or one the
     model says to keep."""
-    return f.get('place') == 'program' or bool((f.get('refs') or {}).get('count')) or (ai or {}).get('verdict') == 'keep'
+    return (f.get('place') == 'program' or bool(f.get('manual_reason') or (f.get('refs') or {}).get('count'))
+            or (ai or {}).get('verdict') == 'keep')
 
 
 def removal_score(f: dict, ai: dict | None = None) -> tuple[int, str | None]:
@@ -60,6 +72,8 @@ def removal_score(f: dict, ai: dict | None = None) -> tuple[int, str | None]:
     elif refs.get('count'):
         more = f' 等 {refs["count"]} 个文件' if refs['count'] > 1 else ''
         score, why = 20, f'「{name}」被「{refs["found"][0]}」{more}提到：删掉这份，用到它的地方很可能出问题'
+    elif f.get('manual_reason'):
+        score, why = 25, f'「{name}」{f["manual_reason"]}'
     elif place in ('project', 'near') and refs.get('complete'):
         score = 60 if place == 'project' else 70
         why = (f'「{name}」在{place_label(f)}{"里" if place == "project" else ""}，但那里的代码和设置都没有提到这个文件名'
@@ -77,7 +91,7 @@ def removal_score(f: dict, ai: dict | None = None) -> tuple[int, str | None]:
         score = min(score, 20)
     elif verdict == 'careful':
         score = min(score, 40)
-    elif verdict == 'delete' and score > 20:
+    elif verdict == 'delete' and score > 20 and not f.get('manual_reason'):
         score = max(score, min(score + 10, 70))
     return score, why
 
@@ -360,6 +374,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                     os.path.splitdrive(key)[0] or str(device))
     seen_dirs = set()
     homes: dict[str, tuple[str, str]] = {}  # programs' folders and code projects met on the way
+    paired_assets = set()
     files_seen = 0
     truncated = False
     deferred = hashed_bytes = read_errors = 0
@@ -396,6 +411,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 kind = 'program' if is_program_dir(files, dirs) else 'project' if is_project_dir(files, dirs) else None
                 if kind:
                     homes[paths.key(dirpath)] = (kind, dirpath)
+            sidecars = {e.name[:-5].lower() for e in files if e.name.lower().endswith('.meta')}
             for entry in files:
                 file_path = os.path.join(dirpath, entry.name)
                 if skip and skip(file_path):
@@ -413,6 +429,8 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                     truncated = listing_done = True
                     break
                 files_seen += 1
+                if entry.name.lower() in sidecars:
+                    paired_assets.add(file_path)
                 bucket = (st.st_size, volume_of(file_path, st.st_dev))
                 by_size.setdefault(bucket, []).append([file_path, st.st_mtime,
                                                       fsops.file_size(file_path, st)])
@@ -550,6 +568,10 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     groups_out.sort(key=lambda g: g['wasted'], reverse=True)
     for index, g in enumerate(groups_out):
         g['id'] = index
+        for f in g['files']:
+            warning = copy_caution(f['path'], f['path'] in paired_assets)
+            if warning:
+                f['manual_reason'] = warning
     if deadline is not None and time.monotonic() >= deadline:
         timed_out = True
     refs = check_references(groups_out, cancel, lambda p: report(**p), skip=ref_skip,

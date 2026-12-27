@@ -384,14 +384,18 @@ PROJECT_FILES = {'package.json', 'pnpm-workspace.yaml', 'deno.json', 'deno.jsonc
                  'pyproject.toml', 'setup.py', 'requirements.txt', 'cargo.toml', 'go.mod', 'pom.xml',
                  'build.gradle', 'build.gradle.kts', 'cmakelists.txt', 'makefile', 'meson.build',
                  'composer.json', 'gemfile', 'pubspec.yaml', 'project.godot'}
-PROJECT_EXTS = ('.sln', '.csproj', '.vcxproj', '.uproject', '.xcodeproj')
+PROJECT_EXTS = ('.sln', '.slnx', '.csproj', '.vcxproj', '.uproject', '.xcodeproj')
 PROJECT_DOT_DIRS = {'.git', '.svn', '.hg', '.obsidian', '.godot'}
 
 
 def is_project_dir(files, dirs) -> bool:
     """A code project's root: version control or a build file. Its documents are named on purpose
     (treatment.md and cinematic_treatment_v9.md), and its empty folders are often there on purpose too."""
-    return (any(d.name.lower() in PROJECT_DOT_DIRS or d.name.lower().endswith(PROJECT_EXTS) for d in dirs)
+    # Unity's generated solution can be missing in a clean checkout. A lone
+    # folder called Assets (common also in document exports) is not enough.
+    subdirs = {d.name.lower() for d in dirs}
+    return ({'assets', 'projectsettings'} <= subdirs or
+            any(d in PROJECT_DOT_DIRS or d.endswith(PROJECT_EXTS) for d in subdirs)
             or any(e.name.lower() in PROJECT_FILES or e.name.lower().endswith(PROJECT_EXTS) for e in files))
 
 
