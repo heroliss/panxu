@@ -76,6 +76,21 @@ class CheckPlanTest(unittest.TestCase):
         self.assertEqual(self.levels([item(blocked='请先关闭 chrome.exe', kind='rule', paths=[]),
                                       item(blocked='需要管理员权限', kind='rule', paths=[])]), [])
 
+    def test_manual_rules_and_info_cards_cannot_be_silently_promoted(self):
+        levels = self.levels([item(kind='rule', rule='crash_dumps', eligible=True),
+                              item(kind='rule', rule='recycle_bin', selected=True),
+                              item(kind='info', group='info', action='delete'),
+                              item(kind='info', group='info', action='none')])
+        self.assertEqual([level for level, _ in levels], ['severe'] * 3)
+        warning, = self.levels([item(title='disk.GHO', personal=True, size=30 * real_check.GB)])
+        self.assertIn('备份链', warning[1])
+
+    def test_content_budget_and_reference_coverage_are_distinct(self):
+        stats = {'truncated': True, 'deferred_files': 1234, 'references_complete': False}
+        warnings = real_check.check_plan({'coverage': {'duplicates': stats}}, WIN_ENV)
+        self.assertIn('1,234', warnings[0]['text'])
+        self.assertIn('工程引用', warnings[1]['text'])
+
     def test_compare(self):
         old = {'categories': {'review/重复文件': {'count': 10, 'size': 1}, 'review/空文件夹': {'count': 1, 'size': 0}},
                'auto': ['rule:a A']}
