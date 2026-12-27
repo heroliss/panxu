@@ -6,7 +6,7 @@
   const state = { status: 'idle', results: {}, selected: PX.sel.rules, progress: {}, expanded: new Set(),
     openGroups: new Set(), lastClean: null, jobId: null, touched: false, filter: 'all', chartOpen: false, sort: { key: 'size', dir: 'desc' } };
   const search = PX.makeSearch('搜索规则或程序', () => rerender(true));
-  function edited() { state.touched = true; PX.sel.followRules = false; }
+  function edited() { state.touched = true; }
 
   const rules = () => PX.state.init.rules;
   const ruleById = (id) => rules().find((r) => r.id === id);
@@ -386,21 +386,21 @@
 
   // fresh 「请先关闭」 state from the backend (no rescan): unlock rows whose program was closed
   function applyRunning(running) {
-    let changed = false;
+    let changed = false, released = 0;
     for (const [id, procs] of Object.entries(running || {})) {
       const res = state.results[id];
       if (!res || (res.running || []).join() === procs.join()) continue;
       res.running = procs;
       if (!procs.length && res.blocked?.startsWith('请先关闭')) res.blocked = null;
       changed = true;
-      const rule = ruleById(id);
-      res.selected = !!res.eligible && !res.review_changed && !procs.length && PX.points(res.score) >= (PX.state.init.settings.checkup.auto_threshold ?? 7);
+      res.selected = false;
       if (procs.length) state.selected.delete(id);
-      else if (res.selected && !state.touched && ready(rule) && (res.size || 0) > 0) state.selected.add(id);
+      else if (ruleById(id) && ready(ruleById(id)) && (res.size || 0) > 0) released++;
     }
-    if (!changed) return;
+    if (!changed) return 0;
     syncRail();
     rerender(true);
+    return released;
   }
   const waitingForPrograms = () => Object.values(state.results).some((r) => r.running && r.running.length);
   // something was cleaned elsewhere (首页): scan again next time this page is shown

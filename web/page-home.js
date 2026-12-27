@@ -55,7 +55,6 @@
   function setSel(it, on) {
     PX.sel.set(it, on);
     if (it.kind === 'rule' && PX.junk) {
-      PX.sel.followRules = false;
       PX.junk.state.touched = true;  // 垃圾清理 keeps this choice
       PX.junk.syncRail?.(state.plan);
     }
@@ -68,7 +67,6 @@
     // a new check-up resets the ticks to what it suggests; the same plan only refreshes statuses
     if (plan.id !== state.planId) {
       PX.sel.rules.clear(); PX.sel.paths.clear(); PX.sel.items.clear();
-      PX.sel.followRules = true;
       for (const it of plan.items) if (it.selected && selectable(it)) PX.sel.set(it, true);
       if (PX.junk) PX.junk.state.touched = true;
       PX.junk?.syncRail(plan);
@@ -104,6 +102,12 @@
   async function checkup(localOnly = false) {
     if (state.status === 'running' || state.status === 'executing' || state.savingOption) return;
     if (PX.workBlocked()) return;
+    const dups = PX.state.nav?.dups;
+    if (dups?.can_continue && PX.state.init.settings.checkup.duplicates !== false) {
+      const ok = await PX.confirm({ title: '重新体检会替换查重结果', ok: '开始新体检',
+        body: h('div', `还有 ${fmt.count(dups.pending)} 个候选文件待比对。需要保留这份清单时，请取消并到「重复文件」继续比对。`) });
+      if (!ok || PX.workBlocked()) return;
+    }
     state.status = 'running';
     const aiReady = PX.checkupAIReady(PX.state.init);
     state.activeOptions = PX.runOptions(PX.state.init.settings.checkup, localOnly === true, aiReady);
@@ -448,33 +452,29 @@
     checkupChoices(target, drives);
   }
 
-  // the check-up as one bar: each stage has its share (how long it took here last time, checkup.load_timings, or a
-  // typical split); inside a stage the backend says how far it is (p.part), or the bar creeps on at last time's pace
-  // so that it never stands still -- and never goes back
-  const STAGE_SHARE = { junk: 8, space: 35, insights: 22, dups: 15, apps: 3, ai: 18, plan: 2 };
-  const STAGE_SECONDS = { junk: 6, space: 40, insights: 20, dups: 20, apps: 4, ai: 30, plan: 2 };
+  // A time estimate needs a complete local history. Walking an unknown tree gives no real percentage.
   function checkupProgress(p) {
-    const run = state.run;
-    const now = Date.now();
-    if (p.stage && p.stage !== run.stage) { run.stage = p.stage; run.stageAt = now; }
+    const run = state.run, now = Date.now();
+    const elapsed = (now - run.started) / 1000;
+    if (p.stage && p.stage !== run.stage) {
+      run.stage = p.stage;
+      run.stageAt = now;
+      run.left = null;
+    }
     const ids = (p.stages || []).map((s) => s.id);
     const i = ids.indexOf(p.stage);
-    if (i < 0) return { fraction: 0, elapsed: (now - run.started) / 1000, left: null };
     const learned = p.expected || {};
-    const known = ids.every((s) => learned[s]);
-    const share = (s) => (known ? learned[s] : STAGE_SHARE[s] || 5);
-    const total = ids.reduce((a, s) => a + share(s), 0) || 1;
+    const known = i >= 0 && ids.every((id) => Number.isFinite(learned[id]) && learned[id] > 0);
     const inStage = (now - run.stageAt) / 1000;
-    const pace = learned[p.stage] || STAGE_SECONDS[p.stage] || 10;
-    const part = typeof p.part === 'number' ? p.part : 0.9 * (1 - Math.exp(-inStage / (pace / 2)));
-    const before = ids.slice(0, i).reduce((a, s) => a + share(s), 0);
-    run.shown = Math.max(run.shown, Math.min(0.995, (before + share(p.stage) * part) / total));
-    const elapsed = (now - run.started) / 1000;
-    let left = null;
-    if (known) left = ids.slice(i + 1).reduce((a, s) => a + learned[s], 0) + Math.max(learned[p.stage] - inStage, learned[p.stage] * (1 - part), 2);
-    else if (run.shown > 0.15 && elapsed > 8) left = elapsed * (1 - run.shown) / run.shown;
-    if (left !== null) run.left = run.left === null ? left : run.left * 0.85 + left * 0.15;  // steady, not jumpy
-    return { fraction: run.shown, elapsed, left: run.left };
+    if (!known || inStage > learned[p.stage] * 1.25) {
+      return { fraction: Number.isFinite(p.part) ? p.part : null, elapsed, left: null, local: true, known };
+    }
+    const weight = (list) => list.reduce((a, id) => a + learned[id], 0);
+    const part = Number.isFinite(p.part) ? p.part : Math.min(0.92, inStage / learned[p.stage]);
+    const left = weight(ids.slice(i + 1)) + Math.max(learned[p.stage] - inStage, learned[p.stage] * (1 - part), 2);
+    run.left = run.left === null ? left : run.left * 0.85 + left * 0.15;
+    run.shown = Math.max(run.shown, Math.min(0.995, (weight(ids.slice(0, i)) + learned[p.stage] * part) / weight(ids)));
+    return { fraction: run.shown, elapsed, left: run.left, local: false, known };
   }
 
   function stepper(c) {
@@ -495,7 +495,7 @@
     box.appendChild(h('div.running-head', h('div', h('h2', label),
       h('div.small.muted', [PX.checkupDriveRoots(PX.state.init.drives, state.activeOptions || {}).map((r) => PX.displayPath(r).replace(/\\$/, '')).join('、') || '常用位置',
         stages.some((s) => s.id === 'ai') ? '含 AI 复核' : '仅本地检查'].join(' · '))),
-      h('b.num', p.stage ? Math.floor(prog.fraction * 100) + '%' : '…')));
+      h('b.num', !p.stage ? '…' : prog.local ? `第 ${p.step || 1} / ${stages.length} 步` : `约 ${Math.floor(prog.fraction * 100)}%`)));
     const list = box.appendChild(h('ol.steps'));
     const at = p.step || 1;
     stages.forEach((s, i) => {
@@ -506,7 +506,8 @@
     box.appendChild(PX.progressBar(p.stage ? prog.fraction : null, 'checkup'));
     box.appendChild(h('div.work-meta',
       h('span.work-count', p.count || (p.stage ? '' : '准备中…')),
-      h('span.work-time', `已用 ${fmt.clock(prog.elapsed)}`, prog.left !== null ? ` · 预计${fmt.left(prog.left)}` : '')));
+      h('span.work-time', `已用 ${fmt.clock(prog.elapsed)}`, prog.left !== null ? ` · 参考上次，预计${fmt.left(prog.left)}`
+        : p.stage ? (prog.known ? ' · 已超出上次用时' : ' · 暂无历史用时') : '')));
     box.appendChild(h('div.cur', p.detail ? PX.displayPath(p.detail) : ''));
     const hints = {
       junk: '程序占用中的缓存会保留。检查结束后可保存工作、退出程序再复查。',
@@ -614,21 +615,27 @@
     const coverage = p.coverage || {};
     const space = coverage.space;
     const roots = (space?.roots || []).map((r) => PX.displayPath(r).replace(/\\$/, ''));
-    const rows = PX.checkupCoverage(p);
-    const incomplete = rows.filter((row) => row.status !== '已检查');
-    const limits = PX.duplicateLimits(coverage.duplicates);
+    const dups = coverage.duplicates;
+    const limits = PX.duplicateLimits(dups);
+    const pending = dups?.deferred_files || 0;
+    const extra = dups?.supplemental_groups || 0;
+    const inTool = dups?.review_in_tool || 0;
+    const continuing = !!dups?.continuation_id && PX.activeJob?.() === 'dup_continue';
+    const rows = PX.checkupCoverage(p, continuing);
+    const incomplete = rows.filter((row) => row.status !== '已检查' && row.status !== '正在比对');
     const scan = p.personal_scan || p.extra?.personal_scan;
     const lines = [];
     if (space?.denied) lines.push(`${fmt.count(space.denied)} 处无法读取`);
     if (space?.cloud_files) lines.push(`跳过 ${fmt.count(space.cloud_files)} 个云端占位文件`);
-    if (limits) lines.push(limits);
+    if (!pending && dups?.read_errors) lines.push(`查重时有 ${fmt.count(dups.read_errors)} 处未能读取或已变化`);
     if (scan?.truncated) lines.push('个人文件已达数量上限');
     if (scan?.accounts_denied?.length) lines.push('部分账户目录无法读取');
     const label = space ? `已统计 ${fmt.count(space.files)} 个文件` : '未检查空间占用';
     const summary = h('div.coverage-lead', h('div', h('b', '本次检查'), h('span', label),
-      h('span', incomplete.length ? `${incomplete.length} 类检查有遗漏或未启用` : '已完成各项检查')),
+      h('span', incomplete.length ? `${incomplete.length} 类检查有遗漏或未启用` : continuing ? '正在继续查重' : '已完成各项检查')),
     lines.length ? h('div.coverage-gaps', lines.join(' · ')) : null);
-    const disclosureBox = disclosure('coverage', summary, 'checkup-coverage');
+    const panel = c.appendChild(h('section.checkup-coverage', { 'aria-label': '检查范围与下一步' }));
+    const disclosureBox = disclosure('coverage', summary, 'coverage-detail');
     const head = disclosureBox.querySelector('summary');
     head.appendChild(h('span.coverage-cta', '查看范围'));
     const grid = disclosureBox.appendChild(h('div.coverage-grid'));
@@ -643,9 +650,29 @@
     const notes = disclosureBox.appendChild(h('div.coverage-notes.small.muted'));
     if (roots.length) notes.appendChild(h('div.mono-path', '空间统计范围　' + roots.join('、')));
     if (scan?.accounts_denied?.length) notes.appendChild(h('div', '无法读取的账户目录　' + scan.accounts_denied.join('、')));
-    if (limits) notes.appendChild(h('div', '已列出的副本均完成内容校验。要缩小范围复查，请在“重复文件”中选择具体的文件夹。'));
+    if (limits) notes.appendChild(h('div', '内容校验一致的副本才会列入结果。候选文件可能只是大小相同。'));
     notes.appendChild(h('div', '个人文件与查重会跳过系统、应用数据和排除位置。未启用的工具可能保留之前的结果。'));
-    c.appendChild(disclosureBox);
+    panel.appendChild(disclosureBox);
+    if (dups?.superseded) {
+      panel.appendChild(h('div.coverage-follow', PX.icon('copy'),
+        h('div.grow', h('b', '重复文件已单独重新查找'), h('span.small.muted', '本页保留原体检记录，清理方案未追加新分组')),
+        h('button.btn.small', { type: 'button', onclick: () => openTool('dups') }, '查看新结果', PX.icon('chev'))));
+    } else if (pending || extra || inTool || dups?.file_limit_reached) {
+      const title = continuing ? '正在继续比对候选文件' : pending ? `还有 ${fmt.count(pending)} 个候选文件待比对`
+        : dups.file_limit_reached ? '查重已达到文件数量上限' : extra ? `续查新增 ${fmt.count(extra)} 组相同文件`
+          : `已确认 ${fmt.count(dups.groups)} 组内容相同`;
+      const reason = continuing ? '只读检查' : pending ? (dups.paused ? '已暂停' : dups.timed_out ? '已到时间上限'
+        : dups.hash_limit ? `首轮最多读取 ${fmt.bytes(dups.hash_limit)}` : '部分内容未读完')
+        : dups.file_limit_reached ? '请缩小范围继续检查' : extra ? '新增结果仅在重复文件页展示'
+          : `${fmt.count(inTool)} 组程序或工程相关副本只在工具页展示`;
+      const next = continuing ? '可以回到重复文件页查看进度或暂停' : pending && !dups.continuation_id ? '原清单已失效，可重新查找'
+        : pending ? (inTool ? `${fmt.count(inTool)} 组涉及程序或工程，已单独列出` : '大小相同，内容待确认')
+          : extra ? '原方案和勾选保持不变' : '请先确认用途';
+      panel.appendChild(h('div.coverage-follow', PX.icon('copy'),
+        h('div.grow', h('b', title), h('span.small.muted', `${reason} · ${next}`)),
+        h('button.btn.small', { type: 'button', onclick: () => openTool('dups') },
+          continuing ? '查看比对进度' : dups.continuation_id ? '查看并继续比对' : '查看重复文件', PX.icon('chev'))));
+    }
   }
 
   function showFilter(id, move = false) {
@@ -953,8 +980,11 @@
       }
       const key = 'cat:' + id + cat.name;
       const open = !!q || state.open.has(key);
-      cat.rows.slice(0, PX.foldCount(cat.rows.length, open)).forEach((it) => itemRow(list, it));
-      const more = q ? null : PX.foldButton(cat.rows.length, open, flip(key));
+      const cap = cat.name === '重复文件' ? 40 : cat.rows.length;
+      cat.rows.slice(0, Math.min(cap, PX.foldCount(cat.rows.length, open))).forEach((it) => itemRow(list, it));
+      if (open && cat.rows.length > cap) list.appendChild(h('button.fold', { type: 'button', onclick: () => openTool('dups') },
+        `已显示前 ${cap} 项，在重复文件页筛选完整结果`));
+      const more = q ? null : PX.foldButton(Math.min(cap, cat.rows.length), open, flip(key));
       if (more) list.appendChild(more);
     }
     return rows.length;
@@ -984,22 +1014,22 @@
     main.scrollTop = keepScroll ? top : 0;
   }
 
-  // After a manual choice or a hand-off, a process closing can unlock a rule
-  // but must not silently add it to the user's selection.
+  // Releasing a process lock changes availability, never the user's permanent-deletion scope.
   async function applyRunning(changed) {
-    if (!changed || !changed.length || !state.plan) return;
+    if (!changed || !changed.length || !state.plan) return 0;
     let fresh;
-    try { fresh = await PX.api.call('plan'); } catch (e) { return; }
-    if (!fresh || fresh.id !== state.planId) return;
-    const now = scoreMatch();
+    try { fresh = await PX.api.call('plan'); } catch (e) { return 0; }
+    if (!fresh || fresh.id !== state.planId) return 0;
     state.plan = fresh;
+    let released = 0;
     for (const it of fresh.items) {
       if (!changed.includes(it.id)) continue;
       if (!selectable(it)) PX.sel.set(it, false);
-      else if (PX.sel.followRules && !state.confirming && now !== null && PX.scoreTick(it, now, state.withMine)) PX.sel.set(it, true);
+      else released++;
     }
     PX.junk?.syncRail(fresh);
     draw(true);
+    return released;
   }
   const waitingForPrograms = () => items().some((it) => it.status === 'pending' && it.blocked && it.blocked.startsWith('请先关闭'));
 

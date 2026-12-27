@@ -187,13 +187,13 @@
 .checkup-coverage { border: 1px solid var(--rule); background: var(--raise); box-shadow: var(--panel-shadow); border-radius: var(--r-l); margin-bottom: 22px; }
 .checkup-coverage summary { cursor: pointer; list-style: none; padding: 13px 18px; display: flex; align-items: center; gap: 10px; }
 .checkup-coverage summary > svg, .score-control summary svg { flex: none; width: 15px; height: 15px; color: var(--ink-2); }
-.checkup-coverage[open] summary > svg, .score-control[open] summary svg { transform: rotate(90deg); }
+.coverage-detail[open] summary > svg, .score-control[open] summary svg { transform: rotate(90deg); }
 .coverage-lead { flex: 1; color: var(--ink-2); font-size: 13px; }
 .coverage-lead > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 16px; }
 .coverage-lead b { font-weight: 600; font-size: 14px; color: var(--ink); }
 .coverage-gaps { color: var(--amber); font-size: 12.5px; margin-top: 3px; }
 .coverage-cta { color: var(--cobalt); font-size: 13px; }
-.checkup-coverage[open] .coverage-cta { visibility: hidden; }
+.coverage-detail[open] .coverage-cta { visibility: hidden; }
 .coverage-grid { padding-inline: 18px; }
 .coverage-card { display: grid; grid-template-columns: minmax(175px, .7fr) minmax(0, 2.1fr) minmax(160px, .7fr);
   align-items: center; gap: 14px; padding: 12px 0; border-top: 1px solid var(--rule-2); }
@@ -259,7 +259,7 @@
   .review-bar .btn { padding: 0 8px; font-size: 13px; }
 }
 
-@media (max-height: 760px) {
+@media (max-height: 885px) {
   .page[data-page=home]:has(.impact) .checkup-head { margin-bottom: 10px; }
   .checkup-next:not([open]) { margin-block: 0 8px; }
   .checkup-next:not([open]) > summary { margin-bottom: 6px; }
@@ -270,4 +270,30 @@
   .checkup-coverage summary { padding: 9px 14px; }
   .review-head, .review-tools { margin-bottom: 5px; }
   .review-bar { min-height: 55px; padding-block: 7px; }
+}
+
+/* A separate keyboard target beneath the scope disclosure. Its action only opens the results. */
+.coverage-follow { display: flex; align-items: center; flex-wrap: wrap; padding: 11px 18px; gap: 8px 12px;
+  border-top: 1px solid var(--rule-2); }
+.coverage-follow > svg { width: 17px; height: 17px; flex: none; color: var(--cobalt); }
+.coverage-follow .grow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 14px; flex: 1 1 325px; }
+.coverage-follow b { font-weight: 600; }
+.coverage-follow .btn { margin-left: auto; }
+.coverage-follow button svg { width: 14px; height: 14px; }
+.coverage-detail > summary:focus-visible { border-radius: var(--r-l); }
+@media (max-height: 820px) {
+  .coverage-follow { padding-block: 8px; }
+}
+
+@media (min-width: 1020px) and (max-height: 885px) {
+  .page[data-page=home]:has(.impact) { padding-top: 18px; }
+  .page[data-page=home]:has(.impact) .checkup-head { margin-bottom: 8px; }
+  .impact-effect > div { flex: 1; display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; align-items: baseline; }
+  .impact-effect p { grid-column: 1 / -1; }
+  .impact-effect b { margin: 0; }
+  .impact-effect svg { margin-top: 5px; }
+  .impact-head { margin-bottom: 4px; }
+  .coverage-lead { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 16px; }
+  .coverage-gaps { margin-top: 0; }
+  .coverage-follow .grow { gap: 4px 18px; }
 }

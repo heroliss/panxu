@@ -492,7 +492,67 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
   padding: 10px 0; border-top: 1px solid var(--rule-2); align-items: center; }
 .deferred-scope .mono-path { overflow-wrap: anywhere; line-height: 1.65; white-space: normal; }
 .deferred-scope:last-child { padding-bottom: 2px; }
-.dup-actions { margin-block: 17px 9px; }
+/* The persistent, clickable AI status remains in the title bar during local work. */
+#main:has(.dup-title, .checkup-head + .working, .impact) .ai-health-banner[data-state="unconfigured"] { display: none; }
+.dup-title { margin-bottom: 14px; }
+.dup-display, .dup-display label { display: flex; align-items: center; gap: 8px; }
+.dup-display { gap: 18px; align-self: center; flex-wrap: wrap; }
+.dup-display label { cursor: pointer; white-space: nowrap; }
+.copy-groups.show-paths .name > .path-text { display: block; white-space: normal; user-select: text;
+  overflow-wrap: anywhere; line-height: 1.55; }
+.copy-groups.show-paths .path-text > span { min-width: 0; overflow: visible; }
+.copy-groups .dup-file input[type=checkbox] { scroll-margin: 18px 0 96px; }
+.page[data-page=dups] { max-width: 1600px; margin: 0 auto; }
+@media (max-height: 885px) {
+  .page[data-page=dups] { padding-top: 18px; }
+  .page[data-page=dups] .dup-summary { padding: 12px 16px; margin-bottom: 5px; }
+  .page[data-page=dups] .dup-filter-row { margin-top: 9px; }
+  .page[data-page=dups] .deferred-scopes { margin-bottom: 7px; }
+  .page[data-page=dups] .dup-direction { margin: 5px 0; }
+  .page[data-page=dups] .dup-batch { margin-bottom: 5px; }
+}
+.dup-summary { padding: 16px 18px; margin-bottom: 12px; border: 1px solid var(--rule);
+  border-radius: var(--r-l); background: var(--raise); font-variant-numeric: tabular-nums; }
+.dup-summary h2 { font-size: 17px; margin: 0 0 5px; }
+.dup-summary-head, .dup-filter-row, .dup-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.dup-summary .grow { flex: 1 1 345px; }
+.dup-summary .small { line-height: 1.6; }
+.dup-summary .btn { margin-left: auto; flex-shrink: 0; }
+.dup-track { display: flex; height: 5px; border-radius: 9px; overflow: hidden; margin-top: 13px; }
+.dup-track .done { background: var(--cobalt); }
+.dup-track .left { background: var(--rule); }
+.dup-track .miss { background: var(--amber); }
+.dup-cautions { margin-top: 9px; color: var(--amber); }
+.dup-pager { scroll-margin-top: 16px; gap: 4px; font-variant-numeric: tabular-nums; }
+.dup-pager:focus { outline-offset: 2px; }
+.dup-pager > span { margin-right: 6px; }
+.dup-filter-row { margin-top: 16px; }
+.dup-filter-row .plan-filters { gap: 2px; }
+.dup-filter-row .plan-filters button { padding: 6px 9px; }
+.dup-direction { display: flex; align-items: center; gap: 8px; margin: 7px 0 13px; line-height: 1.6; }
+.dup-direction svg { width: 16px; height: 16px; flex: none; color: var(--cobalt); }
+.dup-actions { margin-block: 10px 7px; }
+.dup-batch.fold-chart, .deferred-scopes.fold-chart { padding: 5px 0; background: transparent; border: 0; box-shadow: none; }
+.dup-batch.fold-chart { margin-bottom: 10px; }
+.dup-batch summary { gap: 9px; flex-wrap: wrap; }
+.dup-batch .bulk-note { margin: 4px 0; line-height: 1.65; }
+.dup-title ~ .list-tools { gap: 6px 14px; }
+.dup-head b { max-width: min(43%, 460px); min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.dup-file:not(.keep) .name::after { content: "已选"; flex: none; color: var(--cobalt); font-weight: 600;
+  margin-left: 8px; font-size: 11.5px; }
+.dup-working .running-head { margin-bottom: 18px; }
+@media (max-width: 1080px) {
+  .dup-group .dup-file { grid-template-columns: 20px minmax(0, 1fr) auto; }
+  .dup-file > .size { grid-column: 2; grid-row: 2; padding-left: 29px; text-align: left; }
+  .dup-file > .row-actions { grid-column: 3; grid-row: 1; }
+  .dup-filter-row .plan-filters button { padding-inline: 6px; }
+}
+@media (max-width: 830px) {
+  .dup-title .grow { flex-basis: 100%; }
+  .dup-display { gap: 8px 14px; }
+  .dup-head b { max-width: 100%; }
+  .dup-summary .btn { margin-left: 0; }
+}
 .bulk-note { margin-bottom: 14px; }
 .folder-list .row { grid-template-columns: 18px 1fr auto; border-bottom: 1px solid var(--rule-2); }
 .folder-list .row:last-child { border-bottom: 0; }

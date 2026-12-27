@@ -77,9 +77,11 @@
 
   PX.restartAsAdmin = async function () {
     if (PX.workBlocked()) return;
+    const dups = PX.state.nav?.dups;
     const ok = await PX.confirm({
       title: '以管理员身份重启',
-      body: h('div', 'Windows 会询问是否允许。已完成的检查结果、AI 结论和勾选会保留；重启后只补查系统垃圾和应用使用记录，无需重新整盘体检。补查发现的新项目由你勾选。'),
+      body: h('div', 'Windows 会询问是否允许。已完成的检查结果、AI 结论和勾选会保留。重启后只补查系统垃圾和应用使用记录，新增项目由你勾选。',
+        dups?.can_continue ? h('p', `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null),
       ok: '保留结果并重启',
     });
     if (!ok) return;
@@ -191,6 +193,7 @@
     ai_review_files: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个文件，结论写在每个文件下面`, 'mine'],
     large_ai_review: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个大文件，结论写在每个文件下面`, 'large'],
     dup_ai_review: [(r) => `AI 看完了 ${Object.keys(r.copies || {}).length} 个副本，建议写在每个副本下面`, 'dups'],
+    dup_continue: [(r) => `${r.stats.paused ? '已暂停' : '续查完成'}，本轮新确认 ${PX.fmt.count(r.stats.added_groups)} 组相同文件`, 'dups'],
     dup_scan: [(r) => (r.groups.length ? `找到 ${r.groups.length} 组重复文件，请核对副本用途` : '已比对的文件中没有发现副本'), 'dups'],
     app_residues_scan: [(r) => `软件残留检查完成：发现 ${(r.items || []).length} 项`, 'apps'],
     ai_explain: [() => 'AI 解释完成，结论写在每一项下面', null],
@@ -198,7 +201,7 @@
   };
   // jobs whose result replaces what these pages show: an old scroll position means nothing there any more
   const REPLACES = { checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'], junk_scan: ['junk'],
-    space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'], app_residues_scan: ['apps'] };
+    space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'], dup_continue: ['dups'], app_residues_scan: ['apps'] };
   PX.jobDone = function (method, result, ms, startedOn) {
     for (const id of REPLACES[method] || []) if (!PX.isCurrent(id)) PX.forgetScroll(id);
     const done = DONE[method];
@@ -242,13 +245,14 @@
     checking = true;
     try {
       const r = await PX.api.call('running_check');
-      PX.junk.applyRunning(r.running);
-      await PX.home.applyRunning(r.plan_changed);
+      const junkReleased = PX.junk.applyRunning(r.running);
+      const homeReleased = await PX.home.applyRunning(r.plan_changed);
+      const released = PX.isCurrent('home') ? homeReleased : junkReleased;
       if (byUser) {
         const still = [...new Set(Object.values(r.running).flat())];
         if (still.length) stillRunning(still);
-        else PX.toast('已重新检查，可以勾选了');
-      }
+        else PX.toast('已重新检查，可以自行勾选了');
+      } else if (released) PX.toast(`${released} 项已解除占用，可自行勾选。没有新增已选项。`);
     } catch (e) { if (byUser) PX.fail(e); }
     checking = false;
   };

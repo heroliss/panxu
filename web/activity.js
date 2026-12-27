@@ -9,6 +9,7 @@
     junk_clean: ['清理垃圾文件', 'junk', '正在清理垃圾文件…'],
     space_scan: ['分析磁盘空间', 'space', '正在分析磁盘空间…'],
     insights_scan: ['整理我的文件', 'mine', '正在整理我的文件…'],
+    dup_continue: ['继续比对候选文件', 'dups', '正在继续比对…'],
     dup_scan: ['查找重复文件', 'dups', '正在查找重复文件…'],
     app_residues_scan: ['查找软件残留', 'apps', '正在查找软件残留…'],
     ai_analyze: ['AI 分析目录', 'space', 'AI 正在分析目录…'],
@@ -28,7 +29,7 @@
   };
   const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers']);
   const PAGES = { admin_refresh: ['home', 'junk', 'apps', 'startup'], checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
-    junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'],
+    junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups', 'home'], dup_continue: ['dups', 'home'],
     app_residues_scan: ['apps'], ai_analyze: ['space'], ai_review: ['mine', 'large'], ai_review_files: ['mine'], large_ai_review: ['large'],
     dup_ai_review: ['dups'], ai_explain: ['startup', 'apps'], apps_measure: ['apps'], apps_measure_all: ['apps'],
     junk_clean: ['home', 'junk', 'large'], plan_execute: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
@@ -49,6 +50,7 @@
     PX.go(target);
   };
 
+  PX.activeJob = () => job?.kind;
   PX.workBlocked = () => {
     const active = job || (PX.home?.state.status === 'running' ? { kind: 'checkup' } : null);
     if (!active) return false;

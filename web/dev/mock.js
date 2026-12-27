@@ -261,6 +261,27 @@
   };
   const planGroups = [{ id: 'safe', name: '放心清理' }, { id: 'review', name: '建议你看看' }, { id: 'info', name: '仅供了解' }];
   let plan = null;
+  let duplicateResult = null;
+  const exampleDuplicates = () => ({ groups: [
+      { id: 0, content_id: 'sample-0', size: 1.4 * GB, wasted: 1.4 * GB, files: [{ path: 'C:\\Users\\demo\\Downloads\\项目资料-final.zip', mtime: now - 200 * day }, { path: 'C:\\Users\\demo\\Documents\\归档\\项目资料-final (1).zip', mtime: now - 20 * day }] },
+      { id: 1, content_id: 'sample-1', size: 320 * MB, wasted: 640 * MB, files: [{ path: 'C:\\Users\\demo\\Videos\\旅行\\IMG_2041.MOV', mtime: now - 400 * day }, { path: 'C:\\Users\\demo\\Pictures\\手机备份\\IMG_2041.MOV', mtime: now - 300 * day }, { path: 'C:\\Users\\demo\\Desktop\\IMG_2041.MOV', mtime: now - 3 * day }] },
+      { id: 2, content_id: 'sample-2', size: 46 * MB, wasted: 46 * MB, files: [{ path: 'C:\\Users\\demo\\Downloads\\WeChatSetup.exe', mtime: now - 90 * day }, { path: 'C:\\Users\\demo\\Downloads\\WeChatSetup (2).exe', mtime: now - 30 * day }] },
+      // the same font in two projects (each loads its own) and a sound kept in a project plus a loose copy
+      { id: 3, content_id: 'sample-3', size: 9 * MB, wasted: 9 * MB, files: [
+        { path: 'E:\\工程\\萍萍瑜伽故事\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 60 * day, place: 'project', place_root: 'E:\\工程\\萍萍瑜伽故事\\代码工程',
+          refs: { found: ['src\\styles\\fonts.css'], count: 1, searched: 214, complete: true } },
+        { path: 'E:\\工程\\动画短片\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 40 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
+          refs: { found: [], count: 0, searched: 96, complete: false } }] },
+      { id: 4, content_id: 'sample-4', size: 8 * MB, wasted: 8 * MB, files: [
+        { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
+        { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
+    ], stats: { files: 18233, groups: 5, wasted: 2.1 * GB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
+      hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
+      candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
+      deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
+        { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
+      references_complete: false, reference_completed: 1, reference_locations: 2 } });
+
   let startupAI = {};
   const summarize = () => Object.fromEntries(planGroups.map(({ id }) => {
     const rows = plan.items.filter((i) => i.group === id);
@@ -409,6 +430,10 @@
       insights = personalResult(null, 12, !!opts.other_accounts);
       plan.personal_scan = { truncated: insights.stats.truncated, limit: insights.stats.limit, files: insights.stats.files,
         accounts: insights.stats.accounts, accounts_denied: [] };
+      if (opts.duplicates !== false) {
+        duplicateResult = exampleDuplicates();
+        duplicateResult.stats.cross_drives = opts.cross_drive_duplicates !== false;
+      }
       plan.coverage = { whole_drives: roots,
         junk: { rules: rules.length, unavailable: 1 }, startup: { count: startup.length, error: '', ai_count: Object.keys(startupAI).length },
         apps: { residues: opts.space_scan !== false, folders: plan.items.filter((i) => ['软件残留', '旧版本数据'].includes(i.category)).length, registry: 0, truncated: false,
@@ -417,8 +442,7 @@
         services: opts.apps_services !== false ? { count: services.filter((x) => x.kind === 'third_party').length, all: services.length, error: '',
           ai_count: plan.ai.scopes.includes('services') ? 4 : 0, suggested: plan.items.filter((i) => i.kind === 'service').length } : null,
         space: opts.space_scan !== false ? { roots: roots.includes('C:\\') ? roots : [U, ...roots], files: 1500000, incomplete: true, denied: 12 } : null,
-        duplicates: opts.duplicates !== false ? { truncated: true, file_limit: 400000, hash_limit: 16 * GB, deferred_files: 1238,
-          references_complete: false, reference_completed: 7, reference_locations: 12, cross_drives: opts.cross_drive_duplicates !== false } : null,
+        duplicates: opts.duplicates !== false ? duplicateResult.stats : null,
         omitted_drives: handlers.drives().map((d) => d.root).filter((r) => !roots.includes(r)) };
       return plan;
     }, (f) => {
@@ -449,10 +473,12 @@
         const junk = pending.filter((i) => i.kind === 'rule');
         out.junk = { size: junk.filter((i) => i.selected).reduce((s, i) => s + (i.size || 0), 0), found: junk.reduce((s, i) => s + (i.size || 0), 0) };
         if (plan.coverage.space) { out.space = { size: 389 * GB }; out.large = {}; }
-        if (plan.coverage.duplicates) out.dups = { size: 3 * MB, count: 1 };
         out.apps = { count: pending.filter((i) => i.kind === 'app').length, size: 0 };
         out.startup = { count: pending.filter((i) => i.kind === 'startup' || i.kind === 'service').length };
       }
+      if (duplicateResult) out.dups = { size: duplicateResult.stats.wasted, count: duplicateResult.groups.length,
+        pending: duplicateResult.stats.deferred_files, can_continue: !!duplicateResult.stats.continuation_id,
+        incomplete: !!duplicateResult.stats.read_errors };
       if (insights) {
         const files = insights.findings.flatMap((f) => f.files);
         out.mine = { size: files.reduce((s, x) => s + x.size, 0), count: files.length };
@@ -467,6 +493,7 @@
       if (edge && edge.blocked) {
         edge.blocked = null;
         decide([edge], plan.threshold);
+        edge.selected = false;
         changed.push(edge.id);
       }
       return { running: { edge: [], chrome: [] }, plan_changed: changed };
@@ -677,25 +704,24 @@
     ai_analyze: () => job(8, () => { const s = suggestions(); aiResults = {}; s.forEach((x) => { aiResults[x.node_id] = x; }); return { suggestions: s, usage: { requests: 2, input_tokens: 6230, output_tokens: 1520 }, errors: [], requests: 2, budget: 8, remaining: { count: 23, size: 1.6 * GB } }; },
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
-    dup_result: () => null,
-    dup_scan: () => job(12, { groups: [
-      { id: 0, size: 1.4 * GB, wasted: 1.4 * GB, files: [{ path: 'C:\\Users\\demo\\Downloads\\项目资料-final.zip', mtime: now - 200 * day }, { path: 'C:\\Users\\demo\\Documents\\归档\\项目资料-final (1).zip', mtime: now - 20 * day }] },
-      { id: 1, size: 320 * MB, wasted: 640 * MB, files: [{ path: 'C:\\Users\\demo\\Videos\\旅行\\IMG_2041.MOV', mtime: now - 400 * day }, { path: 'C:\\Users\\demo\\Pictures\\手机备份\\IMG_2041.MOV', mtime: now - 300 * day }, { path: 'C:\\Users\\demo\\Desktop\\IMG_2041.MOV', mtime: now - 3 * day }] },
-      { id: 2, size: 46 * MB, wasted: 46 * MB, files: [{ path: 'C:\\Users\\demo\\Downloads\\WeChatSetup.exe', mtime: now - 90 * day }, { path: 'C:\\Users\\demo\\Downloads\\WeChatSetup (2).exe', mtime: now - 30 * day }] },
-      // the same font in two projects (each loads its own) and a sound kept in a project plus a loose copy
-      { id: 3, size: 9 * MB, wasted: 9 * MB, files: [
-        { path: 'E:\\工程\\萍萍瑜伽故事\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 60 * day, place: 'project', place_root: 'E:\\工程\\萍萍瑜伽故事\\代码工程',
-          refs: { found: ['src\\styles\\fonts.css'], count: 1, searched: 214, complete: true } },
-        { path: 'E:\\工程\\动画短片\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 40 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
-          refs: { found: [], count: 0, searched: 96, complete: false } }] },
-      { id: 4, size: 8 * MB, wasted: 8 * MB, files: [
-        { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
-        { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
-    ], stats: { files: 18233, groups: 5, wasted: 2.1 * GB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
-      hash_limit: 16 * GB, deferred_files: 1238, truncated: true,
-      deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
-        { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
-      references_complete: false, reference_completed: 1, reference_locations: 2 } }, (f) => f > 0.7
+    dup_result: () => duplicateResult,
+    dup_continue: () => job(12, () => {
+      duplicateResult.groups.push({ id: 5, content_id: 'sample-5', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
+        { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
+        { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
+      const stats = duplicateResult.stats;
+      Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
+        added_groups: 1, supplemental_groups: 1, groups: 6, wasted: stats.wasted + 24 * MB });
+      delete stats.continuation_id;
+      return duplicateResult;
+    }, (f) => ({ phase: 'full', completed_files: Math.round(1238 * f), total_files: 1238,
+      confirmed: Math.floor(f * 2), bytes_done: f * 11 * GB })),
+    dup_scan: () => job(12, () => {
+      if (plan?.coverage.duplicates) {
+        delete plan.coverage.duplicates.continuation_id;
+        plan.coverage.duplicates.superseded = true;
+      }
+      return duplicateResult = exampleDuplicates(); }, (f) => f > 0.7
       ? { phase: 'refs', searched: Math.round(f * 310), done: 1, total: 2 }
       : { phase: f < 0.3 ? 'listing' : f < 0.55 ? 'quick' : 'full', files: Math.round(f * 18233),
         done: Math.round(f * 300), total: 300, bytes_done: f * 4 * GB, bytes_total: 4 * GB }),

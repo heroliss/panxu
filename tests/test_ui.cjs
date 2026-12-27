@@ -8,6 +8,8 @@ assert.strictEqual(PX.guide.find('Ｃ 盘满了')[0].page, 'space');
 assert.strictEqual(PX.guide.find('误删')[0].page, 'history');
 assert.strictEqual(PX.guide.find('相同照片')[0].page, 'dups');
 assert.strictEqual(PX.guide.find('继续查重')[0].page, 'dups');
+assert.match(PX.guide.find('暂停比对')[0].tip, /继续比对.*续查新增/);
+assert.match(PX.guide.find('工程引用')[0].tip, /完整路径.*备份/);
 assert.strictEqual(PX.guide.find('Gradle')[0].page, 'junk');
 assert.strictEqual(PX.guide.find('隐私')[0].page, 'settings');
 assert.strictEqual(PX.guide.find('隐私')[0].section, 'ai');
@@ -24,7 +26,6 @@ PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine']
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
   { id: 'new', available: true, selected: true }, { id: 'busy', available: true, blocked: 'in use' }]);
 assert.deepStrictEqual(PX.sel.export(), { rules: ['same'], paths: ['mine'], items: [] });
-assert.strictEqual(PX.sel.followRules, false);
 PX.sel.restore({ rules: ['same', 'changed', 'manually-reviewed', 'vanished'], paths: ['file'] });
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'changed', available: true, review_changed: true, reset_pick: true },
   { id: 'manually-reviewed', available: true, review_changed: true, reset_pick: false }]);
@@ -93,7 +94,10 @@ const folderRows = [{ verdict: 'clean' }, { verdict: 'keep' }, { verdict: 'revie
   { verdict: 'review' }, { verdict: 'clean', blocked: 'protected' }, { verdict: 'unknown' }].map((s, path) => ({ ...s, path }));
 assert.deepStrictEqual(PX.actionableFolders(folderRows, new Set(folderRows.map((s) => s.path))), [folderRows[0], folderRows[3]]);
 for (const byAI of [true, false]) {
-  assert.deepStrictEqual(PX.bulkCopies([original, built], 'oldest', byAI), []);
+  for (const place of ['build', 'program', 'project', 'near']) {
+    assert.deepStrictEqual(PX.bulkCopies([original, { ...built, place }], 'oldest', byAI), []);
+    assert.deepStrictEqual(PX.bulkCopies([original, extraCopy, { ...built, place }], 'oldest', byAI), [extraCopy]);
+  }
   assert.deepStrictEqual(PX.bulkCopies([original, built, extraCopy], 'oldest', byAI), [extraCopy]);
   assert.deepStrictEqual(PX.bulkCopies([manual, built], 'oldest', byAI), []);
   assert.deepStrictEqual(PX.bulkCopies([original, extraCopy], 'newest', byAI), [original]);
@@ -167,6 +171,59 @@ assert.strictEqual(refRow.status, '部分完成');
 assert.match(refRow.note, /工程引用.*7 \/ 12/);
 assert.match(PX.referenceNote({ references_complete: false }), /未核对完/);
 assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
+const partialDups = { candidates: 9002, checked_files: 2560, deferred_files: 6440, candidate_errors: 2, paused: true,
+  hash_limit: 16 * 1024 ** 3, read_upper_bytes: 160 * 1024 ** 3, continuation_id: 'one' };
+assert.match(PX.duplicateCoverage(partialDups), /已核对 2,560.*待比对 6,440.*2 个/);
+assert.strictEqual(PX.duplicateAdditions({}), '');
+assert.strictEqual(PX.duplicateAdditions({ added_groups: 55, supplemental_groups: 59 }), '续查累计新增 59 组，本轮新增 55 组');
+assert.strictEqual(PX.duplicateAdditions({ added_groups: 0 }), '续查新增 0 组');
+assert.doesNotMatch(PX.duplicateLimits(partialDups), /读取上限/);
+assert.match(PX.duplicateLimits(partialDups), /已暂停/);
+const dupsRow = (stats, active = false) => PX.checkupCoverage({ coverage: { duplicates: stats } }, active).find((r) => r.page === 'dups');
+assert.strictEqual(dupsRow(partialDups, true).status, '正在比对');
+assert.doesNotMatch(dupsRow(partialDups, true).note, /已暂停/);
+assert.strictEqual(dupsRow(partialDups).note.match(/6,440/g).length, 1);
+assert.match(dupsRow({ ...partialDups, superseded: true }).note, /工具页已重新查找/);
+const readFail = { candidates: 8, checked_files: 6, candidate_errors: 2, read_errors: 2 };
+assert.strictEqual(dupsRow(readFail).status, '部分完成');
+assert.doesNotMatch(dupsRow(readFail).note, /2 处/);
+assert.match(dupsRow({ ...readFail, read_errors: 5 }).note, /2 个已变化.*3 处/);
+assert.strictEqual(PX.duplicateKind({ files: [original, extraCopy] }), 'loose');
+assert.strictEqual(PX.duplicateKind({ files: [built, original] }), 'mixed');
+assert.strictEqual(PX.duplicateKind({ files: [built, { place: 'project' }] }), 'project');
+assert.strictEqual(PX.duplicateKind({ files: [{ place: 'program' }, { place: 'program' }] }), 'program');
+assert.strictEqual(PX.duplicateKind({ files: [manual, original] }), 'caution');
+assert.strictEqual(PX.duplicateKind({ files: [original, { blocked: '受保护' }] }), 'caution');
+assert(PX.acrossDrives({ files: [{ path: 'C:\\a' }, { path: 'E:\\a' }] }));
+assert(!PX.acrossDrives({ files: [{ path: 'C:\\a' }, { path: 'c:\\b' }] }));
+assert(PX.acrossDrives({ files: [{ path: 'C:\\a' }, { path: '\\\\archive\\backups\\a' }] }));
+assert(PX.acrossDrives({ files: [{ path: '\\\\archive\\work\\a' }, { path: '\\\\archive\\backups\\a' }] }));
+assert(!PX.acrossDrives({ files: [{ path: '\\\\archive\\Work\\a' }, { path: '//ARCHIVE/work/b' }] }));
+const across = { files: [{ path: 'C:\\X.zip' }, { path: 'D:\\copy.zip' }], continued: true };
+assert.deepStrictEqual(PX.bulkCopies(across.files, 'oldest'), []);
+assert.strictEqual(PX.bulkPlanItem({ personal: true, action: 'recycle', dup_files: across.files }), false);
+assert.strictEqual(PX.scoreTick({ score: 100, personal: true, dup_files: across.files }, 5, true), null);
+const buckets = PX.duplicateBuckets([across, { files: [manual, built] }, { files: [built, built] }], new Set(['D:\\copy.zip']));
+assert.deepStrictEqual([buckets.all.length, buckets.loose.length, buckets.caution.length, buckets.build.length], [3, 1, 1, 1]);
+assert.deepStrictEqual(buckets.cross, buckets.continued);
+assert.deepStrictEqual(buckets.selected, [across]);
+assert.deepStrictEqual(PX.duplicatePageCopies(across.files, '', new Set(['D:\\copy.zip']), true)[0], across.files[1]);
+assert.deepStrictEqual(PX.duplicatePageCopies(across.files, 'x.zip', new Set(['D:\\copy.zip']), true)[0], across.files[0]);
+const longGroup = [...Array.from({ length: 13 }, (_, i) => ({ path: 'C:\\copies\\photo-' + i })), { path: 'D:\\backup\\photo-0' }];
+const shownCopies = PX.duplicatePageCopies(longGroup, '', new Set(), false);
+assert.strictEqual(shownCopies[1], longGroup.at(-1));
+assert.strictEqual(longGroup[1].path, 'C:\\copies\\photo-1');
+assert.deepStrictEqual(new Set(shownCopies), new Set(longGroup));
+assert.strictEqual(PX.duplicatePageCopies(longGroup, 'photo-11', new Set(), false)[0], longGroup[11]);
+assert.strictEqual(PX.duplicatePageCopies(longGroup, '', new Set([longGroup[8].path]), true)[0], longGroup[8]);
+assert.strictEqual(PX.duplicateProgress({ phase: 'refs', done: 1, total: 2 }, 0.99, true).references, true);
+const absent = new Set([original.path, 'unrelated']);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [] }, absent), 1);
+assert.deepStrictEqual([...absent], ['unrelated']);
+const resumed = PX.duplicateProgress({ phase: 'full', completed_files: 945, total_files: 5540,
+  bytes_done: 3 * 1024 ** 3, confirmed: 130 }, 0, true);
+assert.match(resumed.text, /945.*5,540.*130 组.*3\.0 GB/);
+assert(Math.abs(resumed.fraction - 945 / 5540) < 0.001);
 const largeDup = PX.duplicateProgress({ phase: 'full', bytes_done: 3 * 1024 ** 3, bytes_total: 4 * 1024 ** 3 });
 const quickDup = PX.duplicateProgress({ phase: 'quick', done: 2, total: 5 }, largeDup.fraction);
 assert.strictEqual(quickDup.fraction, largeDup.fraction);
@@ -362,6 +419,10 @@ assert.match(PX.navMark('junk', nav)[1], /建议清理 4.0 GB/);
 assert.match(PX.navMark('junk', nav, 1024)[1], /已选 1 KB/);
 assert.strictEqual(PX.navMark('mine', { size: 2 * 1024 ** 3, count: 4 })[2], '');
 assert.strictEqual(PX.navMark('dups', { size: 10, count: 0 })[0], true);
+assert.strictEqual(PX.navMark('dups', { size: 8 * 1024 ** 3, count: 2456 })[0], '2,456 组');
+assert.strictEqual(PX.navMark('dups', { pending: 1, count: 0, can_continue: true })[0], '可续查');
+assert.strictEqual(PX.navMark('dups', { pending: 1, count: 0 })[0], '待复查');
+assert.strictEqual(PX.navMark('dups', { count: 0, incomplete: true })[0], '有遗漏');
 assert.strictEqual(PX.navMark('startup', { count: 2 })[0], '2 项');
 assert.strictEqual(PX.navMark('space', { size: 0 })[0], true);
 // Elevation is another process: explicit shared choices must survive its UI initialization.
