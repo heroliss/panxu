@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import time
+from collections import deque
 
 from . import fsops, paths, winapi
 from .insights import is_program_dir, is_project_dir
@@ -162,6 +163,7 @@ REF_IGNORE_BIG_FILES = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'car
 REF_MAX_FILE = 2 * 1024 * 1024
 REF_MAX_FILES = 20000
 REF_MAX_BYTES = 200 * 1024 * 1024
+REF_SLICE_SECONDS = 0.15
 
 
 def _decode_source(raw: bytes) -> str:
@@ -178,10 +180,12 @@ def _decode_source(raw: bytes) -> str:
         return raw.decode('gb18030', 'ignore')
 
 
-def _search_names(root: str, names: set[str], cancel=None, skip=None, max_bytes=REF_MAX_BYTES, deadline=None) -> dict:
-    """Which code and settings files below ``root`` mention each of ``names`` (lower-case file names)."""
-    found: dict[str, list[str]] = {}
-    searched = total = 0
+def _search_names(root, names, result, totals, cancel, skip, max_bytes, deadline):
+    """Yield between reads so a large project cannot consume the whole disk's allowance.
+
+    No source contents, open file or directory handle survive a yield. An interrupted
+    search stays incomplete even if it already found some references.
+    """
     complete = True
 
     def unreadable(_path, _exc):
@@ -198,11 +202,15 @@ def _search_names(root: str, names: set[str], cancel=None, skip=None, max_bytes=
     for dirpath, files, dirs in fsops.walk_files(root, cancel, skip_dirs=frozenset(REF_SKIP_DIRS),
                                                  skip=excluded, on_error=unreadable):
         if deadline is not None and time.monotonic() >= deadline:
-            return {'found': found, 'searched': searched, 'bytes': total, 'complete': False}
-        for entry in files:
+            return
+        for index, entry in enumerate(files):
+            if index and index % 256 == 0:
+                yield
             if deadline is not None and time.monotonic() >= deadline:
-                return {'found': found, 'searched': searched, 'bytes': total, 'complete': False}
+                return
             low_name = entry.name.lower()
+            if low_name.startswith(paths.PROFILE_REGISTRY_PREFIXES):
+                continue
             if os.path.splitext(low_name)[1] not in REF_EXTS:
                 continue
             try:
@@ -217,25 +225,36 @@ def _search_names(root: str, names: set[str], cancel=None, skip=None, max_bytes=
                 if low_name not in REF_IGNORE_BIG_FILES:
                     complete = False
                 continue
-            if searched >= REF_MAX_FILES or total + st.st_size > max_bytes:
-                return {'found': found, 'searched': searched, 'bytes': total, 'complete': False}
+            if (result['searched'] >= REF_MAX_FILES or result['bytes'] + st.st_size > REF_MAX_BYTES or
+                    (max_bytes is not None and totals['bytes'] + st.st_size > max_bytes)):
+                return
             path = os.path.join(dirpath, entry.name)
             try:
                 with open(fsops.long_path(path), 'rb') as fh:
                     raw = fh.read(st.st_size + 1)
                     if len(raw) != st.st_size:
                         complete = False
+                        del raw
                         continue
                     text = _decode_source(raw).lower()
             except OSError:
                 complete = False
                 continue
-            searched += 1
-            total += st.st_size
-            for name in names:
+            result['searched'] += 1
+            result['bytes'] += st.st_size
+            totals['searched'] += 1
+            totals['bytes'] += st.st_size
+            for i, name in enumerate(names):
+                if i and i % 128 == 0:
+                    fsops.check_cancel(cancel)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
                 if name in text:
-                    found.setdefault(name, []).append(path)
-    return {'found': found, 'searched': searched, 'bytes': total, 'complete': complete}
+                    result['found'].setdefault(name, []).append(path)
+            del text, raw
+            yield
+        yield  # give other locations a turn even in trees without source files
+    result['complete'] = complete
 
 
 def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None) -> dict:
@@ -247,18 +266,41 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
             if f.get('place') in ('project', 'near'):
                 root = f['place_root']
                 wanted.setdefault(paths.key(root), (root, set()))[1].add(os.path.basename(f['path']).lower())
-    results = {}
-    total = 0
+    totals = {'bytes': 0, 'searched': 0, 'locations': len(wanted)}
+    results = {k: {'found': {}, 'searched': 0, 'bytes': 0, 'complete': False} for k in wanted}
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
-    for i, (k, (root, names)) in enumerate(wanted.items()):
-        if progress:
-            progress({'phase': 'refs', 'done': i, 'total': len(wanted), 'current': root})
-        budget = REF_MAX_BYTES if max_bytes is None else min(REF_MAX_BYTES, max(0, max_bytes - total))
-        if deadline is not None and time.monotonic() >= deadline:
-            budget = 0
-        results[k] = _search_names(root, names, cancel, skip=skip, max_bytes=budget, deadline=deadline) if budget else {
-            'found': {}, 'searched': 0, 'bytes': 0, 'complete': False}
-        total += results[k]['bytes']
+    pending = deque((root, _search_names(root, names, results[k], totals, cancel, skip, max_bytes, deadline))
+                    for k, (root, names) in wanted.items())
+    # Rotate only for a bounded scan. Reuse the suspended walk and give any
+    # remaining allowance to the locations still active when smaller ones finish.
+    quantum = min(2 * CHUNK, max(1, max_bytes // max(1, len(wanted)))) if max_bytes is not None else None
+    next_report = 0
+    while pending:
+        fsops.check_cancel(cancel)
+        now = time.monotonic()
+        if (deadline is not None and now >= deadline) or (max_bytes is not None and totals['bytes'] >= max_bytes):
+            break
+        root, search = pending.popleft()
+        rotate_at = now + REF_SLICE_SECONDS if deadline is not None and pending else None
+        start_size = totals['bytes']
+        while True:
+            if progress and now >= next_report:
+                progress({'phase': 'refs', 'done': len(wanted) - len(pending) - 1, 'total': len(wanted),
+                          'current': root, 'searched': totals['searched']})
+                next_report = now + REF_SLICE_SECONDS
+            try:
+                next(search)
+            except StopIteration:
+                break
+            fsops.check_cancel(cancel)
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                pending.clear()
+                break
+            if pending and ((rotate_at is not None and now >= rotate_at) or
+                            (quantum is not None and totals['bytes'] - start_size >= quantum)):
+                pending.append((root, search))
+                break
     for g in groups:
         for f in g['files']:
             r = results.get(paths.key(f.get('place_root') or '')) if f.get('place') in ('project', 'near') else None
@@ -268,7 +310,8 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
             found = [p for p in r['found'].get(os.path.basename(f['path']).lower(), []) if paths.key(p) != mine]
             f['refs'] = {'found': [os.path.relpath(p, f['place_root']) for p in found[:5]], 'count': len(found),
                          'searched': r['searched'], 'complete': r['complete']}
-    return {'bytes': total, 'complete': all(r['complete'] for r in results.values())}
+    completed = sum(r['complete'] for r in results.values())
+    return {**totals, 'completed': completed, 'complete': completed == len(wanted)}
 
 
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
@@ -467,6 +510,8 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
         'timed_out': timed_out, 'hash_seconds_limit': max_hash_seconds,
         'hash_limit': max_hash_bytes, 'hashed_bytes': hashed_bytes, 'deferred_files': deferred,
         'reference_bytes': refs['bytes'], 'references_complete': refs['complete'],
+        'reference_files': refs['searched'], 'reference_locations': refs['locations'],
+        'reference_completed': refs['completed'],
         'seconds': round(time.time() - started, 1)}}
 
 

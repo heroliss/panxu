@@ -267,6 +267,7 @@ SYSTEM_PROFILES = {
     'localservice', 'networkservice', 'systemprofile', 'containeradministrator', 'containeruser',
 }
 SYSTEM_PROFILE_PREFIXES = ('defaultuser', 'codexsandbox', '.net v', 'mssql$')
+PROFILE_REGISTRY_PREFIXES = ('ntuser.dat', 'ntuser.ini', 'ntuser.pol')
 
 
 def is_system_profile(name: str) -> bool:
@@ -385,7 +386,7 @@ class ProtectionPolicy:
             if account != own_account and is_system_profile(account):
                 return '这是系统或工具专用账户目录，不能删除'
             second = rel[1].rstrip('. ')
-            if len(rel) == 2 and second.startswith(('ntuser.dat', 'ntuser.ini', 'ntuser.pol')):
+            if len(rel) == 2 and second.startswith(PROFILE_REGISTRY_PREFIXES):
                 return '这是 Windows 账户注册表文件，不能删除'
             if second != 'appdata':
                 continue

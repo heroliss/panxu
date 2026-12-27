@@ -90,6 +90,10 @@ class CheckPlanTest(unittest.TestCase):
         warnings = real_check.check_plan({'coverage': {'duplicates': stats}}, WIN_ENV)
         self.assertIn('1,234', warnings[0]['text'])
         self.assertIn('工程引用', warnings[1]['text'])
+        stats.update(reference_files=1453, reference_completed=2, reference_locations=5)
+        text = real_check.render({'items': [], 'coverage': {'duplicates': stats}}, warnings, WIN_ENV,
+                                 0, False, None, False)
+        self.assertIn('工程引用：查阅 1,453 个文件，完整核对 2 / 5 个位置', text)
 
     def test_compare(self):
         old = {'categories': {'review/重复文件': {'count': 10, 'size': 1}, 'review/空文件夹': {'count': 1, 'size': 0}},
@@ -111,6 +115,7 @@ class SandboxRunTest(TempDirTest):
         report = out.getvalue()
         self.assertIn(code, (0, 1), report)
         self.assertNotIn('严重', report)
+        self.assertNotIn('NTUSER', report.upper())
         for part in ('会自动勾选', '建议你看看', '仅供了解', '值得注意', '没有删除、移动或修改任何东西', '勾选门槛：7 分', '[10分]'):
             self.assertIn(part, report)
         # With the stricter default the summary may contain no app-data paths. Check redaction with

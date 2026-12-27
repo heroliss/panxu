@@ -177,6 +177,9 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     if dups:
         lines.append(f'重复比对：{dups.get("files", 0):,} 个候选文件，读取 {dups.get("hashed_bytes", 0) / GB:.2f} GB；'
                      + ('已到本次上限，未全部完成。' if dups.get('truncated') else '已完成。'))
+        if dups.get('reference_locations'):
+            lines.append(f'工程引用：查阅 {dups["reference_files"]:,} 个文件，完整核对 '
+                         f'{dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置。')
     titles = {'safe': '会自动勾选（放心清理）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]

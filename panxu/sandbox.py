@@ -424,6 +424,10 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F(f'{u}/Videos/剪辑工程/Render/temp_render_001.mp4', 905 * MB, age=300))
     add(F(f'{u}/Music/歌单/夜曲.mp3', data=_blob(51, 4 * MB + 9, b'ID3'), age=900))
 
+    # Identical transaction logs from the current account must not become duplicate suggestions.
+    for number in (1, 2):
+        add(F(f'{u}/NTUSER.DAT{{demo}}.TxR.{number}.regtrans-ms', data=b'x' * MB, age=3))
+
     # -- another account on this PC (looked through only when an administrator asks for it) --
     o = f'C/Users/{OTHER_USER}'
     add(F(f'{o}/Downloads/游戏大厅_Setup_3.1.exe', 240 * MB, age=640))

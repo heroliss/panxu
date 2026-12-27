@@ -300,6 +300,9 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             top = parts[0]
             if 'appdata' in parts:
                 return True
+            # Skip account hives and their transaction logs before duplicate hashing.
+            if parts[-1].startswith(paths.PROFILE_REGISTRY_PREFIXES) and policy._profile_reason(path):
+                return True
             if top in system_trees or (len(parts) == 1 and top in paths._ROOT_SYSTEM_NAMES - {'users'}):
                 return True
             if top == 'users' and len(parts) > 1 \
@@ -1393,6 +1396,9 @@ def dup_progress(p: dict) -> tuple[float | None, str, str]:
     if p.get('phase') == 'full' and p.get('bytes_total'):
         f = p.get('bytes_done', 0) / p['bytes_total']
         count = f'已比对 {p.get("bytes_done", 0) / 1024**2:,.0f} MB 内容'
+    elif p.get('phase') == 'refs' and p.get('total') and 'searched' in p:
+        f = p.get('done', 0) / p['total']
+        count = f'已查阅 {p["searched"]:,} 个文件'
     elif p.get('total'):
         f = p.get('done', 0) / p['total']
         unit = '个工程位置' if p.get('phase') == 'refs' else '个候选文件'
