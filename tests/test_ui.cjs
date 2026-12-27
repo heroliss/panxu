@@ -7,6 +7,7 @@ require('../web/guide.js');
 assert.strictEqual(PX.guide.find('Ｃ 盘满了')[0].page, 'space');
 assert.strictEqual(PX.guide.find('误删')[0].page, 'history');
 assert.strictEqual(PX.guide.find('相同照片')[0].page, 'dups');
+assert.strictEqual(PX.guide.find('继续查重')[0].page, 'dups');
 assert.strictEqual(PX.guide.find('Gradle')[0].page, 'junk');
 assert.strictEqual(PX.guide.find('隐私')[0].page, 'settings');
 assert.strictEqual(PX.guide.find('隐私')[0].section, 'ai');
@@ -65,6 +66,26 @@ assert.deepStrictEqual(PX.spaceSelection(listed, null, true, picks), { paths: []
 assert.deepStrictEqual(PX.spaceSelection(listed, found, false, picks), {
   paths: ['D:\\here'], targets: ['D:\\here'], bytes: 2 });
 const copyGroups = [{ files: [original, extraCopy] }, { files: [manual, built] }];
+assert.deepStrictEqual(PX.reviewableFindings([{ id: 'empty', kind: 'empty_folders', files: [original] },
+  { id: 'files', files: [original, { path: 'private', account: 'guest' }, { path: 'skip', blocked: 'excluded' }] }]),
+[{ id: 'files', files: [original] }]);
+const namedFile = { name: '最终版.docx', path: 'E:\\文档\\最终版.docx' };
+const namedCopy = { name: '最终版 - 副本.docx', path: 'E:\\存档\\最终版 - 副本.docx',
+  note: '和「最终版.docx」内容完全相同', ai: { reason: '保留最终版.docx' } };
+assert(PX.matchesFilePath(namedFile, '最终版.DOCX'));
+assert(PX.matchesFilePath(namedCopy, 'e:/存档'));
+assert(!PX.matchesFilePath(namedCopy, '最终版.docx'));
+assert(PX.matchesFilePath(namedCopy, ''));
+const readyForReview = { files: [original, { path: 'inside', place: 'project' }] };
+assert.deepStrictEqual(PX.duplicateReviewGroups([readyForReview, { files: [original, built] },
+  { files: [original, { place: 'project', blocked: 'protected' }] }, { files: [original, extraCopy] }]), [readyForReview]);
+const beforeScan = { groups: [{ content_id: 'same', files: [original, extraCopy, built] }] };
+const priorTicks = new Set([original.path, extraCopy.path, 'other']);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ content_id: 'same', files: [built, original, extraCopy] }] }, priorTicks), 0);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ content_id: 'same', files: [original, extraCopy] }] }, priorTicks), 2);
+assert.deepStrictEqual([...priorTicks], ['other']);
+priorTicks.add(original.path);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ ...beforeScan.groups[0], content_id: 'changed' }] }, priorTicks), 1);
 assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set(), 'oldest'), [extraCopy]);
 assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set([original.path]), 'oldest'), []);
 assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set([original.path]), 'oldest', true), []);

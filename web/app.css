@@ -485,6 +485,13 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
 .dup-scope-box[open] > summary .text-link { visibility: hidden; }
 .dup-scope-box .filters { margin-bottom: 3px; }
 .dup-scope { margin: -4px 0 10px; line-height: 1.6; }
+.deferred-scopes summary { gap: 10px; flex-wrap: wrap; }
+.deferred-scopes summary b { color: var(--ink); }
+.deferred-scopes p { margin: 0 0 10px; max-width: 78ch; }
+.deferred-scope { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 18px;
+  padding: 10px 0; border-top: 1px solid var(--rule-2); align-items: center; }
+.deferred-scope .mono-path { overflow-wrap: anywhere; line-height: 1.65; white-space: normal; }
+.deferred-scope:last-child { padding-bottom: 2px; }
 .dup-actions { margin-block: 17px 9px; }
 .bulk-note { margin-bottom: 14px; }
 .folder-list .row { grid-template-columns: 18px 1fr auto; border-bottom: 1px solid var(--rule-2); }

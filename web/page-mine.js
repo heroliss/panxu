@@ -8,8 +8,6 @@
     loaded: false, aiBusy: false, selectedOnly: false, sort: { key: 'order', dir: 'asc' } };
   let root = null;
   const mineSearch = PX.makeSearch('搜索文件名或位置', () => draw(true));
-  const matchMine = (f, x, q) => !q || [x.name, PX.displayPath(x.path), x.note, f.kind_label, f.title, x.ai?.what, x.ai?.reason]
-    .filter(Boolean).join(' ').toLowerCase().includes(q);
   // inside each kind: 盘序's order (the version to keep heads its group, the rest largest first) or the user's
   const order = new WeakMap();
   const SORT = {
@@ -68,8 +66,7 @@
     draw(true);
   }
 
-  async function askAI() {
-    const findings = state.result.findings.filter((f) => f.kind !== 'empty_folders');
+  async function askAI(findings) {
     if (!findings.length) return;
     const init = PX.state.init;
     const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
@@ -78,24 +75,33 @@
       return;
     }
     let preview;
-    try { preview = await PX.api.call('ai_review_preview', { finding_ids: findings.map((f) => f.id) }); } catch (e) { PX.fail(e); return; }
+    const ids = findings.map((f) => f.id);
+    try { preview = await PX.api.call('ai_review_preview', {
+      finding_ids: ids, file_paths: findings.flatMap((f) => f.files.map((x) => x.path)),
+    }); } catch (e) { PX.fail(e); return; }
+    if (!preview.files.length) { PX.toast('当前筛选中没有可复核的文件。'); return; }
+    const content = new Set(preview.content_files.map((f) => f.path));
     let withContent = false;
     const body = h('div',
-      h('div', `会把下面 ${preview.files.length} 个文件的名字、所在文件夹${preview.anonymize ? '（用户名已隐藏）' : ''}、大小和日期发给模型，请它说说每个文件可能是什么、能不能删。不会发送文件本身。`),
-      PX.reviewList(preview.files, (f) => h('div.row', h('div.confirm-item', f.name), h('span.num.small', fmt.bytes(f.size)))));
+      h('div', `仅复核当前筛选中的 ${preview.files.length} 个文件。模型可收到名称、所在文件夹、大小、日期和分类依据。默认不发送文档内容。`),
+      h('div.small.muted', '下方显示本机路径供你核对。' + (preview.anonymize ? '发送时会隐藏路径中的用户名。' : '发送时会包含原始路径。')),
+      PX.reviewList(preview.files, (f) => h('div.row', h('div.confirm-item', h('div.mono-path', PX.displayPath(f.path)),
+        content.has(f.path) ? h('div.small.muted', '文档 · 仅在下方另行勾选时读取开头') : null),
+      h('span.num.small', fmt.bytes(f.size)))));
     if (preview.content_files.length) {
       const box = h('input', { type: 'checkbox', disabled: !preview.content_allowed, onchange: (e) => { withContent = e.target.checked; } });
       body.appendChild(h('label.choice', box, h('div',
         h('div', h('b', `同时发送 ${preview.content_files.length} 个文档的开头内容（约 800 字）`)),
-        h('div.small.muted', preview.content_allowed ? '模型能更准确地判断文档是什么。文档：' + preview.content_files.slice(0, 8).map((f) => f.name).join('、') + (preview.content_files.length > 8 ? ' 等' : '')
-          : '设置中没有允许读取文档内容（「设置 > AI 模型 > 允许读取文档开头」）。'))));
+        h('div.small.muted', preview.content_allowed ? '仅包含清单中标明的文档，开头可能含有个人信息。'
+          : '可在「设置 > AI 与隐私」中允许读取文档开头。'))));
     }
     const ok = await PX.confirm({ title: '让 AI 看看这些文件', body, ok: '发送', wide: true });
     if (!ok) return;
     state.aiBusy = true;
     draw(true);
     try {
-      const r = await PX.api.run('ai_review_files', { finding_ids: findings.map((f) => f.id), include_content: withContent });
+      const r = await PX.api.run('ai_review_files', { finding_ids: ids,
+        file_paths: preview.files.map((f) => f.path), include_content: withContent });
       if (r.errors && r.errors.length) PX.toast(r.errors[0], true);
       await reload();
     } catch (e) { if (!e.cancelled) PX.fail(e); }
@@ -301,11 +307,18 @@
     const top = main.scrollTop;
     const c = PX.clear(root);
     const r = state.result;
+    const q = mineSearch.query.trim().toLowerCase();
+    const chosen = (r?.findings || []).flatMap((f) => f.files).filter((x) => !x.blocked && state.selected.has(x.path));
+    if (!chosen.length) state.selectedOnly = false;
+    const filteredFindings = (r?.findings || []).map((f) => ({ ...f, files: f.files.filter((x) => PX.matchesFilePath(x, q)
+      && (!state.selectedOnly || (!x.blocked && state.selected.has(x.path)))) })).filter((f) => f.files.length);
+    const reviewable = PX.reviewableFindings(filteredFindings);
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '我的文件'),
       h('div.sub', r ? `已查看 ${fmt.count(r.stats.files)} 个文件 · ${fmt.bytes(r.stats.bytes)}`
         : '找出旧安装包、下载残留、多个版本和很久没用过的大文件。')),
     h('div.actions',
-      r && r.findings.length ? h('button.btn', { type: 'button', disabled: state.aiBusy, onclick: askAI }, PX.icon('spark'), state.aiBusy ? 'AI 正在看…' : '让 AI 看看这些文件') : null,
+      r && r.findings.length ? h('button.btn', { type: 'button', disabled: state.aiBusy || !reviewable.length || state.status === 'scanning',
+        onclick: () => askAI(reviewable) }, PX.icon('spark'), state.aiBusy ? 'AI 正在看…' : '让 AI 看看这些文件') : null,
       state.status === 'scanning' ? h('button.btn', { type: 'button', onclick: () => state.jobId && PX.api.cancel(state.jobId) }, '停止')
         : !r ? null : [h('button.btn', { type: 'button', onclick: chooseFolder }, PX.icon('folder'), '选择文件夹整理'),
           h('button.btn', { type: 'button', onclick: () => scan() }, PX.icon('refresh'), '重新整理本机文件')])));
@@ -349,9 +362,6 @@
       (r.stats.cloud_skipped ? `。${r.stats.cloud_skipped} 个只在云端的文件没有读取。` : '') +
       (r.stats.program_dirs ? `。${r.stats.program_dirs} 个程序自己的文件夹（例如解压出来的免安装程序）整个跳过，没有列出里面的文件。` : '') +
       (r.stats.sandbox_dirs ? `${r.stats.program_dirs ? '' : '。'}${r.stats.sandbox_dirs} 个盘序演练环境已跳过。` : ''))));
-    const q = mineSearch.query.trim().toLowerCase();
-    const chosen = r.findings.flatMap((f) => f.files).filter((x) => !x.blocked && state.selected.has(x.path));
-    if (!chosen.length) state.selectedOnly = false;
     if (!r.findings.length) c.appendChild(PX.empty('没有发现需要注意的文件', '已查看的范围里，没有符合整理条件的文件。'));
     else {
       if (!q && !state.selectedOnly) overview(c, r);
@@ -368,10 +378,6 @@
           for (const k of allKinds) allClosed ? state.open.delete('closed:' + k) : state.open.add('closed:' + k);
           draw(true);
         } }, allClosed ? '全部展开' : '全部收起') : null)));
-      const filteredFindings = q || state.selectedOnly
-        ? r.findings.map((f) => ({ ...f, files: f.files.filter((x) => matchMine(f, x, q)
-          && (!state.selectedOnly || (!x.blocked && state.selected.has(x.path)))) })).filter((f) => f.files.length)
-        : r.findings;
       const kinds = [...new Set(filteredFindings.map((f) => f.kind))];
       if (!kinds.length) c.appendChild(PX.empty('没有匹配的文件', '换个关键词试试。'));
       // the backend's order of kinds; each kind is one card
@@ -379,7 +385,7 @@
     }
     if (chosen.length) {
       const size = chosen.reduce((sum, x) => sum + x.size, 0);
-      const hidden = r.findings.reduce((n, f) => n + f.files.filter((x) => !x.blocked && state.selected.has(x.path) && !matchMine(f, x, q)).length, 0);
+      const hidden = r.findings.reduce((n, f) => n + f.files.filter((x) => !x.blocked && state.selected.has(x.path) && !PX.matchesFilePath(x, q)).length, 0);
       c.appendChild(h('div.actionbar.review-bar', h('div.grow', h('b', `已选 ${chosen.length} 项`),
         PX.hiddenPicks(hidden, () => { mineSearch.query = ''; state.selectedOnly = true; draw(); }),
         h('div.small.muted', '移入回收站 ' + fmt.bytes(size) + ' · 暂不释放空间')),

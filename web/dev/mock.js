@@ -528,9 +528,12 @@
       (f) => ({ files: Math.round(f * (roots ? 120 : 18233)), dirs: Math.round(f * (roots ? 18 : 3061)), current: roots ? roots[0] : U + '\\Documents' })),
     insights_result: () => insights,
     insights_delete: ({ paths_to_delete }) => job(2, { done: paths_to_delete, freed: 1 * GB, failed: 0, failures: [], mode: 'recycle' }),
-    ai_review_preview: () => ({ files: findings.filter((f) => f.kind !== 'empty_folders').flatMap((f) => f.files).map((x) => ({ path: x.path, name: x.name, size: x.size })),
-      content_files: [{ path: U + '\\Documents\\毕业论文.docx', name: '毕业论文.docx' }, { path: U + '\\Documents\\毕业论文(1).docx', name: '毕业论文(1).docx' }],
-      content_allowed: !!settings.ai.send_file_content, anonymize: true }),
+    ai_review_preview: ({ file_paths }) => {
+      const files = findings.filter((f) => f.kind !== 'empty_folders').flatMap((f) => f.files)
+        .filter((f) => !f.account && !f.blocked && file_paths.includes(f.path));
+      return { files, content_files: files.filter((f) => /\.(docx|txt|md)$/i.test(f.name)),
+        content_allowed: !!settings.ai.send_file_content, anonymize: true };
+    },
     ai_review_files: () => job(5, { files: {}, usage: { requests: 1 }, errors: [] }),
     large_ai_review: ({ files }) => job(5, () => { for (const f of largeFiles) if (files.includes(f.path)) f.ai = { verdict: 'archive', verdict_label: '建议归档', what: '很久以前的录像或备份', reason: '一年多没改过，体积大，适合移到移动硬盘' };
       return { files: {}, usage: { requests: 1 }, errors: [], sent: files.length }; }),
@@ -687,7 +690,10 @@
       { id: 4, size: 8 * MB, wasted: 8 * MB, files: [
         { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
         { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
-    ], stats: { files: 18233, groups: 5, wasted: 2.1 * GB, seconds: 18,
+    ], stats: { files: 18233, groups: 5, wasted: 2.1 * GB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
+      hash_limit: 16 * GB, deferred_files: 1238, truncated: true,
+      deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
+        { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
       references_complete: false, reference_completed: 1, reference_locations: 2 } }, (f) => f > 0.7
       ? { phase: 'refs', searched: Math.round(f * 310), done: 1, total: 2 }
       : { phase: f < 0.3 ? 'listing' : f < 0.55 ? 'quick' : 'full', files: Math.round(f * 18233),

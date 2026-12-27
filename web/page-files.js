@@ -5,10 +5,8 @@
 
   // ------------------------------------------------------------------ large files
   const large = { min: 100, category: '', older: 0, rows: null, loadedFor: null, scanInfo: null, selectedOnly: false, selected: PX.sel.paths,
-    sort: { key: 'size', dir: 'desc' }, aiBusy: false };
+    sort: { key: 'size', dir: 'desc' }, aiBusy: false, request: 0, limit: 500, more: false, loading: false };
   const largeSearch = PX.makeSearch('搜索文件名或路径', () => drawLarge());
-  const matchLarge = (f, q) => !q || [f.name, PX.displayPath(f.path), f.category_label, f.ai?.what, f.ai?.reason]
-    .filter(Boolean).join(' ').toLowerCase().includes(q);
   const FILE_VERDICT = { keep: 'warn', delete: 'good', archive: 'info', review: '' };
   const LARGE_SORT = {
     name: { label: '名称', kind: 'text', get: (f) => f.name },
@@ -22,17 +20,27 @@
     ['image', '图片'], ['audio', '音频'], ['document', '文档'], ['data', '数据库/日志'], ['other', '其他']];
   let largeRoot = null;
 
-  async function loadLarge() {
+  async function loadLarge(limit = 500) {
+    const request = ++large.request;
+    large.loading = true;
     try {
-      const r = await PX.api.call('large_files', { min_mb: large.min, category: large.category, older_days: large.older });
+      const r = await PX.api.call('large_files', { min_mb: large.min, category: large.category, older_days: large.older, limit });
+      if (request !== large.request) return;
       large.rows = r.files;
+      large.limit = limit;
+      large.more = !!r.more;
       large.loadedFor = r.scanned_at;
-    } catch (e) { PX.fail(e); large.rows = []; }
+    } catch (e) {
+      if (request !== large.request) return;
+      PX.fail(e); large.rows = []; large.more = false;
+    }
+    large.loading = false;
     drawLarge();
   }
 
   // 「让 AI 看看这些文件」: the listed files (not the system ones) as far as the request budget goes
-  async function askLarge() {
+  async function askLarge(todo) {
+    if (large.loading) return;
     const init = PX.state.init;
     const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
     if (!init.has_key && preset.needs_key !== false) {
@@ -40,14 +48,13 @@
       return;
     }
     // the ones AI has not seen yet, biggest first, as many as the request budget holds
-    const todo = (large.rows || []).filter((f) => !f.blocked && !f.ai);
     const files = todo.slice(0, Math.max(1, init.settings.ai.max_requests) * 30);
     if (!files.length) { PX.toast('列表里的文件 AI 都看过了'); return; }
     const ok = await PX.confirm({ title: '让 AI 看看这些大文件', ok: '发送', wide: true, body: h('div',
-      h('div', `会把下面 ${files.length} 个文件的名字、所在文件夹${init.settings.ai.anonymize_paths ? '（用户名已隐藏）' : ''}、大小、类型和日期发给模型，` +
+      h('div', `仅复核当前列表内的 ${files.length} 个文件。会把文件名、所在文件夹${init.settings.ai.anonymize_paths ? '（发送时隐藏用户名）' : ''}、大小、类型、日期和用途说明发给模型，` +
         '请它说说每个文件可能是什么、能删、该留，还是适合移到移动硬盘或网盘。不会发送文件本身。'),
       files.length < todo.length ? h('div.small.muted', `还有 ${todo.length - files.length} 个更小的文件超出了这次的「请求上限」，看完这些后再点一次就会发送。`) : null,
-      h('div.confirm-list', files.map((f) => h('div.row', h('div.sub', f.name), h('span.num.small', fmt.bytes(f.size)))))) });
+      PX.reviewList(files, (f) => h('div.row', h('div.confirm-item.mono-path', PX.displayPath(f.path)), h('span.num.small', fmt.bytes(f.size))))) });
     if (!ok) return;
     large.aiBusy = true;
     drawLarge();
@@ -55,7 +62,7 @@
       const r = await PX.api.run('large_ai_review', { files: files.map((f) => f.path) });
       if (r.errors && r.errors.length) PX.toast(r.errors[0], true);
       large.aiBusy = false;
-      await loadLarge();
+      await loadLarge(large.limit);
       return;
     } catch (e) { if (!e.cancelled) PX.fail(e); }
     large.aiBusy = false;
@@ -70,11 +77,13 @@
     const top = main.scrollTop;
     const c = PX.clear(largeRoot);
     const space = PX.space.state;
-    const askable = (large.rows || []).some((f) => !f.blocked && !f.ai);
+    const q = largeSearch.query.trim().toLowerCase();
+    const rows = (large.rows || []).filter((f) => PX.matchesFilePath(f, q) && (!large.selectedOnly || large.selected.has(f.path)));
+    const askable = rows.filter((f) => !f.blocked && !f.ai && !f.account);
     const scannedName = large.scanInfo ? (large.scanInfo.root.virtual ? large.scanInfo.root.name : PX.displayPath(large.scanInfo.root.path)) : '';
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '大文件'),
-      h('div.sub', scannedName ? `来自对 ${scannedName} 的扫描，最多列出 5000 个最大的文件` : '列出磁盘上最大的文件')),
-      large.scanInfo && large.rows ? h('div.actions', h('button.btn', { type: 'button', disabled: large.aiBusy || !askable, onclick: askLarge },
+      h('div.sub', scannedName ? `来自 ${scannedName} 的空间扫描，最多保留最大的 5,000 个文件。` : '列出磁盘上最大的文件')),
+      large.scanInfo && large.rows ? h('div.actions', h('button.btn', { type: 'button', disabled: large.aiBusy || !askable.length, onclick: () => askLarge(askable) },
         PX.icon('spark'), large.aiBusy ? 'AI 正在看…' : '让 AI 看看这些文件')) : null));
     if (space.status === 'scanning') {
       c.appendChild(PX.empty('正在扫描磁盘空间', '空间分析完成后，这里会自动列出最大的文件。'));
@@ -97,10 +106,10 @@
     c.appendChild(filters);
     c.appendChild(h('div.chips', { style: { marginBottom: '16px' } }, CATS.map(([v, label]) =>
       h('button.chip' + (large.category === v ? '.on' : ''), { type: 'button', onclick: () => { large.category = v; loadLarge(); } }, label))));
-    const q = largeSearch.query.trim().toLowerCase();
+    if (large.more) c.appendChild(PX.notice(`已加载 ${fmt.count(large.rows.length)} 个文件。搜索和 AI 复核只针对已加载的列表。`, 'info',
+      h('button.btn.small', { type: 'button', onclick: () => loadLarge(large.limit + 500) }, '继续加载（最多 500 项）')));
     if (large.selectedOnly) c.appendChild(PX.notice('只显示本次结果中已勾选的大文件。', 'info',
       h('button.btn.small', { type: 'button', onclick: () => { large.selectedOnly = false; drawLarge(); } }, '显示全部')));
-    const rows = large.rows.filter((f) => matchLarge(f, q) && (!large.selectedOnly || large.selected.has(f.path)));
     // by type, for the whole list: a row filters to that type
     // (files you cannot delete here, like pagefile.sys, are left out)
     const free = rows.filter((f) => !f.blocked);
@@ -123,7 +132,8 @@
       h('span.sort-pair', head('name'), head('path'), rows.some((f) => f.ai) ? head('ai') : null),
       head('category'), head('mtime', 'r'), head('size', 'r'), h('span')));
     const list = c.appendChild(h('div.list'));
-    if (!rows.length) list.appendChild(PX.empty(q ? '没有匹配的文件' : '没有符合条件的文件', q ? '换个关键词试试。' : '换个筛选条件试试。'));
+    if (!rows.length) list.appendChild(PX.empty(large.more ? '已加载的文件中没有匹配项' : q ? '没有匹配的文件' : '没有符合条件的文件',
+      large.more ? '可以继续加载下一批，当前搜索词会保留。' : q ? '换个关键词试试。' : '换个筛选条件试试。'));
     for (const f of rows) {
       const box = h('input', { type: 'checkbox', checked: large.selected.has(f.path), disabled: !!f.blocked, title: f.blocked || '',
         'aria-label': '选择 ' + f.name,
@@ -145,7 +155,7 @@
       barEl.hidden = !sel.length;
       if (!sel.length) return;
       const size = sel.reduce((s, f) => s + f.size, 0);
-      const hidden = sel.filter((f) => !matchLarge(f, q)).length;
+      const hidden = sel.filter((f) => !PX.matchesFilePath(f, q)).length;
       barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件`),
         PX.hiddenPicks(hidden, () => { largeSearch.query = ''; large.selectedOnly = true; drawLarge(); })));
       barEl.appendChild(h('button.btn', { type: 'button', onclick: () => { for (const f of sel) large.selected.delete(f.path); large.selectedOnly = false; drawLarge(); } }, '取消选择'));
@@ -154,8 +164,9 @@
         barEl.appendChild(h('button.btn', { type: 'button', onclick: () => PX.reveal(sel[0].path) }, PX.icon('folder'), '打开位置'));
       }
       barEl.appendChild(h('button.btn.primary', { type: 'button', onclick: async () => {
+        if (large.loading) return;
         const r = await PX.deleteFlow({ paths: sel.map((f) => f.path), title: `删除 ${sel.length} 个文件`, source: 'large_files' });
-        if (r) { r.done.forEach((p) => large.selected.delete(p)); loadLarge(); }
+        if (r) { r.done.forEach((p) => large.selected.delete(p)); loadLarge(large.limit); }
       } }, PX.icon('trash'), '删除…'));
     }
     bar();
@@ -176,8 +187,7 @@
     jobId: null, shown: 60, selectedOnly: false, sort: { key: 'wasted', dir: 'desc' } };
   let dupRoot = null;
   const dupSearch = PX.makeSearch('搜索文件名或路径', () => drawDups(true));
-  const matchDupGroup = (g, q) => !q || g.files.some((f) =>
-    [PX.displayPath(f.path), PX.placeText(f), f.ai?.reason].filter(Boolean).join(' ').toLowerCase().includes(q));
+  const matchDupGroup = (g, q) => !q || g.files.some((f) => PX.matchesFilePath(f, q));
   const fileName = (p) => (p || '').split('\\').pop();
   const DUP_SORT = {
     wasted: { label: '副本占用', kind: 'num', get: (g) => g.wasted },
@@ -198,27 +208,24 @@
     PX.toast(add.length ? `新勾选 ${add.length} 个副本，已有选择未改动` : '当前没有可批量添加的副本。保留手动选择和需要逐项判断的文件。');
   }
 
-  // groups worth the model's view: a copy sits in a program's folder, a code project or next to one
-  const unclear = () => (dup.result ? dup.result.groups.filter((g) => g.files.some((f) => f.place)) : []);
-
-  async function askAI() {
-    const groups = unclear();
+  async function askAI(groups) {
+    if (!groups.length || PX.workBlocked()) return;
     const init = PX.state.init;
     const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
     if (!init.has_key && preset.needs_key !== false) {
       if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
       return;
     }
-    const copies = groups.reduce((s, g) => s + g.files.length, 0);
+    const copies = groups.flatMap((g) => g.files);
     const ok = await PX.confirm({ title: '让 AI 看看这些副本', ok: '发送', wide: true, body: h('div',
-      h('div', `会把 ${groups.length} 组、共 ${copies} 个副本的路径${init.settings.ai.anonymize_paths !== false ? '（用户名已隐藏）' : ''}和修改日期，`
-        + '以及盘序查到的情况（在程序、工程里还是工程旁边，工程里有没有文件提到它）发给模型，请它说说每组里哪一份更推荐删除、哪一份要谨慎。不会发送文件本身。'),
-      h('div.confirm-list', groups.slice(0, 60).flatMap((g) => g.files).map((f) => h('div.row', h('div.sub', PX.displayPath(f.path)))))) });
+      h('div', `仅复核当前列表中的 ${groups.length} 组，共 ${copies.length} 个副本。每组都会包含所有副本，方便比较保留哪一份。`),
+      h('div.small.muted', `模型可收到路径${init.settings.ai.anonymize_paths !== false ? '（发送时隐藏用户名）' : ''}、修改日期、工程位置和引用线索。不会发送文件内容，达到请求上限后停止。`),
+      PX.reviewList(copies, (f) => h('div.row', h('div.confirm-item.mono-path', PX.displayPath(f.path))))) });
     if (!ok) return;
     dup.aiBusy = true;
     drawDups(true);
     try {
-      const r = await PX.api.run('dup_ai_review', { group_ids: groups.map((g) => g.id) });
+      const r = await PX.api.run('dup_ai_review', { group_ids: groups.map((g) => g.id), file_paths: copies.map((f) => f.path) });
       for (const g of dup.result.groups) for (const f of g.files) if (r.copies[f.path]) f.ai = r.copies[f.path];
       if (r.errors && r.errors.length) PX.toast(r.errors[0], true);
     } catch (e) { if (!e.cancelled) PX.fail(e); }
@@ -228,6 +235,7 @@
 
   async function scanDups() {
     if (PX.workBlocked()) return;
+    const previous = dup.result;
     dup.status = 'scanning';
     dup.scopeOpen = false;
     dup.selectedOnly = false;
@@ -240,8 +248,13 @@
         dup.progress = PX.duplicateProgress(p, dup.progress.fraction);
         drawDups(true);
       }, (id) => { dup.jobId = id; });
-      // A scan does not select personal files. Keep any explicit choices made on another page.
-    } catch (e) { if (!e.cancelled) PX.fail(e); }
+      const cleared = PX.reconcileCopies(previous, dup.result, dup.selected);
+      if (cleared) PX.toast(`有 ${cleared} 份副本的内容、分组或可用状态发生变化。请重新核对后再勾选。`);
+    } catch (e) {
+      dup.result = previous;
+      dup.scopeOpen = true;
+      if (!e.cancelled) PX.fail(e);
+    }
     dup.status = 'idle';
     dup.jobId = null;
     dup.shown = 60;
@@ -267,6 +280,31 @@
       }
     } catch (e) { PX.fail(e); }
     drawDups();
+  }
+
+  function deferredScopes(c, stats) {
+    const choices = stats.deferred_scopes || [];
+    if (!choices.length) return;
+    const details = c.appendChild(h('details.fold-chart.deferred-scopes',
+      h('summary', PX.icon('chev'), h('b', '哪些位置值得继续比对'), h('span.small.muted', `${choices.length} 个建议范围`)),
+      h('p.small.muted', '以下只统计因读取上限暂缓的部分同大小文件。内容是否相同还未确认。填入范围后可继续调整，重新查找才会读取文件。文件夹查找可能耗时较长。')));
+    details.open = !!dup.hintsOpen;
+    details.ontoggle = () => { if (details.isConnected) dup.hintsOpen = details.open; };
+    for (const hint of choices) {
+      const folders = PX.topRoots(hint.roots);
+      const active = sameRoots(dup.roots || [], folders);
+      details.appendChild(h('div.deferred-scope', h('div', folders.map((p) => h('div.mono-path', PX.displayPath(p)))),
+        h('span.small.muted', `${fmt.count(hint.files)} 个候选文件`),
+        h('button.btn.small', { type: 'button', disabled: active, 'aria-label': '填入查找范围 ' + folders.map((p) => PX.displayPath(p)).join('、'),
+          onclick: () => {
+            dup.roots = folders.slice();
+            dup.scopeOpen = true;
+            dup.hintsOpen = false;
+            drawDups();
+            dupRoot.querySelector('.dup-scope-box summary')?.focus();
+            document.getElementById('main').scrollTop = 0;
+          } }, active ? '已填入' : '填入范围')));
+    }
   }
 
   function drawDups(soft) {
@@ -334,6 +372,7 @@
     const limits = PX.duplicateLimits(dup.result.stats);
     if (limits) c.appendChild(PX.notice(`${limits}。已列出的副本均已校验内容。选择具体文件夹可缩小范围重新查找。`, 'warn',
       h('button.btn.small', { type: 'button', disabled: busy, onclick: () => onlyFolder(true) }, '选一个文件夹重新查找')));
+    deferredScopes(c, dup.result.stats);
     if (!dup.result.groups.length) { c.appendChild(PX.empty('暂未找到重复文件', '已完成比对的文件中没有发现内容相同的副本。')); return; }
 
     const KEEP_LABELS = { oldest: '最早的', newest: '最新的', shortest: '路径最短的' };
@@ -343,17 +382,18 @@
     const displayed = PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted').slice(0, dup.shown);
     const visible = new Set(displayed.flatMap((g) => g.files.map((f) => f.path)));
     const eligible = PX.suggestCopies(displayed, dup.selected, dup.keep).length;
+    const unclear = PX.duplicateReviewGroups(displayed);
     c.appendChild(h('div.filters.dup-actions',
       h('div.filter-label', { role: 'group', 'aria-label': '优先保留' }, '优先保留', PX.seg(Object.entries(KEEP_LABELS), dup.keep, (v) => { dup.keep = v; drawDups(true); })),
       h('button.btn.small', { type: 'button', disabled: !eligible, onclick: () => selectCopies(displayed) },
         eligible ? `按规则勾选 ${eligible} 个副本` : '暂无可批选副本'),
       h('div', { style: { flex: 1 } }),
-      unclear().length ? h('button.btn', { type: 'button', disabled: dup.aiBusy, onclick: askAI,
+      unclear.length ? h('button.btn', { type: 'button', disabled: dup.aiBusy, onclick: () => askAI(unclear),
         title: '程序、工程里或工程旁边的副本不好判断：请模型结合路径和盘序查到的情况，说说每一份能不能删' },
-      PX.icon('spark'), dup.aiBusy ? 'AI 正在看…' : `让 AI 看看这 ${unclear().length} 组`) : null,
+      PX.icon('spark'), dup.aiBusy ? 'AI 正在看…' : `让 AI 看看这 ${unclear.length} 组`) : null,
       dup.result.groups.some((g) => g.files.some((f) => f.ai)) ? h('button.btn', { type: 'button', disabled: !PX.suggestCopies(displayed, dup.selected, dup.keep, true).length, onclick: () => selectCopies(displayed, true) }, '按 AI 建议勾选') : null));
     const anyAI = dup.result.groups.some((g) => g.files.some((f) => f.ai));
-    c.appendChild(h('div.small.muted.bulk-note', '批量勾选仅对已显示、还没勾选过的组生效。工程、程序和已识别的源文件与备份需逐项确认。'));
+    c.appendChild(h('div.small.muted.bulk-note', '批量勾选仅对当前显示、没有勾选的组生效。工程、程序和已识别的源文件与备份需逐项确认。'));
     if (dup.selectedOnly) c.appendChild(PX.notice('只显示有勾选的组，方便同时核对保留的文件。', 'info',
       h('button.btn.small', { type: 'button', onclick: () => { dup.selectedOnly = false; drawDups(true); } }, '显示全部')));
     c.appendChild(h('div.list-tools',

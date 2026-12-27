@@ -183,6 +183,33 @@
   PX.suggestCopies = (groups, selected, mode, byAI = false) => groups
     .filter((g) => !g.files.some((f) => selected.has(f.path)))
     .flatMap((g) => PX.bulkCopies(g.files, mode, byAI));
+  // Notes and AI advice can mention a different filename. Keep the search and review scope tied to the file itself.
+  PX.matchesFilePath = (file, q) => !q || [file.name, PX.displayPath(file.path)]
+    .some((text) => text && text.toLowerCase().includes(q.replaceAll('/', '\\').toLowerCase()));
+  PX.duplicateReviewGroups = (displayed) => displayed.filter((g) => g.files.some((f) => f.place)
+    && g.files.some((f) => !f.ai) && g.files.every((f) => !f.blocked && !f.account));
+  PX.reviewableFindings = (findings) => findings.filter((f) => f.kind !== 'empty_folders')
+    .map((f) => ({ id: f.id, files: f.files.filter((x) => !x.blocked && !x.account) })).filter((f) => f.files.length);
+  // A narrower scan can omit the keeper. A matching path alone is insufficient
+  // to carry a decision to different content or a different set of copies.
+  PX.reconcileCopies = (before, after, selected) => {
+    if (!before || !after || !selected.size) return 0;
+    const previous = new Map();
+    for (const g of before.groups) for (const f of g.files) if (selected.has(f.path)) previous.set(f.path, g);
+    let cleared = 0;
+    for (const g of after.groups) {
+      const paths = new Set(g.files.map((f) => f.path));
+      const checked = new Map();
+      for (const f of g.files) {
+        const old = previous.get(f.path);
+        if (!old) continue;
+        if (!checked.has(old)) checked.set(old, !!g.content_id && g.content_id === old.content_id
+          && paths.size === old.files.length && old.files.every((x) => paths.has(x.path)));
+        if ((f.blocked || !checked.get(old)) && selected.delete(f.path)) cleared++;
+      }
+    }
+    return cleared;
+  };
   PX.actionableFolders = (suggestions, selected) => suggestions.filter((s) =>
     !s.blocked && !s.expanded && ['clean', 'review'].includes(s.verdict) && selected.has(s.path));
   PX.hiddenPicks = (n, show) => n ? h('button.text-link.hidden-selection', { type: 'button', onclick: show },
