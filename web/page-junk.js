@@ -6,6 +6,7 @@
   const state = { status: 'idle', results: {}, selected: PX.sel.rules, progress: {}, expanded: new Set(),
     openGroups: new Set(), lastClean: null, jobId: null, touched: false, filter: 'all', chartOpen: false, sort: { key: 'size', dir: 'desc' } };
   const search = PX.makeSearch('搜索规则或程序', () => rerender(true));
+  function edited() { state.touched = true; PX.sel.followRules = false; }
 
   const rules = () => PX.state.init.rules;
   const ruleById = (id) => rules().find((r) => r.id === id);
@@ -90,7 +91,11 @@
         (jobId) => { state.jobId = jobId; });
       state.filter = 'all';
       state.lastClean = null;
+      PX.sel.reconcileRules(rows);
       adopt(rows);
+      await PX.home?.reload();
+      const changes = rows.filter((r) => r.reset_pick).length;
+      if (changes) PX.toast(`${changes} 项新增或范围有变化，需要单独核对。其他有效勾选已保留。`);
     } catch (e) {
       state.status = Object.keys(state.results).length ? 'done' : 'idle';
       if (!e.cancelled) PX.fail(e);
@@ -134,7 +139,7 @@
         (jobId) => { state.jobId = jobId; });
       state.lastClean = result;
       state.selected.clear();
-      state.touched = true;
+      edited();
       state.filter = 'all';
       search.query = '';
     } catch (e) {
@@ -191,14 +196,14 @@
     if (res.running?.length && res.available) flags.appendChild(PX.closedButton());
     if (!blocked) {
       if (res.needs_admin) flags.appendChild(PX.tag('部分需要管理员', 'info', 'lock'));
-      if (!bulk) flags.appendChild(PX.tag(res.review_changed ? '范围已变，请核对' : '需单独选择', 'warn'));
+      if (!bulk) flags.appendChild(PX.manualSelectionTag(res, checked));
       if (res.held?.length || res.busy_files) flags.appendChild(PX.tag('已扣除占用部分', 'info'));
       if (res.unreadable || res.error) flags.appendChild(PX.tag('部分未查到', 'warn'));
     }
     if (rule.slow) flags.appendChild(PX.tag('耗时较长'));
     const box = h('input', { type: 'checkbox', checked, disabled: !!blocked || !!busy, 'aria-label': '选择 ' + rule.name,
       onclick: (e) => e.stopPropagation(),
-      onchange: (e) => { state.touched = true; e.target.checked ? state.selected.add(rule.id) : state.selected.delete(rule.id); syncRail(); rerender(true); } });
+      onchange: (e) => { edited(); e.target.checked ? state.selected.add(rule.id) : state.selected.delete(rule.id); syncRail(); rerender(true); } });
     const sizeText = blocked && !res.size ? '—' : res.size == null ? '无法估算' : fmt.bytes(res.size);
     const isOpen = state.expanded.has(rule.id);
     const toggle = () => {
@@ -341,7 +346,7 @@
       const gsize = shown.some(ready) ? PX.directEstimate(estimate(shown)) : '';
       const can = busy ? [] : shown.filter((r) => status(r).bulk);
       const box = PX.groupBox(can.length, can.filter((r) => state.selected.has(r.id)).length, (on) => {
-        state.touched = true;
+        edited();
         for (const r of can) on ? state.selected.add(r.id) : state.selected.delete(r.id);
         syncRail();
         rerender(true);
@@ -373,7 +378,7 @@
         h('div.grow', h('b', `已选 ${n} 项`),
           PX.hiddenPicks(outside, () => showFilter('selected')),
           h('div.small.muted', '预计直接释放 ' + PX.directEstimate(estimate(chosen)) + ' · 不经过回收站')),
-        !busy && n ? h('button.btn', { type: 'button', onclick: () => { state.touched = true; state.selected.clear(); syncRail(); rerender(true); } }, '全部取消') : null,
+        !busy && n ? h('button.btn', { type: 'button', onclick: () => { edited(); state.selected.clear(); syncRail(); rerender(true); } }, '全部取消') : null,
         h('button.btn.primary', { type: 'button', disabled: !n || busy, onclick: clean }, PX.icon('broom'),
           state.status === 'cleaning' ? '正在清理…' : `核对并清理 ${n} 项`)));
     }
@@ -411,7 +416,7 @@
     if (state.status === 'scanning' || state.status === 'cleaning') return;
     try {
       const rows = await PX.api.call('junk_result');
-      if (elevated) PX.sel.afterElevation(rows || []);
+      if (elevated) PX.sel.reconcileRules(rows || []);
       if (rows !== null) { adopt(rows); rerender(true); return; }
     } catch (e) { if (elevated) PX.sel.rules.clear(); }
     invalidate();

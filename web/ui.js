@@ -189,6 +189,11 @@
     `其中 ${n} 项未显示，查看已选`) : null;
   PX.bulkPlanItem = (it) => !PX.manualFile(it) && !it.review_changed
     && (!!it.eligible || (it.personal === true && it.action === 'recycle')) && ['delete', 'recycle'].includes(it.action);
+  PX.manualSelectionTag = (item, checked) => {
+    const text = checked ? (item.review_changed ? '范围更新 · 已手选' : '已手选')
+      : item.review_changed ? '范围已变，请核对' : '需单独选择';
+    return PX.tag(text, checked ? 'info' : 'warn');
+  };
   // An inaccessible location is not an empty one. Only candidates which can be
   // selected now count towards the estimate, even when other rows have sizes.
   PX.junkStatus = (rule, result, admin) => {
@@ -433,7 +438,8 @@
     const personal = plan.personal_scan || {};
     return [
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
-        note: `按缓存和临时文件规则检查${cov.junk ? ` · ${cov.junk.rules} 条规则` : ''}` },
+        note: `按缓存和临时文件规则检查${cov.junk ? ` · ${cov.junk.rules} 条规则` : ''}`
+          + (cov.junk?.refreshed_at ? ' · 单独重扫于 ' + PX.fmt.datetime(cov.junk.refreshed_at) : '') },
       { page: 'space', name: '空间分析 · 大文件', status: !space ? '未检查' : space.incomplete ? '有跳过项' : '已检查',
         note: space ? [space.files != null && `已统计 ${PX.fmt.count(space.files)} 个文件`,
           space.denied > 0 && `${PX.fmt.count(space.denied)} 处无法读取`,
@@ -509,13 +515,15 @@
     options.ai_scopes?.[key] !== false && (!PX.checkupScopeParent[key] || options[PX.checkupScopeParent[key][0]] !== false));
 
   PX.sel = {
-    rules: new Set(), paths: new Set(), items: new Set(),
+    rules: new Set(), paths: new Set(), items: new Set(), followRules: true,
     export() { return Object.fromEntries(['rules', 'paths', 'items'].map((k) => [k, [...this[k]]])); },
     restore(value) {
+      this.followRules = false;
       for (const k of ['rules', 'paths', 'items']) this.replace(this[k], (value?.[k] || []).filter((v) => typeof v === 'string'));
     },
-    afterElevation(rows) {
-      const stable = new Set(rows.filter((r) => r.available && !r.blocked && !r.scope_blocked && !r.review_changed)
+    reconcileRules(rows) {
+      const stable = new Set(rows.filter((r) => r.available && !r.blocked && !r.scope_blocked
+        && !(r.reset_pick ?? r.review_changed))
         .map((r) => r.id));
       for (const id of this.rules) if (!stable.has(id)) this.rules.delete(id);
     },

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from helpers import TempDirTest
 
-from panxu import ai_client, paths, sandbox
+from panxu import ai_client, fsops, paths, sandbox
 from panxu.api import Backend, Bridge
 
 
@@ -128,6 +128,58 @@ class CheckupTest(TempDirTest):
             if item['kind'] == 'rule':
                 self.assertEqual((item['score'], item['selected']),
                                  (rows[item['rule']]['score'], rows[item['rule']]['selected']))
+
+    def test_rescan_shares_review_but_does_not_transfer_a_tick_to_a_different_scope(self):
+        plan = self.checkup(use_ai=False)
+        before = {r['id']: r for r in self.call('junk_result')}
+        old = before['user_temp']
+        first = [dict(r) for r in before.values()]
+        changed = next(r for r in first if r['id'] == 'user_temp')
+        changed.update(size=old['size'] + 4096, count=old['count'] + 1)
+        expanded = next(r for r in first if r['id'] == 'wer')
+        expanded.update(review={'roots': [*expanded['review']['roots'], 'extra-test-root']})
+        next(r for r in first if r['id'] == 'edge').update(available=False, size=0, count=0)
+        preserved = [i['id'] for i in plan['items'] if i['kind'] != 'rule']
+        with patch.object(self.backend.junk, 'scan', return_value=first):
+            rows = {r['id']: r for r in self.wait(self.call('junk_scan'))}
+        fresh = self.call('plan')
+        self.assertEqual(fresh['id'], plan['id'])
+        self.assertCountEqual(preserved, [i['id'] for i in fresh['items'] if i['kind'] != 'rule'])
+        rules = {i['rule']: i for i in fresh['items'] if i['kind'] == 'rule'}
+        self.assertNotIn('edge', rules)
+        self.assertEqual(rules['user_temp']['size'], old['size'] + 4096)
+        for key in ('user_temp', 'wer'):
+            self.assertTrue(rows[key]['reset_pick'])
+            self.assertEqual(rules[key]['review'], rows[key]['review'])
+            self.assertEqual(rules[key]['group'], 'review')
+            for item in (rules[key], rows[key]):
+                self.assertTrue(item['review_changed'])
+                self.assertFalse(item['selected'] or item['eligible'])
+                self.assertIn('重新核对', item['basis'][-1])
+        # An unchanged follow-up should preserve a manual tick, never make it a bulk suggestion.
+        again = [{k: v for k, v in row.items() if k not in ('review_changed', 'reset_pick')} for row in first]
+        with patch.object(self.backend.junk, 'scan', return_value=again):
+            stable = {r['id']: r for r in self.wait(self.call('junk_scan'))}['user_temp']
+        self.assertFalse(stable.get('reset_pick'))
+        self.assertTrue(stable['review_changed'])
+        self.assertFalse(stable['eligible'])
+
+    def test_stopped_checkup_does_not_replace_the_scope_of_an_older_plan(self):
+        original = [{'id': 'user_temp', 'review': {'roots': ['original']}}]
+        self.backend.junk_rows = original
+        self.backend.plan = {'id': 'existing', 'items': []}
+        def stop_after_junk(backend, job, options):
+            backend.junk_rows = [{'id': 'user_temp', 'review': {'roots': ['new']}}]
+            raise fsops.Cancelled()
+        with patch('panxu.checkup.run', side_effect=stop_after_junk):
+            job_id = self.call('checkup')
+            for _ in range(100):
+                result = self.call('job', job_id=job_id)
+                if result['status'] != 'running':
+                    break
+                time.sleep(0.01)
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(self.call('junk_result'), original)
 
     def test_home_options_scope_all_scan_stages_and_do_not_reuse_previous_ai(self):
         self.call('settings_save', changes={'checkup': {'other_drives': False, 'use_ai': False}})

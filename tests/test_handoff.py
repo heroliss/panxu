@@ -138,7 +138,17 @@ class HandoffTest(TempDirTest):
         self.assertFalse(items['wer']['selected'])
         self.assertEqual(items['wer']['group'], 'review')
         self.assertTrue(items['wer']['review_changed'])
-        self.assertTrue(next(r for r in self.b.junk_rows if r['id'] == 'wer')['review_changed'])
+        revised = next(r for r in self.b.junk_rows if r['id'] == 'wer')
+        self.assertTrue(revised['review_changed'] and revised['reset_pick'])
+        # The user confirmed that new scope. A later hand-off does not remove
+        # this explicit choice or turn it into an automatic suggestion.
+        self.b.resume = {'refresh_pending': True, 'selection': {'rules': ['wer']}}
+        with patch.object(self.b.junk, 'scan', return_value=[{**expanded, 'review': extra}, dict(stable)]):
+            plan = self.wait(self.b, self.b.m_admin_refresh())
+        manual = next(i for i in plan['items'] if i.get('rule') == 'wer')
+        self.assertTrue(manual['selected'] and manual['review_changed'])
+        self.assertFalse(manual['eligible'])
+        self.assertFalse(next(r for r in self.b.junk_rows if r['id'] == 'wer')['reset_pick'])
 
     def test_supplement_preserves_handled_rule_even_when_it_is_now_empty(self):
         self.wait(self.b, self.b.m_checkup({'use_ai': False, 'apps_services': False}))

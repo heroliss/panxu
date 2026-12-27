@@ -20,9 +20,14 @@ require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
-PX.sel.afterElevation([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
+PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
   { id: 'new', available: true, selected: true }, { id: 'busy', available: true, blocked: 'in use' }]);
 assert.deepStrictEqual(PX.sel.export(), { rules: ['same'], paths: ['mine'], items: [] });
+assert.strictEqual(PX.sel.followRules, false);
+PX.sel.restore({ rules: ['same', 'changed', 'manually-reviewed', 'vanished'], paths: ['file'] });
+PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'changed', available: true, review_changed: true, reset_pick: true },
+  { id: 'manually-reviewed', available: true, review_changed: true, reset_pick: false }]);
+assert.deepStrictEqual(PX.sel.export(), { rules: ['same', 'manually-reviewed'], paths: ['file'], items: [] });
 PX.sel.restore({});
 assert.strictEqual(PX.scoreTick({ score: 100, personal: true, account: 'Other' }, 5, true), null);
 assert.strictEqual(PX.scoreTick({ score: 100, eligible: true, review_changed: true }, 5, false), null);

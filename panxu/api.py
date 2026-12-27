@@ -511,25 +511,28 @@ class Backend:
             builder.add_junk(rows)
             # An existing rule may have acquired an entirely new system root.
             # A tick for the user part must never transfer to that larger scope.
-            merged = {r['id']: r for r in self.junk_rows or []}
+            merged = {r['id']: {**r, 'reset_pick': False} for r in self.junk_rows or []}
             chosen = set((self.resume.get('selection') or {}).get('rules') or [])
             changed = set()
             for row in rows:
                 previous = merged.get(row['id']) or {}
-                if (not previous.get('available') or previous.get('blocked') or
-                        any(row.get(k) != previous.get(k) for k in ('review', 'count', 'size', 'unreadable'))):
-                    row['review_changed'] = True
+                if previous.get('blocked') or self._rule_changed(previous, row):
+                    row.update(review_changed=True, reset_pick=True)
                     changed.add(row['id'])
+                elif previous.get('review_changed'):
+                    row.update(review_changed=True, reset_pick=False)
             chosen.difference_update(changed)
             for item in builder.items:
                 item['selected'] = item['rule'] in chosen and not item['blocked']
-                if item['rule'] in changed:
-                    item.update(review_changed=True, eligible=False, hold_reason='提权后检查范围有变化，请重新确认')
+                if item['rule'] in changed or merged.get(item['rule'], {}).get('review_changed'):
+                    item.update(review_changed=True, eligible=False, group='review', hold_reason='检查范围有变化，请单独核对')
+                    item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))]
+                    item['basis'].append('已保留你手动勾选的项目' if item['selected'] else '检查范围有变化，请重新核对并勾选')
+                    continue
                 if not item['selected']:
                     item['group'] = 'review'
                     item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))]
-                    item['basis'].append('提权后范围或大小有变化，请重新核对并勾选' if item.get('review_changed')
-                                         else '提权补查保留了你未勾选的选择')
+                    item['basis'].append('提权补查保留了你未勾选的选择')
             assessed = {i['rule']: i for i in builder.items}
             for row in rows:
                 item = assessed.get(row['id'])
@@ -726,18 +729,54 @@ class Backend:
         """Reuse the most recent tool/check-up scan without another filesystem walk."""
         return self.junk_rows
 
+    @staticmethod
+    def _rule_changed(previous: dict, row: dict) -> bool:
+        """Compare the reviewed boundary as well as the displayed estimate, not just the rule id."""
+        if not previous.get('available') or previous.get('scope_blocked'):
+            return True
+        return any(row.get(k) != previous.get(k) for k in
+                   ('review', 'count', 'size', 'logical_size', 'unreadable', 'busy_files', 'held', 'needs_admin'))
+
     def m_junk_scan(self):
         def run(job):
             def progress(i, total, name):
                 job.update(index=i, total=total, current=name)
             rows = self.junk.scan(cancel=job.cancel, progress=progress)
-            builder = checkup.PlanBuilder(self.policy(), threshold=self.settings.get()['checkup']['auto_threshold'])
+            fsops.check_cancel(job.cancel)
+            threshold = (self.plan or {}).get('threshold', self.settings.get()['checkup']['auto_threshold'])
+            builder = checkup.PlanBuilder(self.policy(), threshold=threshold)
             builder.add_junk(rows)
             assessed = {i['rule']: i for i in builder.items}
+            previous = {r['id']: r for r in self.junk_rows or []}
+            old = {i['rule']: i for i in (self.plan or {}).get('items', []) if i['kind'] == 'rule'}
             for row in rows:
                 item = assessed.get(row['id'])
                 if item:
+                    last = previous.get(row['id'], {})
+                    prior = old.get(row['id'])
+                    changed = (self.junk_rows is not None and self._rule_changed(last, row)) or (
+                        self.plan is not None and (not prior or prior['status'] != 'pending'))
+                    if changed or last.get('review_changed'):
+                        # Sticky bulk guard, but only the scan which widened the scope
+                        # clears the tick. Reopening the page keeps a later manual choice.
+                        row.update(review_changed=True, reset_pick=changed)
+                        item.update(review_changed=True, selected=False, eligible=False, group='review',
+                                    hold_reason='检查范围或数量有变化，请重新核对')
+                        item['basis'] = [b for b in item['basis'] if not b.startswith(
+                            ('自动勾选', '没有自动勾选', '没有勾选'))] + checkup.decision_note(item, threshold)
                     row.update({k: item[k] for k in ('score', 'basis', 'eligible', 'selected', 'blocked')})
+            if self.plan is not None:
+                # Both execution paths must use the boundary the user just saw.
+                # Keep handled records if nothing new was found, drop stale pending rows.
+                retained = [i for i in self.plan['items'] if i['kind'] != 'rule' or
+                            (i['rule'] not in assessed and i['status'] != 'pending')]
+                items = retained + builder.items
+                checkup.sort_plan_items(items)
+                self.plan['items'] = items
+                self.plan.setdefault('coverage', {})['junk'] = {
+                    'rules': len(rows), 'refreshed_at': time.time(),
+                    'unavailable': sum(bool(r.get('error') or r.get('scope_blocked')) for r in rows)}
+                self.plan['summary'] = checkup.summarize(self.plan)
             self.junk_rows = rows
             return rows
         return self.jobs.start('junk_scan', run)
@@ -1585,7 +1624,14 @@ class Backend:
             raise UserError('清理正在进行，完成后再体检')
 
         def run(job):
-            return checkup.run(self, job, options if isinstance(options, dict) else {})
+            old_plan, old_rows = self.plan, self.junk_rows
+            try:
+                return checkup.run(self, job, options if isinstance(options, dict) else {})
+            finally:
+                # A stopped run may have published its junk stage but never replaced
+                # the plan. Do not let old ticks refer to that intermediate scope.
+                if self.plan is old_plan and (old_rows is not None or old_plan is not None):
+                    self.junk_rows = old_rows
         return self.jobs.start('checkup', run, group='checkup')
 
     def m_plan(self):

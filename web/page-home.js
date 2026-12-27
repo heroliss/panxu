@@ -55,6 +55,7 @@
   function setSel(it, on) {
     PX.sel.set(it, on);
     if (it.kind === 'rule' && PX.junk) {
+      PX.sel.followRules = false;
       PX.junk.state.touched = true;  // 垃圾清理 keeps this choice
       PX.junk.syncRail?.(state.plan);
     }
@@ -67,6 +68,7 @@
     // a new check-up resets the ticks to what it suggests; the same plan only refreshes statuses
     if (plan.id !== state.planId) {
       PX.sel.rules.clear(); PX.sel.paths.clear(); PX.sel.items.clear();
+      PX.sel.followRules = true;
       for (const it of plan.items) if (it.selected && selectable(it)) PX.sel.set(it, true);
       if (PX.junk) PX.junk.state.touched = true;
       PX.junk?.syncRail(plan);
@@ -118,6 +120,7 @@
       PX.state.init.drives = await PX.api.call('drives');
     } catch (e) {
       state.status = state.plan ? 'done' : 'idle';
+      await PX.junk?.reload();
       if (!e.cancelled) PX.fail(e);
     }
     state.jobId = null;
@@ -806,7 +809,7 @@
     // What cannot be ticked (a program to uninstall, something only explained) keeps the column, empty.
     const action = { delete: '永久清理', recycle: '移到回收站', disable: '禁用启动项', service: '改为手动' }[it.action];
     if (action && !it.blocked && it.status === 'pending') flags.appendChild(h('span.row-effect', action));
-    if (!it.blocked && can && !PX.bulkPlanItem(it)) flags.appendChild(PX.tag('需单独选择', 'warn'));
+    if (!it.blocked && can && !PX.bulkPlanItem(it)) flags.appendChild(PX.manualSelectionTag(it, isSel(it)));
     const icon = KIND_ICON[it.kind] ? PX.icon(KIND_ICON[it.kind], 'file-ic')
       : one ? PX.fileIcon(one, isFolder(it)) : PX.icon(it.kind === 'dup' ? 'copy' : isFolder(it) ? 'folder' : 'file', 'file-ic');
     const buttons = [];
@@ -974,17 +977,19 @@
     main.scrollTop = keepScroll ? top : 0;
   }
 
-  // a program named in 「请先关闭」 was closed (or opened): take the updated items, tick what became safe —
-  // by the 按分数勾选 choice the user is on, or the check-up's own choice once they ticked by hand
+  // After a manual choice or a hand-off, a process closing can unlock a rule
+  // but must not silently add it to the user's selection.
   async function applyRunning(changed) {
     if (!changed || !changed.length || !state.plan) return;
     let fresh;
     try { fresh = await PX.api.call('plan'); } catch (e) { return; }
-    if (!fresh) return;
+    if (!fresh || fresh.id !== state.planId) return;
     const now = scoreMatch();
     state.plan = fresh;
     for (const it of fresh.items) {
-      if (changed.includes(it.id)) PX.sel.set(it, !!(now === null ? it.selected : PX.scoreTick(it, now, state.withMine)) && selectable(it));
+      if (!changed.includes(it.id)) continue;
+      if (!selectable(it)) PX.sel.set(it, false);
+      else if (PX.sel.followRules && !state.confirming && now !== null && PX.scoreTick(it, now, state.withMine)) PX.sel.set(it, true);
     }
     PX.junk?.syncRail(fresh);
     draw(true);
