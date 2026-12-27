@@ -48,6 +48,7 @@ def main():
     parser.add_argument('--live', action='store_true', help='use the configured real model')
     parser.add_argument('--native', action='store_true', help='open an isolated native window instead of a browser server')
     parser.add_argument('--stage-delay', type=float, default=0, help='development only: pause at each checkup stage (0-2 seconds)')
+    parser.add_argument('--dup-budget-mb', type=int, help='simulate a low first-pass hash allowance in this sandbox')
     parser.add_argument('--resume-demo', action='store_true', help='simulate a completed normal checkup handed to an admin process (no UAC)')
     parser.add_argument('--ai-status-demo', choices=('missing', 'error', 'ready'), help='simulate model readiness without networking')
     args = parser.parse_args()
@@ -56,6 +57,11 @@ def main():
     # folder rather than %TEMP%, where its tens of GB of sparse files would inflate a real junk scan
     if args.live and args.ai_status_demo:
         raise SystemExit('--live and --ai-status-demo cannot be combined')
+    if args.dup_budget_mb is not None:
+        if args.dup_budget_mb < 0:
+            parser.error('--dup-budget-mb must be nonnegative')
+        from panxu import checkup
+        checkup.DUP_BOUNDS['max_hash_bytes'] = args.dup_budget_mb * 1024 ** 2
     sb = sandbox.Sandbox(args.sandbox or os.path.join(default_data_dir(), 'ui-harness'))
     sandbox.activate(sb)
     window_ref = {}
@@ -83,7 +89,7 @@ def main():
                 update = job.update
                 def progress(**values):
                     update(**values)
-                    if 'stage' in values:
+                    if 'stage' in values or (kind == 'dup_continue' and 'phase' in values):
                         time.sleep(max(0, min(args.stage_delay, 2)))
                 job.update = progress
                 return fn(job)

@@ -4,6 +4,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 from helpers import ROOT, WIN_ENV, TempDirTest
 
@@ -101,6 +102,13 @@ class CheckPlanTest(unittest.TestCase):
         errors = real_check.check_plan({'coverage': {'duplicates': {'read_errors': 3}}}, WIN_ENV)
         self.assertIn('3 处无法读取', errors[0]['text'])
 
+    def test_inconsistent_candidate_counts_fail_and_saved_counters_omit_private_queue(self):
+        stats = {'checked_files': 3, 'deferred_files': 7, 'candidates': 11,
+                 'continuation_id': 'private', 'roots': ['private'], 'deferred_scopes': ['private']}
+        plan = {'items': [], 'coverage': {'duplicates': stats}}
+        self.assertEqual(real_check.check_plan(plan, WIN_ENV)[0]['level'], 'severe')
+        self.assertNotIn('private', json.dumps(real_check.summary(plan)))
+
     def test_compare(self):
         old = {'categories': {'review/重复文件': {'count': 10, 'size': 1}, 'review/空文件夹': {'count': 1, 'size': 0}},
                'auto': ['rule:a A']}
@@ -112,6 +120,19 @@ class CheckPlanTest(unittest.TestCase):
 
 
 class SandboxRunTest(TempDirTest):
+    def test_deep_read_continues_the_same_session_and_preserves_selection(self):
+        out, err = io.StringIO(), io.StringIO()
+        save = os.path.join(self.tmp, 'deep.json')
+        with redirect_stdout(out), redirect_stderr(err), patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            code = real_check.main(['--sandbox', os.path.join(self.tmp, 'deep'), '--save', save, '--continue-duplicates'])
+        self.assertIn(code, (0, 1), err.getvalue())
+        with open(save, encoding='utf-8') as fh:
+            stats = json.load(fh)['duplicates']
+        self.assertEqual(stats['deferred_files'], 0)
+        self.assertEqual(stats['initial_pending'], stats['candidates'])
+        self.assertGreater(stats['supplemental_groups'], 0)
+        self.assertIn('保持原方案勾选', out.getvalue())
+
     def test_report_on_a_simulated_pc(self):
         out, err = io.StringIO(), io.StringIO()
         save = os.path.join(self.tmp, 'base.json')
