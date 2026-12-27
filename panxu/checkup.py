@@ -53,7 +53,8 @@ MIN_AI_CONFIDENCE = 0.7      # below this a 「可清理」 verdict is never pre
 ACTIVE_DAYS = 7             # folders changed more recently are left for the user
 # rules never pre-ticked: no undo (Recycle Bin, rollback to the old Windows), very slow (DISM), or
 # possibly holding the user's own builds (mvn install puts them in the local repository)
-NEVER_AUTO_RULES = {'recycle_bin', 'windows_old', 'component_store', 'maven', 'dism_logs', 'crash_dumps', 'cargo'}
+NEVER_AUTO_RULES = {'recycle_bin', 'windows_old', 'component_store', 'maven', 'dism_logs', 'crash_dumps', 'cargo',
+                    'wer', 'cbs_logs', 'delivery_opt', 'upgrade_leftovers', 'gradle', 'browser_downloads'}
 # names inside a folder that suggest something worth keeping although nobody "made" it: game saves,
 # profiles, backups. A folder containing one is never pre-ticked.
 VALUABLE_DIRS = {'save', 'saves', 'savegames', 'savedgames', 'saved games', 'savedata', 'save data', '存档',
@@ -83,7 +84,10 @@ APP_IDLE_DAYS = 365
 APP_IDLE_MIN = 200 * 1024 ** 2
 
 # big things worth explaining, in the order they are shown
+UPDATE_DOWNLOAD = '%SystemRoot%\\SoftwareDistribution\\Download'
 INFO_TARGETS = [
+    UPDATE_DOWNLOAD, '%SystemRoot%\\Installer', '%SystemRoot%\\System32\\DriverStore',
+    '%SystemDrive%\\Recovery', '%SystemDrive%\\$WinREAgent', '%ProgramData%\\Package Cache',
     '%SystemDrive%\\hiberfil.sys', '%SystemDrive%\\pagefile.sys', '%SystemDrive%\\System Volume Information',
     '%SystemRoot%\\WinSxS', '%LOCALAPPDATA%\\Docker', '%LOCALAPPDATA%\\wsl',
     '%LOCALAPPDATA%\\Packages\\CanonicalGroupLimited.*', '%ProgramFiles(x86)%\\Steam\\steamapps',
@@ -114,6 +118,12 @@ INFO_ACTIONS = {
 def info_actions(path: str) -> list[dict]:
     name = os.path.basename(path.rstrip('\\/')).lower()
     k = paths.key(path)
+    if k.endswith(r'\softwaredistribution\download'):
+        return [{'kind': 'settings', 'arg': 'storage', 'label': '打开 Windows 存储设置'}]
+    if k.endswith(r'\system32\driverstore') or name in ('recovery', '$winreagent'):
+        return []
+    if name in ('installer', 'package cache'):
+        return [{'kind': 'page', 'arg': 'apps', 'label': '查看已安装的应用'}]
     if name == 'models' and 'ollama' not in k:
         return [_REVEAL] if os.path.isdir(path) else []
     if name == 'store' and 'pnpm' not in k:
@@ -394,6 +404,15 @@ def rule_assessment(row: dict) -> dict:
     elif rule.id == 'dism_logs':
         score, hold = 45, '旧日志可能用于排查系统维护故障，需要你确认'
         basis = ['只包含 7 天前已轮换的 DISM 日志，不包含当前日志', hold]
+    elif rule.id in ('wer', 'cbs_logs'):
+        score, hold = 45, rule.note
+        basis = [rule.description, hold]
+    elif rule.id == 'delivery_opt':
+        score, hold = 55, rule.note
+        basis = ['根据默认缓存目录估算，执行前会再次核对缓存清单', hold]
+    elif rule.id == 'upgrade_leftovers':
+        score, hold = 45, '请先完成系统升级，确认无需排查安装问题后再清理'
+        basis = ['交给 Windows 磁盘清理处理安装文件和升级日志', hold]
     elif rule.id == 'component_store':
         score, hold = 60, '耗时较长，且无法预估释放空间，请你决定'
         basis = ['通过 Windows 自带工具清理已替代的组件']
@@ -402,8 +421,12 @@ def rule_assessment(row: dict) -> dict:
         basis = ['按固定的目录结构和缓存文件格式识别出的 Chromium 界面缓存（不是凭文件夹名字），清理后会重新生成',
                  '只取缓存本身，登录状态、设置和本地数据不动；正在运行的程序会整个跳过']
     elif rule.id == 'browser_downloads':
-        score, basis = 55, ['可以重新下载，但体积大、下载慢；仍在跑自动化测试的工程需要它']
-    elif rule.id in ('shader_cache', 'adobe_media_cache', 'gradle', 'unity_gi_cache', 'unreal_ddc'):
+        score, hold = 55, '自动化测试可能依赖已安装的浏览器，确认可重新安装后再清理'
+        basis = [hold]
+    elif rule.id == 'gradle':
+        score, hold = 60, '离线构建可能依赖这些文件，确认能重新获取依赖后再清理'
+        basis = [hold]
+    elif rule.id in ('shader_cache', 'adobe_media_cache', 'unity_gi_cache', 'unreal_ddc'):
         score, basis = 60, ['可以重建，但重新编译、分析媒体或构建的成本较高']
     elif rule.id == 'crash_dumps':
         score, hold = 45, '崩溃快照可能是排查故障的唯一记录，确认无需诊断后再清理'
@@ -517,7 +540,7 @@ class PlanBuilder:
             if rule is None:
                 continue
             size = row.get('size')
-            if not row.get('available') or (size is not None and size <= 0 and not row.get('count') and rule.mode != 'command'):
+            if not row.get('available') or (size is not None and size <= 0 and not row.get('count')):
                 continue
             blocked = None
             if row.get('running'):
@@ -913,19 +936,20 @@ class PlanBuilder:
                 if node is not None:
                     size = node.size
                     logical_size = node.logical_size
-                elif os.path.isfile(path):
+                elif template in ('%SystemDrive%\\hiberfil.sys', '%SystemDrive%\\pagefile.sys') and os.path.isfile(path):
                     try:
                         st = os.lstat(fsops.long_path(path))
                         size, logical_size = fsops.file_size(path, st), st.st_size
                     except OSError:
                         size = None
-                if not size or size < INFO_MIN and not path.lower().endswith('hiberfil.sys'):
+                if not size or size < INFO_MIN and template != UPDATE_DOWNLOAD and not path.lower().endswith('hiberfil.sys'):
                     continue
                 note = self.knowledge.annotate(path) if self.knowledge else None
                 self.add({'id': _ident('info', path), 'kind': 'info', 'group': 'info', 'category': '说明',
                           'title': (note or {}).get('label') or os.path.basename(path), 'size': size,
                           'logical_size': logical_size,
-                          'what': '', 'advice': (note or {}).get('advice', ''), 'why': '体积较大，但不能直接删除。',
+                          'what': '', 'advice': (note or {}).get('advice', ''),
+                          'why': '无法仅凭文件时间确认更新已经安装。' if template == UPDATE_DOWNLOAD else '占用较大，请通过对应的应用或系统设置管理。',
                           'action': 'none', 'source': 'knowledge', 'location': path, 'actions': info_actions(path)})
 
     # -- result ---------------------------------------------------------------------

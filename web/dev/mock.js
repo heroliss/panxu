@@ -9,8 +9,8 @@
   const rules = [
     ['user_temp', '用户临时文件', 'system', '程序运行和安装时留下的临时文件。只删除 24 小时前的文件，正在使用的文件会自动跳过。', true, false, 2.31 * GB],
     ['windows_temp', 'Windows 临时文件', 'system', '系统服务和安装程序留下的临时文件。只删除 24 小时前的文件。', true, true, 0],
-    ['wu_download', 'Windows 更新下载缓存', 'system', '已下载的更新安装包，安装完成后不再需要。若有未装完的更新，Windows 会重新下载。', true, true, 0],
-    ['wer', 'Windows 错误报告', 'system', '程序出错时生成的报告，已发送或无需发送。', true, false, 182 * MB],
+    ['cbs_logs', '系统组件旧日志', 'system', '仅处理超过 7 天的组件归档日志。排查更新失败时请保留。', false, true, 0],
+    ['wer', '已归档的 Windows 错误报告', 'system', '仅处理超过 7 天的归档 .wer 报告。排查崩溃时请保留。', false, false, 182 * MB],
     ['crash_dumps', '崩溃转储文件', 'system', '崩溃快照可能是排查故障的唯一记录，请按需保留。', false, false, 640 * MB],
     ['inetcache', 'Windows 网页缓存', 'system', '系统网络组件（Office、部分旧程序）使用的网页缓存。', true, false, 96 * MB],
     ['thumbcache', '缩略图缓存', 'system', '资源管理器的图片缩略图缓存，删除后会重新生成。', false, false, 310 * MB],
@@ -604,8 +604,8 @@
     cancel_job: ({ job_id }) => { if (jobs[job_id]) jobs[job_id].cancel = true; return true; },
     junk_result: () => plan ? handlers.junk_rows() : null,
     junk_rows: () => rules.map(([id, , , , , admin, size]) => ({ id, size: admin ? 0 : size,
-      score: SCORES['rule:' + id] || 70, eligible: !['crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
-      selected: !admin && !['edge', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
+      score: SCORES['rule:' + id] || 70, eligible: !['wer', 'cbs_logs', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
+      selected: !admin && !['edge', 'wer', 'cbs_logs', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
         && PX.points(SCORES['rule:' + id] || 70) >= settings.checkup.auto_threshold,
       basis: ['按缓存重建成本和最近活动评分'],
       logical_size: id === 'user_temp' ? 510 * GB : admin ? 0 : size, count: size ? Math.round(size / (200 * 1024)) : 0,

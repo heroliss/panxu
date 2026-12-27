@@ -153,8 +153,8 @@ class DomainAuditTest(TempDirTest):
 
     def test_mixed_admin_junk_rule_scans_and_cleans_user_part_without_elevation(self):
         env = self.posix_env()
-        user_wer = self.make('Users/alice/AppData/Local/Microsoft/Windows/WER/ReportArchive/r1/a.wer', 4096, age_days=5)
-        sys_wer = self.make('ProgramData/Microsoft/Windows/WER/ReportArchive/s1/b.wer', 8192, age_days=5)
+        user_wer = self.make('Users/alice/AppData/Local/Microsoft/Windows/WER/ReportArchive/r1/a.wer', 4096, age_days=10)
+        sys_wer = self.make('ProgramData/Microsoft/Windows/WER/ReportArchive/s1/b.wer', 8192, age_days=10)
         engine = junk.JunkEngine(env, admin=False, processes=set())
         row = engine.scan(['wer'])[0]
         self.assertEqual(row['count'], 1)

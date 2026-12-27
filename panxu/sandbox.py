@@ -146,6 +146,7 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F('C/Windows/SoftwareDistribution/Download/8f1a2c/express.cab', 160 * MB, age=15))
     add(F('C/Windows/Logs/CBS/CbsPersist_20260901093011.log', 62 * MB, age=60))
     add(F('C/Windows/Logs/CBS/CBS.log', 8 * MB, age=0.2))
+    add(F('C/Windows/Logs/CBS/CbsPersist_notes.bak', 1024, age=60))
     add(F('C/Windows/Minidump/100126-15625-01.dmp', 2 * MB, age=33))
     add(F('C/Windows/MEMORY.DMP', 950 * MB, age=33))
     add(F('C/Windows/LiveKernelReports/WATCHDOG-20260801-1200.dmp', 310 * MB, age=90))
@@ -165,6 +166,9 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
 
     # -- ProgramData ---------------------------------------------------------------
     add(F('C/ProgramData/Microsoft/Windows/WER/ReportArchive/AppCrash_FooSoft.exe_7a1b/Report.wer', 1 * MB, age=10))
+    add(F('C/ProgramData/Microsoft/Windows/WER/ReportArchive/AppCrash_New/Report.wer', 4096, age=1))
+    add(F('C/ProgramData/Microsoft/Windows/WER/ReportQueue/AppCrash_Pending/Report.wer', 4096, age=30))
+    add(F('C/ProgramData/Microsoft/Windows/WER/Temp/collect.wer', 4096, age=30))
     add(F('C/ProgramData/Package Cache/{9C1A2B3C-0000-4D2E-8F11-1234567890AB}/VC_redist.x64.exe', 25 * MB, age=300))
     add(F('C/ProgramData/NVIDIA Corporation/Downloader/latest/566.36-desktop-win10-win11-64bit.exe', 690 * MB, age=50))
     add(F('C/ProgramData/FooSoft/UpdateCache/FooSoft_2.4.0_full.pkg', 1320 * MB, age=25))
