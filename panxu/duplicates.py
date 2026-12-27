@@ -314,6 +314,32 @@ def check_references(groups: list[dict], cancel=None, progress=None, skip=None, 
     return {**totals, 'completed': completed, 'complete': completed == len(wanted)}
 
 
+def _candidate_batches(candidates, homes, bounded, cancel):
+    """Prefer batches that can help with loose files before comparing only app/project internals.
+
+    Keep equal-size files together, including mixed groups across directories or drives.
+    Unbounded folder searches retain the original largest-first order.
+    """
+    batches = sorted(candidates.items(), reverse=True)
+    if not bounded or not homes:
+        return batches
+    priority = {}
+    buckets = ([], [], [])
+    for batch in batches:
+        fsops.check_cancel(cancel)
+        rank = 2
+        for path, *_ in batch[1]:
+            parent = os.path.dirname(path)
+            if parent not in priority:
+                place = (place_of(path, homes) or {}).get('place')
+                priority[parent] = 2 if place == 'program' else 1 if place else 0
+            rank = min(rank, priority[parent])
+            if rank == 0:
+                break
+        buckets[rank].append(batch)
+    return [batch for bucket in buckets for batch in bucket]
+
+
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
@@ -336,7 +362,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     homes: dict[str, tuple[str, str]] = {}  # programs' folders and code projects met on the way
     files_seen = 0
     truncated = False
-    deferred = hashed_bytes = 0
+    deferred = hashed_bytes = read_errors = 0
     containers = {paths.key(r) for r in container_roots if r}
     listing_done = False
 
@@ -344,12 +370,17 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
         if progress:
             progress({'phase': phase, 'files': files_seen, 'elapsed': time.time() - started, **extra})
 
+    def unreadable(path, exc):
+        nonlocal read_errors
+        if not skip or not skip(path):
+            read_errors += 1
+
     for root in roots:
         if listing_done:
             break
         if fsops.path_is_link(root) or (skip and skip(root)):
             continue
-        for dirpath, files, dirs in fsops.walk_files(root, cancel):
+        for dirpath, files, dirs in fsops.walk_files(root, cancel, on_error=unreadable):
             dkey = os.path.normcase(os.path.abspath(dirpath))
             if dkey in seen_dirs:
                 dirs.clear()
@@ -372,6 +403,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
+                    read_errors += 1
                     continue
                 if not stat.S_ISREG(st.st_mode) or st.st_size < min_size:
                     continue
@@ -399,6 +431,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 st = os.stat(fsops.long_path(item[0]))
                 ident = (st.st_dev, st.st_ino) if st.st_ino else None
             except OSError:
+                read_errors += 1
                 continue
             if ident and ident in ids:
                 continue
@@ -411,14 +444,22 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             del candidates[bucket]
 
     total_candidates = sum(len(v) for v in candidates.values())
+    batches = _candidate_batches(candidates, homes, max_hash_seconds is not None or max_hash_bytes is not None, cancel)
     deadline = time.monotonic() + max_hash_seconds if max_hash_seconds is not None else None
     timed_out = False
     done = 0
     def partial_groups():
         # Verify each size batch fully before visiting the next. A slow drive
         # must not spend its entire budget on quick hashes and return nothing.
-        nonlocal done, deferred, hashed_bytes, timed_out
-        for (size, _volume), items in sorted(candidates.items(), reverse=True):
+        nonlocal done, deferred, hashed_bytes, timed_out, read_errors
+        for (size, _volume), items in batches:
+            fsops.check_cancel(cancel)
+            # No pair in this batch can be verified within the remaining allowance.
+            # Save its edge reads for smaller files that can still be compared.
+            min_pair = 2 * (size + (2 * EDGE if size > 2 * EDGE else 0))
+            if max_hash_bytes is not None and hashed_bytes + min_pair > max_hash_bytes:
+                deferred += len(items)
+                continue
             groups: dict[bytes, list] = {}
             for item in items:
                 fsops.check_cancel(cancel)
@@ -430,12 +471,15 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                     deferred += 1
                     continue
                 if not verify_unchanged(item[0], size, item[1]):
+                    read_errors += 1
                     continue
                 digest = _hash_partial(item[0], size)
                 hashed_bytes += cost
                 done += 1
                 if digest is not None and verify_unchanged(item[0], size, item[1]):
                     groups.setdefault(digest, []).append(item)
+                else:
+                    read_errors += 1
                 if done % 200 == 0:
                     report('quick', done=done, total=total_candidates)
             for group in groups.values():
@@ -480,11 +524,18 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
         else:
             full_groups = {}
             for item in items:
+                fsops.check_cancel(cancel)
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                    break
                 if not verify_unchanged(item[0], size, item[1]):
+                    read_errors += 1
                     continue
                 digest = _hash_full(item[0], cancel, on_bytes, expected_size=size, deadline=deadline)
                 if digest is not None and verify_unchanged(item[0], size, item[1]):
                     full_groups.setdefault(digest, []).append(item)
+                elif deadline is None or time.monotonic() < deadline:
+                    read_errors += 1
         for digest, group in full_groups.items():
             if len(group) < 2:
                 continue
@@ -506,6 +557,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     return {'groups': groups_out, 'stats': {
         'files': files_seen, 'groups': len(groups_out), 'wasted': sum(g['wasted'] for g in groups_out),
         'roots': list(roots), 'truncated': truncated or deferred > 0 or timed_out, 'file_limit': max_files,
+        'file_limit_reached': truncated, 'candidates': total_candidates, 'sampled_files': done, 'read_errors': read_errors,
         'cross_drives': cross_drives,
         'timed_out': timed_out, 'hash_seconds_limit': max_hash_seconds,
         'hash_limit': max_hash_bytes, 'hashed_bytes': hashed_bytes, 'deferred_files': deferred,

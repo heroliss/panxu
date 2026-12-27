@@ -159,6 +159,19 @@
   // Duplicate groups match by content length; individual copies can occupy different amounts of disk space.
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
   PX.duplicateWaste = (group) => group.files.slice(1).reduce((sum, file) => sum + PX.copySize(file, group.size), 0);
+  PX.duplicateLimits = (stats) => {
+    if (!stats) return '';
+    const parts = [];
+    if (stats.file_limit_reached) parts.push(`达到 ${PX.fmt.count(stats.file_limit)} 个文件的上限`);
+    if (stats.timed_out) parts.push('本轮内容比对时间已用完');
+    if (stats.deferred_files) {
+      const cap = stats.hash_limit ? `本轮读取上限 ${PX.fmt.bytes(stats.hash_limit)}，` : '';
+      parts.push(`${cap}${PX.fmt.count(stats.deferred_files)} 个候选文件暂未完成比对`);
+    }
+    if (stats.truncated && !parts.length) parts.push('部分内容未比对');
+    if (stats.read_errors) parts.push(`${PX.fmt.count(stats.read_errors)} 处无法读取或文件已变化`);
+    return parts.join(' · ');
+  };
   PX.referenceNote = (stats) => {
     if (stats?.references_complete !== false) return '';
     if (!stats.reference_locations || !Number.isInteger(stats.reference_completed)) return '部分工程引用未核对完';
@@ -319,20 +332,24 @@
   PX.checkupCoverage = (plan) => {
     const opts = plan.options || {}, cov = plan.coverage || {}, ai = plan.ai?.scopes || [];
     const space = cov.space, dup = cov.duplicates, startup = cov.startup;
-    const refNote = PX.referenceNote(dup);
+    const refNote = PX.referenceNote(dup), limits = PX.duplicateLimits(dup);
     const personal = plan.personal_scan || {};
     return [
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
         note: `按缓存和临时文件规则检查${cov.junk ? ` · ${cov.junk.rules} 条规则` : ''}` },
       { page: 'space', name: '空间分析 · 大文件', status: !space ? '未检查' : space.incomplete ? '有跳过项' : '已检查',
-        note: space ? '大文件直接复用这次空间扫描，无需重扫' : '本次未启用空间扫描', skipped: !space, extra: ['large', '大文件'] },
-      { page: 'mine', name: '我的文件', status: personal.truncated ? '部分完成' : '已检查',
+        note: space ? [space.files != null && `已统计 ${PX.fmt.count(space.files)} 个文件`,
+          space.denied > 0 && `${PX.fmt.count(space.denied)} 处无法读取`,
+          space.cloud_files > 0 && `跳过 ${PX.fmt.count(space.cloud_files)} 个云端占位文件`,
+          space.incomplete && !space.denied && !space.cloud_files && '部分位置已跳过',
+          '大文件复用本次扫描'].filter(Boolean).join(' · ') : '本次未启用空间扫描', skipped: !space, extra: ['large', '大文件'] },
+      { page: 'mine', name: '我的文件', status: personal.truncated || personal.accounts_denied?.length ? '部分完成' : '已检查',
         note: `已查看 ${PX.fmt.count(personal.files || plan.stats?.insight_files || 0)} 个文件 · 个人文件由你决定`
           + ((personal.accounts || []).length ? ` · 含其他账户：${personal.accounts.join('、')}` : '') },
-      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : dup?.truncated || refNote ? '部分完成' : '已检查',
+      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : limits || refNote ? '部分完成' : '已检查',
         note: opts.duplicates === false ? '本次未启用查重' : [
           opts.cross_drive_duplicates === false ? '只比较同一磁盘内的副本' : '包括不同磁盘之间的副本',
-          dup?.truncated && '部分内容未比对', refNote].filter(Boolean).join(' · '),
+          limits, refNote].filter(Boolean).join(' · '),
         skipped: opts.duplicates === false },
       startupRow(startup, cov.services, ai),
       appsRow(cov.apps, ai),

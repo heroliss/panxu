@@ -58,6 +58,8 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
         else:
             reason = '已达到本次体检的文件数上限'
         add('warn', f'重复文件没有全部比对。{reason}，可按文件夹继续查找')
+    if dup_scope.get('read_errors'):
+        add('warn', f'查重时有 {dup_scope["read_errors"]:,} 处无法读取或文件发生变化，未作为重复依据')
     if dup_scope.get('references_complete') is False:
         add('warn', '部分工程引用未核对完。即使文件内容相同，也请先确认工程是否需要这些副本。')
     home = env.get('USERPROFILE', '')

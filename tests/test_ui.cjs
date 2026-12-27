@@ -49,6 +49,14 @@ assert.strictEqual(partial.find((r) => r.page === 'mine').status, '部分完成'
 assert.strictEqual(partial.find((r) => r.page === 'dups').status, '部分完成');
 assert.match(partial.find((r) => r.page === 'dups').note, /同一磁盘/);
 const refs = { references_complete: false, reference_completed: 7, reference_locations: 12 };
+assert.match(PX.duplicateLimits({ truncated: true, hash_limit: 16 * 1024 ** 3, deferred_files: 1238 }),
+  /16\.0 GB.*1,238 个候选/);
+assert.match(PX.duplicateLimits({ read_errors: 2 }), /2 处无法读取/);
+assert.strictEqual(PX.duplicateLimits({ truncated: false }), '');
+assert.match(PX.checkupCoverage({ coverage: { space: { files: 200, denied: 2, cloud_files: 3, incomplete: true } } })
+  .find((r) => r.page === 'space').note, /200 个文件.*2 处无法读取.*3 个云端/);
+assert.strictEqual(PX.checkupCoverage({ coverage: { duplicates: { read_errors: 2 } } })
+  .find((r) => r.page === 'dups').status, '部分完成');
 const refRow = PX.checkupCoverage({ coverage: { duplicates: refs } }).find((r) => r.page === 'dups');
 assert.strictEqual(refRow.status, '部分完成');
 assert.match(refRow.note, /工程引用.*7 \/ 12/);

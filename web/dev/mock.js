@@ -416,7 +416,7 @@
         services: opts.apps_services !== false ? { count: services.filter((x) => x.kind === 'third_party').length, all: services.length, error: '',
           ai_count: plan.ai.scopes.includes('services') ? 4 : 0, suggested: plan.items.filter((i) => i.kind === 'service').length } : null,
         space: opts.space_scan !== false ? { roots: roots.includes('C:\\') ? roots : [U, ...roots], files: 1500000, incomplete: true, denied: 12 } : null,
-        duplicates: opts.duplicates !== false ? { truncated: true, file_limit: 400000, hash_limit: 16 * GB,
+        duplicates: opts.duplicates !== false ? { truncated: true, file_limit: 400000, hash_limit: 16 * GB, deferred_files: 1238,
           references_complete: false, reference_completed: 7, reference_locations: 12, cross_drives: opts.cross_drive_duplicates !== false } : null,
         omitted_drives: handlers.drives().map((d) => d.root).filter((r) => !roots.includes(r)) };
       return plan;
@@ -604,8 +604,8 @@
     cancel_job: ({ job_id }) => { if (jobs[job_id]) jobs[job_id].cancel = true; return true; },
     junk_result: () => plan ? handlers.junk_rows() : null,
     junk_rows: () => rules.map(([id, , , , , admin, size]) => ({ id, size: admin ? 0 : size,
-      score: SCORES['rule:' + id] || 70, eligible: !['wer', 'cbs_logs', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
-      selected: !admin && !['edge', 'wer', 'cbs_logs', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
+      score: SCORES['rule:' + id] || 70, eligible: !['wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
+      selected: !admin && !['edge', 'wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
         && PX.points(SCORES['rule:' + id] || 70) >= settings.checkup.auto_threshold,
       basis: ['按缓存重建成本和最近活动评分'],
       logical_size: id === 'user_temp' ? 510 * GB : admin ? 0 : size, count: size ? Math.round(size / (200 * 1024)) : 0,

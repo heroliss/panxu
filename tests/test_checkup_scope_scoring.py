@@ -259,6 +259,44 @@ class DuplicateScopeTest(TempDirTest):
         self.assertGreater(result['stats']['deferred_files'], 0)
         self.assertEqual(result['groups'], [])
 
+    def test_bounded_search_prioritises_personal_files_without_splitting_mixed_groups(self):
+        for name in ('player', 'editor'):
+            self.make(f'pool/{name}/runtime.dll', 700000)
+        self.make('pool/player/asset.bin', 200000)
+        self.make('pool/download/asset-copy.bin', 200000)
+        self.make('pool/upload/a.jpg', 90000)
+        self.make('pool/upload/b.jpg', 90000)
+        root = os.path.join(self.tmp, 'pool')
+        result = duplicates.find_duplicates([root], min_size=1, max_hash_bytes=1700000)
+        self.assertEqual([g['size'] for g in result['groups']], [200000, 90000])
+        self.assertEqual({f.get('place') for f in result['groups'][0]['files']}, {'program', None})
+        self.assertEqual(result['stats']['deferred_files'], 2)
+        self.assertLessEqual(result['stats']['hashed_bytes'], 1700000)
+        self.assertEqual(result['stats']['candidates'], 6)
+        self.assertEqual(result['stats']['sampled_files'], 4)
+        complete = duplicates.find_duplicates([root], min_size=1)
+        self.assertEqual([g['size'] for g in complete['groups']], [700000, 200000, 90000])
+
+    def test_impossible_pair_leaves_read_allowance_for_smaller_full_match(self):
+        for name in ('a', 'b'):
+            self.make('pool/' + name, 8 * 1024 ** 2)
+            self.make('pool/' + name + '.jpg', 65000)
+        with patch('panxu.duplicates._hash_partial', wraps=duplicates._hash_partial) as sampled:
+            result = duplicates.find_duplicates([os.path.join(self.tmp, 'pool')], min_size=1, max_hash_bytes=180000)
+        self.assertEqual([g['size'] for g in result['groups']], [65000])
+        self.assertEqual(sampled.call_count, 2)
+        self.assertEqual(result['stats']['hashed_bytes'], 130000)
+        self.assertEqual(result['stats']['deferred_files'], 2)
+
+    def test_inaccessible_duplicates_have_distinct_coverage_and_no_match(self):
+        for name in ('a', 'b'):
+            self.make('pool/' + name, 140000)
+        with patch('panxu.duplicates._hash_full', return_value=None):
+            result = duplicates.find_duplicates([os.path.join(self.tmp, 'pool')], min_size=1)
+        self.assertEqual(result['stats']['read_errors'], 2)
+        self.assertFalse(result['stats']['truncated'])
+        self.assertFalse(result['groups'])
+
     def test_subsecond_changes_invalidate_a_duplicate(self):
         a = self.make('a', 10)
         before = os.stat(a).st_mtime

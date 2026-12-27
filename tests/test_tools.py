@@ -94,6 +94,8 @@ class CheckPlanTest(unittest.TestCase):
         text = real_check.render({'items': [], 'coverage': {'duplicates': stats}}, warnings, WIN_ENV,
                                  0, False, None, False)
         self.assertIn('工程引用：查阅 1,453 个文件，完整核对 2 / 5 个位置', text)
+        errors = real_check.check_plan({'coverage': {'duplicates': {'read_errors': 3}}}, WIN_ENV)
+        self.assertIn('3 处无法读取', errors[0]['text'])
 
     def test_compare(self):
         old = {'categories': {'review/重复文件': {'count': 10, 'size': 1}, 'review/空文件夹': {'count': 1, 'size': 0}},
