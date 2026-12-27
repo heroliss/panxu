@@ -72,11 +72,24 @@ _LEGACY_PROVIDERS = {'deepseek': 'deepseek', 'kimi_cn': 'kimi', 'kimi': 'kimi', 
 
 def _merge(base: dict, extra: dict) -> dict:
     out = copy.deepcopy(base)
-    for k, v in (extra or {}).items():
-        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = _merge(out[k], v)
-        elif k in out:
-            out[k] = v
+    if not isinstance(extra, dict):
+        return out
+    for k, v in extra.items():
+        if k not in out:
+            continue
+        # A stale flag in place of a whole section must not break every poll
+        # of the task center, or erase choices when applying a partial patch.
+        if isinstance(out[k], dict):
+            if isinstance(v, dict):
+                out[k] = _merge(out[k], v)
+        elif isinstance(out[k], str) and not isinstance(v, str):
+            continue
+        elif isinstance(out[k], list) and not isinstance(v, list) and k != 'selected_drives':
+            continue
+        elif isinstance(out[k], bool) and not isinstance(v, bool):
+            continue
+        else:
+            out[k] = copy.deepcopy(v)
     return out
 
 
@@ -94,12 +107,17 @@ class Settings:
         replacement = _RETIRED_MODELS.get((ai.get('preset'), ai.get('model')))
         if replacement:
             ai['model'] = replacement
-        if raw and int(raw.get('version') or 1) < SETTINGS_VERSION:
-            self._migrate(raw)
+        try:
+            version = int(raw.get('version') or 1)
+        except (ValueError, TypeError, OverflowError):
+            # An unreadable version isn't evidence of an old installation.
+            version = SETTINGS_VERSION
+        self._data['version'] = version if raw else SETTINGS_VERSION
+        if raw and version < SETTINGS_VERSION:
+            self._migrate(raw, version)
 
-    def _migrate(self, raw: dict):
+    def _migrate(self, raw: dict, version: int):
         """Settings written by earlier builds (once; the file then carries the current version)."""
-        version = int(raw.get('version') or 1)
         old_ai = raw.get('ai') if isinstance(raw.get('ai'), dict) else {}
         if version < 2:
             if old_ai.get('thinking') in (None, 'off'):
@@ -125,7 +143,7 @@ class Settings:
             with open(path, encoding='utf-8') as fh:
                 value = json.load(fh)
                 return value if isinstance(value, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return {}
 
     def _write(self, path, value):

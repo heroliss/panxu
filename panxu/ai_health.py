@@ -56,10 +56,16 @@ class AIHealth:
         with self._lock:
             self._sync(config)
             s = dict(self._state)
-        notice = self.settings.get().get('ai_status_notice', {})
+        notice = self.settings.get().get('ai_status_notice')
+        if not isinstance(notice, dict):
+            notice = {}
+        try:
+            age = self.clock() - float(notice.get('time') or 0)
+        except (ValueError, TypeError, OverflowError):
+            age = NOTICE_SECONDS
         acknowledged = (notice.get('signature') == s['signature'] and notice.get('state') == s['state']
                         and notice.get('message') == s['message']
-                        and 0 <= self.clock() - float(notice.get('time') or 0) < NOTICE_SECONDS)
+                        and 0 <= age < NOTICE_SECONDS)
         s['notice_due'] = s['state'] in ('unconfigured', 'error') and not acknowledged
         return s
 

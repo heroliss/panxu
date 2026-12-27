@@ -399,6 +399,26 @@ class OpLogTest(TempDirTest):
 
 
 class SettingsTest(TempDirTest):
+    def test_malformed_notice_does_not_break_activity_or_reset_scope(self):
+        from panxu.ai_health import AIHealth
+        from panxu.settings import SETTINGS_VERSION
+        with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
+            json.dump({'version': 'broken', 'ai_status_notice': False, 'ai': {'model': [], 'preset': {}},
+                       'checkup': {'use_ai': False, 'selected_drives': [], 'ai_scopes': False},
+                       'excluded_paths': ['keep']}, fh)
+        s = Settings(self.tmp)
+        h = AIHealth(s, lambda *_: self.fail('status must be local'))
+        self.assertTrue(h.status()['notice_due'])
+        self.assertFalse(h.acknowledge(h.status()['signature'])['notice_due'])
+        s.update({'ai_status_notice': {'time': 'bad'}, 'checkup': None, 'excluded_paths': False})
+        self.assertTrue(h.status()['notice_due'])
+        saved = Settings(self.tmp).get()
+        self.assertEqual(saved['version'], SETTINGS_VERSION)
+        self.assertEqual(saved['excluded_paths'], ['keep'])
+        self.assertFalse(saved['checkup']['use_ai'])
+        self.assertEqual(saved['checkup']['selected_drives'], [])
+        self.assertIsInstance(saved['checkup']['ai_scopes'], dict)
+
     def test_home_checkup_choices_default_to_full_scope_and_persist(self):
         s = Settings(self.tmp)
         self.assertTrue(s.get()['checkup']['other_drives'])
