@@ -159,6 +159,22 @@
   // Duplicate groups match by content length; individual copies can occupy different amounts of disk space.
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
   PX.duplicateWaste = (group) => group.files.slice(1).reduce((sum, file) => sum + PX.copySize(file, group.size), 0);
+  PX.referenceNote = (stats) => {
+    if (stats?.references_complete !== false) return '';
+    if (!stats.reference_locations || !Number.isInteger(stats.reference_completed)) return '部分工程引用未核对完';
+    return `工程引用已完整核对 ${PX.fmt.count(stats.reference_completed)} / ${PX.fmt.count(stats.reference_locations)} 个位置`;
+  };
+  // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
+  PX.duplicateProgress = (p, previous = 0) => {
+    const count = PX.fmt.count, part = p.total ? Math.min(1, (p.done || 0) / p.total) : 0;
+    if (p.phase === 'refs') return { text: `正在核对工程引用，已查阅 ${count(p.searched || 0)} 个文件`,
+      fraction: Math.max(previous, 0.95 + 0.05 * part) };
+    if (p.phase === 'full') return { text: `正在比对内容，已读 ${PX.fmt.bytes(p.bytes_done || 0)}`,
+      fraction: Math.max(previous, 0.5 + 0.45 * (p.bytes_total ? Math.min(1, (p.bytes_done || 0) / p.bytes_total) : 0)) };
+    if (p.phase === 'quick') return { text: `正在快速比对 ${count(p.done || 0)} / ${count(p.total || 0)}`,
+      fraction: Math.max(previous, 0.3 + 0.2 * part) };
+    return { text: `已找到 ${count(p.files || 0)} 个文件`, fraction: null };
+  };
   // a program's icon, or its initial on a colour derived from the name
   PX.avatar = function (name, icon, key) {
     if (icon) return h('img.app-icon', { src: icon, alt: '' });
@@ -302,6 +318,7 @@
   PX.checkupCoverage = (plan) => {
     const opts = plan.options || {}, cov = plan.coverage || {}, ai = plan.ai?.scopes || [];
     const space = cov.space, dup = cov.duplicates, startup = cov.startup;
+    const refNote = PX.referenceNote(dup);
     const personal = plan.personal_scan || {};
     return [
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
@@ -311,8 +328,10 @@
       { page: 'mine', name: '我的文件', status: personal.truncated ? '部分完成' : '已检查',
         note: `已查看 ${PX.fmt.count(personal.files || plan.stats?.insight_files || 0)} 个文件 · 个人文件由你决定`
           + ((personal.accounts || []).length ? ` · 含其他账户：${personal.accounts.join('、')}` : '') },
-      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : dup?.truncated ? '部分完成' : '已检查',
-        note: opts.duplicates === false ? '本次未启用查重' : opts.cross_drive_duplicates === false ? '只比较同一磁盘内的副本' : '包括不同磁盘之间的副本',
+      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : dup?.truncated || refNote ? '部分完成' : '已检查',
+        note: opts.duplicates === false ? '本次未启用查重' : [
+          opts.cross_drive_duplicates === false ? '只比较同一磁盘内的副本' : '包括不同磁盘之间的副本',
+          dup?.truncated && '部分内容未比对', refNote].filter(Boolean).join(' · '),
         skipped: opts.duplicates === false },
       startupRow(startup, cov.services, ai),
       appsRow(cov.apps, ai),
@@ -360,7 +379,7 @@
     }
     if (id === 'mine') return size(info.size) ? [size(info.size), `已整理 · ${info.count} 个文件值得看看，共 ${size(info.size)}`, '']
       : [true, info.count ? `已整理 · ${info.count} 项值得看看` : '已整理 · 没有需要注意的文件', ''];
-    if (id === 'dups') return size(info.size) ? [size(info.size), `已查找 · ${info.count} 组重复文件，多余的副本占 ${size(info.size)}`, '']
+    if (id === 'dups') return size(info.size) ? [size(info.size), `已查找 · ${info.count} 组重复文件，每组留一份时其余副本约占 ${size(info.size)}`, '']
       : [true, info.count ? `已查找 · ${info.count} 组重复文件` : '已查找 · 没有发现重复文件', ''];
     if (id === 'apps') return items(info.count) ? [items(info.count), `已检查 · ${info.count} 项可以考虑卸载或清理残留` + (size(info.size) ? `（残留 ${size(info.size)}）` : ''), '']
       : [true, '已检查 · 没有卸载或残留方面的建议', ''];

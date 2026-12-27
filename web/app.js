@@ -185,7 +185,7 @@
     ai_review_files: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个文件，结论写在每个文件下面`, 'mine'],
     large_ai_review: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个大文件，结论写在每个文件下面`, 'large'],
     dup_ai_review: [(r) => `AI 看完了 ${Object.keys(r.copies || {}).length} 个副本，建议写在每个副本下面`, 'dups'],
-    dup_scan: [(r) => (r.groups.length ? `找到 ${r.groups.length} 组重复文件，可节省 ${bytes(r.stats.wasted)}` : '重复文件查找完成：没有找到'), 'dups'],
+    dup_scan: [(r) => (r.groups.length ? `找到 ${r.groups.length} 组重复文件，请核对副本用途` : '已比对的文件中没有发现副本'), 'dups'],
     app_residues_scan: [(r) => `软件残留检查完成：发现 ${(r.items || []).length} 项`, 'apps'],
     ai_explain: [() => 'AI 解释完成，结论写在每一项下面', null],
     apps_measure_all: [(r) => `${Object.keys(r || {}).length} 个程序的大小算好了`, 'apps'],
