@@ -142,11 +142,15 @@
     try { preview = await PX.api.call('plan_preview', { item_ids: chosen.map((it) => it.id) }); } catch (e) { PX.fail(e); return; }
     const body = h('div');
     const total = (preview.delete.size || 0) + (preview.recycle.size || 0);
-    body.appendChild(h('div.summary', fmt.bytes(total)));
+    body.appendChild(h('div.summary', `选中约 ${fmt.bytes(total)}`));
+    if (preview.recycle.size) {
+      body.appendChild(h('div.small.muted',
+        `预计直接释放 ${fmt.bytes(preview.delete.size || 0)}，另有 ${fmt.bytes(preview.recycle.size)} 将移入回收站，移入时不释放空间。`));
+    }
     const lines = h('div.confirm-list');
     if (preview.delete.count) {
       lines.appendChild(h('div.row', h('div', h('b', `永久删除 ${preview.delete.count} 项`), h('div.small.muted',
-        '可以重建的缓存和临时文件，不经过回收站：' + preview.delete.titles.slice(0, 6).join('、') + (preview.delete.count > 6 ? ' 等' : ''))),
+        preview.delete.titles.slice(0, 6).join('、') + (preview.delete.count > 6 ? ' 等' : '') + '。删除后无法从回收站恢复。')),
       h('span.num', fmt.bytes(preview.delete.size))));
     }
     if (preview.recycle.count) {
@@ -163,6 +167,10 @@
         preview.service.titles.join('、') + '。开机时不再自动运行，需要它的程序仍能按需启动；可以在「开机与服务」或「操作记录」里改回。')), h('span')));
     }
     body.appendChild(lines);
+    if (chosen.some((it) => it.rule === 'recycle_bin')) {
+      body.appendChild(PX.notice('将清空所有磁盘的回收站，原有文件无法还原。'
+        + (preview.recycle.count ? '本次新移入的文件会在清空后放入回收站。' : ''), 'warn'));
+    }
     if ((preview.all_copies || []).length) {
       body.appendChild(PX.notice(`${preview.all_copies.length} 组重复文件你选了全部副本，这些文件一份都不保留，只能从回收站还原：`
         + preview.all_copies.slice(0, 3).join('、') + (preview.all_copies.length > 3 ? ' 等' : ''), 'warn'));
@@ -426,7 +434,8 @@
     const r = state.report;
     if (!r) return;
     const figures = [];
-    if (r.deleted.bytes) figures.push(['good', fmt.bytes(r.deleted.bytes), '已释放', '永久删除的缓存和临时文件']);
+    if (r.deleted.bytes || r.bin_result) figures.push(['good', fmt.bytes(r.deleted.bytes), '已释放',
+      PX.recycleSummary(r.bin_result) || '直接删除的文件和缓存']);
     if (r.recycled.count) figures.push(['', fmt.bytes(r.recycled.bytes), '在回收站', `${r.recycled.count} 项，需要时可以还原；清空回收站后才真正释放`]);
     const nuked = r.permanent || {};
     if (nuked.count) figures.push(['warn', fmt.bytes(nuked.bytes), '已直接删除', `${nuked.count} 项回收站放不下，你在 Windows 的提示里选了直接删除，不能还原`]);
@@ -692,6 +701,7 @@
     it.group === 'info' || it.action === 'uninstall' ? h('span.no-box') : box,
     h('div.cell-main',
       h('div.name-line', icon, h('span.name-text', it.title), flags),
+      it.group === 'info' && it.location ? h('div.sub', PX.pathText(it.location)) : null,
       h('div.why', rowText(it)),
       buttons.length ? h('div.info-actions', buttons) : null),
     PX.score(it.score, (it.basis || []).join('\n')),

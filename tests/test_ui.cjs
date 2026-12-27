@@ -6,6 +6,16 @@ const PX = require('../web/ui.js');
 require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 
+// Moving to the bin and later emptying it must not count the same bytes twice.
+const history = [{ kind: 'recycle', freed: 100 }, { kind: 'junk', freed: 95 },
+  { kind: 'recycle', freed: 80, details: { permanent_bytes: 20 } }];
+assert.strictEqual(history.reduce((n, row) => n + PX.historyReleased(row), 0), 115);
+const bin = { estimate: 8192, free_delta: { C: 4096, D: -1024 }, measured: true, remaining: [0, 0] };
+assert.match(PX.recycleSummary(bin), /8 KB.*增加 3 KB.*复核为空/);
+assert.match(PX.recycleSummary({ ...bin, remaining: null, free_delta: {} }), /未能测得.*未能复核/);
+assert.match(PX.recycleSummary({ ...bin, remaining: [54, 1], measured: false, free_delta: { C: -17 } }),
+  /部分磁盘可用空间减少 17 B.*仍有 1 项/);
+
 // Home-only defaults migrate without changing standalone tools; an empty disk selection stays empty.
 const homeDisks = [{ root: 'C:\\', fixed: true, system: true }, { root: 'D:\\', fixed: true }, { root: 'F:\\', removable: true }];
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks), ['C:\\', 'D:\\']);

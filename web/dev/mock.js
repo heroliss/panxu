@@ -11,7 +11,7 @@
     ['windows_temp', 'Windows 临时文件', 'system', '系统服务和安装程序留下的临时文件。只删除 24 小时前的文件。', true, true, 0],
     ['wu_download', 'Windows 更新下载缓存', 'system', '已下载的更新安装包，安装完成后不再需要。若有未装完的更新，Windows 会重新下载。', true, true, 0],
     ['wer', 'Windows 错误报告', 'system', '程序出错时生成的报告，已发送或无需发送。', true, false, 182 * MB],
-    ['crash_dumps', '崩溃转储文件', 'system', '程序或系统崩溃时保存的内存快照，只在排查故障时有用。', true, false, 640 * MB],
+    ['crash_dumps', '崩溃转储文件', 'system', '崩溃快照可能是排查故障的唯一记录，请按需保留。', false, false, 640 * MB],
     ['inetcache', 'Windows 网页缓存', 'system', '系统网络组件（Office、部分旧程序）使用的网页缓存。', true, false, 96 * MB],
     ['thumbcache', '缩略图缓存', 'system', '资源管理器的图片缩略图缓存，删除后会重新生成。', false, false, 310 * MB],
     ['recycle_bin', '回收站', 'system', '清空所有磁盘的回收站。清空后无法再从回收站恢复。', false, false, 1.2 * GB],
@@ -185,7 +185,7 @@
     P({ id: 'rule:user_temp', group: 'safe', category: '垃圾文件', title: '用户临时文件', size: 2.31 * GB, logical_size: 510 * GB, count: 9120, action: 'delete', source: 'rule', selected: true,
       why: rules[0][3], locations: [U + '\\AppData\\Local\\Temp'] }),
     P({ id: 'rule:chrome', group: 'safe', category: '垃圾文件', title: 'Google Chrome', size: 1.46 * GB, action: 'delete', source: 'rule', selected: true, why: rules[8][3] }),
-    P({ id: 'rule:crash_dumps', group: 'safe', category: '垃圾文件', title: '崩溃转储文件', size: 640 * MB, action: 'delete', source: 'rule', selected: true, why: '程序崩溃时保存的内存快照，只在排查故障时有用。' }),
+    P({ id: 'rule:crash_dumps', group: 'review', category: '垃圾文件', title: '崩溃转储文件', size: 640 * MB, action: 'delete', source: 'rule', selected: false, why: '程序崩溃时保存的内存快照，只在排查故障时有用。' }),
     P({ id: 'dir:unity', group: 'safe', category: '应用数据', title: 'Unity 编辑器', size: 6.2 * GB, source: 'ai', confidence: 0.86, selected: true,
       why: 'Unity 的资源导入与着色器缓存，打开项目时会自动重建', effect: '下次打开项目时重新导入，耗时较长', paths: [U + '\\AppData\\Local\\Unity'] }),
     P({ id: 'rule:edge', category: '垃圾文件', title: 'Microsoft Edge', size: 720 * MB, action: 'delete', source: 'rule', blocked: '请先关闭 msedge.exe', why: '盘序内置的清理规则。' }),
@@ -230,10 +230,10 @@
       advice: '镜像和容器存放在虚拟磁盘里。先用 docker system prune 清理，再在 Docker 设置中压缩磁盘。', why: '体积较大，但不能直接删除。',
       actions: [{ kind: 'copy', arg: 'docker system prune', label: '复制清理命令' }, { kind: 'reveal', label: '打开文件夹' }] }),
   ];
-  const SCORES = { 'rule:user_temp': 95, 'rule:chrome': 75, 'rule:crash_dumps': 70, 'dir:unity': 70, 'rule:edge': 75, 'rule:npm': 70,
+  const SCORES = { 'rule:user_temp': 95, 'rule:chrome': 75, 'rule:crash_dumps': 45, 'dir:unity': 70, 'rule:edge': 75, 'rule:npm': 70,
     'dir:idea21': 60, 'dir:oldgame': 30, 'file:iso': 30, 'file:wechat': 85, 'file:vscode': 85, 'file:crdl': 90, 'file:other': 90, 'file:thesis': 85,
     'dup:1': 85, 'startup:qv': 60, 'app:a4': 60, 'app:a5': 40, 'service:AdobeARMservice': 60 };
-  const HOLD = { 'dir:oldgame': '找不到对应的程序，但不确定是不是绿色版', 'startup:qv': '开机启动项由你决定',
+  const HOLD = { 'rule:crash_dumps': '崩溃快照可能是排查故障的唯一记录', 'dir:oldgame': '找不到对应的程序，但不确定是不是绿色版', 'startup:qv': '开机启动项由你决定',
     'app:a4': '卸载要运行它自己的卸载程序，请你逐个确认', 'app:a5': '卸载要运行它自己的卸载程序，请你逐个确认',
     'service:AdobeARMservice': '服务由你决定：改为手动会改变程序的行为' };
   for (const it of planItems) {
@@ -603,18 +603,20 @@
     cancel_job: ({ job_id }) => { if (jobs[job_id]) jobs[job_id].cancel = true; return true; },
     junk_result: () => plan ? handlers.junk_rows() : null,
     junk_rows: () => rules.map(([id, , , , , admin, size]) => ({ id, size: admin ? 0 : size,
-      score: SCORES['rule:' + id] || 70, eligible: !['recycle_bin', 'windows_old', 'component_store'].includes(id),
-      selected: !admin && !['edge', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
+      score: SCORES['rule:' + id] || 70, eligible: !['crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
+      selected: !admin && !['edge', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
         && PX.points(SCORES['rule:' + id] || 70) >= settings.checkup.auto_threshold,
       basis: ['按缓存重建成本和最近活动评分'],
       logical_size: id === 'user_temp' ? 510 * GB : admin ? 0 : size, count: size ? Math.round(size / (200 * 1024)) : 0,
       apps: id === 'app_web_cache' ? [['bilibili', 414], ['Yodao\\DeskDict', 329], ['Claude-Data', 324], ['Steam', 200], ['XiaomiCloud', 191],
         ['ZCode', 165], ['UnityHub', 66], ['Cursor', 21], ['UGit', 13]].map(([name, mb]) => ({ name, size: mb * MB, count: mb * 3 })) : [],
-      size_note: id === 'recycle_bin' ? 'Windows 提供的估算大小，可能包含稀疏或压缩文件的标称大小；清空后的已释放按磁盘可用空间变化计算。' : '',
+      size_note: id === 'recycle_bin' ? 'Windows 提供的估算大小可能包含稀疏或压缩文件的标称大小。清空后按可用空间变化计算。'
+        : id === 'app_web_cache' ? '2 个程序正在运行或无法确认占用，未计入预计释放。关闭后可重新扫描。' : '',
       locations: ['C:\\Users\\demo\\AppData\\Local\\Temp'], needs_admin: admin, running: id === 'edge' ? ['msedge.exe'] : [], error: '', available: size === null || size > 0 })),
     junk_scan: () => job(4, handlers.junk_rows(),
       (f) => ({ index: Math.round(f * rules.length), total: rules.length, current: rules[Math.min(rules.length - 1, Math.round(f * rules.length))][1] })),
     junk_clean: ({ rule_ids }) => job(6, { freed: 3.9 * GB, rules: rule_ids.map((id) => ({ id, name: id, freed: 1 * GB, files: 1200, failed: 12, in_use: 12, skipped: '', failures: [],
+      recycle: id === 'recycle_bin' ? { estimate: 1.2 * GB, items: 18, remaining: [0, 0], free_delta: { C: GB }, measured: true } : null,
       held: id === 'app_web_cache' ? [{ app: 'bilibili', by: ['哔哩哔哩'] }, { app: 'UnityHub', by: ['The Official Unity Hub'] }] : [] })) },
       (f) => ({ index: Math.round(f * rule_ids.length), total: rule_ids.length, current: '用户临时文件', freed: f * 3.9 * GB })),
     space_result: () => ({ root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, seconds: 74.2 }, scanned_at: 1 }),

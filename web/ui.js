@@ -141,6 +141,21 @@
     if (!row || !Number.isFinite(row.size) || !Number.isFinite(row.logical_size) || row.size === row.logical_size) return '';
     return `标称 ${PX.fmt.bytes(row.logical_size)}，实际占用 ${PX.fmt.bytes(row.size)}`;
   };
+  // A move to the bin frees no space yet. Count only Windows' permanent fallback
+  // or a later recorded empty operation, never both a move and its empty.
+  PX.historyReleased = (entry) => entry.kind === 'recycle'
+    ? Math.max(0, entry.details?.permanent_bytes || 0) : Math.max(0, entry.freed || 0);
+  PX.recycleSummary = function (bin) {
+    if (!bin) return '';
+    const head = `回收站原估算 ${PX.fmt.bytes(bin.estimate)}`;
+    const values = Object.values(bin.free_delta || {});
+    const delta = values.reduce((a, b) => a + b, 0);
+    const measured = !values.length ? '未能测得可用空间变化'
+      : `${bin.measured ? '' : '部分磁盘'}可用空间${delta < 0 ? '减少' : '增加'} ${PX.fmt.bytes(Math.abs(delta))}`;
+    const status = !bin.remaining ? '未能复核' : bin.remaining[0] || bin.remaining[1]
+      ? `仍有 ${PX.fmt.count(bin.remaining[1])} 项` : '已复核为空';
+    return `${head}，${measured}，${status}。`;
+  };
   // Duplicate groups match by content length; individual copies can occupy different amounts of disk space.
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
   PX.duplicateWaste = (group) => group.files.slice(1).reduce((sum, file) => sum + PX.copySize(file, group.size), 0);
