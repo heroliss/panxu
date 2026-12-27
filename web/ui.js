@@ -13,7 +13,7 @@
     const [tag, ...classes] = spec.split('.');
     const el = document.createElement(tag || 'div');
     if (classes.length) el.className = classes.join(' ');
-    if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) {
+    if (attrs != null && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) {
       children.unshift(attrs);
       attrs = null;
     }
@@ -48,6 +48,12 @@
 
   // --- icons (static, trusted markup) ---
   const P = {
+    mark: '<rect width="24" height="24" rx="6" fill="#315be0" stroke="none"/><path d="M5.5 6.6h13m-13 5.4H16M5.5 17.4H12" stroke="white" stroke-width="2.6"/>',
+    scan: '<path d="M3 8V5q0-2 2-2h3m8 0h3q2 0 2 2v3m0 8v3q0 2-2 2h-3m-8 0H5q-2 0-2-2v-3M3 12h18"/>',
+    arrow: '<path d="M4 12h16m-6-6 6 6-6 6"/>',
+    sliders: '<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
+    bulb: '<path d="M9 18h6m-5 3h4M9 15c0-2-3.5-3-3.5-6.5a6.5 6.5 0 0 1 13 0C18.5 12 15 13 15 15"/>',
+    windows: '<path fill="currentColor" stroke="none" d="M3 3h8v8H3zm10 0h8v8h-8zM3 13h8v8H3zm10 0h8v8h-8z"/>',
     home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>',
     broom: '<path d="M14 4l6 6M12.5 5.5l6 6-4 4-6-6zM8.5 9.5 4 14c-1 1-1 3 0 4l2 2c1 1 3 1 4 0l4.5-4.5"/><path d="M6 15l3 3"/>',
     map: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18M12 12h9M3 9h9M16 12v9"/>',
@@ -158,7 +164,79 @@
   };
   // Duplicate groups match by content length; individual copies can occupy different amounts of disk space.
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
+  PX.manualFile = (f) => !!(f.blocked || f.manual_only || f.manual_reason || f.account || f.disk_image
+    || f.place || f.refs?.count || f.refs?.complete === false);
+  // A copy in a build folder can disappear on the next build. Retain an
+  // independent original even if the output looks older or has the shortest path.
+  PX.bulkCopies = (copies, keepMode, byAI = false) => {
+    const loose = copies.filter((f) => !PX.manualFile(f) && !['keep', 'careful'].includes(f.ai?.verdict));
+    if (!loose.length) return [];
+    const candidates = byAI ? loose.filter((f) => f.ai?.verdict === 'delete') : loose;
+    const proposed = new Set(candidates);
+    const retained = copies.some((f) => !proposed.has(f) && f.place !== 'build' && !f.blocked);
+    if (retained || !candidates.length) return candidates;
+    const keep = candidates.reduce((a, b) => keepMode === 'shortest' ? (b.path.length < a.path.length ? b : a)
+      : keepMode === 'newest' ? (b.mtime > a.mtime ? b : a) : (b.mtime < a.mtime ? b : a));
+    return candidates.filter((f) => f !== keep);
+  };
+  // Skip whole groups with explicit choices so a shortcut never replaces the user's keepers.
+  PX.suggestCopies = (groups, selected, mode, byAI = false) => groups
+    .filter((g) => !g.files.some((f) => selected.has(f.path)))
+    .flatMap((g) => PX.bulkCopies(g.files, mode, byAI));
+  PX.actionableFolders = (suggestions, selected) => suggestions.filter((s) =>
+    !s.blocked && !s.expanded && ['clean', 'review'].includes(s.verdict) && selected.has(s.path));
+  PX.hiddenPicks = (n, show) => n ? h('button.text-link.hidden-selection', { type: 'button', onclick: show },
+    `其中 ${n} 项未显示，查看已选`) : null;
+  PX.bulkPlanItem = (it) => !PX.manualFile(it) && !it.review_changed
+    && (!!it.eligible || (it.personal === true && it.action === 'recycle')) && ['delete', 'recycle'].includes(it.action);
+  // An inaccessible location is not an empty one. Only candidates which can be
+  // selected now count towards the estimate, even when other rows have sizes.
+  PX.junkStatus = (rule, result, admin) => {
+    const r = result || {};
+    const locked = rule.admin && !admin;
+    let reason = '';
+    if (r.scope_blocked) reason = r.error || '已排除';
+    else if (locked) reason = '需要管理员权限';
+    else if (r.available && r.running?.length) reason = '请先关闭 ' + rule.name;
+    else if (r.blocked) reason = r.blocked;
+    else if (!r.available) {
+      if (r.held?.length || r.busy_files) reason = '正在使用或无法确认占用';
+      else if (r.needs_admin) reason = '需要管理员权限';
+      else if (r.error || r.unreadable) reason = r.error || '部分位置无法读取';
+    }
+    const visible = !!result && (!!reason || !!r.available);
+    const ready = visible && !reason && !!r.available;
+    return { visible, reason, ready, bulk: ready && !!r.eligible && !r.review_changed,
+      unknown: ready && (rule.id === 'component_store' || !Number.isFinite(r.size)) };
+  };
   PX.duplicateWaste = (group) => group.files.slice(1).reduce((sum, file) => sum + PX.copySize(file, group.size), 0);
+  PX.planImpact = (items) => {
+    const totals = { direct: 0, directCount: 0, unmeasured: 0, bin: 0, binCount: 0, changes: 0 };
+    for (const it of items || []) {
+      if (it.blocked || (it.status && it.status !== 'pending')) continue;
+      if (it.action === 'delete') {
+        totals.directCount++;
+        if (it.rule === 'component_store' || !Number.isFinite(it.size)) totals.unmeasured++;
+        else totals.direct += it.size;
+      } else if (it.action === 'recycle') {
+        totals.bin += it.size || 0;
+        totals.binCount++;
+      } else if (it.action === 'disable' || it.action === 'service') totals.changes++;
+    }
+    return totals;
+  };
+  PX.directEstimate = (totals) => totals.unmeasured
+    ? totals.direct ? PX.fmt.bytes(totals.direct) + ' + 未知' : '无法估算'
+    : PX.fmt.bytes(totals.direct);
+  PX.completedImpact = (result) => {
+    const freed = (result.deleted?.bytes || 0) + (result.permanent?.bytes || 0);
+    const bin = result.recycled?.bytes || 0;
+    const issues = (result.failures?.length || 0) + (result.skipped?.length || 0);
+    const parts = [issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
+    if (freed) parts.push('直接释放 ' + PX.fmt.bytes(freed));
+    if (bin || result.recycled?.count) parts.push(`移入回收站 ${PX.fmt.bytes(bin)}（尚未释放）`);
+    return parts.join(' · ');
+  };
   PX.duplicateLimits = (stats) => {
     if (!stats) return '';
     const parts = [];
@@ -256,6 +334,25 @@
     if (ratio < 0.12 || (d.system && d.free < 20 * GB)) return ['tight', '空间紧张', 'warn'];
     return ['', '', ''];
   };
+  PX.runOptions = (settings = {}, localOnly = false, configured = true) => ({
+    ...settings, ...(localOnly || !configured ? { use_ai: false } : {}),
+  });
+  PX.spaceAdvice = (chosen) => {
+    if (!chosen.length) return { title: '只检查常用位置', detail: '要了解整块磁盘的占用，请先勾选磁盘。你也可以单独整理个人文件。',
+      page: 'mine', action: '打开我的文件' };
+    const measured = chosen.filter((d) => d.total > 0 && Number.isFinite(d.free));
+    if (!measured.length) return { title: '暂无可用容量数据', detail: '检查磁盘是否已连接，再到空间分析中选择可访问的目录。',
+      page: 'space', action: '打开空间分析' };
+    const rank = (d) => ({ crit: 0, tight: 1 })[PX.driveHealth(d)[0]] ?? 2;
+    const d = measured.sort((a, b) => rank(a) - rank(b) || a.free / a.total - b.free / b.total)[0];
+    const label = d.letter || PX.displayPath(d.root).replace(/\\$/, '');
+    const [, warning] = PX.driveHealth(d);
+    if (warning) return { title: `${label} ${warning}`, detail: `仅余 ${PX.fmt.bytes(d.free)}。先检查可重建的缓存，再核对下载目录。不要直接删除系统文件。`,
+      page: 'junk', action: '检查垃圾文件' };
+    const pct = PX.fmt.pct(d.total - d.free, d.total);
+    return { title: `${label} 已用 ${pct}%`, detail: (measured.length > 1 ? '它在所选磁盘中的使用率最高。' : '') +
+      '查看占用最大的文件夹，优先整理下载和旧安装包。', page: 'space', action: '打开空间分析' };
+  };
 
   // In the 演练环境 the drives are folders; show 'C:\Users\demo' rather than the folder's real location.
   // Real drives have root === letter + '\', so they pass through unchanged.
@@ -297,7 +394,7 @@
   // null: a guard holds it back (saves, programs in use, no undo; your files unless included), the user decides
   PX.scoreTick = (it, t, withMine) => {
     if (t === 'none') return false;
-    if (it.account || it.review_changed) return null;
+    if (PX.manualFile(it) || it.review_changed) return null;
     if (!(it.eligible || (withMine && it.personal))) return null;
     return PX.points(it.score) >= t;
   };
@@ -644,40 +741,65 @@
 
   // --- modal ---
   // locked: a dialog about work in progress -- a click beside it or Esc must not hide it (the work goes on unseen)
-  PX.modal = function ({ title, body, actions, wide, onClose, locked }) {
+  PX.modal = function ({ title, body, actions, wide, onClose, locked, initialFocus }) {
     const layer = document.getElementById('layer');
     const appEl = document.getElementById('app');
-    if (appEl) appEl.inert = true;
     const prevFocus = document.activeElement;
+    const under = layer.querySelector('.backdrop:not([inert])');
+    if (appEl) appEl.inert = true;
+    if (under) under.inert = true;
     const foot = h('div.foot');
-    const box = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    const box = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', tabindex: -1, 'aria-modal': 'true', 'aria-label': title },
       h('h3', title), h('div.body', body), foot);
     const back = h('div.backdrop', box);
+    let closed = false, pending = false;
     function close(value) {
+      if (closed) return;
+      closed = true;
+      const wasActive = !back.inert;
       back.remove();
       document.removeEventListener('keydown', onKey);
-      if (appEl && !layer.querySelector('.backdrop')) appEl.inert = false;
-      if (prevFocus && prevFocus.focus) prevFocus.focus();
+      const remaining = [...layer.querySelectorAll('.backdrop')].pop();
+      if (remaining) remaining.inert = false;
+      else if (appEl) appEl.inert = false;
+      if (wasActive) {
+        if (prevFocus?.isConnected && !prevFocus.closest('[inert]')) prevFocus.focus({ preventScroll: true });
+        else (remaining?.querySelector('.modal') || document.getElementById('main'))?.focus({ preventScroll: true });
+      }
       if (onClose) onClose(value);
     }
-    function onKey(e) { if (e.key === 'Escape' && !locked) close(false); }
+    function onKey(e) {
+      if (back.inert || closed || e.isComposing || e.defaultPrevented) return;
+      if (e.key === 'Escape' && !locked && !pending) { e.preventDefault(); close(false); return; }
+      if (e.key !== 'Tab') return;
+      const stops = [...box.querySelectorAll('button,input,textarea,select,summary,a[href],[tabindex]')]
+        .filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length && !el.closest('[inert]'));
+      const at = stops.indexOf(document.activeElement);
+      if (at < 0 || (e.shiftKey ? at === 0 : at === stops.length - 1)) {
+        e.preventDefault();
+        (stops[e.shiftKey ? stops.length - 1 : 0] || box).focus();
+      }
+    }
     document.addEventListener('keydown', onKey);
-    back.addEventListener('mousedown', (e) => { if (e.target === back && !locked) close(false); });
+    back.addEventListener('mousedown', (e) => { if (e.target === back && !locked && !pending) close(false); });
     for (const a of actions || []) {
       if (a.spacer) { foot.appendChild(h('div.grow', a.node || null)); continue; }
       const btn = h('button.btn' + (a.kind ? '.' + a.kind : ''), { type: 'button', disabled: !!a.disabled }, a.label);
       btn.addEventListener('click', async () => {
-        if (a.onClick) {
-          const keep = await a.onClick(btn);
-          if (keep === false) return;
-        }
-        close(a.value !== undefined ? a.value : true);
+        if (closed || pending) return;
+        pending = true;
+        foot.setAttribute('aria-busy', 'true');
+        try {
+          if (a.onClick && await a.onClick(btn) === false) return;
+          close(a.value !== undefined ? a.value : true);
+        } catch (err) { PX.fail(err); }
+        finally { pending = false; foot.removeAttribute('aria-busy'); }
       });
       foot.appendChild(btn);
     }
     layer.appendChild(back);
-    const first = foot.querySelector('.btn.primary, .btn.good') || foot.querySelector('.btn');
-    if (first) first.focus();
+    // Start on the safe action. Pressing Enter as a confirmation opens must not execute it.
+    (initialFocus || foot.querySelector('.btn:not(:disabled)') || box).focus({ preventScroll: true });
     return { close, box };
   };
   PX.confirm = function ({ title, body, ok = '确定', okKind = 'primary', cancel = '取消', wide }) {
@@ -685,6 +807,24 @@
       PX.modal({ title, body, wide, onClose: resolve,
         actions: [{ label: cancel, value: false }, { label: ok, kind: okKind, value: true }] });
     });
+  };
+
+  // The complete list stays available even for a very large selection.
+  PX.reviewList = (items, render, pageSize = 50) => {
+    const list = h('div.confirm-list', { tabIndex: 0, role: 'region', 'aria-label': `待核对明细，共 ${items.length} 项` });
+    let shown = 0;
+    function more() {
+      const end = Math.min(shown + pageSize, items.length);
+      const button = list.querySelector(':scope > .fold');
+      const wasFocused = button && button === document.activeElement;
+      button?.remove();
+      while (shown < end) list.appendChild(render(items[shown++]));
+      if (end < items.length) list.appendChild(h('button.fold', { type: 'button', onclick: more },
+        `显示更多（已显示 ${end} / ${items.length}）`));
+      if (wasFocused) list.focus({ preventScroll: true });
+    }
+    more();
+    return list;
   };
 
   // --- generic pieces ---
@@ -709,6 +849,7 @@
   PX.copyFacts = function (f, brief) {
     if (!f) return [];
     const out = [PX.placeTag(f)];
+    if (f.manual_reason) out.push(h('span.small.caution-text', f.manual_reason));
     const size = PX.sizeDifference(f);
     if (size) out.push(h('span.small.muted', size));
     const refs = f.refs;
@@ -718,7 +859,7 @@
     } else if (refs && refs.complete) {
       out.push(h('span.small.muted', { title: `按文件名搜索了 ${refs.searched} 个代码和设置文件；运行时拼出来的文件名搜不到` }, '工程里没有文件提到它'));
     } else if (refs) {
-      out.push(h('span.small.muted', '工程文件太多，只搜索了一部分'));
+      out.push(h('span.small.muted', '工程引用只核对了一部分，请先保留'));
     }
     if (f.ai) {
       out.push(PX.tag('AI：' + f.ai.verdict_label, AI_KIND[f.ai.verdict] || '', 'spark'));
@@ -747,8 +888,9 @@
       h('div.dp-fact' + (kind ? '.' + kind : ''), h('div.dp-label', kind === 'ai' ? PX.icon('spark') : null, label), h('div.dp-body', text)));
     let card = null;
     if (score && score.score !== null && score.score !== undefined) {
-      const lines = (score.basis || []).slice();
-      const decision = lines.length && DECISION.test(lines[lines.length - 1]) ? lines.pop() : null;
+      const lines = [...new Set((score.basis || []).filter((line) => line !== warn))];
+      let decision = lines.length && DECISION.test(lines[lines.length - 1]) ? lines.pop() : null;
+      if (warn && decision === '没有自动勾选：' + warn) decision = '需单独确认，不会自动勾选';
       const level = PX.scoreLevel(score.score);
       card = h('div.dp-score.lv-' + level,
         h('div.dp-score-head', h('span.dp-label', '建议清理度'), PX.score(score.score),
@@ -789,7 +931,8 @@
   PX.groupBox = function (total, ticked, onset, label) {
     const all = total > 0 && ticked >= total;
     const box = h('input.group-box', { type: 'checkbox', checked: all, disabled: !total, 'aria-label': label,
-      title: all ? '取消这一组' : ticked ? `已选 ${ticked} / ${total} 项，点一下全选` : '全选这一组',
+      title: !total ? '这一组只能逐项选择' : all ? `取消这组中可批量选择的 ${total} 项`
+        : `批量选择 ${total} 项，已选 ${ticked} 项。需单独决定的项目不受影响。`,
       onclick: (e) => e.stopPropagation(), onchange: (e) => onset(e.target.checked) });
     box.indeterminate = ticked > 0 && !all;
     return box;
@@ -827,7 +970,7 @@
     children, PX.icon('chev', 'gc-chev'));
   };
   PX.switchEl = function (checked, onchange, disabled, label) {
-    const input = h('input', { type: 'checkbox', checked: !!checked, disabled: !!disabled, 'aria-label': label || null, onchange });
+    const input = h('input', { type: 'checkbox', role: 'switch', checked: !!checked, disabled: !!disabled, 'aria-label': label || null, onchange });
     return h('label.switch', input, h('span'));
   };
   // Pages redraw every few hundred milliseconds while a job runs, so a bar is a new element each time. With a
@@ -836,14 +979,16 @@
   const lastBar = {};
   const SWEEP_MS = 1400;
   PX.progressBar = function (fraction, key) {
-    const known = fraction !== null && fraction !== undefined;
-    const bar = h('div.progress' + (known ? '' : '.indeterminate'), h('i'));
+    const known = Number.isFinite(fraction);
+    const bar = h('div.progress' + (known ? '' : '.indeterminate'),
+      { role: 'progressbar', 'aria-label': '当前任务进度', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i'));
     const fill = bar.firstChild;
     if (!known) {
       fill.style.animationDelay = -(performance.now() % SWEEP_MS) + 'ms';
       return bar;
     }
     const to = Math.round(Math.max(0, Math.min(1, fraction)) * 1000) / 10;
+    bar.setAttribute('aria-valuenow', String(to));
     const from = key && lastBar[key] !== undefined && lastBar[key] <= to ? lastBar[key] : to;
     fill.style.width = from + '%';
     if (key) {
@@ -922,6 +1067,23 @@
     return list.filter((p, i) => keys[i] && !keys.some((r, j) => j !== i && r && inside(keys[i], r) && (keys[i] !== r || j < i)));
   };
 
+  PX.spaceSelection = (node, search, searching, selected) => {
+    const rows = searching ? (search?.items || []) : [...(node?.children || []), ...(node?.files || [])];
+    const checked = rows.filter((x) => !x.blocked && selected.has(x.path));
+    const paths = checked.map((x) => x.path);
+    // A search can return both a parent and its children. Count and move each subtree once.
+    const targets = searching ? PX.topRoots(paths) : paths;
+    const unique = new Set(targets);
+    const bytes = checked.reduce((n, row) => n + (unique.has(row.path) ? row.size || 0 : 0), 0);
+    return { paths, targets, bytes };
+  };
+
+  PX.toolIntro = (icon, title, text, tips, actions) => h('section.tool-intro',
+    h('div.intro-main', h('div.intro-symbol', PX.icon(icon)),
+      h('h2', title), h('p', text), actions ? h('div.actions', actions) : null),
+    h('div.intro-tips', tips.map(([label, content]) => h('div', h('b', label), h('p', content)))));
+  PX.helpButton = (topic, label) => h('button.btn.quiet', { type: 'button',
+    onclick: () => PX.guide.open(topic) }, PX.icon('bulb'), label);
   PX.empty = (title, text, actions) => h('div.empty', h('h2', title), text ? h('div', text) : null,
     actions ? h('div.actions', actions) : null);
   PX.notice = (text, kind, extra) => h('div.notice' + (kind ? '.' + kind : ''), PX.icon(kind === 'info' ? 'info' : 'warn'),

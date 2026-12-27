@@ -30,6 +30,15 @@ module.exports = (async () => {
   f.PX.aiStatus.update({ ...f.state });
   assert.strictEqual(f.prompts.length, 1, 'polling must not reopen the reminder');
 
+  const local = fixture({ withBanner: true });
+  await local.PX.aiStatus.start();
+  local.prompts[0].actions[0].onClick();
+  assert.strictEqual(local.banner.hidden, true, 'keep the status chip but respect a local session');
+  local.PX.aiStatus.render();
+  assert.strictEqual(local.banner.hidden, true, 'switching pages should not bring back the same reminder');
+  local.PX.aiStatus.update({ ...local.state, state: 'error', message: '连接超时' });
+  assert.strictEqual(local.banner.hidden, false, 'a new problem remains visible');
+
   const settings = fixture({ page: 'settings' });
   await settings.PX.aiStatus.start();
   assert.strictEqual(settings.prompts.length, 0, 'let the user finish configuring the model');

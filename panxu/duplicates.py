@@ -578,7 +578,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                             max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
     return {'groups': groups_out, 'stats': {
         'files': files_seen, 'groups': len(groups_out), 'wasted': sum(g['wasted'] for g in groups_out),
-        'roots': list(roots), 'truncated': truncated or deferred > 0 or timed_out, 'file_limit': max_files,
+        'roots': list(roots), 'min_size': min_size, 'truncated': truncated or deferred > 0 or timed_out, 'file_limit': max_files,
         'file_limit_reached': truncated, 'candidates': total_candidates, 'sampled_files': done, 'read_errors': read_errors,
         'cross_drives': cross_drives,
         'timed_out': timed_out, 'hash_seconds_limit': max_hash_seconds,

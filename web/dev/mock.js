@@ -385,8 +385,8 @@
       help: '基础扫描仍可使用；配置并测试模型后，才能使用 AI 分析和问 AI。', notice_due: false }),
     ai_health_check: () => { mockAIState = 'ready'; return handlers.ai_health(); },
     ai_health_ack: () => handlers.ai_health(),
-    checkup: () => {
-      const opts = { ...settings.checkup };
+    checkup: ({ options } = {}) => {
+      const opts = { ...settings.checkup, ...options };
       const roots = PX.checkupDriveRoots(handlers.drives(), opts);
       const activeStages = stages.filter((s) => (s.id !== 'space' || opts.space_scan !== false)
         && (s.id !== 'dups' || opts.duplicates !== false) && (s.id !== 'apps' || opts.apps_services !== false)

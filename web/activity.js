@@ -138,7 +138,7 @@
       if (e.detail !== 2 && !repeated) return;
       lastPress = null;
       e.preventDefault(); e.stopPropagation(); windowAction('toggle_maximize');
-    } }, h('div.appbar-brand', h('b', '盘序'), h('span', 'v' + PX.state.init.version))));
+    } }, h('div.appbar-brand', PX.icon('mark'), h('b', '盘序'), h('span', 'v' + PX.state.init.version))));
     PX.updater?.mount(bar);
     PX.aiStatus?.mount(bar);
     statusButton = bar.appendChild(h('button.appbar-activity', { type: 'button', hidden: true, onclick: () => job && view(job) }));

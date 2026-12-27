@@ -4,8 +4,11 @@
   const { h } = PX;
   const LABELS = { unconfigured: 'AI 未配置', untested: 'AI 待验证', checking: '正在检测 AI…', ready: 'AI 已连通', error: 'AI 连接异常' };
   let state = null, chip = null, startupPending = false, manual = false;
+  let dismissed = '';
+  const bannerKey = () => JSON.stringify([state?.state, state?.signature, state?.message]);
+  const dismiss = () => { dismissed = bannerKey(); render(); };
   const problem = () => ['unconfigured', 'error'].includes(state?.state);
-  const openSettings = () => PX.go('settings', { top: true });
+  const openSettings = () => PX.go('settings', { top: true, section: 'ai' });
   const checkButton = () => h('button.btn.small', { type: 'button', 'data-ai-health-check': '',
     disabled: state?.state === 'checking', onclick: () => PX.aiStatus.check() }, '重新检测');
 
@@ -21,7 +24,7 @@
     }
     const banner = document.getElementById('ai-health-banner');
     if (banner) {
-      const hideBanner = state.state === 'ready' || PX.currentPage?.() === 'settings'
+      const hideBanner = state.state === 'ready' || dismissed === bannerKey() || PX.currentPage?.() === 'settings'
         || (state.state === 'checking' && !manual);
       banner.hidden = hideBanner;
       banner.dataset.state = state.state;
@@ -29,9 +32,11 @@
       if (!hideBanner) {
         const heading = state.state === 'checking' ? state.message + '…' : `${LABELS[state.state]}：${state.message}`;
         banner.append(h('div.grow', h('b', heading),
-          h('p', state.state === 'checking' || state.help.includes('基础扫描') ? state.help : state.help + ' 当前仍可进行基础扫描。')),
+          h('p', state.state === 'unconfigured' ? '可在本机完成体检和清理。配置模型后可选 AI 复核。'
+            : state.state === 'checking' || state.help.includes('基础扫描') ? state.help : state.help + ' 当前仍可进行基础扫描。')),
         h('button.btn.small', { type: 'button', onclick: openSettings }, '去设置'),
-        ...(state.state !== 'unconfigured' ? [checkButton()] : []));
+        ...(state.state !== 'unconfigured' ? [checkButton()] : []),
+        h('button.btn.quiet.small', { type: 'button', onclick: dismiss, title: '本次收起，顶栏仍可查看连接状态' }, '收起'));
       }
     }
     for (const btn of document.querySelectorAll('[data-ai-health-check]')) btn.disabled = state.state === 'checking';
@@ -45,11 +50,14 @@
     if (!problem() || !state.notice_due || PX.currentPage?.() === 'settings' || document.querySelector('.modal')) return;
     startupPending = false;
     const signature = state.signature;
-    PX.modal({ title: state.state === 'unconfigured' ? '配置 AI，获得更完整的分析' : 'AI 连接需要处理',
-      body: h('div', h('p', state.message + '。' + state.help),
-        h('p', 'AI 可以帮助分析陌生目录、解释清理依据，并回答你的疑问。未连通时，这些能力暂不可用，基础扫描仍可使用。'),
-        h('p.small.muted', '同一问题确认后 24 小时内不重复弹窗；顶部状态和提示会继续保留。')),
-      actions: [{ label: '先用基础功能' }, { label: '去设置并测试', kind: 'primary', onClick: openSettings }],
+    const local = state.state === 'unconfigured';
+    PX.modal({ title: local ? '可直接开始本地检查' : 'AI 连接需要处理',
+      body: h('div', h('p', local ? '无需配置 AI，也可以检查磁盘、查找重复文件和查看清理建议。' : state.message + '。' + state.help),
+        h('p', local ? '如果想让模型解释陌生目录或复核清理建议，可稍后从顶栏进入设置。只有选择体检或扫描才会开始检查。'
+          : '暂时无法使用 AI 复核和问答。仍可在首页点击“仅本地检查”。'),
+        h('p.small.muted', '同一问题确认后 24 小时内不重复弹窗。顶栏会继续显示连接状态。')),
+      actions: [{ label: local ? '先用本地功能' : '暂时收起', kind: local ? 'primary' : '', onClick: dismiss },
+        { label: '去配置模型', kind: local ? '' : 'primary', onClick: openSettings }],
       onClose: () => { PX.api.call('ai_health_ack', { signature }).catch(() => {}); } });
   }
 
@@ -63,7 +71,7 @@
           h('p.small.muted', '连接检测只发送固定测试消息，不含文件名或内容，可能消耗少量模型额度。')),
         actions: [{ label: '关闭' },
           ...(s.state !== 'unconfigured' ? [{ label: '重新检测', disabled: s.state === 'checking', onClick: () => PX.aiStatus.check() }] : []),
-          ...(PX.currentPage?.() !== 'settings' ? [{ label: '去设置', kind: 'primary', onClick: openSettings }] : [])] });
+          { label: 'AI 与隐私设置', kind: 'primary', onClick: openSettings }] });
       } }, 'AI 待验证'));
       render();
     },
@@ -84,6 +92,7 @@
     render,
     async refresh() { this.update(await PX.api.call('ai_health')); },
     async check() {
+      dismissed = '';
       manual = true;
       try {
         this.update(await PX.api.call('ai_health_check'));

@@ -3,6 +3,19 @@
 const assert = require('assert');
 global.window = global;
 const PX = require('../web/ui.js');
+require('../web/guide.js');
+assert.strictEqual(PX.guide.find('Ｃ 盘满了')[0].page, 'space');
+assert.strictEqual(PX.guide.find('误删')[0].page, 'history');
+assert.strictEqual(PX.guide.find('相同照片')[0].page, 'dups');
+assert.strictEqual(PX.guide.find('Gradle')[0].page, 'junk');
+assert.strictEqual(PX.guide.find('隐私')[0].page, 'settings');
+assert.strictEqual(PX.guide.find('隐私')[0].section, 'ai');
+assert.strictEqual(PX.guide.find('排除目录')[0].section, 'exclude');
+assert.strictEqual(PX.guide.find('主题')[0].section, 'general');
+assert.strictEqual(PX.guide.find('自动勾选')[0].section, 'scope');
+assert.strictEqual(PX.guide.find('', 'large')[0].page, 'large');
+assert.strictEqual(PX.guide.find('???不存在的主题').length, 0);
+assert.strictEqual(new Set(PX.guide.find('').map((t) => t.page)).size, 10);
 require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 
@@ -13,8 +26,64 @@ assert.deepStrictEqual(PX.sel.export(), { rules: ['same'], paths: ['mine'], item
 PX.sel.restore({});
 assert.strictEqual(PX.scoreTick({ score: 100, personal: true, account: 'Other' }, 5, true), null);
 assert.strictEqual(PX.scoreTick({ score: 100, eligible: true, review_changed: true }, 5, false), null);
+assert.strictEqual(PX.scoreTick({ score: 100, personal: true, manual_only: true }, 5, true), null);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'rule', action: 'delete', eligible: false }), false);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'rule', action: 'delete', eligible: true }), true);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'paths', action: 'recycle', hold_reason: '用途不明' }), false);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'paths', action: 'recycle', personal: true }), true);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'dup', action: 'recycle', personal: true, manual_only: true }), false);
+assert.strictEqual(PX.bulkPlanItem({ action: 'disable', eligible: true }), false);
+const cacheRule = { name: '应用缓存' }, cache = { available: true, size: 123, eligible: true };
+const ready = { visible: true, reason: '', ready: true, bulk: true, unknown: false };
+assert.deepStrictEqual(PX.junkStatus(cacheRule, cache, false), ready);
+assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, review_changed: true }, true), { ...ready, bulk: false });
+assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, held: [{}] }, true), ready);
+for (const row of [{ ...cache, scope_blocked: true }, { ...cache, running: ['app'] }, { busy_files: 1 }, { held: [{}] },
+  { unreadable: 1 }, { needs_admin: true }, { error: '未知' }, { ...cache, blocked: '重新检查' }]) {
+  const state = PX.junkStatus(cacheRule, row, false);
+  assert(state.visible && state.reason && !state.bulk && !state.ready && !state.unknown);
+}
+assert.strictEqual(PX.junkStatus({ admin: true }, cache, false).ready, false);
+assert.strictEqual(PX.junkStatus(cacheRule, { available: false, running: ['other channel'] }, false).visible, false);
+assert.strictEqual(PX.junkStatus(cacheRule, { ...cache, size: null, eligible: false }, true).unknown, true);
+const original = { path: 'source.png', mtime: 10, ai: { verdict: 'delete' } };
+const built = { ...original, path: 'b', mtime: 5, place: 'build' };
+const manual = { ...original, path: 'protected.tga', manual_reason: '工程素材' };
+const extraCopy = { ...original, path: 'copy2.png', mtime: 15 };
+const listed = { children: [{ path: 'D:\\here', size: 2 }], files: [] };
+const found = { items: [{ path: 'C:\\demo', size: 17 }, { path: 'C:\\demo\\files', size: 8 },
+  { path: 'C:\\demo2', size: 21 }, { path: 'D:\\protected', size: 64, blocked: 'protected' }] };
+const picks = new Set([listed.children[0].path, ...found.items.map((x) => x.path)]);
+assert.deepStrictEqual(PX.spaceSelection(listed, found, true, picks), {
+  paths: ['C:\\demo', 'C:\\demo\\files', 'C:\\demo2'], targets: ['C:\\demo', 'C:\\demo2'], bytes: 38 });
+assert.deepStrictEqual(PX.spaceSelection(listed, null, true, picks), { paths: [], targets: [], bytes: 0 });
+assert.deepStrictEqual(PX.spaceSelection(listed, found, false, picks), {
+  paths: ['D:\\here'], targets: ['D:\\here'], bytes: 2 });
+const copyGroups = [{ files: [original, extraCopy] }, { files: [manual, built] }];
+assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set(), 'oldest'), [extraCopy]);
+assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set([original.path]), 'oldest'), []);
+assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set([original.path]), 'oldest', true), []);
+const folderRows = [{ verdict: 'clean' }, { verdict: 'keep' }, { verdict: 'review', expanded: true },
+  { verdict: 'review' }, { verdict: 'clean', blocked: 'protected' }, { verdict: 'unknown' }].map((s, path) => ({ ...s, path }));
+assert.deepStrictEqual(PX.actionableFolders(folderRows, new Set(folderRows.map((s) => s.path))), [folderRows[0], folderRows[3]]);
+for (const byAI of [true, false]) {
+  assert.deepStrictEqual(PX.bulkCopies([original, built], 'oldest', byAI), []);
+  assert.deepStrictEqual(PX.bulkCopies([original, built, extraCopy], 'oldest', byAI), [extraCopy]);
+  assert.deepStrictEqual(PX.bulkCopies([manual, built], 'oldest', byAI), []);
+  assert.deepStrictEqual(PX.bulkCopies([original, extraCopy], 'newest', byAI), [original]);
+}
 
 // Moving to the bin and later emptying it must not count the same bytes twice.
+const impact = PX.planImpact([{ action: 'recycle', size: 700 }, { action: 'delete', size: 250 },
+  { action: 'delete', rule: 'component_store', size: 0 }, { action: 'disable' }, { action: 'service' },
+  { action: 'uninstall', size: 300 }, { action: 'none', size: 900 }, { action: 'delete', size: 150, blocked: 'in use' },
+  { action: 'delete', size: 900, status: 'done' }]);
+assert.deepStrictEqual(impact, { direct: 250, directCount: 2, unmeasured: 1, bin: 700, binCount: 1, changes: 2 });
+assert.strictEqual(PX.directEstimate(impact), '250 B + 未知');
+assert.strictEqual(PX.directEstimate(PX.planImpact([{ action: 'delete', rule: 'component_store' }])), '无法估算');
+assert.match(PX.completedImpact({ deleted: { bytes: 800 }, permanent: { bytes: 50 }, recycled: { bytes: 200 } }),
+  /直接释放 850 B.*回收站 200 B.*尚未释放/);
+assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释放'));
 const history = [{ kind: 'recycle', freed: 100 }, { kind: 'junk', freed: 95 },
   { kind: 'recycle', freed: 80, details: { permanent_bytes: 20 } }];
 assert.strictEqual(history.reduce((n, row) => n + PX.historyReleased(row), 0), 115);
@@ -26,6 +95,16 @@ assert.match(PX.recycleSummary({ ...bin, remaining: [54, 1], measured: false, fr
 
 // Home-only defaults migrate without changing standalone tools; an empty disk selection stays empty.
 const homeDisks = [{ root: 'C:\\', fixed: true, system: true }, { root: 'D:\\', fixed: true }, { root: 'F:\\', removable: true }];
+const savedOptions = Object.freeze({ use_ai: true, selected_drives: ['D:\\'], duplicates: false });
+assert.deepStrictEqual(PX.runOptions(savedOptions, true), { ...savedOptions, use_ai: false });
+assert.strictEqual(PX.runOptions(savedOptions, false, false).use_ai, false);
+assert.strictEqual(PX.runOptions(savedOptions).use_ai, true);
+const unit = 1024 ** 3;
+const twoDrives = [{ ...homeDisks[0], total: 50 * unit, free: 7 * unit }, { ...homeDisks[1], total: 900 * unit, free: 80 * unit }];
+assert.match(PX.spaceAdvice(twoDrives).title, /C: 空间告急/);
+assert.match(PX.spaceAdvice(twoDrives.slice(1)).title, /D: 空间紧张/);
+assert.strictEqual(PX.spaceAdvice([]).page, 'mine');
+assert.match(PX.spaceAdvice([{}]).title, /暂无/);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks), ['C:\\', 'D:\\']);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { other_drives: false }), ['C:\\']);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { selected_drives: ['d:/', 'F:\\', 'X:\\'] }), ['D:\\', 'F:\\']);

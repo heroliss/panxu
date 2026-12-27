@@ -4,15 +4,35 @@
   const { h } = PX;
   let root = null;
   let models = [];
+  let selected = 'general';
+  const groups = [
+    ['general', 'gear', '常规与外观', '管理启动权限、快捷方式和显示主题。'],
+    ['scope', 'scan', '体检与文件', '设置自动勾选门槛和个人文件的检查范围。'],
+    ['exclude', 'shield', '排除目录', '保护不希望检查或处理的位置，添加后建议重新体检。'],
+    ['ai', 'spark', 'AI 与隐私', '本地检查无需配置模型。使用 AI 前可调整连接检测、请求次数和隐私选项。'],
+    ['about', 'info', '关于与更新', '查看版本、更新设置和本地数据位置。'],
+  ];
+  function announce(text, failed = false) {
+    const status = document.getElementById('settings-status');
+    if (!status) return;
+    status.textContent = text;
+    status.classList.toggle('failed', failed);
+  }
 
   async function save(changes) {
+    announce('正在保存…');
     try {
       const r = await PX.api.call('settings_save', { changes });
       PX.state.init.settings = r.settings;
       PX.state.init.has_key = r.has_key;
+      announce('更改已保存');
       await PX.aiStatus?.refresh();
       return true;
-    } catch (e) { PX.fail(e); return false; }
+    } catch (e) {
+      announce('未能保存，请重试', true);
+      PX.fail(e);
+      return false;
+    }
   }
 
   function field(label, control, help) {
@@ -57,9 +77,13 @@
     const s = init.settings;
     const ai = s.ai;
     const preset = init.presets.find((p) => p.id === ai.preset) || init.presets[0];
+    const lastStatus = root.querySelector('#settings-status')?.textContent;
     const c = PX.clear(root);
-    c.appendChild(h('div.page-head', h('div.grow', h('h1', '设置'))));
-    const form = c.appendChild(h('div.form'));
+    const description = h('div.sub');
+    const status = h('span.small', { role: 'status', id: 'settings-status' });
+    c.appendChild(h('div.page-head', h('div.grow', h('h1', '设置'), description), status));
+    const nav = c.appendChild(h('div.settings-nav', { role: 'group', 'aria-label': '设置分类' }));
+    const form = c.appendChild(h('div.form.settings-form'));
 
     const launch = form.appendChild(h('section', h('h2', '启动与权限')));
     const adminStart = h('input', { type: 'checkbox', checked: s.admin_on_start !== false,
@@ -177,20 +201,22 @@
     // ---- one-click check-up
     const ck = s.checkup || {};
     const secCk = form.appendChild(h('section', h('h2', '一键体检')));
-    secCk.appendChild(h('p.small.muted', '体检磁盘、重复比对方式和 AI 分析内容在首页选择；只影响一键体检。',
-      h('button.btn.quiet.small', { type: 'button', onclick: () => PX.go('home') }, '去首页选择')));
+    secCk.appendChild(h('p.small.muted', '首页可以更改检查的磁盘、查重方式和发送给 AI 的摘要类别。 ',
+      h('button.btn.quiet.small', { type: 'button', onclick: () => {
+        PX.home.state.optionsOpen.add('next');
+        PX.go('home', { top: true });
+      } }, '去首页选择')));
     for (const [key, label, help] of [['space_scan', '分析磁盘空间', '统计体检范围内的磁盘占用，文件越多耗时越长；可随时停止'],
-      ['duplicates', '查找重复文件', '在个人文件夹中比较文件内容'], ['use_ai', '使用 AI 复核', '配置了模型时，让 AI 判断文件夹、文件名和开机启动项']]) {
+      ['duplicates', '查找重复文件', '比较所选位置中的文件内容，整盘扫描设有读取上限'], ['use_ai', '使用 AI 复核', '配置了模型时，让 AI 判断文件夹、文件名和开机启动项']]) {
       secCk.appendChild(field(label, h('label.inline', PX.switchEl(ck[key] !== false, (e) => save({ checkup: { [key]: e.target.checked } })),
         h('span.small.muted', help))));
     }
     const t = ck.auto_threshold === undefined ? 7 : ck.auto_threshold;
     secCk.appendChild(field('勾选门槛', PX.seg([[8, '稳妥 ≥ 8 分'], [7, '适中 ≥ 7 分'], [5, '积极 ≥ 5 分']], t,
       async (v) => { await save({ checkup: { auto_threshold: v } }); draw(); }),
-    '体检后自动勾选「建议清理度」达到门槛的项目。' + (t >= 8 ? '稳妥：基本只勾默认开启的清理规则和 AI 把握很大的残留。'
-      : t >= 7 ? '适中：再加上可以重建的开发和软件缓存。'
-        : '积极：再加上旧版本和卸载残留。') +
-    '无论门槛多低，都不会自动勾你的文件、存档、正在用的程序和不能撤销的操作；文件夹只进回收站。首页也可以随时「按分数勾选」。'));
+    '只会勾选符合保护规则、且评分达到门槛的项目。' + (t >= 8 ? '适合第一次使用。'
+      : t >= 7 ? '包含部分可以重建的开发和应用缓存。' : '可能包含更多旧版本与应用残留，请仔细核对。') +
+    '个人文件和需单独选择的项目不会自动勾选。勾选后仍需确认，垃圾清理会永久删除文件。'));
 
     // ---- 我的文件
     const ins = s.insights || {};
@@ -238,7 +264,7 @@
     })));
 
     // ---- about
-    const sec5 = form.appendChild(h('section', { style: { borderBottom: 0 } }, h('h2', '关于')));
+    const sec5 = form.appendChild(h('section', h('h2', '关于盘序')));
     sec5.appendChild(field('版本', PX.updater ? PX.updater.panel() : h('span', '盘序 ' + init.version)));
     sec5.appendChild(field('版本更新', h('label.inline',
       PX.switchEl(s.update_check_on_start !== false, (e) => save({ update_check_on_start: e.target.checked }), false, '启动时自动检查新版本'),
@@ -248,7 +274,27 @@
       PX.revealButton(init.data_dir, '打开')),
     '设置、操作记录和 AI 缓存保存在这里。'));
     sec5.appendChild(field('许可', h('span.small', 'PolyForm Noncommercial 1.0.0，© 2026 Liss')));
+    const sections = { general: [launch, sec4], scope: [secCk, secMine], exclude: [sec3], ai: [sec1, sec2], about: [sec5] };
+    function pick(key) {
+      selected = key;
+      description.textContent = groups.find(([id]) => id === key)[3];
+      for (const button of nav.children) button.setAttribute('aria-pressed', String(button.dataset.section === key));
+      for (const [id, nodes] of Object.entries(sections)) {
+        for (const node of nodes) node.hidden = id !== key;
+      }
+    }
+    for (const [id, icon, label] of groups) nav.appendChild(h('button', { type: 'button', dataset: { section: id },
+      onclick: () => {
+        pick(id);
+        document.getElementById('main').scrollTop = 0;
+      } }, PX.icon(icon), label));
+    pick(selected);
+    if (lastStatus) announce(lastStatus, lastStatus.startsWith('未能'));
   }
 
-  PX.pages.settings = { render(container) { root = container; draw(); } };
+  PX.pages.settings = { render(container, opts = {}) {
+    root = container;
+    if (groups.some(([id]) => id === opts.section)) selected = opts.section;
+    draw();
+  } };
 })();

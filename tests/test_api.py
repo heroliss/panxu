@@ -237,7 +237,13 @@ class BundleTest(unittest.TestCase):
         for name in ('PX.pages.junk', 'PX.pages.space', 'PX.deleteFlow', 'PX.treemap', 'PX.pages.home', 'PX.pages.mine',
                      'PX.pages.apps', 'PX.ask'):
             self.assertIn(name, html)
-        self.assertEqual(len(re.findall(r'<script>', html)), 15)
+        with open(os.path.join(ui_bundle.web_dir(), 'index.html'), encoding='utf-8') as fh:
+            source = fh.read()
+        self.assertEqual(html.count('<script>'), len(re.findall(r'<script\s+src=', source)))
+        self.assertEqual(html.count('<style>'), len(re.findall(r'<link\s+rel="stylesheet"', source)))
+        self.assertIn('PX.guide =', html)
+        self.assertIn('.tool-suggestions', html)
+        self.assertIn('.checkup-config', html)
         self.assertIn('PX.startActivity', html)
 
 

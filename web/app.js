@@ -5,8 +5,9 @@
   // 首页 gathers everything into one plan; the tools show one kind of thing in detail
   const NAV = [
     [null, [['home', '首页', 'home']]],
-    ['单项工具', [['junk', '垃圾清理', 'broom'], ['space', '空间分析', 'map'], ['mine', '我的文件', 'file'],
-      ['large', '大文件', 'big'], ['dups', '重复文件', 'copy'], ['apps', '应用', 'apps'], ['startup', '开机与服务', 'power']]],
+    ['空间与文件', [['junk', '垃圾清理', 'broom'], ['space', '空间分析', 'map'], ['mine', '我的文件', 'file'],
+      ['large', '大文件', 'big'], ['dups', '重复文件', 'copy']]],
+    ['系统管理', [['apps', '应用', 'apps'], ['startup', '开机与服务', 'power']]],
     ['记录与设置', [['history', '操作记录', 'history'], ['settings', '设置', 'gear']]],
   ];
   let current = null;
@@ -22,7 +23,12 @@
   });
 
   PX.renderRail = function () {
-    const rail = PX.clear(document.getElementById('rail'));
+    const rail = document.getElementById('rail');
+    const focus = rail.contains(document.activeElement) ? document.activeElement.id : null;
+    PX.clear(rail);
+    rail.appendChild(h('button.find-tools', { id: 'find-tools', type: 'button', 'aria-keyshortcuts': 'Control+k',
+      'aria-label': '查找工具与帮助', title: '查找工具与帮助 (Ctrl+K)', onclick: () => PX.guide.open() },
+    PX.icon('search'), h('span', '工具与帮助'), h('kbd', 'Ctrl K')));
     for (const [section, entries] of NAV) {
       if (section) rail.appendChild(h('div.nav-section', section));
       for (const [id, label, icon] of entries) {
@@ -31,7 +37,7 @@
         const lit = since !== null && since < ARRIVE_MS;
         // a re-render of the rail (a badge changed) continues the animation instead of restarting it
         rail.appendChild(h('button.nav-item' + (id === current ? '.active' : '') + (lit ? '.arrived' : ''), {
-          type: 'button', 'aria-current': id === current ? 'page' : null, 'aria-label': label,
+          type: 'button', id: 'nav-' + id, 'aria-current': id === current ? 'page' : null, 'aria-label': label,
           onclick: () => PX.go(id, { fromRail: true }),
           style: lit ? { '--arrive-delay': -since + 'ms' } : null, title: tip ? `${label} · ${tip}` : label,
         }, PX.icon(icon), h('span', label),
@@ -39,7 +45,7 @@
           : badge ? h('em.nav-badge' + (kind ? '.' + kind : ''), { 'aria-label': tip }, badge) : null));
       }
     }
-    rail.appendChild(h('button.nav-item.advisor-btn', { type: 'button', title: 'AI 顾问', 'aria-label': 'AI 顾问',
+    rail.appendChild(h('button.nav-item.advisor-btn', { type: 'button', id: 'nav-advisor', title: 'AI 顾问', 'aria-label': 'AI 顾问',
       onclick: () => PX.advisor.open() }, PX.icon('spark'), h('span', 'AI 顾问')));
     const init = PX.state.init || {};
     const foot = h('div.rail-foot');
@@ -48,10 +54,11 @@
     } else if (init.admin) {
       foot.appendChild(h('div.admin-ok', PX.icon('shield'), '管理员模式'));
     } else {
-      foot.appendChild(h('div', '普通权限运行。部分系统项目需要管理员权限。'));
-      foot.appendChild(h('button.btn.small', { type: 'button', onclick: PX.restartAsAdmin }, PX.icon('shield'), '以管理员身份重启'));
+      foot.appendChild(h('div.admin-basic', { title: '部分系统目录需要管理员权限' }, PX.icon('shield'), '普通权限'));
+      foot.appendChild(h('button.btn.small', { type: 'button', id: 'nav-elevate', onclick: PX.restartAsAdmin }, '以管理员身份重启'));
     }
     rail.appendChild(foot);
+    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   };
 
   // which tools have results, and one figure each (Backend.m_nav_summary): asked again whenever a job ends, a
@@ -126,7 +133,7 @@
     if (PX.aiStatus) { main.appendChild(PX.aiStatus.banner()); PX.aiStatus.render(); }
     main.appendChild(h('div.work-status', { id: 'work-status', hidden: true }));
     if (PX.renderActivity) PX.renderActivity();
-    const root = main.appendChild(h('div.page'));
+    const root = main.appendChild(h('div.page', { dataset: { page: id } }));
     main.scrollTop = 0;
     try {
       page.render(root, opts);
@@ -153,14 +160,10 @@
   document.addEventListener('click', (e) => {
     if (PX.endsSelection(e)) { e.stopPropagation(); e.preventDefault(); }
   }, true);
-  // Ctrl+F / Cmd+F focuses the active page's search input (expanding the home cleanup plan if needed)
+  // Ctrl+F / Cmd+F focuses the active page's search input.
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
       if (document.querySelector('.backdrop') || document.body.classList.contains('drawer-open')) return;
-      if (PX.isCurrent('home') && PX.home && PX.home.state.plan && !PX.home.state.planOpen) {
-        PX.home.state.planOpen = true;
-        PX.refresh('home');
-      }
       const box = document.querySelector('#main .search-box input[type="text"]');
       if (box) {
         e.preventDefault();
@@ -175,8 +178,11 @@
   // [what to say, the page that shows it (null: where it was started)]
   const bytes = (n) => PX.fmt.bytes(n || 0);
   const DONE = {
-    checkup: [(r) => '一键体检完成' + (r.summary && r.summary.safe.selected_size ? `：已勾选的可以释放 ${bytes(r.summary.safe.selected_size)}` : ''), 'home'],
-    plan_execute: [(r) => `清理完成：释放了 ${bytes(((r.deleted || {}).bytes || 0) + ((r.recycled || {}).bytes || 0))}`, 'home'],
+    checkup: [(r) => {
+      const impact = PX.planImpact((r.items || []).filter((it) => it.selected));
+      return '体检完成' + (impact.directCount ? ` · 预计直接释放 ${PX.directEstimate(impact)}` : '，请查看结果');
+    }, 'home'],
+    plan_execute: [PX.completedImpact, 'home'],
     junk_scan: [() => '垃圾扫描完成', 'junk'],
     junk_clean: [(r) => `垃圾清理完成：释放了 ${bytes(r.freed)}`, 'junk'],
     space_scan: [(r) => `空间分析完成：${PX.displayPath(r.root.path)} 共 ${bytes(r.root.size)}`, 'space'],

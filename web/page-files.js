@@ -4,7 +4,7 @@
   const { h, fmt } = PX;
 
   // ------------------------------------------------------------------ large files
-  const large = { min: 100, category: '', older: 0, rows: null, loadedFor: null, scanInfo: null, selected: PX.sel.paths,
+  const large = { min: 100, category: '', older: 0, rows: null, loadedFor: null, scanInfo: null, selectedOnly: false, selected: PX.sel.paths,
     sort: { key: 'size', dir: 'desc' }, aiBusy: false };
   const largeSearch = PX.makeSearch('搜索文件名或路径', () => drawLarge());
   const matchLarge = (f, q) => !q || [f.name, PX.displayPath(f.path), f.category_label, f.ai?.what, f.ai?.reason]
@@ -36,7 +36,7 @@
     const init = PX.state.init;
     const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
     if (!init.has_key && preset.needs_key !== false) {
-      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings');
+      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
       return;
     }
     // the ones AI has not seen yet, biggest first, as many as the request budget holds
@@ -83,23 +83,28 @@
     if (!large.scanInfo) {
       const drives = PX.state.init.drives.map((d) => h('button.btn' + (d.system ? '.primary' : ''), { type: 'button',
         onclick: () => PX.space.start(d.root).then(() => { if (PX.isCurrent('space') && PX.space.state.result) PX.go('large'); }) }, PX.icon('drive'), '扫描 ' + (d.letter || d.root.replace(/\\$/, ''))));
-      c.appendChild(PX.empty('需要先扫描一个磁盘', '大文件列表来自空间分析的扫描结果。', drives));
+      c.appendChild(PX.toolIntro('big', '选择要检查的磁盘', '先统计空间，再按大小、类型或修改时间找文件。这个过程不会移动或删除文件。',
+        [['先核对用途', '在结果中打开文件位置，结合上级目录判断用途。安装包可检查是否已安装。'],
+          ['先保留整套资料', '备份分卷、虚拟磁盘和工程素材可能互相依赖。单独移走一份可能让整套资料无法使用。']],
+        drives.length ? drives : h('button.btn', { type: 'button', onclick: () => PX.go('space') }, '选择文件夹')));
       return;
     }
     if (large.rows === null) { c.appendChild(PX.progressBar(null)); return; }
     const filters = h('div.filters',
-      h('label', '最小', PX.seg([[50, '50 MB'], [100, '100 MB'], [500, '500 MB'], [1024, '1 GB']], large.min, (v) => { large.min = v; loadLarge(); })),
-      h('label', '修改于', PX.seg([[0, '不限'], [180, '半年前'], [365, '1 年前'], [730, '2 年前']], large.older, (v) => { large.older = v; loadLarge(); })),
+      h('div.filter-label', { role: 'group', 'aria-label': '最小' }, '最小', PX.seg([[50, '50 MB'], [100, '100 MB'], [500, '500 MB'], [1024, '1 GB']], large.min, (v) => { large.min = v; loadLarge(); })),
+      h('div.filter-label', { role: 'group', 'aria-label': '修改于' }, '修改于', PX.seg([[0, '不限'], [180, '半年前'], [365, '1 年前'], [730, '2 年前']], large.older, (v) => { large.older = v; loadLarge(); })),
       h('div.list-tools-right', largeSearch.box()));
     c.appendChild(filters);
     c.appendChild(h('div.chips', { style: { marginBottom: '16px' } }, CATS.map(([v, label]) =>
       h('button.chip' + (large.category === v ? '.on' : ''), { type: 'button', onclick: () => { large.category = v; loadLarge(); } }, label))));
     const q = largeSearch.query.trim().toLowerCase();
-    const rows = large.rows.filter((f) => matchLarge(f, q));
+    if (large.selectedOnly) c.appendChild(PX.notice('只显示本次结果中已勾选的大文件。', 'info',
+      h('button.btn.small', { type: 'button', onclick: () => { large.selectedOnly = false; drawLarge(); } }, '显示全部')));
+    const rows = large.rows.filter((f) => matchLarge(f, q) && (!large.selectedOnly || large.selected.has(f.path)));
     // by type, for the whole list: a row filters to that type
     // (files you cannot delete here, like pagefile.sys, are left out)
     const free = rows.filter((f) => !f.blocked);
-    if (!large.category && !q && free.length) {
+    if (!large.selectedOnly && !large.category && !q && free.length) {
       const byCat = new Map();
       for (const f of free) byCat.set(f.category, (byCat.get(f.category) || 0) + f.size);
       if (byCat.size > 1) {
@@ -122,7 +127,7 @@
     for (const f of rows) {
       const box = h('input', { type: 'checkbox', checked: large.selected.has(f.path), disabled: !!f.blocked, title: f.blocked || '',
         'aria-label': '选择 ' + f.name,
-        onchange: (e) => { e.target.checked ? large.selected.add(f.path) : large.selected.delete(f.path); bar(); } });
+        onchange: (e) => { e.target.checked ? large.selected.add(f.path) : large.selected.delete(f.path); if (large.selectedOnly) drawLarge(); else bar(); } });
       list.appendChild(h('div.row.file-row' + (f.blocked ? '.disabled' : ''), box,
         h('div.cell-main.ic-cell', PX.fileIcon(f.path), h('div',
           h('div.name-line', h('span.name-text', f.name),
@@ -140,8 +145,10 @@
       barEl.hidden = !sel.length;
       if (!sel.length) return;
       const size = sel.reduce((s, f) => s + f.size, 0);
-      barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件`)));
-      barEl.appendChild(h('button.btn', { type: 'button', onclick: () => { for (const f of sel) large.selected.delete(f.path); drawLarge(); } }, '取消选择'));
+      const hidden = sel.filter((f) => !matchLarge(f, q)).length;
+      barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件`),
+        PX.hiddenPicks(hidden, () => { largeSearch.query = ''; large.selectedOnly = true; drawLarge(); })));
+      barEl.appendChild(h('button.btn', { type: 'button', onclick: () => { for (const f of sel) large.selected.delete(f.path); large.selectedOnly = false; drawLarge(); } }, '取消选择'));
       if (sel.length === 1) {
         barEl.appendChild(PX.copyPathButton(sel[0].path, '复制路径', 'button.btn'));
         barEl.appendChild(h('button.btn', { type: 'button', onclick: () => PX.reveal(sel[0].path) }, PX.icon('folder'), '打开位置'));
@@ -158,7 +165,7 @@
 
   PX.large = { openCategory(cat) { large.category = cat || ''; PX.go('large', { top: true }); } };
   PX.pages.large = { async render(container) {
-    largeRoot = container; large.rows = null; large.loadedFor = null;
+    largeRoot = container; large.selectedOnly = false; large.rows = null; large.loadedFor = null;
     container.appendChild(PX.progressBar(null));
     try { large.scanInfo = await PX.api.call('space_result'); } catch (e) { PX.fail(e); }
     if (large.scanInfo) await loadLarge(); else drawLarge();
@@ -166,7 +173,7 @@
 
   // ------------------------------------------------------------------ duplicates
   const dup = { roots: null, defaults: null, min: 1, status: 'idle', progress: {}, result: null, selected: PX.sel.paths, keep: 'oldest',
-    jobId: null, shown: 60, sort: { key: 'wasted', dir: 'desc' } };
+    jobId: null, shown: 60, selectedOnly: false, sort: { key: 'wasted', dir: 'desc' } };
   let dupRoot = null;
   const dupSearch = PX.makeSearch('搜索文件名或路径', () => drawDups(true));
   const matchDupGroup = (g, q) => !q || g.files.some((f) =>
@@ -184,30 +191,11 @@
       get: (g) => (g.files.some((f) => f.ai) ? Math.max(...g.files.map((f) => PX.aiRank(f.ai) ?? 0)) : null) },
   };
 
-  // the copy to keep by the chosen rule; but copies in a program's folder or a code project may be in use there:
-  // they stay and only the loose copies are ticked, and a group of nothing but such copies is left to the user
-  function autoSelect() {
-    const pickKeep = (list) => (dup.keep === 'newest' ? list.reduce((a, b) => (b.mtime > a.mtime ? b : a))
-      : dup.keep === 'shortest' ? list.reduce((a, b) => (b.path.length < a.path.length ? b : a))
-        : list.reduce((a, b) => (b.mtime < a.mtime ? b : a)));
-    for (const g of dup.result.groups) {
-      for (const f of g.files) dup.selected.delete(f.path);
-      const files = g.files.filter((f) => !f.blocked);
-      if (files.length < 1) continue;
-      const guarded = g.files.filter((f) => f.place && f.place !== 'build');
-      if (guarded.length) {
-        for (const f of files) if (!f.place || f.place === 'build') dup.selected.add(f.path);
-        continue;
-      }
-      const nonBuild = g.files.filter((f) => f.place !== 'build');
-      if (nonBuild.length && nonBuild.length < g.files.length) {
-        const keep = pickKeep(nonBuild);
-        for (const f of files) if (f !== keep) dup.selected.add(f.path);
-        continue;
-      }
-      const keep = pickKeep(g.files);
-      for (const f of files) if (f !== keep) dup.selected.add(f.path);
-    }
+  function selectCopies(groups, byAI = false) {
+    const add = PX.suggestCopies(groups, dup.selected, dup.keep, byAI);
+    for (const f of add) dup.selected.add(f.path);
+    drawDups(true);
+    PX.toast(add.length ? `新勾选 ${add.length} 个副本，已有选择未改动` : '当前没有可批量添加的副本。保留手动选择和需要逐项判断的文件。');
   }
 
   // groups worth the model's view: a copy sits in a program's folder, a code project or next to one
@@ -218,7 +206,7 @@
     const init = PX.state.init;
     const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
     if (!init.has_key && preset.needs_key !== false) {
-      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings');
+      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
       return;
     }
     const copies = groups.reduce((s, g) => s + g.files.length, 0);
@@ -238,23 +226,12 @@
     drawDups(true);
   }
 
-  // tick what the model says is safer to delete; a suggestion never ticks a whole group (only the user does that)
-  function followAI() {
-    let n = 0;
-    for (const g of dup.result.groups) {
-      if (!g.files.some((f) => f.ai)) continue;
-      const go = g.files.filter((f) => !f.blocked && f.ai && f.ai.verdict === 'delete');
-      if (go.length >= g.files.length) go.pop();
-      for (const f of g.files) dup.selected.delete(f.path);
-      for (const f of go) { dup.selected.add(f.path); n += 1; }
-    }
-    drawDups(true);
-    PX.toast(n ? `按 AI 建议勾选了 ${n} 个副本` : 'AI 没有更推荐删除的副本');
-  }
-
   async function scanDups() {
     if (PX.workBlocked()) return;
     dup.status = 'scanning';
+    dup.scopeOpen = false;
+    dup.selectedOnly = false;
+    dupSearch.query = '';
     dup.progress = PX.duplicateProgress({});
     dup.result = null;
     drawDups();
@@ -269,6 +246,15 @@
     dup.jobId = null;
     dup.shown = 60;
     drawDups();
+  }
+
+  async function onlyFolder(startNow = false) {
+    try {
+      const folder = await PX.api.call('pick_folder');
+      if (!folder) return;
+      dup.roots = [folder];
+      if (startNow) await scanDups(); else drawDups();
+    } catch (e) { PX.fail(e); }
   }
 
   async function addFolder() {
@@ -292,7 +278,7 @@
     const c = PX.clear(dupRoot);
     const busy = dup.status === 'scanning';
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '重复文件'),
-      h('div.sub', dup.result ? `找到 ${fmt.count(dup.result.groups.length)} 组相同文件。按每组保留一份估算，其余副本占 ${fmt.bytes(dup.result.stats.wasted)}` : '按内容比对，只有每个字节都相同才算重复'))));
+      h('div.sub', dup.result ? `找到 ${fmt.count(dup.result.groups.length)} 组相同文件。按每组保留一份估算，其余副本占 ${fmt.bytes(dup.result.stats.wasted)}` : '按文件内容比对，文件名不同也可以找到相同副本。'))));
 
     // where to look: by default the same as the check-up on 首页 (local fixed disks and your own folders)
     const folders = h('div.folder-list');
@@ -305,19 +291,28 @@
         h('div.row-actions', PX.revealButton(r),
           h('button.btn.quiet.small', { type: 'button', disabled: busy, onclick: () => { dup.roots = dup.roots.filter((x) => x !== r); drawDups(); } }, '移除'))));
     }
-    c.appendChild(h('h2.section-title', '在这些位置中查找', h('span.muted', '系统、程序、应用数据和缓存会自动跳过')));
-    c.appendChild(h('div.small.muted.dup-scope', isDefault
-      ? '和首页体检的范围一样：首页选中的磁盘，加上你的用户目录、常用文件夹和设置里添加的位置。'
-      : '和首页体检的范围不同。可以「恢复默认范围」，回到首页选中的磁盘和你的个人文件夹。',
-    wholeDisk ? ' 查找整个磁盘时和体检一样设读取上限，到上限会说明；只想查某个文件夹，可以移除磁盘后添加它，完整查找。' : ''));
-    c.appendChild(folders);
-    c.appendChild(h('div.filters',
+    const scope = h('details.dup-scope-box.fold-chart', h('summary', PX.icon('chev'),
+      h('b', '查找范围'), h('span.small.muted', `${(dup.roots || []).length} 个位置 · 最小 ${dup.min === 0.1 ? '100 KB' : dup.min + ' MB'}`),
+      h('span.text-link', '调整范围')));
+    scope.open = (!dup.result && !busy) || !!dup.scopeOpen;
+    scope.ontoggle = () => { if (dup.result && scope.isConnected) dup.scopeOpen = scope.open; };
+    c.appendChild(scope);
+    scope.appendChild(h('div.small.muted.dup-scope', isDefault
+      ? '沿用首页范围，包括所选磁盘和常用位置。' : '这是自选范围。可以恢复到首页所选磁盘和常用位置。',
+    '跳过系统、程序、应用数据和缓存。', wholeDisk ? ' 整盘查重设有读取上限。' : ''));
+    scope.appendChild(folders);
+    scope.appendChild(h('div.filters',
       h('button.btn', { type: 'button', disabled: busy, onclick: addFolder }, PX.icon('plus'), '添加文件夹'),
       !isDefault && (dup.defaults || []).length ? h('button.btn.quiet', { type: 'button', disabled: busy,
         onclick: () => { dup.roots = dup.defaults.slice(); drawDups(); } }, '恢复默认范围') : null,
-      h('label', '只比较大于', PX.seg([[0.1, '100 KB'], [1, '1 MB'], [10, '10 MB'], [100, '100 MB']], dup.min, (v) => { dup.min = v; drawDups(); }), '的文件'),
+      h('div.filter-label', { role: 'group', 'aria-label': '只比较不小于' }, '只比较不小于', PX.seg([[0.1, '100 KB'], [1, '1 MB'], [10, '10 MB'], [100, '100 MB']], dup.min, (v) => { dup.min = v; drawDups(); }), '的文件'),
       h('div', { style: { flex: 1 } }),
-      h('button.btn.primary', { type: 'button', disabled: busy || !(dup.roots || []).length, onclick: scanDups }, dup.result ? '重新查找' : '开始查找')));
+      h('button.btn.primary', { type: 'button', disabled: busy || !(dup.roots || []).length, onclick: scanDups }, dup.result ? '按此范围重新查找' : '开始查找')));
+    if (dup.result && dup.result.stats.roots && (!sameRoots(dup.roots || [], PX.topRoots(dup.result.stats.roots))
+      || (dup.result.stats.min_size && dup.result.stats.min_size !== Math.floor(dup.min * 1024 * 1024)))) {
+      c.appendChild(PX.notice('查找条件已调整。下方仍是上次的结果，重新查找后才会更新。', 'warn',
+        h('button.btn.small', { type: 'button', disabled: !(dup.roots || []).length, onclick: scanDups }, '重新查找')));
+    }
 
     if (busy) {
       c.appendChild(h('div.working', h('div.line', h('span.muted', dup.progress.text),
@@ -325,55 +320,49 @@
       PX.progressBar(dup.progress.fraction, 'dups')));
       return;
     }
-    if (!dup.result) return;
+    if (!dup.result) {
+      c.appendChild(PX.toolIntro('copy', '也可以只查一个文件夹',
+        '全盘查重有读取上限。先选照片、下载或备份所在的文件夹，更容易完成内容比对。',
+        [['默认保留个人文件', '查找不会自动勾选副本。处理前会重新核对副本和保留文件的内容。'],
+          ['同样的内容也可能都有用', '多个工程可能各自依赖一份素材。建议先了解引用情况，需要的副本都可以保留。']],
+        h('button.btn', { type: 'button', onclick: () => onlyFolder() }, PX.icon('folder'), '改为单个文件夹')));
+      return;
+    }
     if (dup.result.stats.cross_drives === false) c.appendChild(PX.notice('这份体检结果只比较同一磁盘内的文件。本页重新查找时，会将所选文件夹放在一起比对。', 'info'));
     const refNote = PX.referenceNote(dup.result.stats);
     if (refNote) c.appendChild(PX.notice(`${refNote}。其余位置的副本可能仍在使用，请先确认。`, 'info'));
     const limits = PX.duplicateLimits(dup.result.stats);
     if (limits) c.appendChild(PX.notice(`${limits}。已列出的副本均已校验内容。选择具体文件夹可缩小范围重新查找。`, 'warn',
-      h('button.btn.small', { type: 'button', disabled: busy, onclick: async () => {
-        try {
-          const folder = await PX.api.call('pick_folder');
-          if (folder) { dup.roots = [folder]; await scanDups(); }
-        } catch (e) { PX.fail(e); }
-      } }, '选择文件夹继续查找')));
+      h('button.btn.small', { type: 'button', disabled: busy, onclick: () => onlyFolder(true) }, '选一个文件夹重新查找')));
     if (!dup.result.groups.length) { c.appendChild(PX.empty('暂未找到重复文件', '已完成比对的文件中没有发现内容相同的副本。')); return; }
 
     const KEEP_LABELS = { oldest: '最早的', newest: '最新的', shortest: '路径最短的' };
-    const countDupSel = () => dup.result.groups.reduce((n, g) => n + g.files.filter((f) => dup.selected.has(f.path)).length, 0);
-    c.appendChild(h('div.filters', { style: { marginTop: '18px' } },
-      h('label', '勾选时每组保留', PX.seg(Object.entries(KEEP_LABELS), dup.keep,
-        (v) => {
-          dup.keep = v;
-          if (countDupSel() > 0) {
-            autoSelect();
-            const n = countDupSel();
-            PX.toast(`已改为每组保留${KEEP_LABELS[v]}一份` + (n ? `，共选 ${n} 个副本` : ''));
-          }
-          drawDups(true);
-        }), '一份'),
-      h('button.btn.small', { type: 'button', onclick: () => {
-        autoSelect();
-        const n = countDupSel();
-        PX.toast(n ? `按「保留${KEEP_LABELS[dup.keep]}」勾选了 ${n} 个副本` : '没有可自动勾选的副本（程序和工程目录里的副本需手动确认）');
-        drawDups(true);
-      } }, '按保留规则勾选'),
-      h('span.small.muted', '程序文件夹、代码工程里和工程旁边的副本不会自动勾选'),
+    const q = dupSearch.query.trim().toLowerCase();
+    const filteredGroups = dup.result.groups.filter((g) => matchDupGroup(g, q)
+      && (!dup.selectedOnly || g.files.some((f) => dup.selected.has(f.path))));
+    const displayed = PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted').slice(0, dup.shown);
+    const visible = new Set(displayed.flatMap((g) => g.files.map((f) => f.path)));
+    const eligible = PX.suggestCopies(displayed, dup.selected, dup.keep).length;
+    c.appendChild(h('div.filters.dup-actions',
+      h('div.filter-label', { role: 'group', 'aria-label': '优先保留' }, '优先保留', PX.seg(Object.entries(KEEP_LABELS), dup.keep, (v) => { dup.keep = v; drawDups(true); })),
+      h('button.btn.small', { type: 'button', disabled: !eligible, onclick: () => selectCopies(displayed) },
+        eligible ? `按规则勾选 ${eligible} 个副本` : '暂无可批选副本'),
       h('div', { style: { flex: 1 } }),
       unclear().length ? h('button.btn', { type: 'button', disabled: dup.aiBusy, onclick: askAI,
         title: '程序、工程里或工程旁边的副本不好判断：请模型结合路径和盘序查到的情况，说说每一份能不能删' },
       PX.icon('spark'), dup.aiBusy ? 'AI 正在看…' : `让 AI 看看这 ${unclear().length} 组`) : null,
-      dup.result.groups.some((g) => g.files.some((f) => f.ai)) ? h('button.btn', { type: 'button', onclick: followAI }, '按 AI 建议勾选') : null));
+      dup.result.groups.some((g) => g.files.some((f) => f.ai)) ? h('button.btn', { type: 'button', disabled: !PX.suggestCopies(displayed, dup.selected, dup.keep, true).length, onclick: () => selectCopies(displayed, true) }, '按 AI 建议勾选') : null));
     const anyAI = dup.result.groups.some((g) => g.files.some((f) => f.ai));
-    const q = dupSearch.query.trim().toLowerCase();
-    const filteredGroups = dup.result.groups.filter((g) => matchDupGroup(g, q));
+    c.appendChild(h('div.small.muted.bulk-note', '批量勾选仅对已显示、还没勾选过的组生效。工程、程序和已识别的源文件与备份需逐项确认。'));
+    if (dup.selectedOnly) c.appendChild(PX.notice('只显示有勾选的组，方便同时核对保留的文件。', 'info',
+      h('button.btn.small', { type: 'button', onclick: () => { dup.selectedOnly = false; drawDups(true); } }, '显示全部')));
     c.appendChild(h('div.list-tools',
       dup.result.groups.length > 1 ? PX.sortBar(DUP_SORT, dup.sort, (s) => { dup.sort = s; drawDups(true); },
         ['wasted', 'size', 'count', 'name', 'path', 'mtime', ...(anyAI ? ['ai'] : [])]) : h('span'),
       h('div.list-tools-right', dupSearch.box())));
-    const list = c.appendChild(h('div', { style: { borderTop: '1px solid var(--rule)' } }));
+    const list = c.appendChild(h('div.copy-groups'));
     if (!filteredGroups.length) list.appendChild(PX.empty('没有匹配的重复文件', '换个关键词试试。'));
-    for (const g of PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted').slice(0, dup.shown)) {
+    for (const g of displayed) {
       const grp = list.appendChild(h('div.dup-group', h('div.dup-head', h('b', `${g.files.length} 个相同文件`),
         h('span.muted.small', `每份标称 ${fmt.bytes(g.size)}`), h('span.size', '其余副本占 ' + fmt.bytes(g.wasted)))));
       if (g.files.every((f) => f.place) && g.files.some((f) => f.place !== 'build')) {
@@ -390,7 +379,7 @@
           onchange: (e) => { e.target.checked ? dup.selected.add(f.path) : dup.selected.delete(f.path); drawDups(true); } });
         grp.appendChild(h('div.row.dup-file' + (checked ? '' : '.keep'), box,
           h('div.cell-main.ic-cell', PX.fileIcon(f.path), h('div', h('div.name', PX.pathText(f.path)),
-            f.place || f.ai || PX.sizeDifference(f) ? h('div.dup-facts', PX.copyFacts(f)) : null)),
+            f.place || f.manual_reason || f.ai || PX.sizeDifference(f) ? h('div.dup-facts', PX.copyFacts(f)) : null)),
           h('div.size.muted.small', '修改于 ' + fmt.date(f.mtime)),
           PX.rowActions({ path: f.path, ask: () => PX.ask({ type: 'file', path: f.path }, fileName(f.path)) })));
       }
@@ -401,11 +390,13 @@
     }
     const sel = [];
     let size = 0;
-    for (const g of dup.result.groups) for (const f of g.files) if (dup.selected.has(f.path)) { sel.push(f.path); size += PX.copySize(f, g.size); }
+    for (const g of dup.result.groups) for (const f of g.files) if (!f.blocked && dup.selected.has(f.path)) { sel.push(f.path); size += PX.copySize(f, g.size); }
     if (sel.length) {
-      c.appendChild(h('div.actionbar',
-        h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个副本`)),
-        h('button.btn', { type: 'button', onclick: () => { for (const p of sel) dup.selected.delete(p); drawDups(true); } }, '取消选择'),
+      c.appendChild(h('div.actionbar.review-bar',
+        h('div.grow', h('b', `已选 ${sel.length} 个副本`), PX.hiddenPicks(sel.filter((p) => !visible.has(p)).length,
+          () => { dup.selectedOnly = true; dupSearch.query = ''; dup.shown = Math.max(60, sel.length); drawDups(); }),
+        h('div.small.muted', '移入回收站 ' + fmt.bytes(size) + ' · 暂不释放空间')),
+        h('button.btn', { type: 'button', onclick: () => { for (const p of sel) dup.selected.delete(p); dup.selectedOnly = false; drawDups(true); } }, '取消选择'),
         h('button.btn.primary', { type: 'button', onclick: async () => {
           const whole = dup.result.groups.filter((g) => g.files.every((f) => dup.selected.has(f.path)));
           const r = await PX.deleteFlow({ paths: sel, title: `把 ${sel.length} 个重复副本移到回收站`, allowPermanent: false,
@@ -433,21 +424,22 @@
   PX.pages.dups = {
     async render(container) {
       dupRoot = container;
-      if (dup.defaults === null) {
-        try { dup.defaults = await PX.api.call('dup_default_roots'); } catch (e) { dup.defaults = []; }
-      }
+      const followDefault = !dup.roots || sameRoots(dup.roots, dup.defaults || []);
+      try { dup.defaults = await PX.api.call('dup_default_roots'); } catch (e) { dup.defaults ||= []; }
+      if (followDefault) dup.roots = dup.defaults.slice();
+      dup.selectedOnly = false;
       if (dup.status !== 'scanning') {
         try {
           const found = await PX.api.call('dup_result');
           if (found) {
             dup.result = found;
             // the check-up looks in overlapping places (your folders first, then the disks they are on)
-            if (dup.roots === null && found.stats.roots) dup.roots = PX.topRoots(found.stats.roots);
+            if (followDefault && found.stats.roots) dup.roots = PX.topRoots(found.stats.roots);
+            if (!dup.scopeOpen && found.stats.min_size) dup.min = Number((found.stats.min_size / 1048576).toFixed(1));
           }
         } catch (e) { /* no existing result */ }
       }
-      if (dup.roots === null) {
-        dup.roots = dup.defaults.slice();
+      if (!dup.result && followDefault) {
         dup.min = (PX.state.init.settings.duplicates || {}).min_size_mb || 1;
       }
       drawDups();

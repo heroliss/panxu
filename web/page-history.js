@@ -112,7 +112,13 @@
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '操作记录'), h('div.sub', '盘序做过的每一次修改都记在这里 · 点击记录查看明细')),
       h('div.actions', h('button.btn', { type: 'button', onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站'))));
     if (rows === null) { c.appendChild(PX.progressBar(null)); return; }
-    if (!rows.length) { c.appendChild(PX.empty('还没有任何操作', '清理、删除或修改开机项目后，会在这里留下记录。')); return; }
+    if (!rows.length) {
+      c.appendChild(PX.toolIntro('history', '还没有操作记录', '清理、移动文件或修改启动设置后，可以在这里核对处理结果和跳过原因。',
+        [['找回文件', '移入回收站的文件可在 Windows 回收站中还原。永久删除或清空回收站后，盘序无法恢复。'],
+          ['撤销设置', '支持撤销的启动项和服务会在记录中提供恢复入口。']],
+        PX.helpButton('误删', '查看恢复建议')));
+      return;
+    }
     const q = histSearch.query.trim().toLowerCase();
     if (!q && !filter) overview(c);
     c.appendChild(h('div.chips', { style: { marginBottom: '12px' } }, FILTERS.map(([v, label]) =>

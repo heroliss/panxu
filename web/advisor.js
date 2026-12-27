@@ -73,7 +73,7 @@
     const body = c.appendChild(h('div.drawer-body'));
     if (needsKey()) {
       body.appendChild(PX.empty('先配置模型', '在设置里填写模型服务的 API Key 后，就可以向 AI 提问。',
-        [h('button.btn.primary', { type: 'button', onclick: () => { close(); PX.go('settings'); } }, '去设置')]));
+        [h('button.btn.primary', { type: 'button', onclick: () => { close(); PX.go('settings', { top: true, section: 'ai' }); } }, '去设置')]));
       return;
     }
     if (!t.messages.length && !t.busy) {
