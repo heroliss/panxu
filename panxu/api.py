@@ -28,6 +28,8 @@ from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
 from .ai_health import AIHealth
+from .chatgpt_accounts import Accounts, Vault
+from .chatgpt_client import ChatGPTClient
 from .updater import LATEST_RELEASE_URL, UpdateChecker, safe_github_url
 from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
@@ -44,7 +46,8 @@ log = logging.getLogger(__name__)
 SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue dup_references app_residues_scan
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
-    service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh'''.split())
+    service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
+    chatgpt_login chatgpt_logout'''.split())
 
 SETTINGS_URIS = {
     'storage': 'ms-settings:storagesense',
@@ -125,7 +128,8 @@ class Backend:
         self._relaunch = relaunch
         self.restart_ui = {}
         self.resume = None
-        self.ai_health = AIHealth(self.settings, self._probe_ai)
+        self.accounts = sandbox.chatgpt_accounts() if sandbox is not None else Accounts(Vault(data_dir))
+        self.ai_health = AIHealth(self.settings, self._probe_ai, accounts=self.accounts)
         self.updater = UpdateChecker(self.settings, __version__, self._probe_update)
         self.app_dirs = [os.path.dirname(os.path.abspath(__file__)), data_dir]
         if getattr(sys, 'frozen', False):
@@ -139,12 +143,18 @@ class Backend:
                                           drive_roots=self.sandbox.drive_roots)
         return paths.ProtectionPolicy(self.env, excluded, self.app_dirs)
 
+    def _model_client(self, ai, key, purpose):
+        preset = ai_client.PRESET_BY_ID.get(ai.get('preset'), {})
+        if self.sandbox is not None and (preset.get('local') or preset.get('requires_login')):
+            return self.sandbox.simulated_model(ai, key, purpose)
+        if preset.get('requires_login'):
+            return ChatGPTClient(ai, self.accounts, key, purpose)
+        return ai_client.client_from_settings(ai, key, purpose=purpose)
+
     def _client(self, purpose: str = 'classify'):
-        s = self.settings.get()
-        key = self.settings.get_secret('ai_key:' + s['ai']['preset'])
+        signature, ai, key, _ = self.ai_health.configuration()
         try:
-            return self.ai_health.observe(ai_client.client_from_settings(s['ai'], key, purpose=purpose),
-                                          self.ai_health.signature(s['ai'], key))
+            return self.ai_health.observe(self._model_client(ai, key, purpose), signature)
         except ai_client.AIError as exc:
             raise UserError(str(exc)) from None
 
@@ -159,11 +169,14 @@ class Backend:
             return self.sandbox.ai_probe(ai, key)
         preset = ai_client.PRESET_BY_ID.get(ai.get('preset'), {})
         timeout = 30 if preset.get('local') or preset.get('requires_login') else min(12, float(ai.get('timeout') or 12))
-        client = ai_client.client_from_settings({**ai, 'timeout': timeout}, key)
+        purpose = 'manual_test' if ai.get('_manual_test') else 'classify'
+        client = self._model_client({**ai, 'timeout': timeout}, key, purpose)
         client.max_tokens = 64
         reply = ai_client.extract_json(client.complete('你是连接测试助手。只输出 JSON。', '请回复 {"ok": true}', want_json=True))
         if reply.get('ok') is not True:
             raise ai_client.AIError('连接测试未返回确认信息')
+        if preset.get('requires_login') and purpose == 'manual_test':
+            self.accounts.pause(ai['chatgpt_account'], key, False)
         return {'reply': reply, 'usage': client.usage.as_dict(), 'model': client.model}
 
     def _probe_update(self, current_version: str):
@@ -343,7 +356,7 @@ class Backend:
         s = self.settings.get()
         return {
             'version': __version__, 'admin': self.admin, 'windows': winapi.IS_WINDOWS, 'resume': self.resume,
-            'settings': s, 'has_key': self.settings.has_secret('ai_key:' + s['ai']['preset']),
+            **self._public_settings(s),
             'presets': ai_client.PRESETS, 'drives': self.m_drives(), 'rules': self.junk.catalogue(),
             'groups': [{'id': g, 'name': n} for g, n in GROUPS], 'start_types': START_TYPES,
             'home': self.env.get('USERPROFILE', ''), 'system_drive': self._system_drive(),
@@ -441,8 +454,8 @@ class Backend:
     def m_ai_health(self):
         return self.ai_health.status()
 
-    def m_ai_health_check(self):
-        return self.ai_health.check(force=True)
+    def m_ai_health_check(self, manual: bool = False):
+        return self.ai_health.check(force=True, manual=bool(manual))
 
     def m_ai_health_ack(self, signature: str):
         return self.ai_health.acknowledge(signature)
@@ -2223,22 +2236,88 @@ class Backend:
         self._refresh_exclusions()
         return {'settings': s, 'path': norm}
 
+    def _public_settings(self, s):
+        ai = s['ai']
+        subscription = ai['preset'] == 'chatgpt'
+        return {'settings': s, 'has_key': not subscription and self.settings.has_secret('ai_key:' + ai['preset']),
+                'has_login': subscription and bool(self.accounts.marker(ai.get('chatgpt_account')))}
+
     def m_settings_save(self, changes: dict):
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
+        if isinstance(changes.get('ai'), dict):
+            prior = self.settings.get()['ai']
+            draft = {**prior, **changes['ai']}
+            preset = ai_client.PRESET_BY_ID.get(draft.get('preset'), {})
+            edits = dict(changes['ai'])
+            if preset.get('local'):
+                try:
+                    edits['base_url'], _ = ai_client.endpoint(draft.get('base_url') or preset['base_url'], True)
+                except ai_client.AIError as exc:
+                    raise UserError(str(exc)) from None
+                edits['protocol'] = preset['protocol']
+            if preset.get('requires_login'):
+                edits.update(base_url=preset['base_url'], protocol='responses', json_mode=False)
+            changes = {**changes, 'ai': edits}
+            # Switching to another service or subscription never implicitly opts into paid startup
+            # requests or automatic analysis of file metadata.
+            if (draft['preset'] != prior['preset'] or (preset.get('requires_login') and
+                    draft.get('chatgpt_account') != prior.get('chatgpt_account'))):
+                changes['ai_check_on_start'] = False
+                changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
         s = self.settings.update(changes)
         if 'excluded_paths' in changes:
             self._refresh_exclusions()
-        return {'settings': s, 'has_key': self.settings.has_secret('ai_key:' + s['ai']['preset'])}
+        return self._public_settings(s)
 
     def m_set_api_key(self, preset: str, key: str):
         if preset not in ai_client.PRESET_BY_ID:
             raise UserError('未知的模型服务')
+        if ai_client.PRESET_BY_ID[preset].get('requires_login'):
+            raise UserError('请使用 ChatGPT 登录，不要粘贴 API Key 或登录凭证')
         self.settings.set_secret('ai_key:' + preset, (key or '').strip())
         return self.settings.has_secret('ai_key:' + preset)
 
     def m_has_api_key(self, preset: str):
         return self.settings.has_secret('ai_key:' + str(preset))
+
+    def m_chatgpt_status(self):
+        try:
+            return self.accounts.status()
+        except ai_client.AIError as exc:
+            raise UserError(str(exc)) from None
+
+    def m_chatgpt_login(self, account: str = ''):
+        def sign_in(job):
+            job.update(message='请在系统浏览器中完成 ChatGPT 授权，等待期间可以取消')
+            try:
+                return self.accounts.login(str(account), job.cancel)
+            except ai_client.AIError as exc:
+                raise UserError(str(exc)) from None
+        return self.jobs.start('chatgpt_login', sign_in)
+
+    def m_chatgpt_logout(self, account: str):
+        def sign_out(job):
+            job.update(message='正在撤销 ChatGPT 授权并清除本机凭证')
+            try:
+                result = self.accounts.logout(str(account))
+                ai = self.settings.get()['ai']
+                if ai['preset'] == 'chatgpt' and account == ai['chatgpt_account']:
+                    self.settings.update({'ai_check_on_start': False, 'checkup': {'use_ai': False}})
+                return result
+            except ai_client.AIError as exc:
+                raise UserError(str(exc)) from None
+        return self.jobs.start('chatgpt_logout', sign_out)
+
+    def m_open_ai_page(self, page: str):
+        url = {'usage': 'https://chatgpt.com/settings/usage', 'chatgpt': 'https://chatgpt.com/',
+               'claude': 'https://claude.ai/new', 'ollama': 'https://ollama.com/download/windows',
+               'lmstudio': 'https://lmstudio.ai/download'}.get(page)
+        if not url:
+            raise UserError('未知的模型服务网页')
+        if self.sandbox is None:
+            winapi.open_uri(url)
+        return {'simulated': self.sandbox is not None}
 
     def m_ai_models(self):
         try:

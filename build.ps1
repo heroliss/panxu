@@ -27,7 +27,7 @@ function Invoke-Python {
 
 $version = (& $Python -c "import panxu; print(panxu.__version__)").Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot import panxu with the selected Python.' }
-Invoke-Python -c "import webview, psutil, PyInstaller" 2>$null
+Invoke-Python -c "import webview, psutil, PyInstaller, jwt, cryptography; assert 'RS256' in jwt.algorithms.get_default_algorithms()" 2>$null
 if ($LASTEXITCODE -ne 0) { throw 'Missing build dependencies. Run: python -m pip install -r requirements.txt pyinstaller' }
 Write-Host "Building PanXu $version"
 

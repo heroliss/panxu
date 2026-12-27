@@ -26,6 +26,7 @@ DEFAULTS = {
     },
     'ai': {
         'preset': 'deepseek',
+        'chatgpt_account': '',   # opaque local identifier, no email or credential
         'base_url': 'https://api.deepseek.com',
         'model': 'deepseek-flash',
         'protocol': 'openai',  # openai | anthropic

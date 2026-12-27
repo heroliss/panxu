@@ -670,6 +670,35 @@ def _decode(value):
     return value
 
 
+class DemoAccounts:
+    """Models the account chooser in memory. Never launches a browser or opens a real account vault."""
+    def __init__(self):
+        self.accounts = []
+        self.welcomed = False
+
+    def status(self):
+        return {'accounts': [dict(row) for row in self.accounts]}
+
+    def marker(self, ident):
+        return next((row['id'] for row in self.accounts if row['id'] == ident and row['enabled']), '')
+
+    def login(self, ident, cancel):
+        if not ident:
+            ident = f'demo-{len(self.accounts) + 1}'
+            self.accounts.append({'id': ident, 'label': '演练账号 ' + str(len(self.accounts) + 1)})
+        for row in self.accounts:
+            if row['id'] == ident:
+                row.update(enabled=True, signed_in=True, paused=False)
+        first, self.welcomed = not self.welcomed, True
+        return {**self.status(), 'selected': ident, 'welcome': first}
+
+    def logout(self, ident):
+        for row in self.accounts:
+            if row['id'] == ident:
+                row.update(enabled=False, signed_in=False)
+        return {**self.status(), 'revoked': True}
+
+
 class Sandbox:
     def __init__(self, root: str):
         self.root = os.path.abspath(root)
@@ -767,6 +796,32 @@ class Sandbox:
             self.save()
 
     # -- winapi hooks -----------------------------------------------------------------
+    @staticmethod
+    def chatgpt_accounts():
+        return DemoAccounts()
+
+    @staticmethod
+    def simulated_model(ai, key, purpose):
+        from .ai_client import AIError, Client
+        is_plan = ai.get('preset') == 'chatgpt'
+        if is_plan and not key:
+            raise AIError('请先在演练环境中模拟登录')
+
+        class DemoModel(Client):
+            def list_models(self):
+                if is_plan:
+                    return [{'id': 'demo-text', 'name': '示例文字模型'}, {'id': 'demo-fast', 'name': '示例快速模型'}]
+                return ['demo-local', 'demo-local-small']
+
+            def _request(self, *args, **kwargs):
+                raise AIError('演练环境不会连接真实模型')
+
+            def chat(self, system, messages, want_json=False):
+                self.usage.add({})
+                return '{"ok":true,"items":[]}' if want_json else '这是演练回答。请保留程序组件，先核对普通文件。'
+
+        return DemoModel('http://127.0.0.1', ai.get('model', ''), discovery=purpose == 'models')
+
     def ai_probe(self, ai, key):
         """Fixed fake connectivity response; the simulation never calls a model endpoint."""
         if self.state.get('ai_connection_error'):

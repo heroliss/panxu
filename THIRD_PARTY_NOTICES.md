@@ -15,6 +15,8 @@
 | CPython / Python 标准库 | 3.14.0，Windows x64 | [安装发行版完整 LICENSE](licenses/third-party/python/LICENSE.txt)，包含 PSF、历史条款及 Windows binary build 附加条款；另保留[发行版所附 incorporated-software 许可文档](licenses/third-party/python/incorporated-software-license.rst.txt)。 |
 | pywebview | 6.2.1 | [BSD-3-Clause](licenses/third-party/pywebview/LICENSE)。其供应的 JS、互操作库和 SDK 不因此一概取得同一许可，另见下表。 |
 | psutil | 7.2.2 | [BSD-3-Clause](licenses/third-party/psutil/LICENSE)。 |
+| PyJWT | 2.15.1 | 用于校验 ChatGPT 的身份令牌。[MIT](licenses/third-party/pyjwt/LICENSE) 和 [作者名单](licenses/third-party/pyjwt/AUTHORS.rst)。 |
+| cryptography | 50.0.2 | PyJWT 的签名校验依赖。[许可说明](licenses/third-party/cryptography/LICENSE)、[Apache-2.0](licenses/third-party/cryptography/LICENSE.APACHE)、[BSD-3-Clause](licenses/third-party/cryptography/LICENSE.BSD)。本次 Windows 构建所用 wheel 内含 OpenSSL 4.0.3，适用 [Apache-2.0](licenses/third-party/openssl/LICENSE.txt)。 |
 | pythonnet | 3.1.0 | [MIT 原文](licenses/third-party/pythonnet/LICENSE)与[作者名单](licenses/third-party/pythonnet/AUTHORS.md)；其目录中的 Microsoft facade DLL 不能据此笼统归为 pythonnet 原创。 |
 | clr_loader | 0.3.1 | [MIT 原文](licenses/third-party/clr_loader/LICENSE)。 |
 | cffi | 2.0.0 | [MIT 原文](licenses/third-party/cffi/LICENSE)与[作者名单](licenses/third-party/cffi/AUTHORS)。 |
