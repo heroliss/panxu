@@ -500,9 +500,9 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                     read_errors += 1
                 if done % 200 == 0:
                     report('quick', done=done, total=total_candidates)
-            for group in groups.values():
+            for prefix, group in groups.items():
                 if len(group) > 1:
-                    yield size, group
+                    yield size, prefix, group
             if timed_out:
                 break
 
@@ -528,7 +528,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             report('full', bytes_done=hashed[0], bytes_total=bytes_total)
 
     groups_out = []
-    for size, items in partial_groups():
+    for size, prefix, items in partial_groups():
         if deadline is not None and time.monotonic() >= deadline:
             timed_out = True
             break
@@ -538,7 +538,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             continue
         if size <= 2 * EDGE:
             # the partial hash already covered the whole file
-            full_groups = {b'': items}
+            full_groups = {prefix: items}
         else:
             full_groups = {}
             for item in items:
@@ -559,7 +559,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 continue
             group.sort(key=lambda it: it[1])
             groups_out.append({
-                'id': len(groups_out),
+                'id': len(groups_out), 'content_id': digest.hex(),
                 'size': size,
                 'wasted': sum(used for _, _, used in group[1:]),
                 'files': [{'path': p, 'mtime': m, 'size': used, 'logical_size': size,
@@ -596,3 +596,20 @@ def verify_unchanged(path: str, size: int, mtime: float) -> bool:
         return False
     return (not fsops.st_is_link(st) and not getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES
             and st.st_size == size and st.st_mtime == mtime)
+
+
+def verify_group(files: list[dict], size: int, content_id: str | None, cancel=None) -> bool:
+    """Recheck both sides of a proposed move, including every keeper. Never rely on dates alone."""
+    if len(files) < 2 or not content_id:
+        return False
+    for f in files:
+        fsops.check_cancel(cancel)
+        path = f['path']
+        if fsops.has_reparse_ancestor(path):
+            return False
+        if not verify_unchanged(path, size, f['mtime']):
+            return False
+        digest = _hash_partial(path, size) if size <= 2 * EDGE else _hash_full(path, cancel, expected_size=size)
+        if not digest or digest.hex() != content_id or not verify_unchanged(path, size, f['mtime']):
+            return False
+    return True

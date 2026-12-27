@@ -182,7 +182,7 @@ def find_chromium_caches(env: dict) -> list[tuple[Target, str, str]]:
         if not base:
             continue
         base = native(base)
-        if _has_reparse_ancestor(base):
+        if fsops.has_reparse_ancestor(base):
             continue
         protected = {paths.key(os.path.join(base, *rel)) for rel in (
             ('Packages',), ('Temp',), ('Programs',), ('Microsoft', 'Windows'), ('Microsoft', 'WindowsApps'),
@@ -484,30 +484,10 @@ def unsafe_root_reason(root: str, env: dict, temp_like: bool = False) -> str | N
     return None
 
 
-def _has_reparse_ancestor(path: str) -> bool:
-    """Check parents first. Never probe a descendant of a junction or placeholder."""
-    cur = os.path.abspath(path)
-    chain = []
-    while True:
-        chain.append(cur)
-        up = os.path.dirname(cur)
-        if up == cur or not up:
-            break
-        cur = up
-    for entry in reversed(chain):
-        try:
-            st = os.lstat(fsops.long_path(entry))
-        except (OSError, ValueError):
-            return True
-        if fsops.st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-            return True
-    return False
-
-
 def _profile_directories(pattern: str) -> list[str]:
     """Expand profile components without glob following directory links."""
     if '*' not in pattern and '?' not in pattern:
-        return [pattern] if not _has_reparse_ancestor(pattern) and os.path.isdir(pattern) else []
+        return [pattern] if not fsops.has_reparse_ancestor(pattern) and os.path.isdir(pattern) else []
     parent, part = os.path.split(pattern)
     if not part or parent == pattern:
         return []
@@ -515,7 +495,7 @@ def _profile_directories(pattern: str) -> list[str]:
     for base in _profile_directories(parent):
         if '*' not in part and '?' not in part:
             child = os.path.join(base, part)
-            if not _has_reparse_ancestor(child) and os.path.isdir(child):
+            if not fsops.has_reparse_ancestor(child) and os.path.isdir(child):
                 found.append(child)
             continue
         listing = _listing(base)
@@ -533,7 +513,7 @@ def _real_env(env: dict) -> dict:
         if k in paths.CACHE_ENV_KEYS:
             out[k] = v  # untrusted, do not resolve before checking the volume
             continue
-        if v and not _has_reparse_ancestor(v):
+        if v and not fsops.has_reparse_ancestor(v):
             try:
                 out[k] = paths.strip_extended(os.path.realpath(v))
                 continue
@@ -553,9 +533,9 @@ def resolve_target(target: Target, env: dict, _renv: dict | None = None) -> list
             return []  # wildcards must come from the built-in template, never an environment value
         found = _profile_directories(local)
     elif target.single_file:
-        found = [local] if not _has_reparse_ancestor(local) and os.path.isfile(local) else []
+        found = [local] if not fsops.has_reparse_ancestor(local) and os.path.isfile(local) else []
     else:
-        found = [local] if not _has_reparse_ancestor(local) and os.path.isdir(local) else []
+        found = [local] if not fsops.has_reparse_ancestor(local) and os.path.isdir(local) else []
     if target.layout:
         relocated = devcache.relocated(target.layout, target.path, env)
         if relocated and devcache.local_directory(relocated, env):
@@ -593,7 +573,7 @@ def rule_entries(rule: Rule, env: dict, _renv: dict | None = None, _fixed_keys: 
                     fixed.update(paths.key(root) for root in resolve_target(target, env, renv))
     bases = [native(renv[k]) for k in ('APPDATA', 'LOCALAPPDATA') if renv.get(k)]
     for target, root, app in finder(env):
-        if _has_reparse_ancestor(root):
+        if fsops.has_reparse_ancestor(root):
             continue
         real = paths.strip_extended(os.path.realpath(root)) if winapi.IS_WINDOWS else root
         base = next((b for b in bases if paths.is_within(real, b)), None)
@@ -762,7 +742,7 @@ class JunkEngine:
             for root in roots:
                 for rel in ('index', 'data_0', os.path.join('index-dir', 'the-real-index')):
                     path = os.path.join(root, rel)
-                    if not _has_reparse_ancestor(path) and os.path.isfile(path):
+                    if not fsops.has_reparse_ancestor(path) and os.path.isfile(path):
                         sentinels.append(path)
                 base_name = os.path.basename(root).lower()
                 profile = os.path.dirname(os.path.dirname(root)) if base_name in ('cache_data', *_CODE_CACHE_STORES) else os.path.dirname(root)
@@ -772,7 +752,7 @@ class JunkEngine:
                     for rel in (os.path.join('Network', 'Cookies'), os.path.join('Local Storage', 'leveldb', 'LOCK'),
                                 os.path.join('Session Storage', 'LOCK')):
                         p = os.path.join(profile, rel)
-                        if not _has_reparse_ancestor(p) and os.path.isfile(p):
+                        if not fsops.has_reparse_ancestor(p) and os.path.isfile(p):
                             sentinels.append(p)
             plain = ''.join(c for c in app.split('\\')[-1].lower() if c.isalnum())
             names = []

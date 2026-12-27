@@ -837,6 +837,24 @@ class CheckupTest(TempDirTest):
         self.assertEqual(sorted(result['done']), sorted(every))
         self.assertFalse(any(os.path.exists(p) for p in every))
 
+    def test_duplicate_tools_leave_the_copy_when_the_keeper_disappears(self):
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i['source'] == 'dup' and 'NotoSerifJP' in i['title'])
+        os.remove(item['keep'])
+        job = self.call('dup_delete', paths_to_delete=item['paths'])
+        end = time.time() + 15
+        while time.time() < end:
+            status = self.call('job', job_id=job)
+            if status['status'] != 'running':
+                break
+            time.sleep(.05)
+        self.assertIn('保留文件', status.get('error') or '')
+        self.assertTrue(all(os.path.isfile(p) for p in item['paths']))
+        report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['recycled']['count'], 0)
+        self.assertTrue(any('保留文件' in r['reason'] for r in report['failures']))
+        self.assertTrue(all(os.path.isfile(p) for p in item['paths']))
+
     def test_duplicates_page_asks_the_ai_about_copies(self):
         docs = os.path.join(self.backend.env['USERPROFILE'], 'Documents')
         result = self.wait(self.call('dup_scan', roots=[docs], min_size_mb=1))

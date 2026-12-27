@@ -78,6 +78,26 @@ def path_is_link(path: str) -> bool:
         return True
 
 
+def has_reparse_ancestor(path: str) -> bool:
+    """Check parents first. Never probe a descendant of a junction or placeholder."""
+    cur = os.path.abspath(path)
+    chain = []
+    while True:
+        chain.append(cur)
+        up = os.path.dirname(cur)
+        if up == cur or not up:
+            break
+        cur = up
+    for entry in reversed(chain):
+        try:
+            st = os.lstat(long_path(entry))
+        except (OSError, ValueError):
+            return True
+        if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            return True
+    return False
+
+
 def file_size(path: str, st: os.stat_result | None = None) -> int:
     """Local disk bytes, with no extra system call for ordinary files.
 

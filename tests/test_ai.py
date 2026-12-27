@@ -390,7 +390,7 @@ class AnalystTest(TempDirTest):
         film = {'path': os.path.join(docs, 'film_v6', 'code', 'lib', 'Noto.woff'), 'mtime': 1.0, 'place': 'project',
                 'place_root': os.path.join(docs, 'film_v6', 'code'),
                 'refs': {'found': [], 'count': 0, 'searched': 12, 'complete': True}}
-        group = {'id': 0, 'size': 5 << 20, 'files': [yoga, film]}
+        group = {'id': 0, 'size': 5 << 20, 'files': [yoga, film], 'content_id': 'local-content-id'}
         # the model says 「delete」 for both: only the copy 盘序 found unmentioned may be called so
         client = ScriptedClient(lambda g: {'id': g['id'], 'copies': [{'n': c['n'], 'verdict': 'delete', 'reason': '旧工程'}
                                                                      for c in g['copies']]})
@@ -400,6 +400,11 @@ class AnalystTest(TempDirTest):
         sent = json.dumps(client.calls, ensure_ascii=False)
         self.assertNotIn(self.env['USERPROFILE'], sent)
         self.assertIn('src/style.css', sent, 'the model sees what 盘序 found')
+        self.assertNotIn('local-content-id', sent)
+        self.assertFalse(self.analyst().cached_duplicates({**group, 'content_id': 'different'}))
+        yoga['refs']['found'] = ['src/other.css']
+        self.assertFalse(self.analyst().cached_duplicates(group), 'the count is unchanged but the references differ')
+        yoga['refs']['found'] = ['src/style.css']
         self.assertEqual(client.calls[0][0]['copies'][1]['place'], 'project')
         # asked again: from the cache; once the project mentions the font, the group is asked anew
         again = ScriptedClient(lambda g: {})

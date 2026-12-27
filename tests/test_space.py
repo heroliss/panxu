@@ -201,6 +201,28 @@ class DuplicatesTest(TempDirTest):
         self.assertTrue(film['complete'] and film['searched'] >= 1)
         self.assertIn('render.py', refs['w/yoga/audio/mix.wav']['found'], 'the folder holding the project is searched')
 
+    def test_recheck_every_copy_even_when_a_replacement_has_the_original_mtime_and_size(self):
+        from panxu import duplicates
+        for size in (1100, 2 * duplicates.EDGE + 5):
+            self.make(f'{size}/original.dat', size)
+            self.make(f'{size}/copy.dat', size)
+        groups = find_duplicates([self.tmp], min_size=100)['groups']
+        self.assertEqual(len(groups), 2)
+        for group in groups:
+            files, size, digest = group['files'], group['size'], group['content_id']
+            self.assertTrue(duplicates.verify_group(files, size, digest))
+            self.assertFalse(duplicates.verify_group(files, size, None))
+            p = files[0]['path']
+            st = os.stat(p)
+            with open(p, 'r+b') as fh:
+                fh.seek(size // 2)
+                value = fh.read(1)[0]
+                fh.seek(size // 2)
+                fh.write(bytes([value ^ 1]))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertTrue(verify_unchanged(p, size, st.st_mtime))
+            self.assertFalse(duplicates.verify_group(files, size, digest))
+
     def test_verify_unchanged(self):
         p = self.make('f', 10)
         st = os.stat(p)

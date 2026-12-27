@@ -765,12 +765,9 @@ class Analyst:
         gen = self.cache.generation()
         out, pending = {}, []
         for g in groups:
-            cached = self.cache.get(self._dup_key(g)) if use_cache else None
+            cached = self.cached_duplicates(g) if use_cache else None
             if cached:
-                for f in g['files']:
-                    value = cached.get('copies', {}).get(paths.anonymize(f['path'], self.env))
-                    if value:
-                        out[f['path']] = {**value, 'source': 'cache'}
+                out.update(cached)
             else:
                 pending.append(g)
         errors, requests = [], 0
@@ -829,12 +826,25 @@ class Analyst:
             self.cache.save(generation=gen)
         return {'copies': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': requests}
 
+    def cached_duplicates(self, g: dict) -> dict:
+        """Recover advice only if the entire group's evidence still matches. No network request."""
+        cached = self.cache.get(self._dup_key(g))
+        if not cached:
+            return {}
+        advice = cached.get('copies', {})
+        out = {}
+        for f in g['files']:
+            value = advice.get(paths.anonymize(f['path'], self.env))
+            if value:
+                out[f['path']] = {**value, 'source': 'cache'}
+        return out
+
     def _dup_key(self, g: dict) -> str:
-        """A group as the model saw it: its copies, where they are and whether their projects mention them."""
-        rows = sorted(f'{paths.anonymize(f["path"], self.env)}|{f.get("place")}|{f.get("mtime")}|'
-                      f'{(f.get("refs") or {}).get("count")}|{(f.get("refs") or {}).get("complete")}|{f.get("manual_reason")}'
-                      for f in g['files'])
-        return 'dup2:' + hashlib.md5('\n'.join(rows).encode('utf-8')).hexdigest() + f':{g.get("size", 0)}'
+        # The digest is local evidence only. Neither the digest nor file contents go into the AI prompt.
+        rows = [(paths.anonymize(f['path'], self.env), f.get('place'), f.get('mtime'),
+                 f.get('manual_reason'), f.get('refs')) for f in g['files']]
+        facts = json.dumps([g.get('content_id'), g.get('size'), sorted(rows, key=lambda r: r[0])], sort_keys=True)
+        return 'dup3:' + hashlib.sha256(facts.encode('utf-8')).hexdigest()
 
     def _file_key(self, f: dict) -> str:
         content = 'c' if f.get('excerpt') else 'n'

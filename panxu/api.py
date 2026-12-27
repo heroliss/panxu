@@ -22,7 +22,7 @@ from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
-from .duplicates import find_duplicates, verify_unchanged
+from .duplicates import find_duplicates, verify_group
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
 from .ai_health import AIHealth
@@ -1014,7 +1014,7 @@ class Backend:
     def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space'):
         return self._delete(items, mode, 'space' if source not in ('space', 'large_files', 'ai', 'plan', 'leftovers') else source)
 
-    def _delete(self, items: list, mode: str, source: str, after=None):
+    def _delete(self, items: list, mode: str, source: str, after=None, before=None):
         if mode not in ('recycle', 'permanent'):
             raise UserError('未知的删除方式')
         items = [p for p in items or [] if isinstance(p, str)]
@@ -1036,6 +1036,8 @@ class Backend:
             selected.append(p)
 
         def run(job):
+            if before:
+                before(job)
             total = len(selected)
             stats = fsops.DeleteStats()
             done = []
@@ -1189,12 +1191,15 @@ class Backend:
             result = find_duplicates(ordered, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
                                      ref_skip=ref_skip, container_roots=containers, **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
-            # A path can point to a different version or acquire a project reference since the last scan.
-            self.dup_ai = {}
+            # Only restore previously displayed advice. A local-only search never starts an AI request.
+            advice = {}
             for g in result['groups']:
+                if any(f['path'] in self.dup_ai for f in g['files']):
+                    advice.update(self.analyst.cached_duplicates(g))
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
-                    f['ai'] = None
+                    f['ai'] = advice.get(f['path'])
+            self.dup_ai = advice
             self.dups = result
             return result
         return self.jobs.start('dup_scan', run, group='dups')
@@ -1228,19 +1233,22 @@ class Backend:
         if not self.dups:
             raise UserError('请先查找重复文件')
         chosen = {paths.key(p) for p in paths_to_delete or [] if isinstance(p, str)}
-        targets = []
+        targets, groups = [], []
         for g in self.dups['groups']:
             members = [f for f in g['files'] if paths.key(f['path']) in chosen]
-            if not members:
-                continue
-            # every copy of a group is the user's call too: the page warns, and all go to the Recycle Bin
-            for f in members:
-                if not verify_unchanged(f['path'], g['size'], f['mtime']):
-                    raise UserError(f'「{f["path"]}」在查找后被修改过，请重新查找')
-                targets.append(f['path'])
-        if not targets:
-            raise UserError('没有选择任何文件')
-        return self._delete(targets, 'recycle', 'duplicates')  # forget_paths updates the groups
+            if members:
+                groups.append(g)
+                targets.extend(f['path'] for f in members)
+        if not targets or {paths.key(p) for p in targets} != chosen:
+            raise UserError('所选副本已不在当前结果中，请重新查找')
+
+        def preflight(job):
+            for i, group in enumerate(groups, 1):
+                job.update(current=f'核对副本和保留文件的内容（{i}/{len(groups)}）')
+                if not verify_group(group['files'], group['size'], group.get('content_id'), job.cancel):
+                    raise UserError('副本或保留文件已变化、缺失或无法读取。未移走任何文件，请重新查找。')
+
+        return self._delete(targets, 'recycle', 'duplicates', before=preflight)
 
     # ------------------------------------------------------------------ startup & services
     def m_startup_list(self):

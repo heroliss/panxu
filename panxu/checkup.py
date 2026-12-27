@@ -29,7 +29,7 @@ import uuid
 from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
 from .analyst import FILE_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, find_duplicates, must_stay, place_label, removal_score,
-                         verify_unchanged)
+                         verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
 from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_PROGRAM, SpaceScan
@@ -813,7 +813,7 @@ class PlanBuilder:
             self.add({
                 'id': f'dup:{_ident("g", "|".join(sorted(f["path"] for f in files)))[2:]}', 'kind': 'dup',
                 'group': 'review', 'category': '重复文件', 'what': '', 'action': 'recycle', 'source': 'dup',
-                'dup_size': g['size'], 'dup_files': copies, 'personal': True,
+                'dup_size': g['size'], 'dup_files': copies, 'content_id': g.get('content_id'), 'personal': True,
                 **dup_choice(g['size'], copies, {f['path'] for f in keepers})})
 
     def add_startup(self, items: list[dict], explained: dict, env: dict):
@@ -1525,15 +1525,15 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             if not item_ok and first_reason:
                 done(item, 'failed', first_reason)
         elif item['kind'] == 'dup':
-            files = {paths.key(f['path']): f for f in item['dup_files']}
-            changed = [p for p in item['paths'] if paths.key(p) not in files
-                       or not verify_unchanged(p, item['dup_size'], files[paths.key(p)]['mtime'])]
+            files = item['dup_files']
+            known = {paths.key(f['path']) for f in files}
             keepers = item.get('keeps') or ([item['keep']] if item['keep'] else [])
-            keeper_ok = all(paths.key(k) in files and verify_unchanged(k, item['dup_size'],
-                                                                        files[paths.key(k)]['mtime']) for k in keepers)
-            if changed or not keeper_ok:
-                done(item, 'skipped', '文件在体检后被修改过，请重新体检')
-                report['failures'].append({'title': item['title'], 'reason': '文件在体检后被修改过'})
+            job.update(stage='recycle', detail='核对副本和保留文件的内容：' + item['title'])
+            if ({paths.key(p) for p in [*item['paths'], *keepers]} != known
+                    or not verify_group(files, item['dup_size'], item.get('content_id'), job.cancel)):
+                reason = '副本或保留文件已变化、缺失或无法读取，请重新体检'
+                done(item, 'skipped', reason)
+                report['failures'].append({'title': item['title'], 'reason': reason})
                 continue
             item_ok = False
             first_reason = ''
