@@ -738,6 +738,8 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
     first_id = max((g['id'] for g in existing), default=-1) + 1
     for index, group in enumerate(added, start=first_id):
         group['id'] = index
+        if resuming:
+            group['continued'] = True
     locations = Counter()
     for _, items in queue.batches:
         _deferred_locations(items, queue.homes, queue.near, queue.containers, locations,

@@ -84,12 +84,17 @@ class CheckupTest(TempDirTest):
         first = plan['coverage']['duplicates']
         self.assertGreater(first['deferred_files'], 0)
         token = first['continuation_id']
+        nav = self.call('nav_summary')['dups']
+        self.assertTrue(nav['can_continue'])
+        self.assertEqual(nav['pending'], first['deferred_files'])
+        self.assertNotIn(token, json.dumps(nav))
         self.assertNotIn('batches', json.dumps(self.call('dup_result')))
         self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': 'wrong'})['ok'])
         with patch.object(self.backend.analyst, 'review_duplicates', side_effect=AssertionError('no AI')):
             result = self.wait(self.call('dup_continue', continuation_id=token))
         self.assertGreater(result['stats']['added_groups'], 0)
         self.assertEqual(result['stats']['deferred_files'], 0)
+        self.assertFalse(self.call('nav_summary')['dups']['can_continue'])
         after = self.call('plan')
         self.assertEqual(after['coverage']['duplicates'], result['stats'])
         self.assertEqual(json.dumps(after['items'], sort_keys=True), proposed)
@@ -104,9 +109,12 @@ class CheckupTest(TempDirTest):
         self.assertNotEqual(old, new)
         self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': old})['ok'])
         self.assertFalse(self.call('plan')['coverage']['duplicates'].get('continuation_id'))
+        self.assertTrue(self.call('plan')['coverage']['duplicates']['superseded'])
+        self.assertNotIn('superseded', self.call('dup_result')['stats'])
         self.call('exclude_path', path=self.backend.env['USERPROFILE'])
         self.assertIsNone(self.backend.dup_backlog)
         self.assertFalse(self.call('dup_result')['stats'].get('continuation_id'))
+        self.assertFalse(self.call('nav_summary')['dups']['can_continue'])
         self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': new})['ok'])
 
     def test_careful_selection(self):

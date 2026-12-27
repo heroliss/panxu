@@ -400,7 +400,11 @@ class Backend:
             files = [x for f in self.insights['findings'] for x in f['files']]
             out['mine'] = {'size': sum(x.get('size') or 0 for x in files), 'count': len(files)}
         if self.dups:
-            out['dups'] = {'size': self.dups['stats'].get('wasted') or 0, 'count': len(self.dups['groups'])}
+            stats = self.dups['stats']
+            out['dups'] = {'size': stats.get('wasted') or 0, 'count': len(self.dups['groups']),
+                           'pending': stats.get('deferred_files') or 0,
+                           'can_continue': bool(self.dup_backlog and stats.get('continuation_id')),
+                           'incomplete': bool(stats.get('file_limit_reached') or stats.get('read_errors'))}
         pending = [i for i in (self.plan or {}).get('items', []) if i['status'] == 'pending']
         if self.plan:
             coverage = self.plan.get('coverage') or {}
@@ -1287,6 +1291,9 @@ class Backend:
                     f['blocked'] = policy.reason(f['path'])
                     f['ai'] = advice.get(f['path'])
             self._forget_dup_backlog()
+            original = ((self.plan or {}).get('coverage') or {}).get('duplicates')
+            if original:
+                original['superseded'] = True
             self.dup_ai = advice
             self.dups = result
             self.dup_backlog = backlog if backlog.batches else None

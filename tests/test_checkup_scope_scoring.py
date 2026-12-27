@@ -90,6 +90,13 @@ class ScopeTest(TempDirTest):
 
 
 class DuplicateScopeTest(TempDirTest):
+    def test_cross_drive_backup_requires_an_individual_choice_on_both_pages(self):
+        copies = [{'path': letter + r':\photos\original.jpg', 'mtime': 100} for letter in 'CD']
+        suggestion = checkup.dup_choice(1234, copies, {copies[0]['path']})
+        self.assertTrue(suggestion['manual_only'])
+        self.assertLessEqual(suggestion['score'], 40)
+        self.assertTrue(any('备份' in line for line in suggestion['basis']))
+
     def test_many_managed_groups_remain_available_without_flooding_the_home_plan(self):
         policy = paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp])
         builder = checkup.PlanBuilder(policy)
@@ -196,6 +203,8 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(sampled.call_count, 3)
         self.assertEqual([(g['size'], g['id']) for g in final['groups']], [(200000, 1), (30000, 0)])
         self.assertEqual(len(final['groups'][0]['files']), 2)
+        self.assertTrue(final['groups'][0]['continued'])
+        self.assertFalse(final['groups'][1].get('continued'))
         self.assertNotIn(collision, {f['path'] for g in final['groups'] for f in g['files']})
         self.assertEqual(final['stats']['checked_files'], 5)
         self.assertFalse(final['stats']['truncated'])

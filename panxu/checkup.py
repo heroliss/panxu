@@ -1014,6 +1014,10 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
             'score': min(score, ALL_COPIES_SCORE), 'manual_only': True,
             'basis': basis + [f'你选了全部 {len(copies)} 份：「{name}」一份都不剩，只能从回收站还原']
                      + list(dict.fromkeys(why for _, _, why in rated if why))[:3]}
+    drives = paths.simulated_drives()
+    letters = {next((letter for root, letter in drives.items() if paths.is_within(f['path'], root)),
+                    ntpath.splitdrive(f['path'])[0].upper()) for f in copies}
+    spans_drives = len(letters - {''}) > 1
     loses_independent = (any(not f.get('place') and not f.get('manual_reason') for f in remove)
                          and all(f.get('place') or f.get('manual_reason') for f in keepers))
     if loses_independent:
@@ -1025,6 +1029,9 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
     elif all(why is None for _, _, why in rated):
         where = place_label(keepers[0]) if keepers[0].get('place') else ''
         basis.append(f'保留{where}里的那份，只删零散的副本，内容不会丢失' if where else '保留一份，内容不会丢失')
+    if spans_drives:
+        score = min(score, 40)
+        basis.append('副本分布在不同磁盘，可能是特意保留的备份。请核对用途后再逐份选择。')
     mentioned = [f for f in keepers if (f.get('refs') or {}).get('count')]
     if mentioned:
         more = f'等 {len(mentioned)} 份' if len(mentioned) > 1 else ''
@@ -1042,7 +1049,7 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
         'effect': '内容还在保留的那份里，但用到被删那份的程序或工程可能会找不到它。' if score < 85 else '',
         'confidence': 0.9 if score >= 85 else 0.4, 'paths': [f['path'] for f in remove], 'keep': first,
         'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis,
-        'manual_only': loses_independent or any(f.get('place') or f.get('manual_reason') or must_stay(f, f.get('ai'))
+        'manual_only': spans_drives or loses_independent or any(f.get('place') or f.get('manual_reason') or must_stay(f, f.get('ai'))
                                                for f in remove)}
 
 
