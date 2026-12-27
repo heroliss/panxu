@@ -46,6 +46,7 @@ panxu/
 web/              界面（原生 JS，无构建步骤；启动时内联成一个页面）
   guide.js        工具与帮助检索、键盘导航和设置入口
   ui.js           共享选择、容量估计、对话框和列表控件
+  page-dups.js    查重范围、待比对清单、暂停和分组复核
   app.css         主题、窗口和各工具布局
   checkup.css     首页体检、检查覆盖、确认清单
 web/dev/mock.js   浏览器预览用的假后端，不会打包
@@ -61,10 +62,12 @@ python -W error::ResourceWarning -m unittest discover -s tests -q   # 后端
 node tests/test_ui.cjs                                              # 界面的纯函数；改过的 JS 再跑 node --check
 python tools/build_preview.py preview.html --page home              # 用假数据生成某个页面的预览（加 #sandbox 显示演练提示条）
 python tools/ui_harness.py                                          # 浏览器里把真实界面接到演练环境的真实后端：http://127.0.0.1:8766/
+python tools/ui_harness.py --dup-budget-mb 4 --stage-delay 0.5       # 缩小演练盘首轮预算，复现待比对、暂停与续查
 python tools/ui_harness.py --native --stage-delay 2                  # 同一演练后端的原生窗口；阶段延时便于验证跨页进度
 python tools/ui_harness.py --resume-demo                             # 模拟普通体检后提权交接与补查，不请求真实 UAC
 python tools/ui_harness.py --ai-status-demo missing                  # 缺配置提示；error/ready 模拟失败/成功，不联网
 python tools/sandbox_e2e.py                                         # 在临时演练环境里跑完整流程；--live 连接设置里的真实模型（只发送演练环境里的假文件名）
+python tools/real_check.py --continue-duplicates                     # 可选，在同一进程继续比对剩余候选，可能大量读盘
 python tools/real_check.py                                          # 在真实电脑上只读地跑一遍体检，列出方案和可疑之处，不删除也不修改任何东西
 ```
 
@@ -81,6 +84,8 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 - 从首页勾选、工具页取消，再反向操作。筛掉的勾选应有数量提示，确认框能核对完整清单，初始焦点在取消。移入演练回收站后检查记录，确认没有把移入量算作已释放。
 - 演练盘新增符合条件的旧临时文件后重扫，核对首页和垃圾页同步撤回该规则的旧勾选。重新手选后无变化地重扫，检查选择保留。中途停止体检后，旧方案不得套用新扫描边界。
 - 手选一份副本，改变优先保留方式，再按规则补选。已有选择、工程素材和隐藏组不应被改动。空间分析中搜索后切换关键词，确认底栏只统计当前结果，父子目录不重复计量。
+- 演练体检到达查重上限后，在「重复文件」手选一个副本，暂停再继续，回首页看进度。核对侧栏、首页与查重页的剩余数量、每轮与累计新增、手动勾选及原方案。单独重查时首页应保留旧范围和指向新结果的入口。
+- 真实机器只读验证默认停在首轮。显式加 `--continue-duplicates` 会继续完成已列出且能读取的同大小候选，校验候选守恒和原方案未变。目录扫描遗漏、文件变化和工程引用上限单独统计。私有的路径、待查队列、报告与截图不能入库。
 
 ## 打包和发布
 
