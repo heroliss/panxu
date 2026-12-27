@@ -87,6 +87,17 @@ class FindingsTest(TempDirTest):
         ins = Insights(self.env, settings or {}, apps=apps).collect([self.home])
         return {f['kind']: f for f in ins.findings()}
 
+    def test_old_backup_parts_keep_recovery_advice_regardless_of_size(self):
+        for name in ('system.GHO', 'split.ghs', 'snapshot.avhdx', 'movie.mp4'):
+            self.write('Offline/' + name, b'x' * 4096, days=480)
+        found = self.run_insights(settings={'insights': {'large_mb': 0.001, 'stale_days': 365}})['stale_large']
+        by_name = {x['name']: x for x in found['files']}
+        self.assertEqual(by_name['movie.mp4']['score'], 30)
+        for name in ('system.GHO', 'split.ghs', 'snapshot.avhdx'):
+            self.assertFalse(by_name[name]['remove'])
+            self.assertEqual(by_name[name]['score'], 10)
+            self.assertIn('恢复', by_name[name]['note'])
+
     def test_versions_and_identical_copies(self):
         v1 = sandbox.docx(['论文 初稿'], pad=4000, seed=1)
         v2 = sandbox.docx(['论文 定稿'], pad=4000, seed=2)
