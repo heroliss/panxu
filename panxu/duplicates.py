@@ -13,7 +13,7 @@ import os
 import re
 import stat
 import time
-from collections import deque
+from collections import Counter, deque
 
 from . import fsops, paths, winapi
 from .insights import DISK_IMAGES, IMAGE_ADVICE, is_program_dir, is_project_dir
@@ -354,6 +354,33 @@ def _candidate_batches(candidates, homes, bounded, cancel):
     return [batch for bucket in buckets for batch in bucket]
 
 
+def _deferred_locations(items, homes, near, containers, counter, cancel):
+    """Suggest small, coherent follow-up searches, without touching the disk.
+
+    A single folder is useful only if it contains a pair. For pairs split across
+    two folders, keep both. Avoid promoting a build subfolder out of its project
+    or discarding the context of files next to a project.
+    """
+    counts = Counter()
+    for path, *_ in items:
+        fsops.check_cancel(cancel)
+        place = place_of(path, homes, near) or {}
+        if place.get('place') in ('program', 'near'):
+            continue
+        root = place.get('place_root') or os.path.dirname(path)
+        if not root or paths.is_drive_root(root) or paths.key(root) in containers:
+            continue
+        counts[root] += 1
+    if len(counts) == 2:
+        a, b = sorted(counts, key=paths.key)
+        roots = (a,) if paths.is_within(b, a) else (a, b)
+        counter[roots] += counts[a] + counts[b]
+    else:
+        for root, count in counts.items():
+            if count >= 2:
+                counter[(root,)] += count
+
+
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
@@ -378,6 +405,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     files_seen = 0
     truncated = False
     deferred = hashed_bytes = read_errors = 0
+    deferred_locations = Counter()
     containers = {paths.key(r) for r in container_roots if r}
     listing_done = False
 
@@ -466,28 +494,35 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     deadline = time.monotonic() + max_hash_seconds if max_hash_seconds is not None else None
     timed_out = False
     done = 0
+
+    def defer(items):
+        nonlocal deferred
+        deferred += len(items)
+        if len(items) >= 2:
+            _deferred_locations(items, homes, near, containers, deferred_locations, cancel)
+
     def partial_groups():
         # Verify each size batch fully before visiting the next. A slow drive
         # must not spend its entire budget on quick hashes and return nothing.
-        nonlocal done, deferred, hashed_bytes, timed_out, read_errors
+        nonlocal done, hashed_bytes, timed_out, read_errors
         for (size, _volume), items in batches:
             fsops.check_cancel(cancel)
             # No pair in this batch can be verified within the remaining allowance.
             # Save its edge reads for smaller files that can still be compared.
             min_pair = 2 * (size + (2 * EDGE if size > 2 * EDGE else 0))
             if max_hash_bytes is not None and hashed_bytes + min_pair > max_hash_bytes:
-                deferred += len(items)
+                defer(items)
                 continue
             groups: dict[bytes, list] = {}
-            for item in items:
+            for index, item in enumerate(items):
                 fsops.check_cancel(cancel)
                 if deadline is not None and time.monotonic() >= deadline:
                     timed_out = True
                     break
                 cost = min(size, 2 * EDGE)
                 if max_hash_bytes is not None and hashed_bytes + cost > max_hash_bytes:
-                    deferred += 1
-                    continue
+                    defer(items[index:])
+                    break
                 if not verify_unchanged(item[0], size, item[1]):
                     read_errors += 1
                     continue
@@ -534,7 +569,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             break
         cost = size * len(items) if size > 2 * EDGE else 0
         if max_hash_bytes is not None and hashed_bytes + cost > max_hash_bytes:
-            deferred += len(items)
+            defer(items)
             continue
         if size <= 2 * EDGE:
             # the partial hash already covered the whole file
@@ -583,6 +618,8 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
         'cross_drives': cross_drives,
         'timed_out': timed_out, 'hash_seconds_limit': max_hash_seconds,
         'hash_limit': max_hash_bytes, 'hashed_bytes': hashed_bytes, 'deferred_files': deferred,
+        'deferred_scopes': [{'roots': list(folders), 'files': count}
+                            for folders, count in deferred_locations.most_common(3)],
         'reference_bytes': refs['bytes'], 'references_complete': refs['complete'],
         'reference_files': refs['searched'], 'reference_locations': refs['locations'],
         'reference_completed': refs['completed'],

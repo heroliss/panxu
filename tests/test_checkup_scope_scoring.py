@@ -288,6 +288,41 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(result['stats']['hashed_bytes'], 130000)
         self.assertEqual(result['stats']['deferred_files'], 2)
 
+    def test_deferred_pairs_keep_both_folders_without_claiming_a_match_or_reading_content(self):
+        root = os.path.join(self.tmp, 'pool')
+        for n in range(3):
+            self.make(f'pool/a/source{n}.mov', 250 + n)
+            self.make(f'pool/b/copy{n}.mov', 250 + n)
+        self.make('pool/skip/c.bin', 888)
+        self.make('pool/skip/d.bin', 888)
+        with patch('panxu.duplicates._hash_partial', side_effect=AssertionError('no extra reads')):
+            result = duplicates.find_duplicates([root], min_size=1, max_hash_bytes=0,
+                                                skip=lambda p: os.path.basename(p) == 'skip')
+        self.assertEqual(result['groups'], [])
+        self.assertEqual(result['stats']['deferred_files'], 6)
+        self.assertEqual(result['stats']['wasted'], 0)
+        expected = [os.path.join(root, folder) for folder in ('a', 'b')]
+        self.assertEqual(result['stats']['deferred_scopes'], [{'files': 6, 'roots': expected}])
+        follow = duplicates.find_duplicates(expected, min_size=1)
+        self.assertEqual(len(follow['groups']), 3)
+        self.assertFalse(follow['stats']['deferred_scopes'])
+
+    def test_deferred_hints_are_limited_and_keep_project_context(self):
+        root = os.path.join(self.tmp, 'pool')
+        self.make('pool/code/Cargo.toml', 11)
+        for i in range(4):
+            self.make(f'pool/code/target/debug/output{i}.png', 321)
+        for i in range(5):
+            for name in ('a', 'b'):
+                self.make(f'pool/loose/{i}/{name}.png', 400 + i)
+        for name in ('a', 'b'):
+            self.make(f'pool/{name}.png', 800)
+        stats = duplicates.find_duplicates([root], min_size=100, container_roots=[root], max_hash_bytes=0)['stats']
+        self.assertEqual(len(stats['deferred_scopes']), 3)
+        self.assertEqual(stats['deferred_scopes'][0], {'files': 4, 'roots': [os.path.join(root, 'code')]})
+        self.assertTrue(all(root not in s['roots'] for s in stats['deferred_scopes']))
+        self.assertEqual(stats['deferred_files'], 16)
+
     def test_inaccessible_duplicates_have_distinct_coverage_and_no_match(self):
         for name in ('a', 'b'):
             self.make('pool/' + name, 140000)
