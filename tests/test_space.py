@@ -66,6 +66,48 @@ class ScannerTest(TempDirTest):
 
 
 class DuplicatesTest(TempDirTest):
+    def test_app_state_backups_and_ambiguous_assets_need_individual_review_after_resume(self):
+        from panxu import checkup, duplicates, paths
+        for size, names in enumerate((('state.VSCDB', 'state.vscdb.backup'), ('room.obj', 'extra.OBJ'),
+                                      ('app.sqlite-wal', 'copy.DB-shm'), ('blob', 'saved/.settings'),
+                                      ('art.png', 'other.png')), start=301):
+            for name in names:
+                self.make('stored/' + name, size)
+        queue = duplicates.DuplicateBacklog()
+        first = find_duplicates([self.tmp], min_size=100, backlog=queue, max_hash_bytes=0)
+        result, pending = duplicates.continue_duplicates(first, queue)
+        self.assertIsNone(pending)
+        self.assertEqual(len(result['groups']), 5)
+        policy = paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp])
+        builder = checkup.PlanBuilder(policy, threshold=0)
+        builder.add_duplicates(result)
+        self.assertEqual(len(builder.items), 5)
+        for item in builder.items:
+            guarded = item['dup_size'] != 305
+            self.assertEqual(item['manual_only'], guarded)
+            self.assertFalse(item['selected'] or item['eligible'])
+            for f in item['dup_files']:
+                self.assertEqual(bool(f.get('manual_reason')), guarded)
+                if guarded:
+                    self.assertLess(duplicates.removal_score(f, {'verdict': 'delete'})[0], 50)
+                    choice = checkup.dup_choice(item['dup_size'], item['dup_files'], {f['path']})
+                    self.assertTrue(choice['manual_only'])
+                    self.assertLess(choice['score'], 50)
+
+    def test_recovery_suffixes_are_specific_and_backup_does_not_replace_independent_original(self):
+        from panxu import checkup, duplicates
+        for name in ('a.bak', 'a.backup', 'a.vscdb', 'a.sqlite3-journal', 'a.obj', 'a.GHO', 'x/.state'):
+            self.assertTrue(duplicates.copy_caution(name), name)
+        for name in ('backup/photo.png', 'old.bak.txt', 'scene.object', 'sync.db.json', 'example-shm.png'):
+            self.assertFalse(duplicates.copy_caution(name), name)
+        source = self.make('report.txt', 1000)
+        backup = self.make('report.txt.bak', 1000)
+        files = find_duplicates([self.tmp], min_size=50)['groups'][0]['files']
+        for kept in (source, backup):
+            choice = checkup.dup_choice(1000, files, {kept})
+            self.assertTrue(choice['manual_only'])
+            self.assertLessEqual(choice['score'], 40)
+
     def test_engine_sources_and_backup_chains_need_individual_review(self):
         from panxu import checkup, duplicates
         self.make('game/ProjectSettings/ProjectVersion.txt', 9)

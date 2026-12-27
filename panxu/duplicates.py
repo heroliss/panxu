@@ -18,7 +18,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 
 from . import fsops, paths, winapi
-from .insights import DISK_IMAGES, IMAGE_ADVICE, is_program_dir, is_project_dir
+from .insights import file_caution, is_program_dir, is_project_dir
 
 CHUNK = 1024 * 1024
 EDGE = 64 * 1024
@@ -27,18 +27,14 @@ BUILD_DIRS = {'out', 'dist', 'build', 'target', 'bin', 'obj', 'release', 'debug'
 # A rebuild may wipe build outputs. Never rely on one as the only durable copy.
 PLACE_RANK = {'program': 0, 'project': 1, 'near': 2, None: 3, 'build': 4}
 IN_USE = ('program', 'project', 'build')  # inside a program's folder or a project: the copy it may load
-SOURCE_FORMATS = ('.prefab', '.unity', '.asset', '.uasset', '.umap', '.tscn', '.tres', '.blend',
-                  '.psd', '.psb', '.kra', '.xcf', '.aep', '.prproj', '.fbx', '.tga', '.indd')
 
 
-def copy_caution(path: str, beside_meta: bool = False) -> str:
+def copy_caution(path: str, beside_meta: bool = False, *, loose: bool = True) -> str:
     """An exported asset can be outside the project tree. Content identity alone is insufficient."""
-    name = path.lower()
-    if name.endswith(DISK_IMAGES):
-        return IMAGE_ADVICE
-    if beside_meta or name.endswith(SOURCE_FORMATS):
-        return '可能是工程素材或可编辑的源文件。请核对工程引用和原始路径，保留需要的副本。'
-    return ''
+    warning = file_caution(path, loose=loose)
+    if beside_meta and not warning:
+        return '旁边有对应的 .meta 文件，可能是工程素材。请先核对工程引用和原始路径。'
+    return warning
 
 
 def place_label(f: dict) -> str:
@@ -687,9 +683,10 @@ class _Comparison:
             copy = {'path': p, 'mtime': mtime, 'size': used, 'logical_size': size,
                     **(place_of(p, self.queue.homes, self.queue.near) or {})}
             warning = copy_caution(p, p in self.queue.paired_assets or
-                                   (self.resuming and os.path.lexists(fsops.long_path(p + '.meta'))))
+                                   (self.resuming and os.path.lexists(fsops.long_path(p + '.meta'))),
+                                   loose=not copy.get('place'))
             if warning:
-                copy['manual_reason'] = warning
+                copy.setdefault('manual_reason', warning)
             files.append(copy)
         return {'content_id': digest.hex(), 'size': size, 'files': files,
                 'wasted': sum(f['size'] for f in files[1:])}

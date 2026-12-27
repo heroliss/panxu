@@ -36,6 +36,11 @@ ARCHIVE_EXTS = {'.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.z
 IGNORED_FILES = {'desktop.ini', 'thumbs.db', '.ds_store'}
 DISK_IMAGES = ('.gho', '.ghs', '.tib', '.tibx', '.mrimg', '.vhd', '.vhdx', '.avhdx', '.vmdk', '.vdi', '.qcow2')
 IMAGE_ADVICE = '可能是系统备份或虚拟磁盘。请先核实恢复用途、关联分卷和快照，避免单独删除。'
+DATABASE_SUFFIXES = ('.vscdb', '.db', '.db3', '.sqlite', '.sqlite3', '.mdb', '.accdb', '.mdf', '.ldf')
+SIDECAR_SUFFIXES = tuple(db + suffix for db in ('.vscdb', '.db', '.db3', '.sqlite', '.sqlite3')
+                         for suffix in ('-wal', '-shm', '-journal'))
+SOURCE_FORMATS = ('.prefab', '.unity', '.asset', '.uasset', '.umap', '.tscn', '.tres', '.blend',
+                  '.psd', '.psb', '.kra', '.xcf', '.aep', '.prproj', '.fbx', '.tga', '.indd')
 SKIP_DIRS = {'.git', '.svn', '.hg', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages', '$recycle.bin',
              'system volume information', '.idea', '.vs'}
 # Folders that programs fill and manage themselves, even inside Documents: caches, logs, chat
@@ -83,8 +88,29 @@ KIND_SCORE = {'incomplete_download': 90, 'installer_installed': 85, 'installer_o
               'name_versions': 35, 'stale_large': 30, 'old_downloads': 25, 'empty_folders': 30}
 
 
+def file_caution(path: str, *, loose: bool = True) -> str:
+    """A duplicate may be a separate recovery point, app state or a source asset.
+
+    Match only the filename. Seeing a folder or an earlier suffix named "backup" is insufficient.
+    """
+    name = ntpath.basename(path).lower().rstrip(' .')
+    if name.endswith(DISK_IMAGES):
+        return IMAGE_ADVICE
+    if name.endswith(('.backup', '.bak')):
+        return '可能是恢复用的备份。即使与当前文件相同，也请先确认是否还需要回退。'
+    if name.endswith(DATABASE_SUFFIXES + SIDECAR_SUFFIXES):
+        return '可能是数据库或配套文件。请保留整套数据，先在所属应用中确认用途和备份。'
+    if name.endswith('.obj'):
+        return 'OBJ 可能是三维模型或编译产物。请先核对配套材质和工程用途。'
+    if name.endswith(SOURCE_FORMATS):
+        return '可能是工程素材或可编辑的源文件。请核对工程引用和原始路径，保留需要的副本。'
+    if loose and name and not ntpath.splitext(name)[1]:
+        return '没有扩展名，无法从名称判断用途。请先确认来源及使用它的程序。'
+    return ''
+
+
 def file_score(kind: str, f: dict) -> int:
-    if f.get('disk_image'):
+    if f.get('disk_image') or f.get('manual_reason'):
         return 10
     if kind == 'incomplete_download':
         return 70 if f.get('age_days', 30) < 30 else 90
@@ -107,6 +133,8 @@ def review_note(kind: str, f: dict) -> str:
     """Give the model evidence without naming sibling files, extracted folders or installed programs."""
     if f.get('disk_image'):
         return IMAGE_ADVICE
+    if f.get('manual_reason'):
+        return f['manual_reason']
     if kind == 'name_versions':
         if f.get('remove'):
             return '与另一份内容完全相同，处理前须确认另一份仍保留'
@@ -130,6 +158,8 @@ def content_question(kind: str, f: dict) -> str | None:
     note), so without the content its 「可以删除」 would only repeat 盘序's guess (see with_ai)."""
     if f.get('disk_image'):
         return '需要先确认备份链和虚拟机是否仍在使用'
+    if f.get('manual_reason'):
+        return f['manual_reason']
     if kind == 'name_versions' and not f.get('remove'):
         return '旧版本里有没有新版本缺少的东西，要看内容才知道'
     if kind == 'archive_extracted' and not f.get('remove'):
@@ -733,8 +763,11 @@ class Insights:
         account = self.account_of(rec.path)
         if account:
             out['account'] = account
+        warning = file_caution(rec.name)
+        if warning:
+            out.update(manual_reason=warning, note=warning, remove=False)
         if rec.name.lower().endswith(DISK_IMAGES):
-            out.update(disk_image=True, note=IMAGE_ADVICE, remove=False)
+            out['disk_image'] = True
         return out
 
     def _incomplete(self, claimed):

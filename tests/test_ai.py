@@ -382,6 +382,17 @@ class AnalystTest(TempDirTest):
         self.assertEqual((again['suggestion'], again['source']), ('optional', 'cache'))
         self.assertIn('正开着', again['note'])
 
+    def test_file_review_respects_local_backup_guards_on_live_and_cached_advice(self):
+        file = {'name': 'state.backup', 'path': os.path.join(self.tmp, 'state.backup'), 'size': 100,
+                'mtime': 1, 'category': 'data', 'group': '大文件', 'note': '核对备份', 'manual_reason': '需要核对恢复用途'}
+        client = ScriptedClient(lambda row: {'id': row['id'], 'verdict': 'delete', 'reason': '直接删除'})
+        for expected in ('ai', 'cache'):
+            result = self.analyst().review_files([file], client)['files'][file['path']]
+            self.assertEqual((result['source'], result['verdict']), (expected, 'review'))
+            self.assertEqual(result['reason'], file['manual_reason'])
+        self.assertEqual(len(client.calls), 1)
+        self.assertNotIn('manual_reason', client.calls[0][0])
+
     def test_review_duplicates(self):
         docs = os.path.join(self.env['USERPROFILE'], 'Documents')
         yoga = {'path': os.path.join(docs, 'yoga', 'code', 'lib', 'Noto.woff'), 'mtime': 1.0, 'place': 'project',

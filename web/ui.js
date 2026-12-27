@@ -189,21 +189,25 @@
     && g.files.some((f) => !f.ai) && g.files.every((f) => !f.blocked && !f.account));
   PX.reviewableFindings = (findings) => findings.filter((f) => f.kind !== 'empty_folders')
     .map((f) => ({ id: f.id, files: f.files.filter((x) => !x.blocked && !x.account) })).filter((f) => f.files.length);
-  // A narrower scan can omit the keeper. A matching path alone is insufficient
-  // to carry a decision to different content or a different set of copies.
+  // A narrower scan can omit a keeper or reveal a new reason to retain a copy.
+  // Only carry a decision across the same content, members and protection context.
   PX.reconcileCopies = (before, after, selected) => {
     if (!before || !after || !selected.size) return 0;
     const previous = new Map();
     for (const g of before.groups) for (const f of g.files) if (selected.has(f.path)) previous.set(f.path, g);
     let cleared = 0;
     for (const g of after.groups) {
-      const paths = new Set(g.files.map((f) => f.path));
+      const members = new Map(g.files.map((f) => [f.path, f]));
+      const sameContext = (a, b) => !!b && (a.place || '') === (b.place || '')
+        && (a.manual_reason || '') === (b.manual_reason || '') && !!a.blocked === !!b.blocked
+        && !!a.account === !!b.account && !!a.refs?.count === !!b.refs?.count
+        && (a.refs?.complete === false) === (b.refs?.complete === false);
       const checked = new Map();
       for (const f of g.files) {
         const old = previous.get(f.path);
         if (!old) continue;
         if (!checked.has(old)) checked.set(old, !!g.content_id && g.content_id === old.content_id
-          && paths.size === old.files.length && old.files.every((x) => paths.has(x.path)));
+          && members.size === old.files.length && old.files.every((x) => sameContext(x, members.get(x.path))));
         if ((f.blocked || !checked.get(old)) && selected.delete(f.path)) cleared++;
         previous.delete(f.path);
       }
@@ -283,6 +287,48 @@
   };
   const driveOfCopy = (f) => PX.displayPath(f.path).replaceAll('/', '\\').match(/^(?:[a-z]:|\\\\[^\\]+\\[^\\]+)/i)?.[0].toLowerCase();
   PX.acrossDrives = (group) => new Set(group.files.map(driveOfCopy).filter(Boolean)).size > 1;
+  // Two duplicates can share a folder or have identical filenames. Use just enough
+  // of each path to distinguish the two sides, leaving full paths in the detail.
+  PX.copyPlanNote = (it) => {
+    const keep = it.keeps || (it.keep ? [it.keep] : []);
+    const move = it.paths || [];
+    if (!keep.length || !move.length || (it.status && it.status !== 'pending')) return it.why || '';
+    const all = [...keep, ...move].map((p) => PX.displayPath(p).replaceAll('/', '\\').split('\\'));
+    const folded = all.map((names) => names.map((part) => part.toLowerCase()));
+    const describe = (i, count) => {
+      const names = all[i];
+      let n = 1;
+      for (let j = 0; j < folded.length; j++) {
+        if (j === i) continue;
+        let depth = 1;
+        while (depth < names.length && folded[i].at(-depth) === folded[j].at(-depth)) depth++;
+        n = Math.max(n, depth);
+      }
+      return '「' + names.slice(-n).join('\\') + '」' + (count > 1 ? `等 ${PX.fmt.count(count)} 份` : '');
+    };
+    const note = `保留${describe(0, keep.length)}，确认后移走${describe(keep.length, move.length)}`;
+    return note.length <= 96 ? note : `保留 ${PX.fmt.count(keep.length)} 份，确认后移走 ${PX.fmt.count(move.length)} 份。展开核对完整路径。`;
+  };
+  // Keep the local evidence beside the exact paths in the final confirmation,
+  // even if the user has changed the search or collapsed the group.
+  PX.copyWarnings = (copies, chosen) => {
+    const reasons = new Map();
+    const across = PX.acrossDrives({ files: copies });
+    const loose = copies.filter((f) => !PX.manualFile(f));
+    const last = loose.length && loose.every((f) => chosen.has(f.path)) && copies.some((f) => !chosen.has(f.path));
+    for (const f of copies) {
+      if (!chosen.has(f.path)) continue;
+      const why = f.manual_reason || (f.refs?.count ? '有工程文件提到这个名称，建议保留。'
+        : f.refs?.complete === false ? '工程引用没有查完，请先保留。'
+          : f.place === 'program' ? '程序可能依赖这个位置的副本。'
+            : f.place === 'build' ? '属于构建输出，建议通过工程工具清理。'
+              : f.place ? '请先核对素材来源和工程依赖。'
+                : last ? '这组将不再保留独立的普通副本。' : '');
+      const message = [why, across ? '同组文件分布在不同磁盘，请确认备份用途。' : ''].filter(Boolean).join(' ');
+      if (message) reasons.set(f.path, message);
+    }
+    return reasons;
+  };
   PX.duplicateBuckets = (groups, selected) => {
     const out = { all: groups, loose: [], mixed: [], project: [], program: [], build: [], caution: [],
       cross: [], continued: [], refs: [], selected: [] };

@@ -159,6 +159,7 @@
   ].map(([path, size, age, category, category_label, blocked]) => ({ path, name: path.split('\\').pop(), size, mtime: now - age * day, category, category_label, blocked: blocked || null, note: null }))
     .sort((a, b) => b.size - a.size);
   largeFiles.find((f) => f.path.endsWith('docker_data.vhdx')).logical_size = 128 * GB;
+  largeFiles.find((f) => f.path.endsWith('docker_data.vhdx')).manual_reason = '可能是系统备份或虚拟磁盘。请先核实恢复用途、关联分卷和快照，避免单独删除。';
 
   const suggestions = () => [
     { node_id: 12, path: 'C:\\Users\\demo\\AppData\\Local\\Unity', size: 6.2 * GB, files: 18000, verdict: 'clean', verdict_label: '可清理', app: 'Unity 编辑器', reason: 'Unity 的资源导入与着色器缓存，打开项目时会自动重建', effect: '下次打开项目时重新导入，耗时较长', confidence: 0.86, source: 'ai', expanded: false, mtime: now - 200 * day,
@@ -262,6 +263,12 @@
   const planGroups = [{ id: 'safe', name: '放心清理' }, { id: 'review', name: '建议你看看' }, { id: 'info', name: '仅供了解' }];
   let plan = null;
   let duplicateResult = null;
+  const sampleSize = (path) => {
+    const group = duplicateResult?.groups.find((g) => g.files.some((f) => f.path === path));
+    if (group) return PX.copySize(group.files.find((f) => f.path === path), group.size);
+    return nodes.find((n) => n.path === path)?.size ?? largeFiles.find((f) => f.path === path)?.size ?? 1.5 * GB;
+  };
+  const sampleTotal = (paths) => paths.reduce((sum, path) => sum + sampleSize(path), 0);
   const exampleDuplicates = () => ({ groups: [
       { id: 0, content_id: 'sample-0', size: 1.4 * GB, wasted: 1.4 * GB, files: [{ path: 'C:\\Users\\demo\\Downloads\\项目资料-final.zip', mtime: now - 200 * day }, { path: 'C:\\Users\\demo\\Documents\\归档\\项目资料-final (1).zip', mtime: now - 20 * day }] },
       { id: 1, content_id: 'sample-1', size: 320 * MB, wasted: 640 * MB, files: [{ path: 'C:\\Users\\demo\\Videos\\旅行\\IMG_2041.MOV', mtime: now - 400 * day }, { path: 'C:\\Users\\demo\\Pictures\\手机备份\\IMG_2041.MOV', mtime: now - 300 * day }, { path: 'C:\\Users\\demo\\Desktop\\IMG_2041.MOV', mtime: now - 3 * day }] },
@@ -275,7 +282,12 @@
       { id: 4, content_id: 'sample-4', size: 8 * MB, wasted: 8 * MB, files: [
         { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
         { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
-    ], stats: { files: 18233, groups: 5, wasted: 2.1 * GB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
+      { id: 5, content_id: 'sample-5', size: 16 * MB, wasted: 16 * MB, files: [
+        { path: 'D:\\工作资料\\笔记\\library.sqlite', mtime: now - day,
+          manual_reason: '可能是数据库或配套文件。请保留整套数据，先在所属应用中确认用途和备份。' },
+        { path: 'D:\\工作资料\\笔记\\library.sqlite.backup', mtime: now - 4 * day,
+          manual_reason: '可能是恢复用的备份。即使与当前文件相同，也请先确认是否还需要回退。' }] },
+    ], stats: { files: 18233, groups: 6, wasted: 1.4 * GB + 719 * MB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
       hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
       candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
       deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
@@ -692,12 +704,12 @@
     },
     large_files: ({ min_mb, category, older_days }) => ({ files: largeFiles.filter((f) => f.size >= min_mb * MB
       && (!category || f.category === category) && (!older_days || f.mtime <= now - older_days * day)), scanned_root: 'C:\\', scanned_at: now }),
-    check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, size: (nodes.find((n) => n.path === p) || largeFiles.find((f) => f.path === p) || { size: 1.5 * GB }).size,
+    check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, size: sampleSize(p),
       files: 10, blocked: null, caution: p.includes('Roaming') ? '位于应用配置目录，可能包含应用设置或账号数据' : null, note: null })),
     // a folder named Temp is too large for the Recycle Bin here, and the user says yes to Windows' prompt
     delete_paths: ({ items, mode }) => job(12, () => {
       const permanent = mode === 'recycle' ? items.filter((p) => /\\Temp$/i.test(p)) : [];
-      return { done: items, freed: items.length * 1.5 * GB, failed: 0, failures: [], mode, permanent, permanent_bytes: permanent.length * 1.5 * GB };
+      return { done: items, freed: sampleTotal(items), failed: 0, failures: [], mode, permanent, permanent_bytes: sampleTotal(permanent) };
     }, (f) => ({ total: items.length, done: Math.floor(f * items.length), current: items[Math.min(items.length - 1, Math.floor(f * items.length))], freed: f * items.length * GB })),
     ai_results: () => Object.values(aiResults),
     ai_preview: () => ({ candidates: suggestions().map((s) => ({ id: s.node_id, path: s.path, size: s.size, shown_as: s.path.replace('C:\\Users\\demo\\AppData\\Local', '%LOCALAPPDATA%').replace('C:\\Users\\demo\\AppData\\Roaming', '%APPDATA%'), cached: s.source === 'cache' })), fresh: 4, requests_estimate: 1, remaining: { count: 23, size: 1.6 * GB } }),
@@ -711,12 +723,12 @@
         copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched: 312, complete: true } } };
     }, (f) => ({ phase: 'refs', searched: Math.floor(f * 312) })),
     dup_continue: () => job(12, () => {
-      duplicateResult.groups.push({ id: 5, content_id: 'sample-5', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
+      duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
         { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
       const stats = duplicateResult.stats;
       Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
-        added_groups: 1, supplemental_groups: 1, groups: 6, wasted: stats.wasted + 24 * MB });
+        added_groups: 1, supplemental_groups: 1, groups: duplicateResult.groups.length, wasted: stats.wasted + 24 * MB });
       delete stats.continuation_id;
       return duplicateResult;
     }, (f) => ({ phase: 'full', completed_files: Math.round(1238 * f), total_files: 1238,
@@ -736,7 +748,7 @@
       'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav': { verdict: 'keep', verdict_label: '建议保留', reason: '放在 public 里，页面可能直接加载' },
       'C:\\Users\\demo\\Downloads\\long_score.wav': { verdict: 'delete', verdict_label: '更推荐删除', reason: '下载文件夹里的零散副本' },
     }, usage: { requests: 1 }, errors: [] }),
-    dup_delete: ({ paths_to_delete }) => job(3, { done: paths_to_delete, freed: 1.4 * GB, failed: 0, failures: [], mode: 'recycle' }),
+    dup_delete: ({ paths_to_delete }) => job(3, { done: paths_to_delete, freed: sampleTotal(paths_to_delete), failed: 0, failures: [], mode: 'recycle' }),
     startup_list: () => startup.map((item) => ({ ...item, ai: startupAI[item.id] || null })),
     startup_set: ({ item_id, enabled }) => { const it = startup.find((x) => x.id === item_id); it.enabled = enabled; return it; },
     services_list: () => services.map((x) => ({ ...x, ai: plan && plan.ai.scopes.includes('services') && x.name === 'AdobeARMservice'

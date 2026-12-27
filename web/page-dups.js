@@ -101,7 +101,7 @@
       }, (id) => { dup.jobId = id; drawDups(true); });
       const cleared = PX.reconcileCopies(previous, dup.result, dup.selected);
       PX.dupReferences.clear();
-      if (cleared) PX.toast(`有 ${cleared} 份副本的内容、分组或可用状态发生变化。请重新核对后再勾选。`);
+      if (cleared) PX.toast(`内容、分组或保护状态发生变化，已取消 ${cleared} 份副本的勾选。请重新核对。`);
       resetView();
       await PX.home?.reload();
     } catch (e) {
@@ -218,7 +218,7 @@
     build: ['构建输出', '建议通过对应工程的构建工具清理。请先确认工程可重新构建，避免手动移走中间文件。'],
     project: ['工程相关', '同一份素材可能被多个工程使用。未搜到文件名也不能排除动态引用。'],
     program: ['程序目录', '不同程序可能需要自己的组件。建议保留，卸载程序时由卸载器处理。'],
-    caution: ['特别留意', '涉及受保护位置、素材或磁盘映像等文件，请逐项核对。'],
+    caution: ['特别留意', '先看每份文件的用途。数据库、恢复备份和素材即使内容相同，也可能需要分别保留。'],
     cross: ['跨盘', '这些文件分布在不同磁盘，可能是刻意保存的备份。'],
     refs: ['引用补查', '这些组在查重时未查完工程引用。可按位置补查，查看引用文件名。无法补查或仍有疑问的副本建议保留。'],
     continued: ['续查新增', '这里汇总各轮续查新增、目前仍在列表中的分组。没有把新分组加入原体检方案。'],
@@ -243,7 +243,7 @@
       Object.entries(KIND_LABELS).filter(([key]) => buckets[key].length || key === dup.filter || key === 'all' || key === 'selected')
         .map(([key, [label]]) => h('button', { type: 'button', id: 'dups-filter-' + key, 'aria-pressed': String(dup.filter === key),
           hidden: key === 'selected' && key !== dup.filter && !buckets.selected.length,
-          onclick: () => showDups(key, true) }, label, h('span', fmt.count(buckets[key].length)))))));
+          onclick: () => showDups(key, true) }, label, h('span', fmt.count(buckets[key].length) + ' 组'))))));
     let advice = KIND_LABELS[dup.filter][1];
     if (q && !matches.length) {
       advice = '没有匹配项，试试更短的文件名或文件夹名。';
@@ -382,7 +382,7 @@
       const count = matches.reduce((n, group) => n + (group.files.some((f) => !f.blocked && dup.selected.has(f.path)) ? 1 : 0), 0);
       const chip = c.querySelector('#dups-filter-selected');
       chip.hidden = !count;
-      chip.querySelector('span').textContent = fmt.count(count);
+      chip.querySelector('span').textContent = fmt.count(count) + ' 组';
       focusBox = null;
       grp.replaceWith(renderGroup(g, path));
       updateChoices(c, visible, complete, anyAI);
@@ -407,7 +407,7 @@
       if (allPicked) {
         grp.appendChild(PX.notice(`这 ${g.files.length} 份全部勾选了。原位置不会保留任何副本。`, 'warn'));
       } else if (lastLoose) {
-        grp.appendChild(PX.notice('你勾选了全部普通文件。剩余副本可能随程序卸载或工程重建而消失。', 'warn'));
+        grp.appendChild(PX.notice('你勾选了全部普通文件。剩余副本可能被应用更新、重建或备份轮换覆盖，建议另留一份。', 'warn'));
       } else if (kind !== 'loose' && (dup.filter === 'all' || dup.filter === 'selected' || dup.filter === 'cross')) {
         grp.appendChild(h('div.small.muted.dup-note', KIND_LABELS[kind][1]));
       }
@@ -471,18 +471,29 @@
         '只对本页完整展示的组生效。批选跳过跨盘组和已有选择的组，并保留一份独立的普通文件。程序、工程与受保护的素材需逐项核对。'));
     }
     const sel = [];
+    const pickedGroups = [];
     let size = 0;
-    for (const g of dup.result.groups) for (const f of g.files) if (!f.blocked && dup.selected.has(f.path)) { sel.push(f.path); size += PX.copySize(f, g.size); }
+    for (const g of dup.result.groups) {
+      const prior = sel.length;
+      for (const f of g.files) if (!f.blocked && dup.selected.has(f.path)) { sel.push(f.path); size += PX.copySize(f, g.size); }
+      if (prior !== sel.length) pickedGroups.push(g);
+    }
     if (sel.length) {
       c.appendChild(h('div.actionbar.review-bar',
-        h('div.grow', h('b', `已选 ${fmt.count(sel.length)} 个副本`), PX.hiddenPicks(sel.filter((p) => !visible.has(p)).length,
+        h('div.grow', h('b', `已选 ${fmt.count(pickedGroups.length)} 组，共 ${fmt.count(sel.length)} 个副本`), PX.hiddenPicks(sel.filter((p) => !visible.has(p)).length,
           () => showDups('selected')),
         h('div.small.muted', '移入回收站 ' + fmt.bytes(size) + ' · 暂不释放空间')),
         h('button.btn', { type: 'button', onclick: () => { for (const p of sel) dup.selected.delete(p); if (dup.filter === 'selected') resetView(); drawDups(true); } }, '取消选择'),
         h('button.btn.primary', { type: 'button', onclick: async () => {
-          const whole = dup.result.groups.filter((g) => g.files.every((f) => dup.selected.has(f.path)));
+          const whole = [];
+          const pathWarnings = new Map();
+          for (const g of pickedGroups) {
+            const paths = new Set(g.files.filter((f) => !f.blocked && dup.selected.has(f.path)).map((f) => f.path));
+            if (paths.size === g.files.length) whole.push(g);
+            for (const [path, why] of PX.copyWarnings(g.files, paths)) pathWarnings.set(path, why);
+          }
           const r = await PX.deleteFlow({ paths: sel, title: `把 ${sel.length} 个重复副本移到回收站`, allowPermanent: false,
-            method: 'dup_delete', params: { paths_to_delete: sel },
+            method: 'dup_delete', params: { paths_to_delete: sel }, pathWarnings,
             warning: whole.length ? `其中 ${whole.length} 组你选了全部副本，这些文件一份都不保留，只能从回收站还原：`
               + whole.slice(0, 3).map((g) => g.files[0].path.split('\\').pop()).join('、') + (whole.length > 3 ? ' 等' : '') : '' });
           if (r) {

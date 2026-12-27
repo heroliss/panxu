@@ -143,6 +143,7 @@
           h('div.name-line', h('span.name-text', f.name),
             f.ai ? h('span.inline-tags', PX.tag('AI：' + f.ai.verdict_label, FILE_VERDICT[f.ai.verdict] || '', 'spark')) : null),
           f.blocked ? h('div.sub', f.blocked + '：' + PX.displayPath(f.path)) : h('div.sub', PX.pathText(f.path)),
+          f.manual_reason && !f.blocked ? h('div.small.caution-text', f.manual_reason) : null,
           PX.sizeDifference(f) ? h('div.small.muted', PX.sizeDifference(f)) : null,
           f.ai ? h('div.ai-note', h('span', f.ai.what), h('span.muted', f.ai.reason)) : null)),
         h('div.sub', f.category_label), h('div.size.muted.small', fmt.date(f.mtime)), h('div.size', fmt.bytes(f.size), PX.meter(f.size / largest)),
@@ -165,7 +166,8 @@
       }
       barEl.appendChild(h('button.btn.primary', { type: 'button', onclick: async () => {
         if (large.loading) return;
-        const r = await PX.deleteFlow({ paths: sel.map((f) => f.path), title: `删除 ${sel.length} 个文件`, source: 'large_files' });
+        const r = await PX.deleteFlow({ paths: sel.map((f) => f.path), title: `删除 ${sel.length} 个文件`, source: 'large_files',
+          pathWarnings: new Map(sel.filter((f) => f.manual_reason).map((f) => [f.path, f.manual_reason])) });
         if (r) { r.done.forEach((p) => large.selected.delete(p)); loadLarge(large.limit); }
       } }, PX.icon('trash'), '删除…'));
     }

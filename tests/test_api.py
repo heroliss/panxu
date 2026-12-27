@@ -147,6 +147,18 @@ class BridgeTest(TempDirTest):
         self.assertFalse(r['ok'])
         self.assertIn('API Key', r['error'])
 
+    def test_large_file_review_shares_the_recovery_warning_and_is_local_only_by_default(self):
+        big = self.make('x/state.vscdb.backup', 2 * 1024 * 1024)
+        ordinary = self.make('x/collection.png', 2 * 1024 * 1024)
+        wait(self.bridge, self.bridge.call('space_scan', {'root': os.path.join(self.tmp, 'x')})['data'])
+        rows = {f['path']: f for f in self.bridge.call('large_files', {'min_mb': 1})['data']['files']}
+        self.assertIn('恢复', rows[big]['manual_reason'])
+        self.assertFalse(rows[ordinary]['manual_reason'])
+        ai_rows = self.backend.large_files_for_ai([big])
+        self.assertEqual(ai_rows[0]['manual_reason'], rows[big]['manual_reason'])
+        self.assertEqual(ai_rows[0]['note'], rows[big]['manual_reason'])
+        self.assertFalse(self.backend.large_ai)
+
     def test_large_files_ai_review_sends_only_listed_files(self):
         import json
         from panxu import ai_client

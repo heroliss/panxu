@@ -301,7 +301,9 @@ class Backend:
                        'category': x.get('category', 'other'), 'group': f['kind_label'],
                        'note': insights.review_note(f['kind'], x),
                        'group_id': f['id'] if f['kind'] == 'name_versions' else ''}
-                if include_content:
+                if x.get('manual_reason'):
+                    row['manual_reason'] = x['manual_reason']
+                if include_content and not x.get('manual_reason'):
                     excerpt = insights.content_excerpt(x['path'], 800)
                     if excerpt:
                         row['excerpt'] = excerpt
@@ -1000,6 +1002,7 @@ class Backend:
                 break
             rows.append({**f, 'name': os.path.basename(f['path']), 'category': cat,
                          'category_label': paths.category_label(cat), 'blocked': policy.reason(f['path']),
+                         'manual_reason': insights.file_caution(f['path']),
                          'note': self.knowledge.annotate(f['path']), 'ai': self.large_ai.get(f['path'])})
         return {'files': rows, 'more': more, 'scanned_root': scan.root_path or scan.root.name, 'scanned_at': scan.finished_at}
 
@@ -1016,10 +1019,11 @@ class Backend:
                 continue
             seen.add(f['path'])
             note = self.knowledge.annotate(f['path']) or {}
+            warning = insights.file_caution(f['path'])
             out.append({'path': f['path'], 'name': os.path.basename(f['path']), 'size': f['size'],
                         'logical_size': f.get('logical_size', f['size']), 'mtime': f['mtime'],
                         'category': paths.category_of(f['path']), 'group': '大文件', 'group_id': '',
-                        'note': note.get('advice') or ''})
+                        'manual_reason': warning, 'note': warning or note.get('advice') or ''})
         return out
 
     def m_large_ai_review(self, files: list):
@@ -1681,7 +1685,7 @@ class Backend:
     def m_ai_review_preview(self, finding_ids: list, file_paths: list | None = None):
         """What would be sent: the confirmation dialog lists it, content files separately."""
         files = self.files_for_ai(finding_ids, include_content=False, file_paths=file_paths)
-        readable = [f for f in files if os.path.splitext(f['path'])[1].lower() in
+        readable = [f for f in files if not f.get('manual_reason') and os.path.splitext(f['path'])[1].lower() in
                     insights.TEXT_EXTS | set(insights.OFFICE)]
         s = self.settings.get()['ai']
         return {'files': [{'path': f['path'], 'name': f['name'], 'size': f['size']} for f in files],
@@ -1702,6 +1706,8 @@ class Backend:
             if include_content:
                 for f in files:
                     fsops.check_cancel(job.cancel)
+                    if f.get('manual_reason'):
+                        continue
                     excerpt = insights.content_excerpt(f['path'], 800)
                     if excerpt:
                         f['excerpt'] = excerpt

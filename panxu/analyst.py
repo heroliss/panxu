@@ -754,6 +754,13 @@ class Analyst:
                 out[f['path']] = {**value, 'source': 'ai'}
             self.cache.save()
         self.cache.save()
+        # Match the local guard even if the model or an older cache recommended removal.
+        # Do not add internal metadata or any additional filenames to the request.
+        for f in files:
+            got = out.get(f['path'])
+            if f.get('manual_reason') and got and got.get('verdict') == 'delete':
+                out[f['path']] = {**got, 'verdict': 'review', 'verdict_label': FILE_VERDICT_LABELS['review'],
+                                  'reason': f['manual_reason']}
         return {'files': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': requests}
 
     def review_duplicates(self, groups: list[dict], client, anonymize: bool = True, use_cache: bool = True,

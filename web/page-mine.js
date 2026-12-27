@@ -131,7 +131,9 @@
         + '对方登录后看不到，也不能自己还原。请先确认对方不再需要。', 'warn') : null,
       h('div', '移入回收站不会立即释放空间。Windows 如提示放不下，取消永久删除可保留文件。'),
       PX.reviewList(byFinding.flatMap(([, files]) => files), (x) => h('div.row',
-        h('div.confirm-item.mono-path', PX.displayPath(x.path)), h('span.num.small', fmt.bytes(x.size))))) });
+        h('div.confirm-item', h('div.mono-path', PX.displayPath(x.path)),
+          x.manual_reason ? h('div.small.caution-text', x.manual_reason) : null),
+        h('span.num.small', fmt.bytes(x.size))))) });
     if (!ok) return;
     // one result for all the groups (each is its own job), with a locked progress dialog
     const all = { mode: 'recycle', done: [], permanent: [], freed: 0, permanent_bytes: 0, failures: [], failed: 0, skipped: [], partial: [] };
@@ -176,6 +178,7 @@
       onchange: (e) => { e.target.checked ? state.selected.add(x.path) : state.selected.delete(x.path); draw(true); } });
     const tags = h('span.inline-tags');
     if (x.account) tags.appendChild(PX.accountTag(x.account));
+    if (x.manual_reason && !x.blocked) tags.appendChild(PX.tag('需单独选择', 'warn'));
     if (f.kind === 'name_versions') {
       if (x.note.startsWith('最新')) tags.appendChild(PX.tag('最新', 'good'));
       else if (x.remove) tags.appendChild(PX.tag('内容完全相同', 'info'));

@@ -772,6 +772,7 @@ class PlanBuilder:
                 base_score = x.get('score', file_score(f['kind'], x))
                 basis = [f'{f["kind_label"]}：{why}']
                 question = content_question(f['kind'], x)
+                manual = bool(x.get('disk_image') or x.get('manual_reason'))
                 if ai:
                     basis.append(f'AI：{ai.get("verdict_label", "")}' + (f'——{ai["reason"]}' if ai.get('reason') else ''))
                     if question and ai.get('verdict') == 'delete' and not ai.get('with_content'):
@@ -781,11 +782,11 @@ class PlanBuilder:
                     'finding': f['id'], 'finding_kind': f['kind'], 'title': x['name'], 'size': x['size'],
                     'logical_size': x.get('logical_size', x['size']),
                     'count': 1 if x.get('category') != 'folder' else 0, 'what': '',
-                    'advice': '' if x.get('disk_image') else f['advice'], 'why': why,
+                    'advice': '' if manual else f['advice'], 'why': why,
                     'effect': '', 'action': 'recycle', 'source': 'insight',
                     'confidence': f['confidence'] if x.get('remove') else min(f['confidence'], 0.4),
                     'paths': [x['path']], 'ai': ai, 'personal': True, 'score': with_ai(base_score, ai, bool(question)),
-                    'account': x.get('account'), 'manual_only': bool(x.get('disk_image')), 'basis': basis})
+                    'account': x.get('account'), 'manual_only': manual, 'basis': basis})
 
     def add_duplicates(self, dups: dict | None, dup_ai: dict | None = None):
         """One item per group of identical files: keep what is (or may be) in use, offer the rest. Each copy's
@@ -1022,7 +1023,7 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
                          and all(f.get('place') or f.get('manual_reason') for f in keepers))
     if loses_independent:
         score = min(score, 40)
-        basis.append('只剩程序、工程或需保护的素材。卸载程序、更新工程或重新构建后，可能失去独立副本。建议另留一份。')
+        basis.append('只剩程序、工程、备份或其他需要逐份核对的文件。它们可能被更新或覆盖，建议另留一份独立副本。')
     elif all(f.get('place') in IN_USE for f in copies) and any(f.get('place') != 'build' for f in copies):
         # e.g. the same font in two projects' lib folders: each project may load its own copy
         basis.append('每一份都在程序文件夹或代码工程里：它们可能各自引用自己的那一份，删掉一份可能让那个程序或工程出问题')

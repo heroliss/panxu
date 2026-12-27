@@ -171,17 +171,22 @@
     const q = planSearch.query.trim().toLowerCase();
     const outside = chosen.filter((it) => !fitsFilter(it) || !matchPlanItem(it, q)).length;
     if (outside) body.appendChild(PX.notice(`含当前筛选外的 ${outside} 项。请核对完整清单，或取消并调整勾选。`, 'warn'));
+    const guarded = chosen.filter((it) => it.manual_only && it.action === 'recycle');
+    if (guarded.length) body.appendChild(PX.notice(`其中 ${guarded.length} 项需单独核对用途，请查看下方的路径和提示。`, 'warn'));
     const expanded = h('details.confirm-details', h('summary', PX.icon('chev'), `逐项核对已选清单（${chosen.length} 项）`),
       PX.reviewList(chosen, (it) => {
         const paths = it.paths || [];
+        const warnings = it.dup_files ? PX.copyWarnings(it.dup_files, new Set(paths)) : null;
         const action = PX.ACTIONS[it.action]?.[1] || '';
         return h('div.row', h('div.confirm-item', h('b', it.title), h('div.small.muted', action),
-          paths.length ? h('div.small.mono-path', paths.map((p) => h('div', PX.displayPath(p)))) : null,
+          paths.map((p) => h('div', h('div.small.mono-path', PX.displayPath(p)),
+            warnings?.get(p) ? h('div.small.caution-text', warnings.get(p)) : null)),
+          it.manual_only && it.source === 'insight' && it.why ? h('div.small.caution-text', it.why) : null,
           it.kind === 'dup' && it.keeps?.length ? h('div.small.muted', '保留 ', it.keeps.map(PX.displayPath).join('、')) : null,
           it.caution || it.effect ? h('div.small.caution-text', it.caution || it.effect) : null),
         h('span.num.small', it.action === 'delete' ? PX.directEstimate(PX.planImpact([it])) : it.action === 'recycle' ? fmt.bytes(it.size) : ''));
       }));
-    expanded.open = !!outside;
+    expanded.open = !!outside || !!guarded.length;
     body.appendChild(expanded);
     if (chosen.some((it) => it.rule === 'recycle_bin')) {
       body.appendChild(PX.notice('将清空所有磁盘的回收站，原有文件无法还原。'
@@ -814,7 +819,8 @@
     (it.source === 'knowledge' && !/\.[a-z0-9]{2,5}$/i.test(it.location || ''))));
 
   // the line under a row's title: why it is offered; for 仅供了解, what to do about it
-  const rowText = (it) => (it.group === 'info' ? it.advice || it.what || it.why : it.why || it.what);
+  const rowText = (it) => it.kind === 'dup' ? PX.copyPlanNote(it)
+    : it.group === 'info' ? it.advice || it.what || it.why : it.why || it.what;
 
   function itemRow(list, it) {
     const can = selectable(it) && state.status !== 'executing';
@@ -873,7 +879,7 @@
         'aria-expanded': String(state.open.has(it.id)), title: it.title, 'aria-label': '查看详情 ' + it.title },
       h('span.name-text', it.title), PX.icon('chev')), flags),
       it.group === 'info' && it.location ? h('div.sub', PX.pathText(it.location)) : null,
-      h('div.why', rowText(it)),
+      h('div.why', it.kind === 'dup' ? { style: { overflowWrap: 'anywhere' } } : null, rowText(it)),
       buttons.length ? h('div.info-actions', buttons) : null),
     PX.score(it.score, (it.basis || []).join('\n')),
     h('div.size', it.rule === 'component_store' ? '无法估算' : it.size || it.logical_size > 0 ? fmt.bytes(it.size) : ''),

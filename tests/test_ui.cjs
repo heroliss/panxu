@@ -58,6 +58,24 @@ const original = { path: 'source.png', mtime: 10, ai: { verdict: 'delete' } };
 const built = { ...original, path: 'b', mtime: 5, place: 'build' };
 const manual = { ...original, path: 'protected.tga', manual_reason: '工程素材' };
 const extraCopy = { ...original, path: 'copy2.png', mtime: 15 };
+const database = { ...original, path: 'state.vscdb', manual_reason: '数据库' };
+const recovery = { ...extraCopy, path: 'state.vscdb.BACKUP', manual_reason: '备份' };
+assert.strictEqual(PX.duplicateKind({ files: [database, recovery] }), 'caution');
+assert.strictEqual(PX.copyPlanNote({ keeps: ['D:\\data\\notes.db'], paths: ['D:\\data\\notes.db.bak'] }),
+  '保留「notes.db」，确认后移走「notes.db.bak」');
+assert.strictEqual(PX.copyPlanNote({ keep: 'D:\\images\\shot.png', paths: ['E:\\images\\shot.png'] }),
+  '保留「D:\\images\\shot.png」，确认后移走「E:\\images\\shot.png」');
+assert.strictEqual(PX.copyPlanNote({ keeps: [], paths: ['only'], why: '全部移到回收站' }), '全部移到回收站');
+assert.match(PX.copyPlanNote({ keeps: ['one'], paths: ['x', 'y'] }), /等 2 份/);
+assert.match(PX.copyPlanNote({ keeps: ['a'.repeat(110)], paths: ['x'] }), /展开核对完整路径/);
+assert.deepStrictEqual([...PX.copyWarnings([database, recovery], new Set([recovery.path]))], [[recovery.path, '备份']]);
+assert.strictEqual(PX.copyWarnings([original, extraCopy], new Set([extraCopy.path])).size, 0);
+assert.match(PX.copyWarnings([original, built], new Set([original.path])).get(original.path), /不再保留独立/);
+assert.match(PX.copyWarnings([{ path: 'D:\\原件.png' }, { path: 'E:\\备件.png' }], new Set(['D:\\原件.png'])).get('D:\\原件.png'), /不同磁盘/);
+for (const byAI of [false, true]) {
+  assert.deepStrictEqual(PX.bulkCopies([database, recovery], 'newest', byAI), []);
+  assert.deepStrictEqual(PX.bulkCopies([original, recovery], 'oldest', byAI), []);
+}
 const listed = { children: [{ path: 'D:\\here', size: 2 }], files: [] };
 const found = { items: [{ path: 'C:\\demo', size: 17 }, { path: 'C:\\demo\\files', size: 8 },
   { path: 'C:\\demo2', size: 21 }, { path: 'D:\\protected', size: 64, blocked: 'protected' }] };
@@ -82,6 +100,14 @@ const readyForReview = { files: [original, { path: 'inside', place: 'project' }]
 assert.deepStrictEqual(PX.duplicateReviewGroups([readyForReview, { files: [original, built] },
   { files: [original, { place: 'project', blocked: 'protected' }] }, { files: [original, extraCopy] }]), [readyForReview]);
 const beforeScan = { groups: [{ content_id: 'same', files: [original, extraCopy, built] }] };
+for (const newer of [{ manual_reason: '发现配套文件' }, { refs: { count: 1 } }, { refs: { complete: false } },
+  { place: 'program' }, { blocked: '受保护' }]) {
+  const changed = { groups: [{ content_id: 'same', files: [original, { ...extraCopy, ...newer }, built] }] };
+  const picked = new Set([original.path]);
+  assert.strictEqual(PX.reconcileCopies(beforeScan, changed, picked), 1);
+  assert.strictEqual(picked.size, 0);
+  assert.strictEqual(PX.reconcileCopies(changed, changed, new Set([original.path])), 0);
+}
 const priorTicks = new Set([original.path, extraCopy.path, 'other']);
 assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ content_id: 'same', files: [built, original, extraCopy] }] }, priorTicks), 0);
 assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ content_id: 'same', files: [original, extraCopy] }] }, priorTicks), 2);

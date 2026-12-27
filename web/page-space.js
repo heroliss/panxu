@@ -7,7 +7,7 @@
   // ------------------------------------------------------------------ shared delete flow
   // paths: list of absolute paths. Returns the job result, or null if cancelled.
   // warning: what the user should read before confirming (shown above the list)
-  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning }) {
+  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings }) {
     let checks;
     try { checks = await PX.api.call('check_paths', { items: paths }); } catch (e) { PX.fail(e); return null; }
     const blocked = checks.filter((c) => c.blocked);
@@ -18,7 +18,7 @@
     }
     const size = ok.reduce((s, c) => s + (c.size || 0), 0);
     const unmeasured = ok.filter((c) => !Number.isFinite(c.size)).length;
-    const cautions = ok.filter((c) => c.caution);
+    const cautions = ok.filter((c) => c.caution || pathWarnings?.get(c.path));
     let mode = defaultMode;
     if (method === 'dup_delete' && ok.length !== paths.length) {
       PX.toast('有副本已受保护或不存在。请重新查找后核对保留项。', true);
@@ -26,7 +26,9 @@
     }
     const list = PX.reviewList(ok, (c) => h('div.row', h('div.confirm-item', h('div.mono-path', PX.displayPath(c.path)),
       PX.sizeDifference(c) ? h('div.small.muted', PX.sizeDifference(c)) : null,
-      c.caution ? h('div.small.caution-text', c.caution) : null), h('div.size', Number.isFinite(c.size) ? fmt.bytes(c.size) : '大小未知')));
+      c.caution ? h('div.small.caution-text', c.caution) : null,
+      pathWarnings?.get(c.path) ? h('div.small.caution-text', pathWarnings.get(c.path)) : null),
+    h('div.size', Number.isFinite(c.size) ? fmt.bytes(c.size) : '大小未知')));
     const confirmLabel = () => mode === 'permanent' ? '确认永久删除' : '确认移入回收站';
     const choices = h('div');
     const drawChoices = () => {
@@ -50,9 +52,9 @@
     const body = h('div',
       h('div.summary', PX.directEstimate({ direct: size, unmeasured })),
       warning ? PX.notice(warning, 'warn') : null,
+      cautions.length ? PX.notice(`有 ${cautions.length} 项需要留意，请逐项核对路径下的提示。`, 'warn') : null,
       list,
       blocked.length ? PX.notice(`${blocked.length} 项受保护，已排除：${blocked[0].blocked}`) : null,
-      cautions.length ? PX.notice(`${cautions.length} 项需要注意：${cautions[0].caution}`) : null,
       choices);
     const confirmed = await PX.confirm({ title: title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
     if (!confirmed) return null;
