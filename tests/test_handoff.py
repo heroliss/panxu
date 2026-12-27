@@ -123,6 +123,23 @@ class HandoffTest(TempDirTest):
         with patch.object(self.b.apps, 'list', side_effect=AssertionError('scope is off')):
             self.wait(self.b, self.b.m_admin_refresh())
 
+    def test_supplement_requires_a_new_tick_only_for_changed_scope(self):
+        self.wait(self.b, self.b.m_checkup({'use_ai': False, 'apps_services': False}))
+        before = {r['id']: r for r in self.b.junk_rows}
+        expanded, stable = before['wer'], before['user_temp']
+        for row in (expanded, stable):
+            row.update(needs_admin=True, blocked=None)
+        extra = {'roots': expanded['review']['roots'] + ['another-system-root']}
+        self.b.resume = {'refresh_pending': True, 'selection': {'rules': ['wer', 'user_temp']}}
+        with patch.object(self.b.junk, 'scan', return_value=[{**expanded, 'review': extra}, dict(stable)]):
+            plan = self.wait(self.b, self.b.m_admin_refresh())
+        items = {i['rule']: i for i in plan['items'] if i['kind'] == 'rule'}
+        self.assertTrue(items['user_temp']['selected'])
+        self.assertFalse(items['wer']['selected'])
+        self.assertEqual(items['wer']['group'], 'review')
+        self.assertTrue(items['wer']['review_changed'])
+        self.assertTrue(next(r for r in self.b.junk_rows if r['id'] == 'wer')['review_changed'])
+
     def test_supplement_preserves_handled_rule_even_when_it_is_now_empty(self):
         self.wait(self.b, self.b.m_checkup({'use_ai': False, 'apps_services': False}))
         item = next(i for i in self.b.plan['items'] if i['kind'] == 'rule')

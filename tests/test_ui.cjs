@@ -6,6 +6,14 @@ const PX = require('../web/ui.js');
 require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 
+PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
+PX.sel.afterElevation([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
+  { id: 'new', available: true, selected: true }, { id: 'busy', available: true, blocked: 'in use' }]);
+assert.deepStrictEqual(PX.sel.export(), { rules: ['same'], paths: ['mine'], items: [] });
+PX.sel.restore({});
+assert.strictEqual(PX.scoreTick({ score: 100, personal: true, account: 'Other' }, 5, true), null);
+assert.strictEqual(PX.scoreTick({ score: 100, eligible: true, review_changed: true }, 5, false), null);
+
 // Moving to the bin and later emptying it must not count the same bytes twice.
 const history = [{ kind: 'recycle', freed: 100 }, { kind: 'junk', freed: 95 },
   { kind: 'recycle', freed: 80, details: { permanent_bytes: 20 } }];

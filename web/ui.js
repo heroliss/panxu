@@ -284,6 +284,7 @@
   // null: a guard holds it back (saves, programs in use, no undo; your files unless included), the user decides
   PX.scoreTick = (it, t, withMine) => {
     if (t === 'none') return false;
+    if (it.account || it.review_changed) return null;
     if (!(it.eligible || (withMine && it.personal))) return null;
     return PX.points(it.score) >= t;
   };
@@ -398,6 +399,11 @@
     export() { return Object.fromEntries(['rules', 'paths', 'items'].map((k) => [k, [...this[k]]])); },
     restore(value) {
       for (const k of ['rules', 'paths', 'items']) this.replace(this[k], (value?.[k] || []).filter((v) => typeof v === 'string'));
+    },
+    afterElevation(rows) {
+      const stable = new Set(rows.filter((r) => r.available && !r.blocked && !r.scope_blocked && !r.review_changed)
+        .map((r) => r.id));
+      for (const id of this.rules) if (!stable.has(id)) this.rules.delete(id);
     },
     keyOf(it) {
       if (it.kind === 'rule') return ['rules', it.rule];

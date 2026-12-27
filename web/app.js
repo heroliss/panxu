@@ -326,13 +326,14 @@
     PX.updater?.start();
     if (resume) PX.toast(resume.message, !resume.restored);
     if (resume?.refresh_pending) {
-      PX.api.run('admin_refresh', {}).then((plan) => {
+      PX.api.run('admin_refresh', {}).then(async (plan) => {
+        await PX.junk.reload({ elevated: true });
         if (plan) {
           PX.home.adopt(plan);
           PX.junk.syncRail(plan);
-        } else PX.junk.reload();
+        }
         PX.refresh(PX.currentPage());
-        PX.toast('管理员项目已补查，新发现的项目请手动勾选。');
+        PX.toast('管理员项目已补查。新增或范围变化的项目需要重新勾选。');
       }).catch(PX.fail);
     }
   }

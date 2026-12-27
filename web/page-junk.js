@@ -370,12 +370,13 @@
     PX.renderRail();
   }
 
-  async function reload() {
+  async function reload({ elevated = false } = {}) {
     if (state.status === 'scanning' || state.status === 'cleaning') return;
     try {
       const rows = await PX.api.call('junk_result');
+      if (elevated) PX.sel.afterElevation(rows || []);
       if (rows !== null) { adopt(rows); rerender(true); return; }
-    } catch (e) { /* ignore */ }
+    } catch (e) { if (elevated) PX.sel.rules.clear(); }
     invalidate();
   }
 

@@ -504,19 +504,32 @@ class Backend:
             threshold = (self.plan or {}).get('threshold', self.settings.get()['checkup']['auto_threshold'])
             builder = checkup.PlanBuilder(self.policy(), threshold=threshold)
             builder.add_junk(rows)
-            # Preserve explicit choices. Newly discovered or previously blocked rules remain unticked.
+            # An existing rule may have acquired an entirely new system root.
+            # A tick for the user part must never transfer to that larger scope.
+            merged = {r['id']: r for r in self.junk_rows or []}
             chosen = set((self.resume.get('selection') or {}).get('rules') or [])
+            changed = set()
+            for row in rows:
+                previous = merged.get(row['id']) or {}
+                if (not previous.get('available') or previous.get('blocked') or
+                        any(row.get(k) != previous.get(k) for k in ('review', 'count', 'size', 'unreadable'))):
+                    row['review_changed'] = True
+                    changed.add(row['id'])
+            chosen.difference_update(changed)
             for item in builder.items:
                 item['selected'] = item['rule'] in chosen and not item['blocked']
+                if item['rule'] in changed:
+                    item.update(review_changed=True, eligible=False, hold_reason='提权后检查范围有变化，请重新确认')
                 if not item['selected']:
+                    item['group'] = 'review'
                     item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))]
-                    item['basis'].append('提权补查：保留原有选择，新发现的项目请手动勾选')
+                    item['basis'].append('提权后范围或大小有变化，请重新核对并勾选' if item.get('review_changed')
+                                         else '提权补查保留了你未勾选的选择')
             assessed = {i['rule']: i for i in builder.items}
             for row in rows:
                 item = assessed.get(row['id'])
                 if item:
                     row.update({k: item[k] for k in ('score', 'basis', 'eligible', 'selected', 'blocked')})
-            merged = {r['id']: r for r in self.junk_rows or []}
             merged.update({r['id']: r for r in rows})
             if self.junk_rows is not None:
                 self.junk_rows = list(merged.values())
