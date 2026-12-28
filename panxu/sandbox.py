@@ -29,6 +29,7 @@ import zipfile
 from . import paths, winapi
 
 MARKER = paths.SANDBOX_MARKER  # also how the scans recognise a kept 演练环境
+MARKER_TEXT = 'PanXu simulation. Safe to delete.'
 USER = 'demo'
 OTHER_USER = '家人'   # a second account: its files show up only with 「检查其他账户的个人文件」
 KB, MB, GB = 1024, 1024 ** 2, 1024 ** 3
@@ -817,17 +818,52 @@ class Sandbox:
     def exists(self) -> bool:
         return os.path.isfile(os.path.join(self.root, MARKER))
 
+    def _check_layout(self, *, fresh=False):
+        """Only claim a new empty directory, or reopen a complete PanXu simulation."""
+        from . import fsops
+        parent = self.root
+        while not os.path.lexists(parent):
+            above = os.path.dirname(parent)
+            if above == parent:
+                raise RuntimeError('演练位置不可访问，请另选本机空文件夹。')
+            parent = above
+        if (not os.path.isdir(parent) or fsops.has_reparse_ancestor(parent)
+                or self.root == os.path.dirname(self.root)):
+            raise RuntimeError('请在普通本机空文件夹中演练，避开磁盘根目录、链接和云端占位目录。')
+        if fresh:
+            if os.path.isdir(self.root):
+                with os.scandir(self.root) as entries:
+                    if next(entries, None) is not None:
+                        raise RuntimeError('该目录已有文件，未对它做任何更改。请另选空文件夹。')
+            return
+        # Validate all drives and the simulation profile before touching the first one.
+        for child in [*DRIVES, 'data', MARKER, 'state.json', 'state.json.tmp']:
+            target = self.native(child)
+            if os.path.lexists(target) and fsops.has_reparse_ancestor(target):
+                raise RuntimeError('演练目录中存在链接或无法核对的位置，请另选空文件夹。')
+        if (not self.exists() or not os.path.isfile(self.native('state.json'))
+                or not all(os.path.isdir(d) for d in self.drive_roots)):
+            raise RuntimeError('演练标记或模拟磁盘不完整，原文件夹已保留。请另选空文件夹。')
+        with open(self.native(MARKER), encoding='utf-8') as fh:
+            if fh.read(100).strip() != MARKER_TEXT:
+                raise RuntimeError('无法确认这个演练目录的用途，原文件夹已保留。')
+
     def ensure(self) -> 'Sandbox':
         if not self.exists():
             self.build()
         else:
+            self._check_layout()
             self.load()
         return self
 
     def load(self):
         with self.lock:
             with open(os.path.join(self.root, 'state.json'), encoding='utf-8') as fh:
-                self.state = json.load(fh)
+                state = json.load(fh)
+            if (not isinstance(state, dict) or not isinstance(state.get('registry'), dict)
+                    or not isinstance(state.get('services'), list) or not isinstance(state.get('recycle'), list)):
+                raise RuntimeError('演练状态不完整，原文件夹已保留。')
+            self.state = state
 
     def save(self):
         with self.lock:
@@ -838,22 +874,29 @@ class Sandbox:
 
     def reset(self):
         """Delete the simulated drives and build them again (settings and history are kept)."""
-        if os.path.isdir(self.root) and not self.exists():
-            raise RuntimeError('这个文件夹不是盘序的演练环境，不会删除它')
         with self.lock:
+            self._check_layout()
+            self.load()
             for d in list(DRIVES) + ['state.json']:
                 target = os.path.join(self.root, d)
                 if os.path.isdir(target):
                     shutil.rmtree(target, onerror=_force_remove)
                 elif os.path.exists(target):
                     os.remove(target)
-            self.build()
+            if any(os.path.lexists(path) for path in self.drive_roots):
+                raise RuntimeError('模拟磁盘仍被占用，未写入新的演练文件。')
+            self._populate()
 
     def build(self):
         with self.lock:
+            self._check_layout(fresh=True)
             os.makedirs(self.root, exist_ok=True)
-            with open(os.path.join(self.root, MARKER), 'w', encoding='utf-8') as fh:
-                fh.write('PanXu simulation. Safe to delete.\n')
+            with open(os.path.join(self.root, MARKER), 'x', encoding='utf-8') as fh:
+                fh.write(MARKER_TEXT + '\n')
+            self._populate()
+
+    def _populate(self):
+        with self.lock:
             now = time.time()
             files, empty_dirs = _layout()
             dir_ages: dict[str, float] = {}

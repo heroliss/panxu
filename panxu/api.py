@@ -655,7 +655,7 @@ class Backend:
 
     def m_flash_window(self):
         """Flash PanXu's taskbar button (a slow job finished while another window was in front)."""
-        return winapi.flash_window((APP_NAME, APP_NAME + '（演练环境）'))
+        return winapi.flash_window((APP_NAME + ('（演练环境）' if self.sandbox is not None else ''),))
 
     def m_open_path(self, path: str):
         """Open a file with its default program, or a folder, like a double-click in Explorer. Programs,
@@ -1133,7 +1133,8 @@ class Backend:
                         job.update(total=s.total_items or total, done=s.done_items, current=s.current, freed=s.bytes,
                                    failed=s.failed)
                         self.oplog.progress(pending, freed=s.bytes, done=s.files)
-                    hwnd = self.window_controls.hwnd() or winapi.find_window(APP_NAME)
+                    hwnd = self.window_controls.hwnd() or winapi.find_window(
+                        APP_NAME + ('（演练环境）' if self.sandbox is not None else ''))
                     part, recycled = fsops.recycle(selected, cancel=job.cancel, hwnd=hwnd,
                                                    progress=on_progress)
                     done.extend(recycled)

@@ -16,6 +16,7 @@ from . import APP_NAME, __version__, paths, ui_bundle, winapi
 from .api import Backend, Bridge
 
 log = logging.getLogger('panxu')
+SANDBOX_MUTEX = r'Local\PanXu-SandboxInstance'
 
 
 def default_data_dir() -> str:
@@ -170,24 +171,38 @@ def main(argv=None):
         except (ValueError, UnicodeDecodeError):
             pass
     data_dir = args.data_dir or default_data_dir()
-    sb = None
-    if args.sandbox is not None:
-        sb, data_dir = prepare_sandbox(args.sandbox or os.path.join(default_data_dir(), 'sandbox'), data_dir)
-
-    instance = winapi.SingleInstance()
+    demo = args.sandbox is not None
+    title = APP_NAME + ('（演练环境）' if demo else '')
+    # One real window (including its UAC hand-off), plus one isolated practice window.
+    # Check first: a second launch must not initialize another simulation on disk.
+    instance = winapi.SingleInstance(SANDBOX_MUTEX) if demo else winapi.SingleInstance()
     deadline = time.time() + (15 if args.elevated else 0)
     while not instance.acquire():
         if time.time() >= deadline:
-            if args.resume:
+            if args.resume and not demo:
                 from . import handoff
                 handoff.discard(data_dir, args.resume)
-            if not winapi.focus_window(APP_NAME):
-                winapi.message_box('盘序已经在运行。', APP_NAME)
+            if not winapi.focus_window(title):
+                winapi.message_box(title + '已经在运行。', title)
             return 0
         time.sleep(0.3)  # the previous (non-elevated) instance is still closing
 
-    if auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
+    try:
+        return _run_window(args, data_dir, title)
+    finally:
         instance.release()
+
+
+def _run_window(args, data_dir, title):
+    sb = None
+    if args.sandbox is not None:
+        try:
+            sb, data_dir = prepare_sandbox(args.sandbox or os.path.join(default_data_dir(), 'sandbox'), data_dir)
+        except (RuntimeError, OSError, ValueError) as exc:
+            winapi.message_box(f'无法打开演练环境。{exc}', title)
+            return 1
+
+    if auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
         return 0
 
     setup_logging(data_dir, args.debug)
@@ -212,7 +227,7 @@ def main(argv=None):
         if not accepted:
             handoff.discard(data_dir, ticket)
             return False
-        # The mutex is released only after the window has closed (finally below);
+        # The mutex is released only after the window has closed (main's finally);
         # the elevated instance waits for it.
         window = window_ref.get('w')
         if window is not None:
@@ -221,14 +236,13 @@ def main(argv=None):
 
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
                       legacy_key_paths=None if sb else legacy_key_paths(data_dir))
-    if args.resume:
+    if args.resume and sb is None:
         from . import handoff
         try:
             handoff.consume(backend, args.resume)
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             log.exception('could not restore elevated restart results')
             backend.resume = {'restored': False, 'message': '上次检查结果未能恢复，请重新检查。'}
-    title = APP_NAME + ('（演练环境）' if sb else '')
     window = create_app_window(backend, title)
     window_ref['w'] = window
     # Separate WebView2 profile folders: an elevated and a normal WebView2 must
@@ -241,10 +255,7 @@ def main(argv=None):
     if not getattr(sys, 'frozen', False) and os.path.isfile(icon):
         extra['icon'] = icon
     try:
-        try:
-            webview.start(**extra, **options)
-        except TypeError:  # very old pywebview without storage_path
-            webview.start(**options)
-    finally:
-        instance.release()
+        webview.start(**extra, **options)
+    except TypeError:  # very old pywebview without storage_path
+        webview.start(**options)
     return 0

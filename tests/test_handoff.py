@@ -180,6 +180,36 @@ class HandoffTest(TempDirTest):
 
 
 class ElevationStartupTest(TempDirTest):
+    def test_real_and_practice_modes_focus_only_their_own_existing_window(self):
+        from unittest.mock import MagicMock
+        instance = MagicMock()
+        instance.acquire.return_value = False
+        unused = os.path.join(self.tmp, 'unused')
+        with patch.object(app.winapi, 'SingleInstance', return_value=instance) as mutex, \
+                patch.object(app.winapi, 'focus_window', return_value=True) as focus, \
+                patch.object(app, 'prepare_sandbox', side_effect=AssertionError('duplicate launch')), \
+                patch.object(app, 'auto_elevate', side_effect=AssertionError('duplicate launch')):
+            self.assertEqual(app.main(['--data-dir', self.tmp]), 0)
+            mutex.assert_called_once_with()
+            focus.assert_called_once_with('盘序')
+            self.assertEqual(app.main(['--data-dir', self.tmp, '--sandbox', unused]), 0)
+            mutex.assert_called_with(app.SANDBOX_MUTEX)
+            focus.assert_called_with('盘序（演练环境）')
+            self.assertFalse(os.path.exists(unused))
+
+    def test_startup_failure_releases_only_the_simulation_lock(self):
+        from unittest.mock import MagicMock
+        instance = MagicMock()
+        instance.acquire.return_value = True
+        with patch.object(app.winapi, 'SingleInstance', return_value=instance) as mutex, \
+                patch.object(app.winapi, 'message_box') as notice, \
+                patch.object(app, 'prepare_sandbox', side_effect=RuntimeError('原文件夹已保留')), \
+                patch.object(app, 'auto_elevate', side_effect=AssertionError('no real UAC')):
+            self.assertEqual(app.main(['--data-dir', self.tmp, '--sandbox', self.tmp]), 1)
+            mutex.assert_called_once_with(app.SANDBOX_MUTEX)
+            instance.release.assert_called_once()
+            self.assertIn('原文件夹已保留', notice.call_args[0][0])
+
     def test_direct_elevation_in_a_simulation_never_calls_windows(self):
         with patch.object(app.winapi, 'relaunch_as_admin', side_effect=AssertionError('no real UAC')):
             self.assertFalse(app.launch_elevated(self.tmp, sandbox=object()))

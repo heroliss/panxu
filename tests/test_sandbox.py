@@ -53,6 +53,9 @@ class BuildTest(SandboxTestCase):
             demo.m_set_api_key('deepseek', 'demo')
             self.assertIn('演练', demo._client().chat('system', []))
             self.assertFalse(os.path.exists(demo.settings.secret_path))
+            with patch.object(winapi, 'flash_window') as flash:
+                demo.m_flash_window()
+                flash.assert_called_once_with(('盘序（演练环境）',))
 
     def test_environment_points_into_the_sandbox(self):
         for key in ('SystemRoot', 'USERPROFILE', 'LOCALAPPDATA', 'ProgramData', 'TEMP'):
@@ -93,6 +96,32 @@ class BuildTest(SandboxTestCase):
         with self.assertRaises(RuntimeError):
             sandbox.Sandbox(other).reset()
         self.assertTrue(os.path.exists(os.path.join(other, 'a.txt')))
+
+    def test_simulation_never_claims_an_existing_folder_or_trusts_a_marker_alone(self):
+        other = os.path.join(self.tmp, 'existing')
+        os.makedirs(os.path.join(other, 'C'))
+        keep = os.path.join(other, 'C', 'keep.txt')
+        with open(keep, 'w') as fh:
+            fh.write('keep')
+        candidate = sandbox.Sandbox(other)
+        with self.assertRaises(RuntimeError):
+            candidate.ensure()
+        self.assertFalse(candidate.exists())
+        for value in ('', 'PanXu simulation. Safe to delete.\n'):
+            with open(os.path.join(other, sandbox.MARKER), 'w') as fh:
+                fh.write(value)
+            with self.assertRaises(RuntimeError):
+                candidate.ensure()
+            with self.assertRaises(RuntimeError):
+                candidate.reset()
+        with open(keep) as fh:
+            self.assertEqual(fh.read(), 'keep')
+
+    def test_reset_checks_all_drive_boundaries_before_modifying_any(self):
+        with patch('panxu.fsops.has_reparse_ancestor', side_effect=lambda p: p == self.sb.native('D')), \
+                patch('panxu.sandbox.shutil.rmtree', side_effect=AssertionError('premature deletion')):
+            with self.assertRaises(RuntimeError):
+                self.sb.reset()
 
 
 class PolicyTest(SandboxTestCase):
