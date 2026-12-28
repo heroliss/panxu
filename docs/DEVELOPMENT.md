@@ -35,12 +35,19 @@ panxu/
   itemfacts.py    交给 AI 之前程序自己查的事实（属于哪个应用、是否正在运行）
   ai_client.py    HTTPS API 服务及本机回环模型接口
   chatgpt_auth.py 浏览器授权、PKCE、回调校验和身份令牌验证
+  chatgpt_callback.py  浏览器回调状态页，固定文案，不回显参数
   chatgpt_accounts.py  Windows 加密账号存储、并发刷新和撤销
   chatgpt_client.py    可见模型列表与文本 Responses 请求
   ai_health.py    独立后台连接检测、配置失效与提醒冷却，不占用文件任务
   analyst.py      AI 分析流程、文件和重复文件复核、问 AI、缓存
+  review_budget.py  复核任务请求计数与失败停止条件
+  review_sample.py  固定虚构副本与一次结构化复核
+  updater.py / downloads.py  正式版查询、校验、移除已核实的本地下载包
   checkup.py      一键体检、清理方案、评分、执行
   windowing.py    本程序窗口的统一顶栏控制与 Windows 边框兼容
+  window_exit.py  窗口关闭确认和安全停止
+  view_cache.py   隔离的 WebView2 临时目录
+  handoff.py      提权交接的临时结果与过期清理
   insights.py     我的文件
   apps.py         已安装的应用、卸载、残留
   icons.py        程序图标
@@ -51,14 +58,16 @@ web/              界面（原生 JS，无构建步骤；启动时内联成一�
   guide.js        工具与帮助检索、键盘导航和设置入口
   ui.js           共享选择、容量估计、对话框和列表控件
   page-dups.js    查重范围、待比对清单、暂停和分组复核
-  dup-references.js  单个工程位置的本地补查与结果核对
+  review-ui.js    AI 复核数据预览与结果说明
   app.css         主题、窗口和各工具布局
   results.css     体检、查重概览、读取原因和引用补查
   dup-references.js   引用工作区、跨页面进度和暂停
   model-connections.js / connections.css   模型设置和手动咨询
   checkup.css     首页体检、检查覆盖、确认清单
 web/dev/mock.js   浏览器预览用的假后端，不会打包
-tools/            开发工具（见下；make_icon.py 重新生成 assets/panxu.ico，需要 Pillow）
+installer/PanXu.nsi    当前用户安装、升级和卸载
+docs/QuickStart.html   无脚本的离线使用指南
+tools/            开发、检查和打包工具
 assets/panxu.ico  程序图标（打包时嵌进 exe）
 tests/            单元测试（只用临时目录里的夹具）
 ```
@@ -102,15 +111,27 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 - `--continue-references` 只核对有机会继续的工程，默认总上限 40 轮。可显式传 `--reference-passes 1..240`，每轮不超过 2 万个支持的文件、200 MiB、约 45 秒。没有新进展会停。分别核对完成、仍有跳过、不可访问和剩余数量。嵌套位置的文件计数不能相加。
 - `--large-references` 需要 `--continue-references`，普通文本完成后在剩余轮次内继续核对 2 MiB 以上、16 MiB 以内的受支持文本。只使用同次查重中可补查的位置。两个阶段的记录可能重叠，累计查完位置只加第二阶段新增完成的部分。每轮仍受相同限制。
 - `real_check.py --ai` 会向配置的模型发送实机摘要。只读验收无需这个开关。它和 `sandbox_e2e.py --live` 都不读取 ChatGPT 订阅凭证，不向本机服务转交云端环境密钥。没有真实授权时用离线演练和单元测试。
+- 桌面演练从「设置 → AI 与隐私」依次检查 API、本机模型、ChatGPT，通过虚构副本核对 AI 单次请求、未答项和保护原因。验证退出同一账号再登录时关闭三项外发许可。真实账号只由用户在浏览器确认授权，登录提示页、授权回调和模型请求分别记录验证范围。
+- 浏览器预览可用 `#retry-init` 模拟第一次连接失败，用 `#update` 和 `#update-setup` 核对免安装版和安装版更新选择，用 `#receipts` 查看无法核实还原状态的操作记录。切换片段后重新加载页面。预览中的账号、更新和下载都是模拟的。
 
 ## 打包和发布
 
+请使用独立环境。开发构建可以单独执行 `.\build.ps1`。正式发布时使用与 [第三方清单](../licenses/third-party/manifest.json) 一致的运行环境，先在干净源码目录执行下列命令。把 `$nsis` 替换为实际的 NSIS Unicode 3.13 编译器路径。
+
 ```powershell
 python -m pip install -r requirements.txt pyinstaller
-.\build.ps1
+$nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+.\build.ps1 -VerifyRelease -MakeNSIS $nsis
+$version = python -c "import panxu; print(panxu.__version__)"
+python tools\package_smoke.py "dist\PanXu-$version-win-x64.zip"
+.\tools\installer_smoke.ps1 -MakeNSIS $nsis -Package .\dist\PanXu
+Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$version-setup-x64.exe"
 ```
 
-先跑单元测试，再生成 `dist\PanXu\PanXu.exe`（文件夹版，带 `_internal`）和 `dist\PanXu-<版本>-win-x64.zip`。打包后运行 `python tools\package_smoke.py dist\PanXu-<版本>-win-x64.zip`：它把压缩包解压到临时目录、给每个文件加上「来自互联网」标记（浏览器下载的压缩包解压后就是这样），在临时演练环境里启动并确认窗口打开——从构建目录直接运行发现不了这类问题（2.2.0 因此带着无法启动的问题发布）。已有的 `dist\PanXu` 会被改名保留，不会被覆盖（0.x 曾把用户数据放在 exe 旁边）。版本号在 `panxu/__init__.py`；发布时更新 [CHANGELOG](../CHANGELOG.md)，在 `main` 上打 `v<版本>` 标签，把 zip 附到 GitHub Release。
+- `build.ps1` 默认跑后端测试，再构建文件夹版、ZIP 和校验清单。传入 `-MakeNSIS` 才构建安装程序。旧 `dist\PanXu` 会被改名保留，已有的同名发行包会让本次输出改到新的 `rebuild-*` 目录，验收时使用脚本最后打印的实际路径。保留旧版本的 `userdata`。
+- `tools/release_files.py` 从同一份清单生成打包、安装和卸载操作。拒绝链接、用户数据和危险文件名。`-VerifyRelease` 对照清单核对原生库、Python 归档、许可和构建工具，升级依赖后要先核实来源与再分发条件，更新 [第三方说明](../THIRD_PARTY_NOTICES.md)。
+- `package_smoke.py` 给临时解压文件逐个添加 Internet 来源标记，再用独立演练目录打开窗口。`installer_smoke.ps1` 使用相同逻辑编译隔离安装程序，在临时目录、临时快捷方式和独立 HKCU 项中核对锁、降级防护、修复、文件摘要和卸载。还要按 [验收清单](ACCEPTANCE.md) 核对交互，记录实际运行和未验证的环境。
+- 版本号在 `panxu/__init__.py`。更新 [CHANGELOG](../CHANGELOG.md) 并核对 README。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
 
 ## 维护规则
 
