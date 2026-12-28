@@ -60,7 +60,7 @@ $nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_ICON=$icon", "/DPX_BANNER=$ban
 & $MakeNSIS @nsargs
 if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $setup)) { throw 'Installer compilation failed.' }
 function Invoke-TestSetup([string]$Program, [int]$Expected, [string]$Arguments = '/S') {
-    if ($Program -ne $setup -and $Program -ne $uninstall) { throw 'Unexpected test target.' }
+    if ($Program -ne $setup -and $Program -ne $uninstall -and $Program -ne $upgrade) { throw 'Unexpected test target.' }
     $callerLine = $MyInvocation.ScriptLineNumber
     if ($Program -eq $uninstall) { $uninstallerHash = (Get-FileHash -LiteralPath $Program).Hash }
     $oldTmp, $oldTemp = $env:TMP, $env:TEMP
@@ -70,6 +70,7 @@ function Invoke-TestSetup([string]$Program, [int]$Expected, [string]$Arguments =
     } finally {
         $env:TMP, $env:TEMP = $oldTmp, $oldTemp
     }
+    $script:previousTrialPid = $p.Id
     if ($p.ExitCode -ne $Expected) {
         throw "$(Split-Path -Leaf $Program) at line $callerLine returned $($p.ExitCode), expected $Expected. Inspect $trial and $work."
     }
@@ -142,6 +143,98 @@ try {
 } finally {
     [IO.File]::WriteAllBytes($marker, $original)
 }
+# Compile a higher test release from the same immutable fixture. Its target, registry and mutexes
+# remain bound to this one nonce. Neither copy is launched as a real application.
+$upgrade = Join-Path $work 'PanXuRefreshTrial.exe'
+$numbers = [Version]$version
+$next = "$($numbers.Major).$($numbers.Minor).$($numbers.Build + 1)"
+$refreshArgs = @($nsargs | ForEach-Object {
+    if ($_ -eq "/DPX_OUT=$setup") { "/DPX_OUT=$upgrade" }
+    elseif ($_ -eq "/DPX_VERSION=$version") { "/DPX_VERSION=$next" }
+    else { $_ }
+})
+& $MakeNSIS @refreshArgs
+if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $upgrade)) { throw 'Refresh fixture compilation failed.' }
+$packageFiles = @(Get-ChildItem -LiteralPath $Package -Recurse -File -Force)
+$refresh = "/S /PXUPDATE=$version /PXCOUNT=$($packageFiles.Count) /PXPID=$previousTrialPid /PXOPEN=0 /PXID=$([guid]::NewGuid().ToString('N'))"
+$installedRefresh = "$refresh /PXKIND=setup"
+$oldLink = (Get-FileHash -LiteralPath $link).Hash
+Invoke-TestSetup $setup 18 $installedRefresh
+Invoke-TestSetup $upgrade 18 "$refresh /PXKIND=portable"
+Invoke-TestSetup $upgrade 18 ($installedRefresh.Replace('/PXCOUNT=', '/PXCOUNT=4'))
+$unknown = Join-Path $app "_internal\unknown-$nonce.txt"
+[IO.File]::WriteAllText($unknown, $nonce)
+Invoke-TestSetup $upgrade 18 $installedRefresh
+if ([IO.File]::ReadAllText($unknown) -ne $nonce) { throw 'An unexpected file moved or changed on refresh.' }
+Assert-TestFile $unknown $app
+Remove-Item -LiteralPath $unknown
+$held = [IO.File]::Open((Join-Path $app 'NOTICE'), 'Open', 'Read', 'Read')
+try { Invoke-TestSetup $upgrade 18 $installedRefresh } finally { $held.Dispose() }
+[IO.File]::WriteAllText($fault, $nonce)
+Invoke-TestSetup $upgrade 16 $installedRefresh
+Assert-TestFile $fault $trial
+Remove-Item -LiteralPath $fault
+if ((Get-ItemProperty -LiteralPath $reg).DisplayVersion -ne $version -or
+        [IO.File]::ReadAllText($marker) -notmatch [regex]::Escape("Version=$version")) { throw 'Old version was not retained.' }
+$swapFault = Join-Path $trial 'simulate-swap-failure'
+[IO.File]::WriteAllText($swapFault, $nonce)
+Invoke-TestSetup $upgrade 16 $installedRefresh
+Assert-TestFile $swapFault $trial
+Remove-Item -LiteralPath $swapFault
+if ((Get-ItemProperty -LiteralPath $reg).DisplayVersion -ne $version -or
+        [IO.File]::ReadAllText($marker) -notmatch [regex]::Escape("Version=$version") -or
+        @(Get-ChildItem -LiteralPath $trial -Directory -Force | Where-Object Name -ne 'app').Count) {
+    throw 'Switch failure did not restore the original installation cleanly.'
+}
+# Exercise a real short-lived caller as well as the already-exited PID case.
+$caller = Start-Process -FilePath $Python -ArgumentList '-B','-c','"import time;time.sleep(1.5)"' -WindowStyle Hidden -PassThru
+try {
+    Invoke-TestSetup $upgrade 0 ($installedRefresh -replace '/PXPID=[0-9]+', "/PXPID=$($caller.Id)")
+    if (-not $caller.HasExited) { throw 'Did not wait for the caller.' }
+} finally { $caller.Dispose() }
+if ((Get-ItemProperty -LiteralPath $reg).DisplayVersion -ne $next -or
+        (Get-FileHash -LiteralPath $link).Hash -ne $oldLink -or
+        (Test-Path -LiteralPath (Join-Path $trial 'desktop.lnk')) -or
+        @(Get-ChildItem -LiteralPath $trial -Directory -Force | Where-Object Name -ne 'app').Count) {
+    throw 'Refresh changed shortcuts, retained stale files or failed to update registration.'
+}
+Invoke-TestSetup $uninstall 0
+if ((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $reg)) { throw 'Could not uninstall refreshed package.' }
+$portableParent = Join-Path $trial 'Portable test'
+$portable = Join-Path $portableParent 'PanXu'
+New-Item -ItemType Directory -Path $portable -Force | Out-Null
+foreach ($file in $packageFiles) {
+    $target = Join-Path $portable $file.FullName.Substring($Package.Length + 1)
+    [IO.Directory]::CreateDirectory((Split-Path -LiteralPath $target)) | Out-Null
+    Copy-Item -LiteralPath $file.FullName -Destination $target
+}
+$portableRefresh = $refresh + ' /PXKIND=portable /PXPORTABLE="' + $portable + '"'
+Invoke-TestSetup $upgrade 0 $portableRefresh
+if ((Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $link) -or
+        @(Get-ChildItem -LiteralPath $portableParent -Force).Count -ne 1 -or
+        @(Get-ChildItem -LiteralPath $portable -Recurse -File -Force).Count -ne $packageFiles.Count) {
+    throw 'Portable refresh left registration, shortcuts or extra files.'
+}
+# Remove only the exact copies that were just created, then only empty subdirectories under the test root.
+foreach ($file in $packageFiles) {
+    $target = Join-Path $portable $file.FullName.Substring($Package.Length + 1)
+    Assert-TestFile $target $portable
+    if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+        throw "Unexpected content in portable test folder: $target"
+    }
+    Remove-Item -LiteralPath $target
+}
+foreach ($folder in (Get-ChildItem -LiteralPath $portable -Directory -Force -Recurse | Sort-Object { $_.FullName.Length } -Descending)) {
+    if (-not $folder.FullName.StartsWith($portable + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected test directory.' }
+    [IO.Directory]::Delete($folder.FullName, $false)
+}
+[IO.Directory]::Delete($portable, $false)
+Remove-EmptyTestDirectory $portableParent
+Assert-TestFile $upgrade $work
+Remove-Item -LiteralPath $upgrade
+Invoke-TestSetup $setup 0
+
 $keep = "personal-$nonce.txt"
 [IO.File]::WriteAllText((Join-Path $app $keep), $nonce)
 Invoke-TestSetup $setup 0
@@ -187,4 +280,4 @@ foreach ($known in @($note, $link, $alternate, $setup, $payload, $banner)) {
 Remove-EmptyTestDirectory $left[0].FullName
 Remove-EmptyTestDirectory $trial
 Remove-EmptyTestDirectory $work
-Write-Output "Installer OK: locks, existing data, /D guard, registry, shortcut conflicts, downgrade guard, truncated file, upgrade, $count SHA-256 matches, uninstall."
+Write-Output "Installer OK: locks, existing data, /D guard, registry, shortcut conflicts, downgrade guard, truncated file, upgrade, unattended installed/portable refresh, caller wait, swap rollback, preserved shortcuts, clean transaction, $count SHA-256 matches, uninstall."

@@ -1,0 +1,307 @@
+"""Release scheduling lives with the window, including when minimized to the tray."""
+from __future__ import annotations
+
+import logging
+import random
+import threading
+import time
+
+from . import downloads, fsops, updater, winapi
+from .jobs import Job
+from .settings import DEFAULTS
+from .updater import UpdateError
+
+log = logging.getLogger(__name__)
+MODES = ('default', 'auto', 'notify', 'manual')
+_FAILED = '上次未能切换版本，当前程序仍可使用。退出其他盘序窗口后，可手动重试'
+_CACHE = '无法安全处理自动更新缓存，已保留原文件。请检查文件权限或手动更新'
+
+
+def _mode(settings, store):
+    portable = store and store.installation.portable
+    raw = settings.get('portable_update_mode' if portable else 'update_mode')
+    if raw == 'default':
+        if settings.get('update_check_on_start') is not True:
+            return 'manual'
+        return 'auto' if store and not portable else 'notify'
+    if raw == 'auto' and not store:
+        return 'notify'
+    return raw if raw in MODES else 'manual'
+
+
+def _key(store):
+    return 'portable_update_prepare' if store and store.installation.portable else 'update_prepare'
+
+
+def _eligible(settings, store, version):
+    state = settings.get('update_state', {})
+    return (_mode(settings, store) == 'auto' and state.get('ignored_version') != version
+            and state.get('latest_version') == version and updater.is_newer(version, store.current))
+
+
+def _record(settings, store, version='', message='', *, retry_at=0, attempt=0):
+    key = _key(store)
+    row = dict(DEFAULTS[key], version=version, message=message, retry_at=retry_at,
+               attempt=attempt, blocked=bool(message and not retry_at))
+    if settings.get().get(key) != row:
+        settings.update({key: row})
+
+
+def apply_ready(settings, store, *, reopen):
+    """Run before UAC or after a normal quit, never on restart-for-elevation or inside a scan."""
+    if not store or store.elevated():
+        return False
+    pending = None
+    try:
+        pending = store.read()
+        if reopen and pending and pending.stage == 'applying':
+            if pending.version == store.current:
+                store.finish(attempts=4)
+            elif pending.previous == store.current:
+                _record(settings, store, pending.version, _FAILED)
+                store.discard(pending)
+            return False
+        prefs = settings.get()
+        row = prefs.get(_key(store), {})
+        if (pending and pending.stage == 'ready' and pending.usable(store.current, store.clock())
+                and _eligible(prefs, store, pending.version)
+                and not (row.get('version') == pending.version and row.get('blocked'))):
+            return store.apply(pending, reopen)
+    except (OSError, UpdateError, ValueError) as exc:
+        # Keep a failed handoff from re-triggering on every start, even if disposal must wait.
+        if pending:
+            try:
+                _record(settings, store, pending.version, str(exc) if isinstance(exc, UpdateError) else _FAILED)
+                current = store.read()
+                if current and current.token == pending.token:
+                    store.discard(current)
+            except (OSError, UpdateError):
+                log.warning('Update cleanup deferred')
+    return False
+
+
+class AutoUpdate:
+    def __init__(self, checker, *, store=None, busy=lambda: False, clock=time.time,
+                 network=winapi.unrestricted_network, jitter=random.uniform, admin=False):
+        self.checker = checker
+        self.settings = checker.settings
+        self.store = store
+        self.busy = busy
+        self.clock = clock
+        self.network = network
+        self.admin = admin
+        self._jitter = jitter
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.RLock()
+        self._job = None
+        self._requested = ''
+        self._state = {}
+        self._deadline = None
+        self._grace = clock() + jitter(12, 40)
+        self._not_before = 0
+        self._recheck = 0
+        self._request_until = 0
+
+    def start(self):
+        if not self._thread:
+            self._thread = threading.Thread(target=self._run, daemon=True, name='panxu-auto-update')
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self.changed()
+        if self._thread:
+            self._thread.join(timeout=1.5)
+            if self._thread.is_alive():
+                return False
+        # A mode change / skip immediately followed by closing the window must also drop a prepared file.
+        if self.store:
+            try:
+                current = self.store.read()
+                if current and current.stage != 'applying' and (current.stage != 'ready'
+                        or not _eligible(self.settings.get(), self.store, current.version)
+                        or not current.usable(self.store.current, self.clock())):
+                    self.store.discard(current)
+            except (UpdateError, OSError):
+                log.warning('Update cleanup deferred')
+                return False
+        return True
+
+    def changed(self):
+        with self._lock:
+            if self._job:
+                self._job.cancel.set()
+            self._requested = ''
+            self._grace = 0
+            self._recheck = 0
+        self._wake.set()
+
+    def check(self, force=True):
+        self.checker.check(force=force)
+        self._wake.set()
+        return self.status()
+
+    def retry(self, version):
+        if not self.store or not isinstance(version, str) or not _eligible(self.settings.get(), self.store, version):
+            raise UpdateError('请先开启自动更新并重新检查版本')
+        with self._lock:
+            if self._job:
+                return self.status()
+            self._requested = version
+            self._request_until = self.clock() + 120
+            self._grace = self._recheck = 0
+        self._wake.set()
+        return self.status()
+
+    def _show(self, phase='idle', version='', message='', **extra):
+        with self._lock:
+            self._state = dict(phase=phase, version=version, message=message, **extra)
+
+    def status(self):
+        # A hot path for the window's activity poll. No filesystem, network, COM or hash work here.
+        result = self.checker.status()
+        mode = _mode(self.settings.get(), self.store)
+        with self._lock:
+            info = {'phase': 'idle', 'version': '', 'message': '', **self._state}
+            if self._job:
+                progress = self._job.snapshot()['progress']
+                info.update(received=progress.get('received', 0), total=progress.get('total', 0),
+                            message=progress.get('stage_label', '') or '正在准备更新')
+            info.update(supported=bool(self.store), portable=bool(self.store and self.store.installation.portable),
+                        mode=mode, admin=self.admin, next_check=self._deadline if mode != 'manual' else None)
+        result['automatic'] = info
+        return result
+
+    def _run(self):
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                delay = self.tick()
+            except Exception:  # keep the window usable on any unexpected updater failure
+                log.exception('Background update deferred')
+                self._show('blocked', message=_CACHE)
+                delay = 1800
+            self._wake.wait(max(1, min(delay, 300)))  # re-evaluate the wall clock after sleep / time changes
+
+    def _schedule(self, mode, now):
+        if self.checker.status()['state'] == 'checking':
+            return 1
+        if mode == 'manual':
+            self._deadline = None
+            return 300
+        due = max(self._grace, self._not_before, self.checker.next_check(now))
+        # Use the same clock sample for "due now" and this comparison. A later sample would keep
+        # pushing a due check forward by another few minutes on every wake-up.
+        if self._deadline is None or (self._deadline < due and due > now) or self._deadline > due + 300:
+            self._deadline = due + (self._jitter(0, 300) if due > self._grace else 0)
+        if now >= self._deadline:
+            self.checker.check(force=False)
+            self._not_before = now + updater.FAILURE_INTERVAL  # also limits retries if settings cannot be written
+            self._deadline = None
+            return 1
+        return self._deadline - now
+
+    def _reconcile(self, prefs, now):
+        pending = self.store.read()
+        if not pending:
+            self.store.prune()
+            return False
+        if pending.stage == 'applying':
+            if pending.version == self.store.current:
+                if not self.store.finish(attempts=4):
+                    self.store.discard(pending)
+                _record(self.settings, self.store)
+                self._show('updated', pending.version, '新版已生效，自动下载的更新文件已清理')
+                return True
+            if pending.previous == self.store.current:
+                _record(self.settings, self.store, pending.version, _FAILED)
+        if (pending.stage == 'ready' and pending.usable(self.store.current, now)
+                and _eligible(prefs, self.store, pending.version)
+                and not self._blocked(prefs, pending.version)):
+            self._show('ready', pending.version, '更新已校验。下次普通启动时切换版本' if self.admin
+                       else '更新已校验。完全退出盘序后更新，下次打开即生效')
+            return True
+        self.store.discard(pending)
+        self._show()
+        return False
+
+    def _blocked(self, prefs, version):
+        row = prefs.get(_key(self.store), {})
+        return row.get('version') == version and row.get('blocked') is True
+
+    def tick(self):
+        """One iteration. All downloads and file cleanup run serially on this worker."""
+        now = self.clock()
+        mode = _mode(self.settings.get(), self.store)
+        delay = self._schedule(mode, now)
+        if not self.store:
+            return delay
+        prefs = self.settings.get()
+        try:
+            if self._reconcile(prefs, now):
+                return min(delay, 300)
+        except (UpdateError, OSError) as exc:
+            self._show('blocked', message=str(exc) if isinstance(exc, UpdateError) else _CACHE)
+            return min(300, delay)
+        status = self.checker.status()
+        version = status['latest_version']
+        with self._lock:
+            requested = bool(version and version == self._requested and now <= self._request_until)
+            if not requested:
+                self._requested = ''
+        if not _eligible(prefs, self.store, version):
+            if self._state.get('phase') != 'updated':
+                self._show()
+            return delay
+        if self._stop.is_set() or status['state'] == 'checking':
+            return delay
+        row = self.settings.get().get(_key(self.store), {})
+        if not requested and row.get('version') == version:
+            retry_at = updater._timestamp(row.get('retry_at'))
+            if row.get('blocked') or now < retry_at <= now + 86400:
+                self._show('blocked' if row.get('blocked') else 'waiting', version,
+                           str(row.get('message', ''))[:160], retry_at=retry_at)
+                return min(delay, retry_at - now) if not row.get('blocked') else delay
+        if self.busy():
+            self._show('waiting', version, '等待当前任务完成，再准备更新')
+            return min(delay, 30)
+        document = self.checker.signed_release()
+        if not document:
+            if requested and not status['limited_until'] and not self._recheck:
+                self._recheck = True
+                self.checker.check(force=True)
+                return 1
+            with self._lock:
+                self._requested = ''
+            self._show('waiting', version, '暂未取得已签名的新版清单。下次检查会再核对，也可以手动下载')
+            return delay
+        if not requested and not self.network():
+            self._show('metered', version, '当前网络按流量计费，或无法确认计费方式。已暂停自动下载')
+            return min(delay, 300)
+        with self._lock:
+            self._requested = ''
+            if self._stop.is_set() or not _eligible(self.settings.get(), self.store, version):
+                return 1
+            self._show('preparing', version)
+            self._job = job = Job('update_download', 'update')
+        try:
+            if updater.clean_version(document.get('tag_name')) != version:
+                raise UpdateError('版本清单已变化，请重新检查')
+            self.store.prepare(document, job)
+            _record(self.settings, self.store)
+        except fsops.Cancelled:
+            self._show()
+        except (UpdateError, OSError) as exc:
+            previous = row.get('attempt') if row.get('version') == version and not requested else 0
+            attempt = previous + 1 if type(previous) is int and 0 <= previous < 3 else 1
+            transient = isinstance(exc, downloads._Unavailable) and attempt <= 2
+            retry_at = self.clock() + (1800 if attempt == 1 else 7200) if transient else 0
+            reason = str(exc) if isinstance(exc, UpdateError) else _CACHE
+            _record(self.settings, self.store, version, reason, attempt=attempt, retry_at=retry_at)
+            self._show('waiting' if transient else 'blocked', version, reason, retry_at=retry_at)
+        finally:
+            with self._lock:
+                self._job = None
+        return 1

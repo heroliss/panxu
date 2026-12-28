@@ -1,0 +1,471 @@
+"""Exercise real signatures and filesystem operations with fixtures, never a user's installation."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from panxu import downloads, fsops, updater, winapi
+from panxu.auto_update import AutoUpdate, apply_ready
+from panxu.installation import Installation
+from panxu.jobs import Job
+from panxu.refresh import MAX_AGE, RefreshStore, signed_package
+from panxu.settings import Settings
+from panxu.updater import UpdateChecker, UpdateError
+from tools.release_files import manifest
+
+DATA = b'This test file is not an executable.'
+SHA = hashlib.sha256(DATA).hexdigest()
+CURRENT, NEXT = '2.7.0', '2.7.1'
+
+
+MARKER = '<!-- panxu-refresh-v1 sha256=' + 'c' * 64 + ' -->'
+
+
+def release(key, version=NEXT, marker=MARKER):
+    tag = 'v' + version
+    assets = []
+    for kind in ('setup-x64.exe', 'win-x64.zip'):
+        name = f'PanXu-{version}-{kind}'
+        assets.append({'state': 'uploaded', 'size': len(DATA), 'name': name, 'digest': 'sha256:' + SHA,
+                       'browser_download_url': f'{updater.RELEASES_URL}/download/{tag}/{name}'})
+    fields = updater.stable_fields({'draft': False, 'prerelease': False, 'tag_name': tag, 'assets': assets,
+                                    'published_at': '2026-12-28T12:00:00Z', 'body': '改进更新\n' + marker})
+    return dict(fields, signature=key.sign(updater.stable_bytes(fields)).hex())
+
+
+def stage(folder, portable=False):
+    folder.mkdir(parents=True)
+    for name in ('PanXu.exe', 'PanXu.exe.config', 'QuickStart.html', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md',
+                 '_internal/some.dll', 'licenses/test.txt'):
+        target = folder / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(name.encode('ascii'))
+    manifest(folder, CURRENT)
+    if not portable:
+        (folder / 'PanXu.install').write_text('[PanXu]\nProduct=heroliss.panxu.1\nVersion=' + CURRENT, 'ascii')
+        (folder / 'Uninstall.exe').write_bytes(DATA)
+    return Installation(folder, portable)
+
+
+class RefreshTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.profile = self.base / 'PanXu'
+        self.setup = stage(self.base / 'Programs/PanXu/app')
+        self.settings = Settings(str(self.profile))
+        self.key = Ed25519PrivateKey.generate()
+        key = patch.object(updater, 'STABLE_PUBLIC_KEY', self.key.public_key().public_bytes_raw().hex())
+        key.start()
+        self.addCleanup(key.stop)
+        self.now = 2100000000
+        self.doc = release(self.key)
+        self.probe = Mock(side_effect=lambda _: updater._VerifiedRelease(
+            updater.verify_stable(self.doc), 'cloud', self.doc['signature']))
+        self.checker = UpdateChecker(self.settings, CURRENT, self.probe, lambda: self.now)
+        self.launch = Mock(return_value=True)
+        self.transfer = Mock(side_effect=lambda root, package, job:
+                             downloads.download(root, package, job, opener=lambda _: io.BytesIO(DATA)))
+        self.store = RefreshStore(self.profile, self.setup, CURRENT, clock=lambda: self.now, transfer=self.transfer,
+                                  launch=self.launch, hold=lambda _: contextlib.nullcontext(), elevated=lambda: False,
+                                  space=lambda _: SimpleNamespace(free=2 << 30))
+        self.service = AutoUpdate(self.checker, store=self.store, clock=lambda: self.now,
+                                  network=lambda: True, jitter=lambda a, b: a)
+        self.job = Job('update_download', 'update')
+
+    def check(self):
+        self.checker.check()
+        self.assertEqual(self.checker.wait()['state'], 'available')
+
+    def ready(self):
+        self.check()
+        self.service.tick()
+        self.service.tick()
+        pending = self.store.read()
+        self.assertEqual(pending.stage, 'ready')
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        return pending
+
+    def assert_clean(self):
+        self.assertFalse(os.path.lexists(self.profile / 'refresh'))
+
+    def test_installed_handoff_checks_signature_and_removes_only_its_own_package(self):
+        manual = self.profile / 'updates' / SHA
+        manual.mkdir(parents=True)
+        for path in (manual / 'keep.exe', self.profile / 'history.jsonl', self.profile / 'chatgpt.dpapi'):
+            path.write_bytes(b'keep')
+        pending = self.ready()
+        self.assertEqual(self.checker.status()['notes'], ['改进更新'])
+        self.assertEqual(self.transfer.call_count, 1)
+        self.assertEqual(self.transfer.call_args.args[1]['kind'], 'setup')
+        self.assertTrue(self.transfer.call_args.args[1]['mirror'])
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=False))
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=False))
+        self.launch.assert_called_once()
+        path, params = self.launch.call_args.args
+        self.assertEqual(path, str(self.store._target(pending)))
+        self.assertIn('/PXUPDATE=2.7.0 /PXCOUNT=9', params)
+        self.assertIn('/PXOPEN=0 /PXKIND=setup', params)
+        self.assertFalse(self.store.finish())
+        self.store.current = NEXT
+        self.assertTrue(self.store.finish())
+        self.assert_clean()
+        for path in (manual / 'keep.exe', self.profile / 'history.jsonl', self.profile / 'chatgpt.dpapi'):
+            self.assertEqual(path.read_bytes(), b'keep')
+
+    def test_portable_is_opt_in_and_uses_its_own_cache(self):
+        original = self.store.root
+        portable = stage(self.base / '含 空格' / 'PanXu', portable=True)
+        self.store = RefreshStore(self.profile, portable, CURRENT, clock=lambda: self.now, transfer=self.transfer,
+                                  launch=self.launch, hold=lambda _: contextlib.nullcontext(), elevated=lambda: False,
+                                  space=lambda _: SimpleNamespace(free=1 << 30))
+        self.service.store = self.store
+        self.check()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['mode'], 'notify')
+        self.transfer.assert_not_called()
+        self.settings.update({'portable_update_mode': 'auto'})
+        self.service.changed()
+        self.service.tick()
+        self.assertNotEqual(original, self.store.root)
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=True))
+        self.assertIn('/PXOPEN=1 /PXKIND=portable /PXID=', self.launch.call_args.args[1])
+        self.assertIn(f'/PXPORTABLE="{portable.root}"', self.launch.call_args.args[1])
+        self.assertFalse((portable.root / 'PanXu.install').exists())
+
+    def test_refuses_unknown_directories_changed_files_hardlinks_and_new_files(self):
+        folder = self.setup.root
+        (folder / 'notes').mkdir()
+        with self.assertRaises(UpdateError):
+            self.setup.verify(CURRENT)
+        (folder / 'notes').rmdir()
+        saved = self.base / 'old'
+        os.link(folder / 'NOTICE', saved)
+        with self.assertRaises(UpdateError):
+            self.setup.verify(CURRENT)
+        saved.unlink()
+        (folder / 'NOTICE').write_bytes(b'NOTXCE')
+        with self.assertRaises(UpdateError):
+            self.setup.verify(CURRENT)
+        (folder / 'NOTICE').write_bytes(b'NOTICE')
+        self.ready()
+        (folder / '自己的资料.txt').write_text('保留', encoding='utf-8')
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.launch.assert_not_called()
+        self.assert_clean()
+        self.assertEqual((folder / '自己的资料.txt').read_text('utf-8'), '保留')
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'blocked')
+
+    def test_forged_unsigned_legacy_wrong_version_and_replayed_feed_cannot_prepare(self):
+        for doc in (release(self.key, marker=''), release(self.key, marker='prefix' + MARKER),
+                    release(self.key, version=CURRENT), release(self.key, version='2.6.1'),
+                    dict(self.doc, signature='0' * 128), dict(self.doc, body='tampered')):
+            with self.subTest(doc=doc['body']), self.assertRaises(UpdateError):
+                signed_package(doc, CURRENT)
+        self.probe.side_effect = None
+        self.probe.return_value = self.doc
+        self.check()
+        self.service.tick()
+        self.assertIsNone(self.checker.signed_release())
+        self.transfer.assert_not_called()
+        self.assert_clean()
+
+    def test_cached_or_forged_receipt_never_authorizes_a_launch(self):
+        pending = self.ready()
+        receipt = self.store._receipt('ready')
+        raw = json.loads(receipt.read_bytes())
+        raw['release']['assets'][0]['digest'] = 'sha256:' + 'e' * 64
+        receipt.write_text(json.dumps(raw), 'utf-8')
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.assertTrue(receipt.exists())
+        self.launch.assert_not_called()
+        self.assertTrue(self.store._target(pending).exists())
+
+    def test_retry_without_a_signed_source_cannot_loop_or_override_metering_later(self):
+        self.probe.side_effect = None
+        self.probe.return_value = self.doc
+        self.check()
+        self.now += 61
+        self.service.retry(NEXT)
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        for _ in range(8):
+            self.now += 300
+            self.service.tick()
+        self.assertEqual(self.probe.call_count, 2)
+        self.transfer.assert_not_called()
+
+    def test_missing_zone_never_executes_and_exact_signed_cache_can_still_be_disposed(self):
+        self.ready()
+        with patch.object(downloads, '_marked', return_value=False):
+            self.assertFalse(apply_ready(self.settings, self.store, reopen=False))
+        self.launch.assert_not_called()
+        self.assert_clean()
+
+    def test_tampered_download_is_preserved_and_never_launched(self):
+        pending = self.ready()
+        target = self.store._target(pending)
+        target.write_bytes(b'x' * len(DATA))
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=False))
+        self.assertEqual(target.read_bytes(), b'x' * len(DATA))
+        self.launch.assert_not_called()
+
+    def test_cancel_corrupt_download_and_abrupt_shutdown_leave_no_partial_data(self):
+        class Crash(BaseException):
+            pass
+
+        for failure in (fsops.Cancelled, Crash):
+            class Stream(io.BytesIO):
+                def read(self, *args):
+                    if self.tell():
+                        raise failure()
+                    return super().read(7)
+            self.store.transfer = lambda root, pkg, job: downloads.download(root, pkg, job, lambda _: Stream(DATA))
+            # An abrupt process loss does not run the low-level finally block either.
+            lost = patch.object(fsops, 'remove_file', return_value=False) if failure is Crash else contextlib.nullcontext()
+            with lost, self.assertRaises(failure):
+                self.store.prepare(self.doc, self.job)
+            if failure is Crash:
+                self.assertEqual(self.store.read().stage, 'preparing')
+                self.assertEqual(len(list(self.store.root.rglob('*.part'))), 1)
+                self.service.tick()
+            self.assert_clean()
+        self.store.transfer = lambda root, pkg, job: downloads.download(root, pkg, job, lambda _: io.BytesIO(b'z' * len(DATA)))
+        with self.assertRaises(UpdateError):
+            self.store.prepare(self.doc, self.job)
+        self.assert_clean()
+
+    def _next_release(self):
+        directory = self.base / 'signed-new'
+        stage(directory, portable=True)
+        index = directory / 'PanXu.files.json'
+        data = json.loads(index.read_bytes())
+        data['version'] = NEXT
+        index.write_text(json.dumps(data), encoding='utf-8')
+        digest = hashlib.sha256(index.read_bytes()).hexdigest()
+        self.doc = release(self.key, marker=MARKER.replace('c' * 64, digest))
+        return directory
+
+    def test_abandoned_transaction_recovers_only_verified_files_from_exact_directory(self):
+        staged = self._next_release()
+        pending = self.ready()
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=False))
+        incoming = self.setup.root.parent / ('PanXu-incoming-' + pending.token)
+        staged.rename(incoming)
+        other = incoming.parent / 'PanXu-incoming-unrelated'
+        other.mkdir()
+        (incoming / 'personal.txt').write_bytes(b'KEEP')
+        with self.assertRaises(UpdateError):
+            self.store.discard(self.store.read())
+        self.assertTrue((incoming / 'PanXu.exe').exists())
+        self.assertEqual((incoming / 'personal.txt').read_bytes(), b'KEEP')
+        (incoming / 'personal.txt').unlink()
+        (incoming / 'NOTICE').write_bytes(b'REPLACED')
+        with self.assertRaises(UpdateError):
+            self.store.discard(self.store.read())
+        self.assertEqual((incoming / 'NOTICE').read_bytes(), b'REPLACED')
+        (incoming / 'NOTICE').write_bytes(b'NOTICE')
+        self.service.tick()
+        self.assertFalse(incoming.exists())
+        self.assertTrue(other.exists())
+        self.assert_clean()
+
+    def test_post_swap_recovery_requires_the_actual_old_directory_and_a_matching_new_index(self):
+        staged = self._next_release()
+        pending = self.ready()
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=False))
+        old = self.setup.root.parent / ('PanXu-previous-' + pending.token)
+        self.setup.root.rename(old)
+        staged.rename(self.setup.root)
+        self.store.current = NEXT
+        impostor = self.base / 'retained-original'
+        old.rename(impostor)
+        old.mkdir()
+        (old / 'NOTICE').write_bytes(b'NOTICE')
+        self.assertFalse(self.store.finish(attempts=1))
+        self.assertTrue((old / 'NOTICE').exists())
+        (old / 'NOTICE').unlink()
+        old.rmdir()
+        impostor.rename(old)
+        self.assertTrue(self.store.finish(attempts=1))
+        self.assertFalse(old.exists())
+        self.assertTrue((self.setup.root / 'NOTICE').exists())
+        self.assert_clean()
+
+    def test_retains_unrelated_part_file(self):
+        pending = self.ready()
+        note = self.store._folder(pending) / ('panxu-' + '1' * 32 + '.part')
+        note.write_bytes(b'personal note')
+        self.store.discard(pending)
+        self.assertEqual(note.read_bytes(), b'personal note')
+        self.assertFalse(self.store._target(pending).exists())
+
+    def test_elevation_scans_metering_or_low_space_defer(self):
+        self.check()
+        self.service.busy = lambda: True
+        self.service.tick()
+        self.transfer.assert_not_called()
+        self.service.busy = lambda: False
+        self.service.network = lambda: False
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'metered')
+        self.transfer.assert_not_called()
+        self.service.retry(NEXT)
+        self.service.tick()
+        self.store.elevated = lambda: True
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.assertEqual(self.store.read().stage, 'ready')
+        self.store.elevated = lambda: False
+        self.store.space = lambda _: SimpleNamespace(free=1234)
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.assert_clean()
+        self.launch.assert_not_called()
+
+    def test_disable_ignore_expiry_and_new_version_clean_the_superseded_package(self):
+        self.ready()
+        for change in ({'update_mode': 'notify'}, {'update_mode': 'manual'},
+                       {'update_state': {'ignored_version': NEXT}}, {'update_state': {'latest_version': '2.7.2'}}):
+            self.settings.update(change)
+            self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+            self.service.tick()
+            self.assert_clean()
+            self.settings.update({'update_mode': 'auto', 'update_state': {'ignored_version': '', 'latest_version': NEXT}})
+            self.store.prepare(self.doc, self.job)
+        self.now += MAX_AGE
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.settings.update({'update_mode': 'manual'})
+        self.service.tick()
+        self.assert_clean()
+        self.launch.assert_not_called()
+
+    def test_cancelled_launch_or_failed_swap_does_not_loop(self):
+        self.ready()
+        self.launch.return_value = False
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.assert_clean()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'blocked')
+        self.assertEqual(self.transfer.call_count, 1)
+        self.launch.return_value = True
+        self.service.retry(NEXT)
+        self.service.tick()
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=True))
+        self.service.tick()  # still running the previous version
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'blocked')
+        self.assert_clean()
+        self.assertEqual(self.transfer.call_count, 2)
+
+    def test_legacy_opt_out_and_no_background_transfer_for_unmanaged_copies(self):
+        self.settings.update({'update_check_on_start': False})
+        self.now += 100
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['mode'], 'manual')
+        self.probe.assert_not_called()
+        self.check()
+        self.service.tick()
+        self.transfer.assert_not_called()
+        self.settings.update({'update_mode': 'auto'})
+        self.service.store = None
+        self.assertEqual(self.service.status()['automatic']['mode'], 'notify')
+        self.service.tick()
+        self.transfer.assert_not_called()
+
+    def test_scheduling_grace_and_periodic_checks_while_running(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.service.tick()
+        self.probe.assert_not_called()
+        self.assertEqual(self.service.status()['automatic']['next_check'], self.now + 12)
+        self.now += 12
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.probe.call_count, 1)
+        self.assertEqual(self.service.status()['automatic']['next_check'], self.now + 43200)
+        self.now += 43199
+        self.service.tick()
+        self.assertEqual(self.probe.call_count, 1)
+        self.now += 1
+        self.service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_time_advances_between_worker_and_checker_calls_without_postponing_due_check(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.checker.clock = lambda: self.now + 0.003
+        self.service._jitter = lambda a, b: b
+        self.service.tick()
+        self.now += 13
+        self.service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 1)
+        self.service.tick()
+        self.now += 43200 + 301
+        self.service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_exit_immediately_after_changing_mode_does_not_keep_a_ready_package(self):
+        self.ready()
+        self.settings.update({'update_mode': 'manual'})
+        self.service.changed()
+        self.assertTrue(self.service.stop())
+        self.assert_clean()
+        self.launch.assert_not_called()
+
+    def test_failures_back_off_through_restarts_respect_server_then_reset(self):
+        self.probe.side_effect = UpdateError('offline')
+        for seconds in (1800, 3600, 7200, 14400, 28800, 43200, 43200):
+            checker = UpdateChecker(self.settings, CURRENT, self.probe, lambda: self.now)
+            checker.check()
+            checker.wait()
+            self.assertEqual(checker.next_check(), self.now + seconds)
+            self.now += seconds
+        limit = self.now + 4000
+        self.probe.side_effect = UpdateError('wait', retry_at=limit)
+        self.checker.check()
+        self.checker.wait()
+        self.probe.side_effect = None
+        self.probe.return_value = self.doc
+        self.checker.check(force=True)
+        self.assertEqual(self.checker.next_check(), limit)
+        self.assertEqual(self.probe.call_count, 8)
+        self.now = limit
+        self.check()
+        self.assertEqual(self.settings.get()['update_state']['failures'], 0)
+        self.now -= 86400
+        self.assertEqual(self.checker.next_check(), self.now)
+
+    def test_transient_transfer_retries_are_bounded_across_windows(self):
+        self.check()
+        self.transfer.side_effect = downloads._Unavailable('network error')
+        for i, wait in enumerate((1800, 7200, 0), 1):
+            self.service.tick()
+            self.assert_clean()
+            self.assertEqual(self.transfer.call_count, i)
+            self.service.tick()
+            self.assertEqual(self.transfer.call_count, i)
+            self.now += wait
+        self.assertEqual(self.service.status()['automatic']['phase'], 'blocked')
+        self.assertTrue(self.settings.get()['update_prepare']['blocked'])
+
+    @unittest.skipUnless(winapi.IS_WINDOWS, 'Windows file sharing')
+    def test_windows_hold_allows_verification_and_denies_overwrite_until_handoff(self):
+        file = self.base / 'harmless.dat'
+        file.write_bytes(DATA)
+        with patch.object(winapi, '_sim', None), winapi.hold_update(str(file)):
+            self.assertTrue(downloads._content_matches(file, len(DATA), SHA))
+            with self.assertRaises(PermissionError):
+                file.write_bytes(b'changed')
+        file.write_bytes(b'no longer held')

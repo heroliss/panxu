@@ -129,7 +129,7 @@
     },
   };
 
-  // ---- Signed release feed and GitHub fallback. No download until the user confirms a specific package. ----
+  // ---- Signed release feed and GitHub fallback. Automatic packages are managed separately by the backend. ----
   let upState = null, upChip = null, upManual = false;
   const packageHint = (setup) => setup
     ? '退出盘序后运行安装程序，按提示安装到当前用户。'
@@ -171,7 +171,7 @@
     PX.modal({ title: result.simulated ? '演练下载完成' : result.reused ? '已有文件已重新校验' : '已下载并通过校验',
       body: h('div', h('p', h('b', result.name), ' · ' + p.size_label),
         h('p', result.simulated ? '未连接下载站，没有写入或运行文件。' : packageHint(result.kind === 'setup')),
-        !result.simulated ? h('p.small.muted', '稍后可到「设置 → 关于与更新 → 已下载更新」再次找到。') : null,
+        !result.simulated ? h('p.small.muted', '稍后可到「设置 → 关于与更新 → 手动下载的更新」再次找到。') : null,
         !result.simulated ? h('div.update-proof', h('b', 'SHA-256'), h('code', result.sha256),
           h('button.btn.quiet.small', { onclick: () => PX.copyText(result.sha256, '已复制 SHA-256') }, '复制校验值')) : null),
       actions });
@@ -200,14 +200,87 @@
       }
     } catch { el.textContent = '暂时无法读取更新文件'; }
   }
+  function dateLabel(epoch) {
+    return new Date(epoch * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric',
+      hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
+  function renderModes(el, auto) {
+    const key = [auto.mode, auto.supported, auto.portable].join('-');
+    if (el.dataset.rendered === key || el.dataset.saving) return;
+    el.dataset.rendered = key;
+    const choices = [
+      ['auto', '自动更新', '后台准备，下次打开生效'],
+      ['notify', '仅提醒', '自动检查，自己下载'],
+      ['manual', '手动检查', '自己决定何时检查'],
+    ];
+    const group = h('div.update-modes', { role: 'radiogroup', 'aria-label': '更新方式' });
+    for (const [value, title, hint] of choices) {
+      if (value === 'auto' && !auto.supported) continue;
+      const onChange = async () => {
+        el.dataset.saving = '1';
+        for (const input of group.querySelectorAll('input')) input.disabled = true;
+        const pref = auto.portable ? 'portable_update_mode' : 'update_mode';
+        const saved = await el.savePreference({ [pref]: value });
+        delete el.dataset.saving;
+        delete el.dataset.rendered;
+        if (saved) await PX.updater.start();
+        if (el.isConnected) {
+          renderModes(el, upState?.automatic || auto);
+          el.querySelector('input:checked')?.focus({ preventScroll: true });
+        }
+      };
+      group.append(h('label.update-mode', h('input', { type: 'radio', name: 'update-mode', value,
+        checked: value === auto.mode, onchange: onChange }), h('b', title), h('span.small.muted', hint)));
+    }
+    const detail = auto.mode === 'auto'
+      ? '空闲时通过非计费网络下载。通过校验后，完全退出或下次普通启动时更新。收起到托盘仍在运行。'
+      : auto.mode === 'notify' ? '只检查版本，有新版时在顶栏提醒。不会自动下载或切换版本。'
+        : '不在后台检查或下载。随时可以点上方的“检查更新”。';
+    PX.clear(el).append(h('div.update-preferences', group, h('div.small.muted.update-help', detail),
+      !auto.supported ? h('div.small.muted', PX.state.init?.sandbox
+        ? '演练环境使用模拟版本，不会联网或更换程序。'
+        : '此运行位置不支持自动替换。可使用当前用户安装版，或将免安装版完整解压到本机独立的 PanXu 文件夹。') : null,
+      h('details.update-more', h('summary', '检查频率、来源与安全提示'),
+        h('p.small.muted', '启用自动检查时，盘序运行期间约每 12 小时检查一次。失败会延后重试，手动检查在 1 分钟内复用成功结果。优先使用盘序下载站，其次是作品站和 GitHub，不发送扫描结果。'),
+        h('p.small.muted', '自动更新需通过清单签名和 SHA-256 校验。遇到未知文件会保留原目录。Windows 仍可能提示未知发布者或要求确认。'))));
+  }
+
+  function automaticNotice(s) {
+    const a = s.automatic || {};
+    const busy = a.phase === 'preparing';
+    const success = ['updated', 'ready'].includes(a.phase);
+    const problem = ['blocked', 'metered'].includes(a.phase);
+    const kind = success ? '.ok' : problem ? '.warn' : '';
+    if (s.ignored) return h('div.update-notice', h('span', '已跳过 v' + s.latest_version),
+      h('button.btn.small', { type: 'button', onclick: () => PX.updater.resume(s.latest_version) }, '取消跳过'));
+    if (!a.message || !a.phase || a.phase === 'idle' || (a.mode !== 'auto' && a.phase !== 'blocked')) return null;
+    const title = ({ ready: '准备就绪', updated: '更新完成', waiting: '等候更新', metered: '等待非计费网络',
+      preparing: '正在准备更新', blocked: '自动更新已暂停' })[a.phase];
+    const moving = busy && a.total > 0 && a.received > 0;
+    const retry = problem && a.mode === 'auto' && s.has_update && a.version === s.latest_version;
+    return h('div.update-notice' + kind, h('div.update-info',
+      h('b', title, a.version ? ' · v' + a.version : ''),
+      h('div.small', a.message + (moving ? ' · ' + PX.fmt.bytes(a.received) + ' / ' + PX.fmt.bytes(a.total) : '')),
+      busy ? PX.progressBar(moving ? Math.min(1, a.received / a.total) : null, 'update-auto') : null,
+      a.retry_at ? h('div.small', '预计 ' + dateLabel(a.retry_at) + ' 重试') : null),
+    retry ? h('button.btn.small', { type: 'button', onclick: () => PX.updater.retry(s) },
+      a.phase === 'metered' ? '仍要下载' : '重试') : null,
+    s.has_update && a.mode === 'auto' ? h('button.btn.quiet.small', { type: 'button',
+      onclick: () => PX.updater.ignore(s.latest_version) }, '跳过此版') : null);
+  }
+
   function renderUpdate() {
     if (!upState) return;
+    const auto = upState.automatic || {};
+    const ready = auto.phase === 'ready' && auto.mode === 'auto';
+    for (const el of document.querySelectorAll('[data-update-modes]')) renderModes(el, auto);
     if (upChip) {
       const show = !!(upState.has_update && !upState.ignored);
       upChip.hidden = !show;
       if (show) {
-        upChip.textContent = `有新版本 v${upState.latest_version}`;
-        upChip.title = `发现盘序 v${upState.latest_version}，点击查看更新内容与下载`;
+        upChip.textContent = (ready ? '更新已就绪' : auto.phase === 'preparing' ? '正在准备' : '有新版本') + ' v' + upState.latest_version;
+        upChip.title = ready ? auto.message : `发现盘序 v${upState.latest_version}，点击查看更新内容与下载`;
       }
     }
     for (const el of document.querySelectorAll('[data-update-panel]')) {
@@ -218,18 +291,29 @@
         site: '作品站备份 · 清单签名已验证', github: 'GitHub 正式版' })[upState.source];
       const statusText = checking ? '正在检查新版本…' : failed ? upState.message : upState.has_update
         ? `发现新版本 v${upState.latest_version}` : upState.state === 'up_to_date' ? '当前已是最新版本' : '';
-      PX.clear(el).append(
+      const notice = el.querySelector('[data-auto-notice]');
+      const signature = JSON.stringify({ ...upState, automatic: { ...auto, received: 0, total: 0, message: '' } });
+      if (notice && el.rendered === signature) {
+        const next = automaticNotice(upState);
+        PX.clear(notice);
+        if (next) notice.append(next);
+        continue;
+      }
+      el.rendered = signature;
+      PX.clear(el).append(h('div.update-overview',
         h('div.inline.update-row',
-          h('span', '盘序 ' + (PX.state.init?.version || upState.current_version || '')),
-          statusText ? h('span.update-badge' + (failed ? '.is-error' : upState.has_update ? '.has-update' : ''), statusText) : null,
+          h('b', '盘序 v' + (PX.state.init?.version || upState.current_version || '')),
+          statusText && (!ready || failed || checking) ? h('span.update-badge' + (failed ? '.is-error' : upState.has_update ? '.has-update' : ''), statusText) : null,
           h('button.btn.small', { type: 'button', 'data-update-check': '', disabled: checking || limited,
             onclick: () => PX.updater.check() }, checking ? '检查中…' : limited ? '稍后再试' : '检查更新'),
           upState.has_update ? h('button.btn.primary.small', { type: 'button', disabled: checking,
-            onclick: () => PX.updater.openModal() }, (failed ? '上次发现 ' : '查看并下载 ') + 'v' + upState.latest_version) : null,
+            onclick: () => PX.updater.openModal() }, failed ? '查看上次发现的版本' : '查看更新内容') : null,
           h('button.btn.small.quiet', { type: 'button', onclick: () => PX.updater.openUrl('latest') }, '官方发布页')),
-        upState.checked_at ? h('div.small.muted.update-time', '上次成功检查 ' + new Date(upState.checked_at * 1000).toLocaleString('zh-CN')
-          + (source ? ' · ' + source : '')) : null,
-        failed ? h('div.small.muted.update-time', '不影响本地扫描和清理。' + (limited ? '无需重复点击，' : '') + '也可以直接查看官方发布页。') : null);
+        upState.checked_at ? h('div.small.muted.update-time', '上次成功检查 ' + dateLabel(upState.checked_at)
+          + (source ? ' · ' + source : '')
+          + (auto.next_check && auto.mode !== 'manual' ? ' · 下次约 ' + dateLabel(auto.next_check) : '')) : null,
+        failed ? h('div.small.muted.update-time', '不影响本地扫描和清理。' + (limited ? '无需重复点击，' : '') + '也可以直接查看官方发布页。') : null,
+        h('div', { 'data-auto-notice': '' }, automaticNotice(upState))));
     }
   }
 
@@ -239,11 +323,19 @@
       renderUpdate();
     },
     panel() { const el = h('div.update-panel', { 'data-update-panel': '' }); setTimeout(renderUpdate); return el; },
+    modes(save) {
+      const el = h('div', { 'data-update-modes': '' });
+      el.savePreference = save;
+      setTimeout(renderUpdate);
+      return el;
+    },
     files() { const el = h('div', { 'data-update-files': '' }, '正在检查…'); setTimeout(refreshFiles); return el; },
     refreshFiles,
     openModal() {
       const s = upState;
       if (!s || !s.has_update) return;
+      const automatic = s.automatic?.mode === 'auto' && !s.ignored;
+      const pending = automatic && ['preparing', 'ready'].includes(s.automatic.phase);
       const options = (s.packages || []).filter((p) => p.sha256);
       const current = PX.state.init.package?.kind;
       let selected = options.find((p) => p.kind === current) || options[0];
@@ -257,9 +349,11 @@
         h('span.small', p.size_label)));
       }
       const actions = [{ label: '关闭' }];
-      if (!s.ignored) actions.push({ label: '忽略此版本', onClick: () => PX.updater.ignore(s.latest_version) });
+      if (s.ignored) actions.push({ label: '取消跳过', onClick: () => PX.updater.resume(s.latest_version) });
+      else actions.push({ label: '跳过此版', onClick: () => PX.updater.ignore(s.latest_version) });
       actions.push({ label: '官方发布页', onClick: () => PX.updater.openUrl('release') });
-      if (selected) actions.push({ label: '下载并校验', kind: 'primary', onClick: () => { download(s, selected).catch(PX.fail); } });
+      if (pending) actions.push({ label: '更新设置', kind: 'primary', onClick: () => PX.go('settings', { section: 'about' }) });
+      else if (selected) actions.push({ label: '下载并校验', kind: 'primary', onClick: () => { download(s, selected).catch(PX.fail); } });
       PX.modal({
         title: `发现新版本 v${s.latest_version}`,
         body: h('div',
@@ -268,11 +362,12 @@
           s.state === 'error' ? h('p.small.muted', '上次检查未成功，此处显示较早的记录。下载前会重新核对。') : null,
           s.notes?.length ? h('div.update-notes-wrap', h('b.small', '主要更新'),
             h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null,
-          selected ? picker : null,
-          h('p.small.muted', !selected ? '没有适合在盘序内校验的文件。请查看官方发布页。' : PX.state.init.sandbox
+          automatic && s.automatic.message ? h('p.update-summary', s.automatic.message) : null,
+          pending ? null : selected ? picker : null,
+          pending ? h('p.small.muted', '无需重复下载。可在设置中查看状态或更改更新方式。') : h('p.small.muted', !selected ? '没有适合在盘序内校验的文件。请查看官方发布页。' : PX.state.init.sandbox
             ? '仅模拟下载，不联网、不保存文件。'
             : (['cloud', 'site'].includes(s.source) ? '清单签名已验证。优先从盘序下载站获取，连接失败时改用 GitHub。' : '从 GitHub 正式版获取。')
-              + '下载后核对 SHA-256，不自动安装。两种版本共用已有设置和记录。')),
+              + '手动下载的文件只做校验，不自动运行。两种版本共用已有设置和记录。')),
         actions,
       });
     },
@@ -285,7 +380,23 @@
     async ignore(version) {
       try {
         this.update(await PX.api.call('update_ignore', { version }));
-        PX.toast(`已隐藏 v${version} 的顶栏更新提醒；仍可在「设置 > 关于」中下载`);
+        PX.toast('已跳过 v' + version + '，不再为此版本自动更新');
+      } catch (e) { PX.fail(e); }
+    },
+    async resume(version) {
+      try {
+        this.update(await PX.api.call('update_resume', { version }));
+        PX.toast('已恢复此版本的更新提醒');
+      } catch (e) { PX.fail(e); }
+    },
+    async retry(s) {
+      const size = s.packages?.find(p => p.kind === 'setup')?.size_label;
+      if (!await PX.confirm({ title: '现在准备更新？', ok: '继续下载',
+        body: h('div', h('p', '将使用当前网络下载 v' + s.latest_version + (size ? '（' + size + '）' : '') + '。可能消耗计费流量。'),
+          h('p', '校验后会在完全退出或下次普通启动时切换版本。')) })) return;
+      try {
+        this.update(await PX.api.call('update_retry', { version: s.latest_version }));
+        PX.toast('已请求准备更新');
       } catch (e) { PX.fail(e); }
     },
     update(next) {
@@ -314,9 +425,8 @@
       } catch (e) { upManual = false; PX.fail(e); }
     },
     async start() {
-      const auto = PX.state.init?.settings?.update_check_on_start !== false;
       try {
-        this.update(await PX.api.call(auto ? 'update_check' : 'update_status', auto ? { force: false } : {}));
+        this.update(await PX.api.call('update_status'));
       } catch (e) { /* background update check failure stays silent on startup */ }
     },
   };

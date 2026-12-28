@@ -1002,6 +1002,9 @@ class Sandbox:
             raise AIError('演练模型连接失败')
         return {'reply': {'ok': True}, 'usage': {'requests': 1}, 'model': ai.get('model') or '演练内置模型'}
 
+    def unrestricted_network(self):
+        return not self.state.get('metered_network', False)
+
     def simulate_download(self, package, job):
         """No network, executable file, host cache or filesystem side effect."""
         for step in range(1, 7):

@@ -129,6 +129,14 @@ def _publish(tmp, target):
         os.link(tmp, target)
 
 
+def _temporary(folder, token):
+    if token is None:
+        return tempfile.NamedTemporaryFile(dir=folder, prefix='panxu-', suffix='.part', delete=False)
+    if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token):
+        raise UpdateError('临时更新标识无效')
+    return (folder / f'panxu-{token}.part').open('xb')
+
+
 def _receive(package, folder, target, job, opener, *, cloud=False):
     tmp = None
     try:
@@ -143,7 +151,7 @@ def _receive(package, folder, target, job, opener, *, cloud=False):
             if length is not None and length != str(expected):
                 raise UpdateError('下载大小与正式版记录不符，已停止')
             fsops.check_cancel(job.cancel)
-            with tempfile.NamedTemporaryFile(dir=folder, prefix='panxu-', suffix='.part', delete=False) as dest:
+            with _temporary(folder, package.get('_refresh_token')) as dest:
                 tmp = Path(dest.name)
                 while True:
                     fsops.check_cancel(job.cancel)

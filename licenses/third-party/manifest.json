@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "checked_at": "2026-12-28",
-  "scope": "PanXu 2.6.2 Windows x64 installer and portable package. The native inventory describes the staged application. Build dependencies, unbundled runtime and reference material are separately identified.",
+  "scope": "PanXu 2.7.0 Windows x64 installer and portable package. The native inventory describes the staged application. Build dependencies, unbundled runtime and reference material are separately identified.",
   "components": [
     {
       "name": "pywebview",

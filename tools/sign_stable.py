@@ -45,6 +45,16 @@ def sign(release, folder, private):
     body = updater.stable_fields(release)
     for asset in body['assets']:
         check_package(folder / asset['name'], asset)
+    if 'panxu-refresh-' in body['body']:
+        import hashlib
+        import zipfile
+        markers = [updater.REFRESH_MARKER.fullmatch(line) for line in body['body'].splitlines()
+                   if 'panxu-refresh-' in line]
+        with zipfile.ZipFile(folder / body['assets'][1]['name']) as archive:
+            index = archive.read('PanXu/PanXu.files.json')
+        if (len(markers) != 1 or not markers[0] or markers[0].group(1) != hashlib.sha256(index).hexdigest()
+                or json.loads(index).get('version') != body['tag_name'][1:]):
+            raise ValueError('Automatic update marker and packaged file index do not match.')
     body['signature'] = private.sign(updater.stable_bytes(body)).hex()
     return body
 
