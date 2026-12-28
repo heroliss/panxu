@@ -1,9 +1,10 @@
 <#
-  Build the portable Windows package: dist\PanXu\PanXu.exe (+ _internal) and a zip.
+  Build the portable Windows folder and zip. Pass -MakeNSIS to also build the per-user installer.
 
   Usage (PowerShell, in the project folder):
       python -m pip install -r requirements.txt pyinstaller
       .\build.ps1                 # or: .\build.ps1 -Python "C:\Python314\python.exe"
+      .\build.ps1 -MakeNSIS "C:\Program Files (x86)\NSIS\makensis.exe"
 
   An existing dist\PanXu is moved aside (never deleted), because older builds
   kept user data next to the exe.
@@ -11,12 +12,27 @@
 [CmdletBinding()]
 param(
     [string]$Python = 'python',
+    [string]$MakeNSIS = '',
     [switch]$SkipTests
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
-Set-Location $root
+Set-Location -LiteralPath $root
+
+function Assert-LocalBuildPath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Build path outside this checkout.'
+    }
+    for ($cursor = $full; $cursor; $cursor = Split-Path -LiteralPath $cursor) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing a linked path: $cursor" }
+        }
+        if ([IO.Path]::GetPathRoot($cursor) -eq $cursor) { break }
+    }
+}
 
 # Python and PyInstaller log to stderr. Windows PowerShell turns that into errors when output is
 # redirected, which 'Stop' would end the build on; native commands are judged by their exit code.
@@ -26,7 +42,11 @@ function Invoke-Python {
 }
 
 $version = (& $Python -c "import panxu; print(panxu.__version__)").Trim()
-if ($LASTEXITCODE -ne 0) { throw 'Cannot import panxu with the selected Python.' }
+if ($LASTEXITCODE -ne 0 -or $version -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') { throw 'Invalid version.' }
+if ($MakeNSIS) {
+    $MakeNSIS = (Get-Item -LiteralPath $MakeNSIS -ErrorAction Stop).FullName
+    if ([IO.Path]::GetFileName($MakeNSIS) -ne 'makensis.exe') { throw 'Pass the full path to NSIS makensis.exe.' }
+}
 Invoke-Python -c "import webview, psutil, PyInstaller, jwt, cryptography; assert 'RS256' in jwt.algorithms.get_default_algorithms()" 2>$null
 if ($LASTEXITCODE -ne 0) { throw 'Missing build dependencies. Run: python -m pip install -r requirements.txt pyinstaller' }
 Write-Host "Building PanXu $version"
@@ -40,11 +60,10 @@ $stamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss')
 $build = Join-Path $root "build\$stamp"
 $dist = Join-Path $root 'dist'
 $package = Join-Path $dist 'PanXu'
-if (Test-Path -LiteralPath $package) {
-    $aside = Join-Path $dist "PanXu-previous-$stamp"
-    Move-Item -LiteralPath $package -Destination $aside
-    Write-Host "Moved the previous package to $aside"
-}
+Assert-LocalBuildPath $build
+Assert-LocalBuildPath $package
+if (Test-Path -LiteralPath $build) { throw 'Concurrent build detected; use another checkout.' }
+$bundle = Join-Path $build 'frozen'
 
 # Stage the UI without development-only files (web\dev holds the browser mock).
 $webStage = Join-Path $build 'web'
@@ -75,7 +94,7 @@ VSVersionInfo(
 $arguments = @(
     '-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--windowed', '--noupx',
     '--name', 'PanXu', '--contents-directory', '_internal',
-    '--distpath', $dist, '--workpath', (Join-Path $build 'work'), '--specpath', $build,
+    '--distpath', $bundle, '--workpath', (Join-Path $build 'work'), '--specpath', $build,
     '--version-file', $versionFile,
     '--icon', (Join-Path $root 'assets\panxu.ico'),
     '--add-data', ($webStage + ';web'),
@@ -94,6 +113,17 @@ $arguments += (Join-Path $root 'run.py')
 Invoke-Python @arguments
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 
+if (Test-Path -LiteralPath $package) {
+    $aside = Join-Path $dist "PanXu-previous-$stamp"
+    Assert-LocalBuildPath $package
+    Assert-LocalBuildPath $aside
+    if (Test-Path -LiteralPath $aside) { throw 'Backup directory already exists.' }
+    Move-Item -LiteralPath $package -Destination $aside
+    Write-Host "Moved the previous package to $aside"
+}
+Invoke-Python tools\release_files.py stage (Join-Path $bundle 'PanXu') $package
+if ($LASTEXITCODE -ne 0) { throw 'Cannot stage the application.' }
+
 foreach ($name in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $package
 }
@@ -106,9 +136,36 @@ if (-not (Test-Path -LiteralPath $exe)) { throw 'PanXu.exe was not produced.' }
 # Files extracted from a downloaded zip carry the "from the internet" mark; without this file next to the exe
 # .NET refuses to load the bundled DLLs and the window never opens (see assets\PanXu.exe.config).
 Copy-Item -LiteralPath (Join-Path $root 'assets\PanXu.exe.config') -Destination (Join-Path $package 'PanXu.exe.config')
+$inventory = Join-Path $build 'payload.nsh'
+Invoke-Python tools\release_files.py inventory $package $inventory
+if ($LASTEXITCODE -ne 0) { throw 'Cannot verify packaged files.' }
 $zip = Join-Path $dist "PanXu-$version-win-x64.zip"
-if (Test-Path -LiteralPath $zip) { $zip = Join-Path $dist "PanXu-$version-win-x64-$stamp.zip" }
-Compress-Archive -Path $package -DestinationPath $zip
+$setup = Join-Path $dist "PanXu-$version-setup-x64.exe"
+$hashes = Join-Path $dist "PanXu-$version-SHA256SUMS.txt"
+if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $hashes) -or ($MakeNSIS -and (Test-Path -LiteralPath $setup))) {
+    $dist = Join-Path $dist "rebuild-$stamp"
+    Assert-LocalBuildPath $dist
+    New-Item -ItemType Directory -Path $dist | Out-Null
+    $zip = Join-Path $dist (Split-Path -Leaf $zip)
+    $setup = Join-Path $dist (Split-Path -Leaf $setup)
+    $hashes = Join-Path $dist (Split-Path -Leaf $hashes)
+}
+Compress-Archive -LiteralPath $package -DestinationPath $zip
+$artifacts = @($zip)
+if ($MakeNSIS) {
+    $icon = Join-Path $root 'assets\panxu.ico'
+    $nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_VERSION=$version", "/DPX_ICON=$icon",
+        "/DPX_PAYLOAD=$package", "/DPX_INVENTORY=$inventory", "/DPX_OUT=$setup", (Join-Path $root 'installer\PanXu.nsi'))
+    & $MakeNSIS @nsargs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup)) { throw 'NSIS packaging failed.' }
+    $artifacts += $setup
+    Write-Host "Installer: $setup"
+}
+$lines = foreach ($file in $artifacts) {
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($file)
+}
+[IO.File]::WriteAllLines($hashes, [string[]]$lines, [Text.Encoding]::ASCII)
+Write-Host "SHA-256: $hashes"
 Write-Host ''
 Write-Host "Done: $exe"
 Write-Host "Zip:  $zip"

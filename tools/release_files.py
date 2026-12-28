@@ -1,0 +1,114 @@
+"""Build an exact per-file installer inventory from the frozen Windows package."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+
+
+def system_runtime(relative: Path) -> bool:
+    """Use Windows 10/11 UCRT and the installed .NET Framework facades.
+
+    Keep pythonnet itself, the Python-distributed Visual C++ runtime and the
+    WebView2 SDK loader. Do not filter matching names elsewhere in the tree.
+    """
+    name = relative.name.lower()
+    parent = relative.parent.as_posix().lower()
+    if parent == '_internal':
+        return name == 'ucrtbase.dll' or name.startswith('api-ms-win-') and name.endswith('.dll')
+    if parent == '_internal/pythonnet/runtime':
+        return name in ('netstandard.dll', 'microsoft.win32.primitives.dll') or (
+            name.startswith('system.') and name.endswith('.dll'))
+    return False
+
+
+def _inspect(path: Path, folder: bool):
+    st = path.lstat()
+    if (not (stat.S_ISDIR if folder else stat.S_ISREG)(st.st_mode)
+            or getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not folder and st.st_nlink != 1):
+        raise ValueError(f'Unexpected file type, alias or link in package: {path.name}')
+
+
+def files(root: Path):
+    _inspect(root, True)
+    if root.resolve(strict=True) != root.absolute():
+        raise ValueError('The package must be a local folder without links.')
+    def fail(error):
+        raise error
+    for base, dirs, names in os.walk(root, onerror=fail):
+        dirs.sort()
+        for name in sorted(dirs + names):
+            if (not re.fullmatch(r'[A-Za-z0-9_.@+() -]+', name) or name.endswith(('.', ' '))
+                    or name.casefold() in {'settings.json', 'secrets.json', 'chatgpt.dpapi', 'history.jsonl',
+                                          'ai_cache.json', 'panxu.log', 'uninstall.exe', 'panxu.install', '.env',
+                                          '.git', '__pycache__', 'dev', 'sandbox'}):
+                raise ValueError(f'Unexpected package file name: {name}')
+            path = Path(base) / name
+            _inspect(path, name in dirs)
+            if name in names:
+                yield path.relative_to(root)
+
+
+def stage(source: Path, target: Path):
+    if target.exists() or target.resolve().is_relative_to(source.resolve()):
+        raise ValueError('Stage in a fresh directory outside the frozen build.')
+    paths = list(files(source))
+    if not {Path('PanXu.exe'), Path('_internal/pythonnet/runtime/Python.Runtime.dll')} <= set(paths):
+        raise ValueError('Frozen application missing or incomplete.')
+    target.mkdir(parents=True)
+    omitted = []
+    for rel in paths:
+        if system_runtime(rel):
+            omitted.append(rel)
+            continue
+        (target / rel.parent).mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / rel, target / rel)
+    print(f'Staged {len(paths) - len(omitted)} files, omitted {len(omitted)} system runtime files.')
+
+
+def inventory(root: Path, out: Path):
+    paths = list(files(root))
+    required = {Path(n) for n in ('PanXu.exe', 'PanXu.exe.config', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')}
+    if not required <= set(paths) or any(system_runtime(p) for p in paths):
+        raise ValueError('Incomplete application or unexpected system runtime files.')
+    dirs = sorted({d for p in paths for d in p.parents if d.parts}, key=lambda d: (len(d.parts), d.as_posix()))
+    kb = (sum((root / p).stat().st_size for p in paths) + 1023) // 1024
+    lines = [f'!define PX_SIZE {kb}', '!macro PXExtract']
+    for d in [Path('.'), *dirs]:
+        path = '' if not d.parts else '\\' + str(d.as_posix()).replace('/', '\\')
+        lines.append(f'  SetOutPath "$Stage{path}"')
+        for p in (p for p in paths if p.parent == d):
+            lines.append(f'  File "${{PX_PAYLOAD}}{path}\\{p.name}"')
+    lines.extend(['!macroend', '', '!macro PXVerify'])
+    # Guard each known directory before touching any of its children.
+    # Never consume a list of deletion targets from an existing installation.
+    for d in dirs:
+        lines.append('  !insertmacro PXCheckDir "$Work\\' + d.as_posix().replace('/', '\\') + '"')
+    for p in paths:
+        lines.append('  !insertmacro PXGuardFile "$Work\\' + p.as_posix().replace('/', '\\') + '"')
+    lines.extend(['!macroend', '', '!macro PXRemove'])
+    for p in paths:
+        lines.append('  Delete "$Work\\' + p.as_posix().replace('/', '\\') + '"')
+    for d in reversed(dirs):
+        lines.append('  RMDir "$Work\\' + d.as_posix().replace('/', '\\') + '"')
+    lines.append('!macroend')
+    with out.open('x', encoding='utf-8-sig', newline='\n') as fh:
+        fh.write('\n'.join(lines) + '\n')
+    print(f'Installer allowlist: {len(paths)} files and {len(dirs)} folders.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('stage', 'inventory'))
+    parser.add_argument('source', type=Path)
+    parser.add_argument('target', type=Path)
+    args = parser.parse_args()
+    (stage if args.action == 'stage' else inventory)(args.source, args.target)
+
+
+if __name__ == '__main__':
+    main()

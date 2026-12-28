@@ -1,0 +1,60 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from tools import release_files as release
+
+
+class ReleaseInventoryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.source = root / 'frozen'
+        self.package = root / 'out'
+        self.out = root / 'payload.nsh'
+        for name in ('PanXu.exe', 'PanXu.exe.config', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md',
+                     '_internal/pythonnet/runtime/Python.Runtime.dll', '_internal/webview/lib/WebView2Loader.dll',
+                     '_internal/pythonnet/runtime/System.Buffers.dll', '_internal/pythonnet/runtime/netstandard.dll',
+                     '_internal/pythonnet/runtime/Microsoft.Win32.Primitives.dll', '_internal/VCRUNTIME140.dll',
+                     '_internal/ucrtbase.dll', '_internal/api-ms-win-test.dll', 'licenses/example/LICENSE.txt'):
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('example', encoding='utf-8')
+
+    def test_exact_inventory_is_shared_by_setup_and_uninstall(self):
+        release.stage(self.source, self.package)
+        release.inventory(self.package, self.out)
+        script = self.out.read_text('utf-8-sig')
+        for name in ('System.Buffers.dll', 'netstandard.dll', 'Microsoft.Win32.Primitives.dll',
+                     'api-ms-win-test.dll', 'ucrtbase.dll'):
+            self.assertNotIn(name, script)
+        for name in ('VCRUNTIME140.dll', 'Python.Runtime.dll', 'WebView2Loader.dll', 'LICENSE.txt'):
+            self.assertIn(name, script)
+        count = len(list(release.files(self.package)))
+        self.assertEqual(script.count('  File "'), count)
+        self.assertEqual(script.count('  Delete "'), count)
+        self.assertEqual(script.count('  !insertmacro PXGuardFile "'), count)
+        self.assertNotIn('RMDir /', script)
+        self.assertNotIn('*', script)
+        self.assertIn('File "${PX_PAYLOAD}\\PanXu.exe"', script)
+        self.assertLess(script.index('RMDir "$Work\\_internal\\pythonnet\\runtime"'),
+                        script.index('RMDir "$Work\\_internal"'))
+        with self.assertRaises(ValueError):
+            release.stage(self.source, self.package)
+
+    def test_no_data_or_nsis_macros_in_source_names(self):
+        for name in ('chatgpt.dpapi', 'settings.json', 'secrets.json', '$INSTDIR', 'a!b.nsi', 'panxu.log'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                source = Path(folder).resolve()
+                (source / name).write_bytes(b'no')
+                with self.assertRaisesRegex(ValueError, 'Unexpected package file name'):
+                    list(release.files(source))
+
+    def test_no_hardlinks_and_no_folder_overlap(self):
+        with self.assertRaises(ValueError):
+            release.stage(self.source, self.source / 'app')
+        os.link(self.source / 'LICENSE', self.source / 'alias.txt')
+        with self.assertRaises(ValueError):
+            release.stage(self.source, self.package)

@@ -1,0 +1,346 @@
+; Unicode NSIS 3.13. This package never requests elevation, downloads code, or
+; touches the separate profile, even during repair, failed updates or uninstall.
+Unicode True
+RequestExecutionLevel user
+ManifestDPIAware true
+SetCompressor /SOLID zlib
+CRCCheck force
+SetDatablockOptimize on
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "x64.nsh"
+!include "WinVer.nsh"
+!include "WordFunc.nsh"
+!include "Win\COM.nsh"
+!include "${PX_INVENTORY}"
+
+!ifdef PX_TEST
+  ; The smoke test compiles its own isolated installer with a fresh nonce.
+  !define KEY "Software\PanXu-Installer-QA-${PX_TEST}"
+  !define MUTEX "PanXu-Installer-QA-${PX_TEST}"
+  !define DEST "$TEMP\PanXu-Installer-QA-${PX_TEST}"
+  !define TITLE "盘序安装演练"
+!else
+  !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PanXu"
+  !define MUTEX "PanXu"
+  !define DEST "$LOCALAPPDATA\Programs\PanXu"
+  !define TITLE "盘序"
+!endif
+Name "${TITLE} ${PX_VERSION}"
+OutFile "${PX_OUT}"
+InstallDir "${DEST}"
+BrandingText "盘序  ·  PanXu"
+VIProductVersion "${PX_VERSION}.0"
+VIAddVersionKey /LANG=2052 "ProductName" "${TITLE}"
+VIAddVersionKey /LANG=2052 "CompanyName" "Liss"
+VIAddVersionKey /LANG=2052 "FileDescription" "${TITLE} Windows x64 安装程序"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) 2026 Liss"
+VIAddVersionKey /LANG=2052 "FileVersion" "${PX_VERSION}"
+VIAddVersionKey /LANG=2052 "ProductVersion" "${PX_VERSION}"
+!define MUI_ICON "${PX_ICON}"
+!define MUI_UNICON "${PX_ICON}"
+!define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TITLE "安装${TITLE} ${PX_VERSION}"
+!define MUI_WELCOMEPAGE_TEXT "盘序帮助你检查磁盘空间、识别重复文件和核对清理建议。$\r$\n$\r$\n程序会安装到当前用户的应用目录，添加开始菜单入口。可在下一步选择桌面快捷方式。$\r$\n$\r$\n升级将保留设置、登录与操作记录。安装过程不扫描磁盘，也不启动清理任务。"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${PX_PAYLOAD}\LICENSE"
+!define MUI_COMPONENTSPAGE_TEXT_TOP "安装位置为 $INSTDIR\app。可选择是否额外创建桌面快捷方式。"
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION StartApp
+!define MUI_FINISHPAGE_RUN_TEXT "打开盘序（可能出现 Windows 管理员权限提示）"
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
+!define MUI_FINISHPAGE_TEXT "以后可从开始菜单打开盘序。$\r$\n$\r$\n首次体检只查看结果。执行清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若系统缺少 Microsoft Edge WebView2 运行时，请从微软官网安装。"
+!insertmacro MUI_PAGE_FINISH
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除盘序程序和本次安装的快捷方式。$\r$\n$\r$\n个人设置、登录、密钥、更新包与操作记录保留在 $LOCALAPPDATA\PanXu。需要退出账号时，请先取消卸载并在盘序设置中退出。"
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Var Stage
+Var Backup
+Var Work
+Var MenuLink
+Var DeskLink
+Var MainLock
+Var DemoLock
+Var HadApp
+Var ActiveVersion
+
+!macro PXFail CODE MESSAGE
+  SetErrorLevel ${CODE}
+  MessageBox MB_ICONSTOP|MB_OK "${MESSAGE}" /SD IDOK
+  Abort
+!macroend
+
+; No wildcards or recursive removal. Reject redirected folders, including
+; reparse points under an otherwise ordinary installation directory.
+!macro PXCheckDir PATH
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i.r8 ?e'
+  Pop $9
+  ${If} $8 == -1
+    ${If} $9 != 2
+    ${AndIf} $9 != 3
+      !insertmacro PXFail 12 "无法核对安装目录，请检查访问权限。"
+    ${EndIf}
+  ${Else}
+    IntOp $8 $8 & 0x410
+    ${If} $8 != 16
+      !insertmacro PXFail 12 "安装位置包含链接或同名文件，已停止。请检查安装目录。"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro PXGuardFile PATH
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i.r8'
+  ${If} $8 != -1
+    IntOp $8 $8 & 0x410
+    ${If} $8 != 0
+      !insertmacro PXFail 12 "安装文件位置存在目录或链接，已停止。"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro PXLock NAME HANDLE
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\${MUTEX}-${NAME}") p.r0 ?e'
+  Pop $1
+  ${If} $0 P= 0
+  ${OrIf} $1 = 183
+    !insertmacro PXFail 10 "请先退出盘序、演练窗口与其他安装程序。若已收起到系统托盘，请右键盘序图标选择“退出盘序”，然后重试。"
+  ${EndIf}
+  StrCpy ${HANDLE} $0
+!macroend
+
+!macro PXInitialize
+  SetShellVarContext current
+  SetRegView 64
+  ${IfNot} ${RunningX64}
+    !insertmacro PXFail 11 "盘序需要 64 位 Windows 10 或 Windows 11。"
+  ${EndIf}
+  ${IfNot} ${AtLeastWin10}
+    !insertmacro PXFail 11 "请使用 Windows 10 或 Windows 11。"
+  ${EndIf}
+  ; Ignore /D and any uninstall-time directory inherited from another process.
+  StrCpy $INSTDIR "${DEST}"
+  !ifdef PX_TEST
+    !insertmacro PXCheckDir "$TEMP"
+    StrCpy $MenuLink "$INSTDIR\menu.lnk"
+    StrCpy $DeskLink "$INSTDIR\desktop.lnk"
+  !else
+    !insertmacro PXCheckDir "$LOCALAPPDATA"
+    !insertmacro PXCheckDir "$LOCALAPPDATA\Programs"
+    StrCpy $MenuLink "$SMPROGRAMS\盘序.lnk"
+    StrCpy $DeskLink "$DESKTOP\盘序.lnk"
+  !endif
+  !insertmacro PXCheckDir "$INSTDIR"
+  !insertmacro PXCheckDir "$INSTDIR\app"
+  !insertmacro PXGuardFile "$INSTDIR\app\PanXu.install"
+  !insertmacro PXGuardFile "$INSTDIR\app\PanXu.exe"
+  !insertmacro PXGuardFile "$INSTDIR\app\Uninstall.exe"
+  !insertmacro PXLock "SingleInstance" $MainLock
+  !insertmacro PXLock "SandboxInstance" $DemoLock
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  ${If} $0 != ""
+  ${AndIf} $0 != "$INSTDIR\app"
+    !insertmacro PXFail 13 "存在使用其他目录的安装记录。请先在 Windows 已安装应用中核对。"
+  ${EndIf}
+  System::Call 'kernel32::GetCurrentProcessId() i.r0'
+  System::Call 'kernel32::GetTickCount() i.r1'
+  StrCpy $Stage "$INSTDIR\incoming-$0-$1"
+  StrCpy $Backup "$INSTDIR\previous-$0-$1"
+  StrCpy $HadApp 0
+  ${If} ${FileExists} "$INSTDIR\app\."
+    ReadINIStr $0 "$INSTDIR\app\PanXu.install" "PanXu" "Product"
+    ReadINIStr $ActiveVersion "$INSTDIR\app\PanXu.install" "PanXu" "Version"
+    ${If} $0 != "heroliss.panxu.1"
+    ${OrIf} $ActiveVersion == ""
+      !insertmacro PXFail 13 "安装位置已被其他内容占用。请先核对 $INSTDIR\app 中的文件。"
+    ${EndIf}
+    StrCpy $HadApp 1
+    StrCpy $Work "$INSTDIR\app"
+    !insertmacro PXVerify
+  ${EndIf}
+!macroend
+
+Function .onInit
+  !insertmacro PXInitialize
+  ${If} $HadApp == 1
+    ${VersionCompare} "$ActiveVersion" "${PX_VERSION}" $0
+    ${If} $0 = 1
+      !insertmacro PXFail 14 "电脑上已有较新的盘序。为保留现有版本，本次安装已停止。"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  !insertmacro PXInitialize
+  ${If} $HadApp != 1
+  ${OrIf} $ActiveVersion != "${PX_VERSION}"
+    !insertmacro PXFail 13 "安装信息已变化，请通过 Windows 的已安装应用重新卸载。"
+  ${EndIf}
+FunctionEnd
+
+Function StartApp
+  !ifndef PX_TEST
+    System::Call 'kernel32::CloseHandle(p $MainLock)'
+    System::Call 'kernel32::CloseHandle(p $DemoLock)'
+    SetOutPath "$INSTDIR\app"
+    Exec '"$INSTDIR\app\PanXu.exe"'
+  !endif
+FunctionEnd
+
+!macro PXCleanup PREFIX
+Function ${PREFIX}RemoveFiles
+  !insertmacro PXCheckDir "$Work"
+  !insertmacro PXVerify
+  !insertmacro PXRemove
+  Delete "$Work\PanXu.install"
+  Delete "$Work\Uninstall.exe"
+  RMDir "$Work"
+  ${If} ${FileExists} "$Work\."
+    DetailPrint "保留清单外或仍在使用的文件于 $Work"
+  ${EndIf}
+FunctionEnd
+!macroend
+!insertmacro PXCleanup ""
+!insertmacro PXCleanup "un."
+
+!macro PXShortcut PATH FLAG
+  ; Never replace an existing link, including one belonging to another program.
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i.r8 ?e'
+  Pop $9
+  ${If} $8 == -1
+  ${AndIf} $9 == 2
+    ClearErrors
+    CreateShortcut "${PATH}" "$INSTDIR\app\PanXu.exe" "" "$INSTDIR\app\PanXu.exe" 0 SW_SHOWNORMAL "" "盘序 · 磁盘清理助手"
+    ${IfNot} ${Errors}
+      WriteRegDWORD HKCU "${KEY}" "${FLAG}" 1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Function un.RemoveLink
+  ; Only remove an ordinary, argument-free shortcut still pointing to our app.
+  System::Call 'kernel32::GetFileAttributesW(w "$Work") i.r8'
+  IntOp $8 $8 & 0x410
+  ${If} $8 != 0
+    Return
+  ${EndIf}
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    StrCpy $1 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+    ${If} $1 P<> 0
+      ${IPersistFile::Load} $1 '("$Work",0).r2'
+      ${If} $2 == 0
+        ${IShellLink::GetPath} $0 '(.r3,${NSIS_MAX_STRLEN},0,4).r2'
+        ${If} $2 == 0
+        ${AndIf} $3 == "$INSTDIR\app\PanXu.exe"
+          ${IShellLink::GetArguments} $0 '(.r4,${NSIS_MAX_STRLEN}).r2'
+          ${If} $2 == 0
+          ${AndIf} $4 == ""
+            Delete "$Work"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+FunctionEnd
+
+Section "盘序主程序与开始菜单入口" Main
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  !insertmacro PXCheckDir "$INSTDIR"
+  System::Call 'kernel32::CreateDirectoryW(w "$Stage", p 0) i.r0'
+  ${If} $0 = 0
+    !insertmacro PXFail 15 "无法创建临时安装目录。请检查磁盘空间和访问权限。"
+  ${EndIf}
+  ClearErrors
+  !insertmacro PXExtract
+  WriteUninstaller "$Stage\Uninstall.exe"
+  WriteINIStr "$Stage\PanXu.install" "PanXu" "Product" "heroliss.panxu.1"
+  WriteINIStr "$Stage\PanXu.install" "PanXu" "Version" "${PX_VERSION}"
+  SetOutPath "$INSTDIR"
+  IfErrors fail
+  IfFileExists "$Stage\PanXu.exe" +2
+  Goto fail
+  IfFileExists "$Stage\Uninstall.exe" +2
+  Goto fail
+  ${If} $HadApp == 1
+    ClearErrors
+    Rename "$INSTDIR\app" "$Backup"
+    IfErrors fail
+  ${EndIf}
+  ClearErrors
+  Rename "$Stage" "$INSTDIR\app"
+  IfErrors restore
+  WriteRegStr HKCU "${KEY}" "DisplayName" "${TITLE}"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${PX_VERSION}"
+  WriteRegStr HKCU "${KEY}" "Publisher" "Liss"
+  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR\app"
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\app\PanXu.exe,0"
+  WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\app\Uninstall.exe"'
+  WriteRegStr HKCU "${KEY}" "QuietUninstallString" '"$INSTDIR\app\Uninstall.exe" /S'
+  WriteRegStr HKCU "${KEY}" "URLInfoAbout" "https://github.com/heroliss/panxu"
+  WriteRegDWORD HKCU "${KEY}" "EstimatedSize" ${PX_SIZE}
+  WriteRegDWORD HKCU "${KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+  ${If} ${Errors}
+    Rename "$INSTDIR\app" "$Stage"
+    Goto restore
+  ${EndIf}
+  SetOutPath "$INSTDIR\app"
+  !insertmacro PXShortcut "$MenuLink" "MenuShortcut"
+  ${If} $HadApp == 1
+    StrCpy $Work "$Backup"
+    Call RemoveFiles
+  ${EndIf}
+  Goto complete
+restore:
+  ${If} $HadApp == 1
+    Rename "$Backup" "$INSTDIR\app"
+  ${EndIf}
+fail:
+  StrCpy $Work "$Stage"
+  Call RemoveFiles
+  !insertmacro PXFail 16 "未完成安装。请退出盘序后重试，原有设置和记录不受影响。"
+complete:
+SectionEnd
+
+Section /o "桌面快捷方式" Desk
+  !insertmacro PXShortcut "$DeskLink" "DesktopShortcut"
+SectionEnd
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${Main} "仅安装到当前用户。已安装该版本时将修复程序文件。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${Desk} "在桌面添加盘序入口，不替换已有同名文件。"
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Section "Uninstall"
+  SetOutPath "$TEMP"
+  ClearErrors
+  Rename "$INSTDIR\app" "$Backup"
+  ${If} ${Errors}
+    !insertmacro PXFail 17 "程序仍被占用，请关闭相关窗口后重试。"
+  ${EndIf}
+  ReadRegDWORD $5 HKCU "${KEY}" "MenuShortcut"
+  ${If} $5 = 1
+    StrCpy $Work "$MenuLink"
+    Call un.RemoveLink
+  ${EndIf}
+  ReadRegDWORD $5 HKCU "${KEY}" "DesktopShortcut"
+  ${If} $5 = 1
+    StrCpy $Work "$DeskLink"
+    Call un.RemoveLink
+  ${EndIf}
+  StrCpy $Work "$Backup"
+  Call un.RemoveFiles
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  ${If} $0 == "$INSTDIR\app"
+    DeleteRegKey HKCU "${KEY}"
+  ${EndIf}
+  RMDir "$INSTDIR"
+SectionEnd
