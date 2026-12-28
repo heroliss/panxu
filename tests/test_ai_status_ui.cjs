@@ -104,4 +104,20 @@ module.exports = (async () => {
   b.PX.updater.update({ state: 'available', current_version: '2.5.0', latest_version: '2.6.0', has_update: true, ignored: true,
     size_label: '15.5 MB', notes: [], message: '发现新版本 v2.6.0' });
   assert.strictEqual(upChip.hidden, true, 'ignored version hides the topbar chip');
+  b.PX.state.init.settings.update_check_on_start = true;
+  await b.PX.updater.start();
+  assert.strictEqual(b.calls.at(-1)[0], 'update_status', 'the backend alone owns the automatic timer');
+  const ready = { state: 'available', current_version: '2.7.0', latest_version: '2.7.1', has_update: true,
+    automatic: { phase: 'ready', version: '2.7.1', mode: 'auto', message: '完全退出后更新' } };
+  b.PX.updater.update(ready);
+  assert.match(upChip.textContent, /更新已就绪.*2\.7\.1/);
+  assert.match(upChip.title, /完全退出/);
+  b.PX.updater.openModal();
+  const buttons = b.prompts.at(-1).actions.map(x => x.label);
+  assert.ok(buttons.includes('跳过此版') && buttons.includes('更新设置'));
+  assert.ok(!buttons.includes('下载并校验'), 'do not start another transfer while an update is ready');
+  await b.PX.updater.ignore('2.7.1');
+  assert.strictEqual(b.calls.at(-1)[0], 'update_ignore');
+  await b.PX.updater.resume('2.7.1');
+  assert.strictEqual(b.calls.at(-1)[0], 'update_resume');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -151,6 +151,7 @@ def main(argv=None):
     parser.add_argument('--data-dir')
     parser.add_argument('--debug', action='store_true', help='enable WebView developer tools')
     parser.add_argument('--elevated', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--finish-update', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--resume', help=argparse.SUPPRESS)
     parser.add_argument('--user-env', help=argparse.SUPPRESS)
     parser.add_argument('--sandbox', nargs='?', const='', metavar='DIR',
@@ -164,6 +165,8 @@ def main(argv=None):
             pass
     data_dir = args.data_dir or default_data_dir()
     demo = args.sandbox is not None
+    if args.finish_update and (demo or args.data_dir or args.debug or args.elevated or args.user_env or args.resume):
+        return 1
     title = APP_NAME + ('（演练环境）' if demo else '')
     # One real window (including its UAC hand-off), plus one isolated practice window.
     # Check first: a second launch must not initialize another simulation on disk.
@@ -171,6 +174,8 @@ def main(argv=None):
     deadline = time.time() + (15 if args.elevated else 0)
     while not instance.acquire():
         if time.time() >= deadline:
+            if args.finish_update:
+                return 0
             if args.resume and not demo:
                 from . import handoff
                 handoff.discard(data_dir, args.resume)
@@ -197,6 +202,21 @@ def _run_window(args, data_dir, title):
         except (RuntimeError, OSError, ValueError) as exc:
             winapi.message_box(f'无法打开演练环境。{exc}', title)
             return 1
+
+    from .auto_update import apply_ready
+    from .installation import Installation
+    from .refresh import RefreshStore
+    store = None
+    if sb is None:
+        installation = Installation.detect(data_dir, debug=args.debug)
+        if installation:
+            store = RefreshStore(data_dir, installation, __version__)
+    if args.finish_update:
+        return 0 if store and store.finish() else 1
+    if store and not args.elevated and not args.resume and not args.user_env and not winapi.is_admin():
+        from .settings import Settings
+        if os.path.lexists(store.root) and apply_ready(Settings(data_dir), store, reopen=True):
+            return 0
 
     if auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
         return 0
@@ -234,7 +254,7 @@ def _run_window(args, data_dir, title):
         return True
 
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
-                      legacy_key_paths=None if sb else legacy_key_paths(data_dir))
+                      legacy_key_paths=None if sb else legacy_key_paths(data_dir), refresh_store=store)
     if sb is None:
         from . import handoff
         handoff.sweep_stale(data_dir)
@@ -252,6 +272,13 @@ def _run_window(args, data_dir, title):
     icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets', 'panxu.ico')
     if not getattr(sys, 'frozen', False) and os.path.isfile(icon):
         options['icon'] = icon
-    with private_storage(data_dir, winapi.is_admin()) as storage:
-        webview.start(storage_path=storage, **options)
+    backend.update_service.start()
+    try:
+        with private_storage(data_dir, winapi.is_admin()) as storage:
+            webview.start(storage_path=storage, **options)
+    finally:
+        stopped = backend.update_service.stop()
+    if (store and stopped and not backend.restart_ui and not backend.jobs.running()
+            and not args.resume and not args.elevated):
+        apply_ready(backend.settings, store, reopen=False)
     return 0

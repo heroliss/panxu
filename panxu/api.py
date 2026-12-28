@@ -34,6 +34,7 @@ from .review_budget import request_limit
 from . import review_sample
 from .chatgpt_accounts import Accounts, Vault
 from .chatgpt_client import ChatGPTClient
+from .auto_update import AutoUpdate, MODES as UPDATE_MODES
 from .updater import LATEST_RELEASE_URL, UpdateChecker, UpdateError, safe_github_url
 from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
@@ -89,7 +90,7 @@ def distribution(executable: str, local: str, *, is_file=os.path.isfile) -> dict
 
 class Backend:
     def __init__(self, data_dir: str, window_provider=None, relaunch=None, sandbox=None, env: dict | None = None,
-                 legacy_key_paths: list[str] | None = None):
+                 legacy_key_paths: list[str] | None = None, *, refresh_store=None):
         """``sandbox``: a sandbox.Sandbox — every system access then goes to the simulation (演练环境).
         ``env`` overrides the base folders (tests). ``legacy_key_paths``: where PanXu 0.x may have
         saved an API key (imported once when no key is configured)."""
@@ -152,6 +153,8 @@ class Backend:
         self.accounts = sandbox.chatgpt_accounts() if sandbox is not None else Accounts(Vault(data_dir))
         self.ai_health = AIHealth(self.settings, self._probe_ai, accounts=self.accounts)
         self.updater = UpdateChecker(self.settings, __version__, self._probe_update)
+        self.update_service = AutoUpdate(self.updater, store=refresh_store if sandbox is None else None,
+                                         busy=lambda: bool(self.jobs.running()), admin=self.admin)
         self.app_dirs = [os.path.dirname(os.path.abspath(__file__)), data_dir]
         if getattr(sys, 'frozen', False):
             self.app_dirs.append(os.path.dirname(sys.executable))
@@ -479,7 +482,7 @@ class Backend:
         return {'jobs': [j for j in self.jobs.running() if j.get('synchronized')],
                 'window': self.window_controls.state(), 'exit_request': self.window_exit.pending(),
                 'ai_health': self.ai_health.status(heartbeat=True),
-                'update': self.updater.status()}
+                'update': self.update_service.status()}
 
     def m_ai_health(self):
         return self.ai_health.status()
@@ -491,13 +494,29 @@ class Backend:
         return self.ai_health.acknowledge(signature)
 
     def m_update_status(self):
-        return self.updater.status()
+        return self.update_service.status()
 
     def m_update_check(self, force: bool = True):
-        return self.updater.check(force=bool(force))
+        return self.update_service.check(force=bool(force))
 
     def m_update_ignore(self, version: str = ''):
-        return self.updater.ignore(str(version or ''))
+        self.updater.ignore(str(version or ''))
+        self.update_service.changed()
+        return self.update_service.status()
+
+    def m_update_resume(self, version: str):
+        state = self.updater.status()
+        if not state['ignored'] or state['latest_version'] != version:
+            raise UserError('版本已经改变，请重新检查')
+        self.settings.update({'update_state': {'ignored_version': ''}})
+        self.update_service.changed()
+        return self.update_service.status()
+
+    def m_update_retry(self, version: str):
+        try:
+            return self.update_service.retry(version)
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
 
     def m_open_update_url(self, kind: str = 'download'):
         status = self.updater.status()
@@ -2425,7 +2444,13 @@ class Backend:
     def m_settings_save(self, changes: dict):
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
-        changes = {k: v for k, v in changes.items() if k not in ('model_profiles', 'update_state')}
+        changes = {k: v for k, v in changes.items() if k not in (
+            'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
+        for key in ('update_mode', 'portable_update_mode'):
+            if key in changes and changes[key] not in UPDATE_MODES:
+                raise UserError('请选择有效的更新方式')
+        if 'update_check_on_start' in changes and type(changes['update_check_on_start']) is not bool:
+            raise UserError('请选择有效的更新方式')
         if isinstance(changes.get('ai'), dict):
             settings = self.settings.get()
             prior = settings['ai']
@@ -2471,6 +2496,8 @@ class Backend:
                 changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
                 edits['send_file_content'] = False
         s = self.settings.update(changes)
+        if {'update_mode', 'portable_update_mode', 'update_check_on_start'}.intersection(changes):
+            self.update_service.changed()
         if 'ai' in changes:
             self.cache.select(s['ai'])
         if 'excluded_paths' in changes:

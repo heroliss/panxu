@@ -252,12 +252,9 @@
       h('span', init.package.kind === 'setup' ? '安装版' : '免安装版'),
       PX.revealButton(init.package.guide, '定位离线指南')),
     '在文件夹中打开 QuickStart.html，查看安装、体检、还原和 AI 连接说明。'));
-    sec5.appendChild(field('版本更新', h('label.inline',
-      PX.switchEl(s.update_check_on_start !== false, (e) => save({ update_check_on_start: e.target.checked }), false, '启动时自动检查新版本'),
-      h('span', '启动时自动检查新版本')),
-    '优先读取盘序下载站的签名清单，失败时尝试作品站和 GitHub。不会发送扫描结果。自动检查间隔 12 小时，手动检查 1 分钟内复用上次成功结果。'));
-    if (PX.updater?.files) sec5.appendChild(field('已下载更新', PX.updater.files(),
-      '显示盘序内下载的安装程序和压缩包。移除前会重新检查文件内容。'));
+    if (PX.updater?.modes) sec5.appendChild(field('更新方式', PX.updater.modes(save)));
+    if (PX.updater?.files) sec5.appendChild(field('手动下载的更新', PX.updater.files(),
+      '这里仅列出你手动下载的文件。自动更新会自行清理临时文件，设置、登录和记录会保留。'));
     sec5.appendChild(field('数据文件夹', h('div.inline', h('span.mono-path.small', init.data_dir),
       PX.revealButton(init.data_dir, '打开')),
     '设置、操作记录和 AI 缓存保存在这里。'));

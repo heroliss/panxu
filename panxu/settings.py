@@ -21,12 +21,16 @@ DEFAULTS = {
     'admin_on_start': True,  # request UAC once; a refusal still opens the app normally
     'ai_check_on_start': True,
     'ai_status_notice': {'signature': '', 'state': '', 'message': '', 'time': 0},
-    'update_check_on_start': True,
+    'update_check_on_start': True,  # retained for upgrades and older portable copies
+    'update_mode': 'default',  # default | auto | notify | manual
+    'portable_update_mode': 'default',
+    'update_prepare': {'version': '', 'retry_at': 0, 'attempt': 0, 'blocked': False, 'message': ''},
+    'portable_update_prepare': {'version': '', 'retry_at': 0, 'attempt': 0, 'blocked': False, 'message': ''},
     'model_profiles': [],  # last non-secret connection options per provider, never login credentials
     'update_state': {
         'checked_at': 0, 'latest_version': '', 'tag_name': '', 'release_url': '', 'download_url': '',
         'asset_name': '', 'asset_size': 0, 'size_label': '', 'published_at': '', 'notes': [], 'ignored_version': '',
-        'packages': [], 'failed_at': 0, 'retry_at': 0, 'limited_until': 0, 'source': '',
+        'failures': 0, 'packages': [], 'failed_at': 0, 'retry_at': 0, 'limited_until': 0, 'source': '',
     },
     'ai': {
         'preset': 'deepseek',
