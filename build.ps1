@@ -4,7 +4,7 @@
   Usage (PowerShell, in the project folder):
       python -m pip install -r requirements.txt pyinstaller
       .\build.ps1                 # or: .\build.ps1 -Python "C:\Python314\python.exe"
-      .\build.ps1 -MakeNSIS "C:\Program Files (x86)\NSIS\makensis.exe"
+      .\build.ps1 -VerifyRelease -MakeNSIS "C:\Program Files (x86)\NSIS\makensis.exe"
 
   An existing dist\PanXu is moved aside (never deleted), because older builds
   kept user data next to the exe.
@@ -13,6 +13,7 @@
 param(
     [string]$Python = 'python',
     [string]$MakeNSIS = '',
+    [switch]$VerifyRelease,
     [switch]$SkipTests
 )
 $ErrorActionPreference = 'Stop'
@@ -139,6 +140,12 @@ Copy-Item -LiteralPath (Join-Path $root 'assets\PanXu.exe.config') -Destination 
 $inventory = Join-Path $build 'payload.nsh'
 Invoke-Python tools\release_files.py inventory $package $inventory
 if ($LASTEXITCODE -ne 0) { throw 'Cannot verify packaged files.' }
+if ($VerifyRelease) {
+    $audit = @('-m', 'tools.release_audit', $package)
+    if ($MakeNSIS) { $audit += @('--compiler', $MakeNSIS) }
+    Invoke-Python @audit
+    if ($LASTEXITCODE -ne 0) { throw 'Third-party release audit failed. Review THIRD_PARTY_NOTICES.md.' }
+}
 $zip = Join-Path $dist "PanXu-$version-win-x64.zip"
 $setup = Join-Path $dist "PanXu-$version-setup-x64.exe"
 $hashes = Join-Path $dist "PanXu-$version-SHA256SUMS.txt"

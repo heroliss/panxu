@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools import release_files as release
+from tools import release_audit as audit, release_files as release
 
 
 class ReleaseInventoryTest(unittest.TestCase):
@@ -18,6 +18,9 @@ class ReleaseInventoryTest(unittest.TestCase):
                      '_internal/pythonnet/runtime/Python.Runtime.dll', '_internal/webview/lib/WebView2Loader.dll',
                      '_internal/pythonnet/runtime/System.Buffers.dll', '_internal/pythonnet/runtime/netstandard.dll',
                      '_internal/pythonnet/runtime/Microsoft.Win32.Primitives.dll', '_internal/VCRUNTIME140.dll',
+                     '_internal/webview/lib/pywebview-android.jar', '_internal/webview/lib/WebBrowserInterop.x86.dll',
+                     '_internal/clr_loader/ffi/dlls/x86/ClrLoader.dll', '_internal/clr_loader/ffi/dlls/amd64/ClrLoader.dll',
+                     '_internal/webview/lib/runtimes/win-x86/native/WebView2Loader.dll',
                      '_internal/ucrtbase.dll', '_internal/api-ms-win-test.dll', 'licenses/example/LICENSE.txt'):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -28,7 +31,8 @@ class ReleaseInventoryTest(unittest.TestCase):
         release.inventory(self.package, self.out)
         script = self.out.read_text('utf-8-sig')
         for name in ('System.Buffers.dll', 'netstandard.dll', 'Microsoft.Win32.Primitives.dll',
-                     'api-ms-win-test.dll', 'ucrtbase.dll'):
+                     'api-ms-win-test.dll', 'ucrtbase.dll', 'pywebview-android.jar', 'WebBrowserInterop.x86.dll',
+                     'x86\\ClrLoader.dll'):
             self.assertNotIn(name, script)
         for name in ('VCRUNTIME140.dll', 'Python.Runtime.dll', 'WebView2Loader.dll', 'LICENSE.txt'):
             self.assertIn(name, script)
@@ -39,6 +43,8 @@ class ReleaseInventoryTest(unittest.TestCase):
         self.assertNotIn('RMDir /', script)
         self.assertNotIn('*', script)
         self.assertIn('File "${PX_PAYLOAD}\\PanXu.exe"', script)
+        self.assertIn('amd64\\ClrLoader.dll', script)
+        self.assertIn('win-x86\\native\\WebView2Loader.dll', script)
         self.assertLess(script.index('RMDir "$Work\\_internal\\pythonnet\\runtime"'),
                         script.index('RMDir "$Work\\_internal"'))
         with self.assertRaises(ValueError):
@@ -58,3 +64,25 @@ class ReleaseInventoryTest(unittest.TestCase):
         os.link(self.source / 'LICENSE', self.source / 'alias.txt')
         with self.assertRaises(ValueError):
             release.stage(self.source, self.package)
+
+    def test_notice_audit_rejects_undeclared_duplicate_and_changed_bytes(self):
+        paths = list(release.files(self.source))
+        path = self.source / 'licenses/example/LICENSE.txt'
+        entry = {'path': 'licenses/example/LICENSE.txt', 'bytes': path.stat().st_size, 'sha256': audit.digest(path)}
+        audit.verify_notices(self.source, paths, {'files': [entry]})
+        for records in ([], [entry, entry], [entry, dict(entry, path='licenses/unknown')]):
+            with self.subTest(count=len(records)), self.assertRaises(ValueError):
+                audit.verify_notices(self.source, paths, {'files': records})
+        path.write_text('changed', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'notice changed'):
+            audit.verify_notices(self.source, paths, {'files': [entry]})
+
+    def test_checked_in_license_inventory_matches_each_notice(self):
+        import json
+        root = Path(__file__).resolve().parents[1]
+        paths = [p.relative_to(root) for p in (root / 'licenses').rglob('*') if p.is_file()]
+        manifest = json.loads((root / audit.MANIFEST).read_text('utf-8'))
+        audit.verify_notices(root, paths, manifest)
+        self.assertTrue(manifest['binary_inventory'])
+        for binary in manifest['binary_inventory']:
+            self.assertFalse(release.omit(Path(binary['path'])))

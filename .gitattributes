@@ -6,3 +6,6 @@
 *.ico binary
 LICENSE -text
 licenses/third-party/** -text
+# Keep the manifest's CRLF and the compiler's upstream license verbatim.
+licenses/third-party/manifest.json whitespace=cr-at-eol
+licenses/third-party/nsis/COPYING.txt -whitespace

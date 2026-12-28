@@ -9,6 +9,13 @@ import shutil
 import stat
 
 
+_OTHER_PLATFORMS = {
+    '_internal/webview/lib/pywebview-android.jar',
+    '_internal/webview/lib/webbrowserinterop.x86.dll',
+    '_internal/clr_loader/ffi/dlls/x86/clrloader.dll',
+}
+
+
 def system_runtime(relative: Path) -> bool:
     """Use Windows 10/11 UCRT and the installed .NET Framework facades.
 
@@ -23,6 +30,12 @@ def system_runtime(relative: Path) -> bool:
         return name in ('netstandard.dll', 'microsoft.win32.primitives.dll') or (
             name.startswith('system.') and name.endswith('.dll'))
     return False
+
+
+def omit(relative: Path) -> bool:
+    # pywebview's Edge backend resolves *all* WebView2 runtime directories
+    # at startup, even in an x64 process. Retain those exact SDK files.
+    return system_runtime(relative) or relative.as_posix().lower() in _OTHER_PLATFORMS
 
 
 def _inspect(path: Path, folder: bool):
@@ -62,18 +75,18 @@ def stage(source: Path, target: Path):
     target.mkdir(parents=True)
     omitted = []
     for rel in paths:
-        if system_runtime(rel):
+        if omit(rel):
             omitted.append(rel)
             continue
         (target / rel.parent).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / rel, target / rel)
-    print(f'Staged {len(paths) - len(omitted)} files, omitted {len(omitted)} system runtime files.')
+    print(f'Staged {len(paths) - len(omitted)} files, omitted {len(omitted)} platform files.')
 
 
 def inventory(root: Path, out: Path):
     paths = list(files(root))
     required = {Path(n) for n in ('PanXu.exe', 'PanXu.exe.config', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')}
-    if not required <= set(paths) or any(system_runtime(p) for p in paths):
+    if not required <= set(paths) or any(omit(p) for p in paths):
         raise ValueError('Incomplete application or unexpected system runtime files.')
     dirs = sorted({d for p in paths for d in p.parents if d.parts}, key=lambda d: (len(d.parts), d.as_posix()))
     kb = (sum((root / p).stat().st_size for p in paths) + 1023) // 1024
