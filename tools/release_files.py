@@ -97,6 +97,13 @@ def inventory(root: Path, out: Path):
         lines.append(f'  SetOutPath "$Stage{path}"')
         for p in (p for p in paths if p.parent == d):
             lines.append(f'  File "${{PX_PAYLOAD}}{path}\\{p.name}"')
+    lines.extend(['!macroend', '', '!macro PXCheckStage'])
+    # Reject incomplete or skipped files while the old version is still active.
+    for p in paths:
+        size = (root / p).stat().st_size
+        if size > 0x7fffffff:
+            raise ValueError('Installer file exceeds the seek limit.')
+        lines.append('  !insertmacro PXCheckLength "$Stage\\' + p.as_posix().replace('/', '\\') + f'" {size}')
     lines.extend(['!macroend', '', '!macro PXVerify'])
     # Guard each known directory before touching any of its children.
     # Never consume a list of deletion targets from an existing installation.

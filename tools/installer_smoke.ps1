@@ -40,6 +40,17 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid application version.'
 $helper = Join-Path $PSScriptRoot 'release_files.py'
 & $Python $helper inventory $Package $payload
 if ($LASTEXITCODE) { throw 'Could not verify package.' }
+# Fault injection in the private test payload only. Simulate a truncated file
+# before the unchanged installer verifies the staging folder.
+$inventory = [IO.File]::ReadAllText($payload)
+if (-not $inventory.Contains('!macro PXCheckStage')) { throw 'Missing staging check.' }
+$failure = @'
+!macro PXCheckStage
+  IfFileExists "$INSTDIR\simulate-short-file" 0 +3
+  FileOpen $7 "$Stage\QuickStart.html" w
+  FileClose $7
+'@
+[IO.File]::WriteAllText($payload, $inventory.Replace('!macro PXCheckStage', $failure), [Text.UTF8Encoding]::new($true))
 $nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_ICON=$icon", "/DPX_PAYLOAD=$Package",
     "/DPX_INVENTORY=$payload", "/DPX_OUT=$setup", "/DPX_VERSION=$version", "/DPX_TEST=$nonce", $src)
 & $MakeNSIS @nsargs
@@ -86,6 +97,16 @@ $shell = New-Object -ComObject WScript.Shell
 if ($shell.CreateShortcut($link).TargetPath -ne (Join-Path $app 'PanXu.exe') -or
         (Test-Path -LiteralPath (Join-Path $trial 'desktop.lnk'))) { throw 'Shortcut test failed.' }
 $marker = Join-Path $app 'PanXu.install'
+$fault = Join-Path $trial 'simulate-short-file'
+[IO.File]::WriteAllText($fault, $nonce)
+Invoke-TestSetup $setup 16
+if ((Get-FileHash -LiteralPath (Join-Path $app 'QuickStart.html')).Hash -ne
+        (Get-FileHash -LiteralPath (Join-Path $Package 'QuickStart.html')).Hash -or
+        @(Get-ChildItem -LiteralPath $trial -Directory -Filter 'incoming-*').Count) {
+    throw 'Failed staging changed the installed copy or left partial files.'
+}
+Assert-TestFile $fault $trial
+Remove-Item -LiteralPath $fault
 $original = [IO.File]::ReadAllBytes($marker)
 try {
     [IO.File]::WriteAllText($marker, "[PanXu]`r`nProduct=heroliss.panxu.1`r`nVersion=99.9.9`r`n", [Text.Encoding]::ASCII)
@@ -112,11 +133,30 @@ foreach ($item in Get-ChildItem -LiteralPath $Package -Recurse -File) {
 Invoke-TestSetup $uninstall 0
 if ((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $link) -or
         [IO.File]::ReadAllText($note) -ne $nonce) { throw 'Uninstall test failed.' }
-foreach ($known in @($note, $setup, $payload)) {
-    Assert-TestFile $known $(if ($known -eq $note) { $trial } else { $work })
+$alternate = Join-Path $trial 'menu-alt.lnk'
+[IO.File]::WriteAllText($link, $nonce)
+Invoke-TestSetup $setup 0
+Invoke-TestSetup $setup 0
+if ((Get-ItemProperty -LiteralPath $reg).MenuShortcut -ne 2 -or
+        $shell.CreateShortcut($alternate).TargetPath -ne (Join-Path $app 'PanXu.exe')) {
+    throw 'Missing fallback shortcut.'
+}
+Invoke-TestSetup $uninstall 0
+if ((Test-Path -LiteralPath $alternate) -or [IO.File]::ReadAllText($link) -ne $nonce) {
+    throw 'Uninstaller did not preserve the existing menu entry.'
+}
+[IO.File]::WriteAllText($alternate, $nonce)
+Invoke-TestSetup $setup 0
+Invoke-TestSetup $uninstall 0
+if ([IO.File]::ReadAllText($link) -ne $nonce -or [IO.File]::ReadAllText($alternate) -ne $nonce -or
+        (Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $reg)) {
+    throw 'Install or uninstall touched a pre-existing link.'
+}
+foreach ($known in @($note, $link, $alternate, $setup, $payload)) {
+    Assert-TestFile $known $(if ($known -in @($setup, $payload)) { $work } else { $trial })
     Remove-Item -LiteralPath $known
 }
 Remove-EmptyTestDirectory $left[0].FullName
 Remove-EmptyTestDirectory $trial
 Remove-EmptyTestDirectory $work
-Write-Output "Installer OK: locks, existing data, /D guard, registry, shortcuts, downgrade guard, upgrade, $count SHA-256 matches, uninstall."
+Write-Output "Installer OK: locks, existing data, /D guard, registry, shortcut conflicts, downgrade guard, truncated file, upgrade, $count SHA-256 matches, uninstall."

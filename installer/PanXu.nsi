@@ -39,9 +39,10 @@ VIAddVersionKey /LANG=2052 "FileVersion" "${PX_VERSION}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${PX_VERSION}"
 !define MUI_ICON "${PX_ICON}"
 !define MUI_UNICON "${PX_ICON}"
+Var MenuNotice
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "安装${TITLE} ${PX_VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "盘序帮助你检查磁盘空间、识别重复文件和核对清理建议。$\r$\n$\r$\n程序会安装到当前用户的应用目录，添加开始菜单入口。可在下一步选择桌面快捷方式。$\r$\n$\r$\n升级将保留设置、登录与操作记录。安装过程不扫描磁盘，也不启动清理任务。"
+!define MUI_WELCOMEPAGE_TEXT "盘序帮助你检查磁盘空间、识别重复文件和核对清理建议。$\r$\n$\r$\n程序安装到当前用户的应用目录，添加开始菜单入口。可在选择组件时添加桌面快捷方式。$\r$\n$\r$\n升级保留设置、登录与操作记录。安装过程不扫描磁盘，也不启动清理任务。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${PX_PAYLOAD}\LICENSE"
 !define MUI_COMPONENTSPAGE_TEXT_TOP "安装位置为 $INSTDIR\app。可选择是否额外创建桌面快捷方式。"
@@ -54,7 +55,7 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${PX_VERSION}"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\app\QuickStart.html"
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "阅读离线使用指南"
-!define MUI_FINISHPAGE_TEXT "以后可从开始菜单打开盘序。$\r$\n$\r$\n体检只查看结果。清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若缺少 WebView2 运行时，请参阅离线指南。"
+!define MUI_FINISHPAGE_TEXT "$MenuNotice$\r$\n$\r$\n体检只查看结果。清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若缺少 WebView2 运行时，请参阅离线指南。"
 !insertmacro MUI_PAGE_FINISH
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除盘序程序和本次安装的快捷方式。$\r$\n$\r$\n个人设置、登录、密钥、更新包与操作记录保留在 $LOCALAPPDATA\PanXu。需要退出账号时，请先取消卸载并在盘序设置中退出。"
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -67,6 +68,8 @@ Var Backup
 Var Work
 Var MenuLink
 Var DeskLink
+Var MenuAlt
+Var DeskAlt
 Var MainLock
 Var DemoLock
 Var HadApp
@@ -106,6 +109,18 @@ Var ActiveVersion
   ${EndIf}
 !macroend
 
+!macro PXCheckLength PATH EXPECTED
+  ClearErrors
+  FileOpen $3 "${PATH}" r
+  IfErrors fail
+  FileSeek $3 0 END $4
+  FileClose $3
+  IfErrors fail
+  ${If} $4 != ${EXPECTED}
+    Goto fail
+  ${EndIf}
+!macroend
+
 !macro PXLock NAME HANDLE
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\${MUTEX}-${NAME}") p.r0 ?e'
   Pop $1
@@ -131,11 +146,15 @@ Var ActiveVersion
     !insertmacro PXCheckDir "$TEMP"
     StrCpy $MenuLink "$INSTDIR\menu.lnk"
     StrCpy $DeskLink "$INSTDIR\desktop.lnk"
+    StrCpy $MenuAlt "$INSTDIR\menu-alt.lnk"
+    StrCpy $DeskAlt "$INSTDIR\desktop-alt.lnk"
   !else
     !insertmacro PXCheckDir "$LOCALAPPDATA"
     !insertmacro PXCheckDir "$LOCALAPPDATA\Programs"
     StrCpy $MenuLink "$SMPROGRAMS\盘序.lnk"
     StrCpy $DeskLink "$DESKTOP\盘序.lnk"
+    StrCpy $MenuAlt "$SMPROGRAMS\盘序（安装版）.lnk"
+    StrCpy $DeskAlt "$DESKTOP\盘序（安装版）.lnk"
   !endif
   !insertmacro PXCheckDir "$INSTDIR"
   !insertmacro PXCheckDir "$INSTDIR\app"
@@ -210,8 +229,20 @@ FunctionEnd
 !insertmacro PXCleanup ""
 !insertmacro PXCleanup "un."
 
-!macro PXShortcut PATH FLAG
-  ; Never replace an existing link, including one belonging to another program.
+!macro PXShortcut PATH ALT FLAG
+  ; Keep the name chosen during first install and never adopt a pre-existing link.
+  ClearErrors
+  ReadRegDWORD $6 HKCU "${KEY}" "${FLAG}"
+  ${If} $6 == 2
+    StrCpy ${PATH} "${ALT}"
+  ${ElseIf} $6 != 1
+    StrCpy $6 1
+    System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i.r8'
+    ${If} $8 != -1
+      StrCpy ${PATH} "${ALT}"
+      StrCpy $6 2
+    ${EndIf}
+  ${EndIf}
   System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i.r8 ?e'
   Pop $9
   ${If} $8 == -1
@@ -219,7 +250,7 @@ FunctionEnd
     ClearErrors
     CreateShortcut "${PATH}" "$INSTDIR\app\PanXu.exe" "" "$INSTDIR\app\PanXu.exe" 0 SW_SHOWNORMAL "" "盘序 · 磁盘清理助手"
     ${IfNot} ${Errors}
-      WriteRegDWORD HKCU "${KEY}" "${FLAG}" 1
+      WriteRegDWORD HKCU "${KEY}" "${FLAG}" $6
     ${EndIf}
   ${EndIf}
 !macroend
@@ -273,6 +304,7 @@ Section "盘序主程序与开始菜单入口" Main
   Goto fail
   IfFileExists "$Stage\Uninstall.exe" +2
   Goto fail
+  !insertmacro PXCheckStage
   ${If} $HadApp == 1
     ClearErrors
     Rename "$INSTDIR\app" "$Backup"
@@ -297,7 +329,14 @@ Section "盘序主程序与开始菜单入口" Main
     Goto restore
   ${EndIf}
   SetOutPath "$INSTDIR\app"
-  !insertmacro PXShortcut "$MenuLink" "MenuShortcut"
+  !insertmacro PXShortcut "$MenuLink" "$MenuAlt" "MenuShortcut"
+  ReadRegDWORD $5 HKCU "${KEY}" "MenuShortcut"
+  StrCpy $MenuNotice "开始菜单入口未添加。请在安装目录打开 PanXu.exe。"
+  ${If} $5 == 1
+    StrCpy $MenuNotice "以后可从开始菜单打开盘序。"
+  ${ElseIf} $5 == 2
+    StrCpy $MenuNotice "已保留同名入口，请从开始菜单打开「盘序（安装版）」。"
+  ${EndIf}
   ${If} $HadApp == 1
     StrCpy $Work "$Backup"
     Call RemoveFiles
@@ -315,7 +354,7 @@ complete:
 SectionEnd
 
 Section /o "桌面快捷方式" Desk
-  !insertmacro PXShortcut "$DeskLink" "DesktopShortcut"
+  !insertmacro PXShortcut "$DeskLink" "$DeskAlt" "DesktopShortcut"
 SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${Main} "仅安装到当前用户。已安装该版本时将修复程序文件。"
@@ -333,10 +372,16 @@ Section "Uninstall"
   ${If} $5 = 1
     StrCpy $Work "$MenuLink"
     Call un.RemoveLink
+  ${ElseIf} $5 = 2
+    StrCpy $Work "$MenuAlt"
+    Call un.RemoveLink
   ${EndIf}
   ReadRegDWORD $5 HKCU "${KEY}" "DesktopShortcut"
   ${If} $5 = 1
     StrCpy $Work "$DeskLink"
+    Call un.RemoveLink
+  ${ElseIf} $5 = 2
+    StrCpy $Work "$DeskAlt"
     Call un.RemoveLink
   ${EndIf}
   StrCpy $Work "$Backup"

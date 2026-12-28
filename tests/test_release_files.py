@@ -40,6 +40,8 @@ class ReleaseInventoryTest(unittest.TestCase):
         self.assertEqual(script.count('  File "'), count)
         self.assertEqual(script.count('  Delete "'), count)
         self.assertEqual(script.count('  !insertmacro PXGuardFile "'), count)
+        self.assertEqual(script.count('  !insertmacro PXCheckLength "'), count)
+        self.assertIn('!insertmacro PXCheckLength "$Stage\\QuickStart.html" 7', script)
         self.assertNotIn('RMDir /', script)
         self.assertNotIn('*', script)
         self.assertIn('File "${PX_PAYLOAD}\\PanXu.exe"', script)
