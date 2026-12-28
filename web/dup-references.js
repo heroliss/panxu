@@ -69,7 +69,8 @@
         h('input', { type: 'radio', name: 'review-mode', checked: value === mode, 'aria-label': label,
           onchange: () => { mode = value; } }),
         h('span', h('b', label), h('span.small.muted', detail))))),
-      h('p.small.muted', '可收起进度或随时暂停。走完可查范围、没有进展或达到上限时自动停止。'));
+      h('p.small.muted', '可以收起进度或随时暂停。查完可读范围、整轮没有进展或达到上限时停止。'),
+      !largeOnly ? h('p.small.muted', '连续补查时，同一目录最多同时读取 4 个小文件。若电脑正忙，可先缩小补查范围。') : null);
     const ok = await PX.confirm({ title: largeOnly ? `${resume ? '继续' : '补查'}较大文本 · ${keys.length} 个位置`
       : resume ? '接着核对工程引用' : single ? '只补查这个位置的引用' : `补查 ${keys.length} 个工程位置`,
       ok: resume ? '继续补查' : largeOnly ? '开始查阅较大文本' : '开始补查', wide: !single, body: h('div',
@@ -87,10 +88,14 @@
     if (!ok || generation !== revision || !PX.isCurrent('dups') || PX.workBlocked() || previous !== session) return;
     parent?.close();
     let id, stopping = false, dialog = null, foreground;
-    const status = h('p.small.muted', { role: 'status' }, '正在检查可读取范围…');
-    const phase = h('b', '准备核对所选位置');
+    const status = h('p.small.muted', '正在检查可读取范围…');
+    const phase = h('b', { role: 'status' }, '准备核对所选位置');
+    const location = h('div.ref-current.small.muted', { hidden: true });
+    const pace = PX.referencePace(performance.now());
+    const activity = h('div.ref-pace.num');
     const meter = h('progress.ref-meter', { max: keys.length, 'aria-label': '已走完的工程位置' });
-    const body = h('div', single ? heading(files[0].place_root) : null, phase, meter, status,
+    const body = h('div', single ? heading(files[0].place_root) : null, phase, meter, activity, status, location,
+      !single ? h('p.small.muted', '进度条按位置计数。一个大型工程可能比许多小工程更费时。') : null,
       h('p.small.muted', '收起后可继续浏览结果，从顶部查看进度或暂停。关闭盘序会结束本次补查。'));
     const updateHint = (running) => {
       for (const hint of document.querySelectorAll('[data-review-hint]')) {
@@ -118,8 +123,16 @@
         extended: mode === 'extended' };
       result = await PX.api.run('dup_references', params, (p) => {
         const current = p.batches > 1 ? `第 ${p.batch} 轮，上限 ${p.batches} 轮 · ` : '';
-        phase.textContent = current + (p.total ? `已走完 ${p.done || 0} / ${p.total} 个可查位置` : '正在查阅工程文件');
+        const title = current + (p.total ? `已走完 ${p.done || 0} / ${p.total} 个可查位置` : '正在查阅工程文件');
+        if (phase.textContent !== title) phase.textContent = title;
         if (p.total && !single) { meter.max = p.total; meter.value = p.done || 0; }
+        activity.textContent = pace(p, performance.now());
+        if (!single && !!p.current) {
+          const path = PX.displayPath(p.current);
+          location.hidden = false;
+          location.title = path;
+          location.textContent = '当前位置　' + path;
+        } else location.hidden = true;
         status.textContent = `已查阅 ${fmt.count(p.searched || 0)} 个文件 · ${fmt.bytes(p.bytes || 0)}`
           + (p.steps > p.searched ? ` · 已处理 ${fmt.count(p.steps)} 个文件和目录` : '');
       }, (job) => { id = job; if (stopping) PX.api.cancel(job).catch(PX.fail); });

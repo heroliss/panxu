@@ -284,6 +284,15 @@ assert.strictEqual(refRow.status, '部分完成');
 assert.match(refRow.note, /工程引用.*7 \/ 12/);
 assert.match(PX.referenceNote({ references_complete: false }), /未核对完/);
 assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
+{
+  const pace = PX.referencePace(1000);
+  const p = { total: 177, done: 176, searched: 270000, steps: 300000 };
+  assert.strictEqual(pace(p, 1000), '本次用时 0:00');
+  assert.match(pace({ ...p, searched: 270120 }, 11000), /近 10 秒新查阅 120 个文件/);
+  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 26000), /近 15 秒新检查 31 个目录或文件/);
+  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 41000), /近 15 秒暂无新计数/);
+  assert.strictEqual(pace({ searched: 3, steps: 4 }, 3724000), '本次用时 1:02:03');
+}
 const skippedRef = { ref_key: 'session', place_root: 'D:\\code', refs: { complete: false, issues: ['timeout', 'large'] } };
 assert(PX.canReviewRefs(skippedRef));
 assert(PX.canReviewRefs({ ...skippedRef, refs: { complete: false, issues: ['location_limit'] } }));

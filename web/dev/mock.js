@@ -767,7 +767,14 @@
       return { reports, complete: Object.values(reports).every((row) => row.complete),
         skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
         added_files: (p.resume_id ? 102 : searched) * keys.size, resume_id: finished ? '' : 'resume-example' };
-    }, (f) => ({ phase: 'refs', searched: Math.floor(f * 312) })),
+    }, (f) => {
+      const total = p.ref_keys?.length || 1;
+      const files = Math.floor(f * total * (p.large_only ? 1 : 312));
+      const done = Math.floor(f * total), key = p.ref_keys?.[done] || p.ref_key;
+      const current = duplicateResult.groups.flatMap((g) => g.files).find((file) => file.ref_key === key)?.place_root;
+      return { phase: 'refs', current, searched: files, steps: files + 36,
+        bytes: f * total * 4 * MB, total, done, batch: 1, batches: p.extended ? 160 : p.continuous ? 12 : 1 };
+    }),
     dup_continue: () => job(12, () => {
       duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },

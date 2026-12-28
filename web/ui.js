@@ -557,6 +557,28 @@
     const allowed = new Set(ready);
     return { shown, actionable: shown.filter((row) => allowed.has(row)) };
   };
+  // A single large project can outlast hundreds of small ones. Show measured
+  // progress for this run, including work on folders with no eligible text.
+  PX.referencePace = (started) => {
+    const history = [];
+    return (p, now) => {
+      const elapsed = Math.max(0, Math.floor((now - started) / 1000));
+      const time = elapsed < 3600 ? PX.fmt.clock(elapsed)
+        : `${Math.floor(elapsed / 3600)}:${PX.fmt.clock(elapsed % 3600).padStart(5, '0')}`;
+      const files = p.searched || 0, steps = p.steps || 0;
+      if (history.length && (files < history.at(-1).files || steps < history.at(-1).steps)) history.length = 0;
+      if (!history.length || elapsed !== history.at(-1).elapsed) history.push({ elapsed, files, steps });
+      while (history.length > 1 && history[1].elapsed <= elapsed - 15) history.shift();
+      const first = history[0], span = elapsed - first.elapsed;
+      let recent = '';
+      if (span >= 2) {
+        if (files > first.files) recent = `近 ${span} 秒新查阅 ${PX.fmt.count(files - first.files)} 个文件`;
+        else if (steps > first.steps) recent = `近 ${span} 秒新检查 ${PX.fmt.count(steps - first.steps)} 个目录或文件`;
+        else if (span >= 15) recent = `近 ${span} 秒暂无新计数，等待本机读取`;
+      }
+      return [`本次用时 ${time}`, recent].filter(Boolean).join(' · ');
+    };
+  };
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
   PX.duplicateProgress = (p, previous = 0, resuming = false) => {
     const count = PX.fmt.count, part = p.total ? Math.min(1, (p.done || 0) / p.total) : 0;
