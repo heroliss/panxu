@@ -1076,8 +1076,8 @@
   function iconImg(url) { return h('img.file-ic', { src: url, alt: '', 'aria-hidden': 'true', draggable: false }); }
   async function loadIcons() {
     iconTimer = null;
-    const keys = [...iconWanted];
-    iconWanted.clear();
+    const keys = [...iconWanted].slice(0, 180);
+    for (const k of keys) iconWanted.delete(k);
     const types = keys.filter((k) => !k.startsWith('file:'));
     const files = keys.filter((k) => k.startsWith('file:')).map((k) => k.slice(5));
     let got = {};
@@ -1095,11 +1095,13 @@
     } catch (e) { /* placeholders stay */ }
     for (const k of keys) {
       iconCache.set(k, got[k] || null);
-      if (!got[k]) continue;
-      for (const el of document.querySelectorAll('[data-icon-key]')) {
-        if (el.dataset.iconKey === k) el.replaceWith(iconImg(got[k]));
-      }
+      if (iconCache.size > 768) iconCache.delete(iconCache.keys().next().value);
     }
+    for (const el of document.querySelectorAll('[data-icon-key]')) {
+      const url = got[el.dataset.iconKey];
+      if (url) el.replaceWith(iconImg(url));
+    }
+    if (iconWanted.size && !iconTimer) iconTimer = setTimeout(loadIcons, 30);
   }
   PX.fileIcon = function (path, isDir) {
     const key = iconKey(path, isDir);

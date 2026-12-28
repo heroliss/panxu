@@ -23,6 +23,7 @@ class AIHealth:
         self._active = None
         self._result = None
         self._done = threading.Condition(self._lock)
+        self._read_at = None
 
     def configuration(self):
         ai = self.settings.get()['ai']
@@ -59,10 +60,20 @@ class AIHealth:
                            'help': '基础扫描仍可使用；配置并测试模型后，才能使用 AI 分析和问 AI。',
                            'model': ai.get('model', ''), 'preset': ai['preset'], 'signature': signature}
 
-    def status(self):
-        config = self.configuration()
+    def status(self, *, heartbeat=False):
+        # The activity poll runs every second. Reuse just public status between
+        # polls. Explicit checks, settings refresh and model requests always
+        # read the current credentials. Never cache the secret for this purpose.
+        now = self.clock()
         with self._lock:
-            self._sync(config)
+            refresh = (not heartbeat or self._read_at is None or not self._state
+                       or not 0 <= now - self._read_at < 30)
+        if refresh:
+            config = self.configuration()
+            with self._lock:
+                self._sync(config)
+                self._read_at = now
+        with self._lock:
             s = dict(self._state)
         notice = self.settings.get().get('ai_status_notice')
         if not isinstance(notice, dict):

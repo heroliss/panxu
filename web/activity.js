@@ -86,6 +86,7 @@
   PX.finishJob = (done, fromCaller) => {
     if (done.kind === 'ai_ask' || finished.has(done.id)) return;
     finished.add(done.id);
+    if (finished.size > 256) finished.delete(finished.values().next().value);
     const origin = done.originPage || jobOrigin[done.id] || null;
     delete jobOrigin[done.id];
     if (job?.id === done.id) job = null;

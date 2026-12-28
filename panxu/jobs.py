@@ -161,6 +161,17 @@ class JobManager:
             return {'id': job_id, 'status': 'missing'}
         return job.snapshot()
 
+    def received(self, job_id: str) -> bool:
+        """The initiating view received the result. Keep status for late activity polls."""
+        job = self.get(job_id)
+        if job:
+            with job._lock:
+                if job.finished is not None:
+                    job.result = None
+                    job.progress = {}
+                    return True
+        return False
+
     def cancel(self, job_id: str) -> bool:
         job = self.get(job_id)
         if job and job.status == 'running':
@@ -170,6 +181,7 @@ class JobManager:
 
     def running(self, group: str | None = None) -> list[dict]:
         with self._lock:
+            self._prune()
             return [j.snapshot() for j in self._jobs.values() if j.status == 'running' and (group is None or j.group == group)]
 
     def stop(self, group: str | None = None, timeout: float = 8.0) -> bool:

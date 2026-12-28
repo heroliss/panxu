@@ -16,6 +16,7 @@ import sys
 import time
 import uuid
 from contextlib import nullcontext
+from functools import lru_cache
 
 from . import APP_NAME, __version__, ai_client, checkup, fsops, insights, itemfacts, paths, winapi
 from .analyst import FILE_BATCH, Analyst, VerdictCache
@@ -129,8 +130,8 @@ class Backend:
         self.dup_ai: dict[str, dict] = {}   # duplicate copy -> the model's advice (Analyst.review_duplicates)
         self.plan: dict | None = None
         self._app_index: tuple[float, list] | None = None
-        self._icons: dict[tuple, str | None] = {}
-        self._type_icons: dict[str, str | None] = {}
+        self._icon = lru_cache(maxsize=512)(_file_icon)
+        self._type_icon = lru_cache(maxsize=256)(_type_icon)
         self._window = window_provider
         self.window_controls = WindowControls(window_provider, self.jobs.running,
                                               lambda: self.settings.get()['minimize_to_tray'])
@@ -458,10 +459,13 @@ class Backend:
     def m_job(self, job_id: str):
         return self.jobs.status(job_id)
 
+    def m_job_received(self, job_id: str):
+        return self.jobs.received(job_id)
+
     def m_activity(self):
         return {'jobs': [j for j in self.jobs.running() if j.get('synchronized')],
                 'window': self.window_controls.state(), 'exit_request': self.window_exit.pending(),
-                'ai_health': self.ai_health.status(),
+                'ai_health': self.ai_health.status(heartbeat=True),
                 'update': self.updater.status()}
 
     def m_ai_health(self):
@@ -1674,17 +1678,6 @@ class Backend:
         except ValueError as exc:
             raise UserError(str(exc)) from None
 
-    def _icon(self, path: str, index: int = 0) -> str | None:
-        from . import icons
-        key = (paths.key(path), index)
-        if key not in self._icons:
-            try:
-                png = icons.file_icon(path, index)
-            except (OSError, ValueError):
-                png = None
-            self._icons[key] = icons.data_url(png) if png else None
-        return self._icons[key]
-
     def m_app_icons(self, ids: list):
         """{app id: PNG data URL} for the given programs; programs without a usable icon are left out."""
         wanted = {str(i) for i in ids or []}
@@ -1708,18 +1701,12 @@ class Backend:
 
     def m_type_icons(self, kinds: list):
         """{'.pdf' | 'folder': PNG data URL}: the icon Explorer shows for a file type, for file lists."""
-        from . import icons
         out = {}
         for k in (kinds or [])[:200]:
             k = str(k).lower()
-            if k not in self._type_icons:
-                try:
-                    png = icons.type_icon(k)
-                except (OSError, ValueError):
-                    png = None
-                self._type_icons[k] = icons.data_url(png) if png else None
-            if self._type_icons[k]:
-                out[k] = self._type_icons[k]
+            url = self._type_icon(k)
+            if url:
+                out[k] = url
         return out
 
     def m_apps_measure_all(self):
@@ -2544,6 +2531,24 @@ class Backend:
     def m_ai_clear_cache(self):
         self.cache.clear()
         return True
+
+
+def _file_icon(path: str, index: int = 0) -> str | None:
+    from . import icons
+    try:
+        data = icons.file_icon(path, index)
+        return icons.data_url(data) if data else None
+    except (OSError, ValueError):
+        return None
+
+
+def _type_icon(kind: str) -> str | None:
+    from . import icons
+    try:
+        data = icons.type_icon(kind)
+        return icons.data_url(data) if data else None
+    except (OSError, ValueError):
+        return None
 
 
 class _NoCallClient:

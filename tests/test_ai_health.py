@@ -24,6 +24,25 @@ class HealthTest(TempDirTest):
     def key(self):
         self.settings.set_secret('ai_key:deepseek', 'test-secret')
 
+    def test_window_poll_reuses_public_health_without_repeated_secret_access(self):
+        self.key()
+        with patch.object(self.settings, 'get_secret', wraps=self.settings.get_secret) as read:
+            first = self.health.status()
+            for _ in range(29):
+                self.now += 1
+                self.assertEqual(first, self.health.status(heartbeat=True))
+            self.assertEqual(read.call_count, 1)
+            self.now += 1
+            self.health.status(heartbeat=True)
+            self.assertEqual(read.call_count, 2)
+            self.settings.update({'ai': {'model': 'changed'}})
+            updated = self.health.status()
+            self.assertNotEqual(first['signature'], updated['signature'])
+            self.assertEqual(self.health.status(heartbeat=True)['model'], 'changed')
+            self.assertEqual(read.call_count, 3)
+        self.assertNotIn('test-secret', str(vars(self.health)))
+        self.assertFalse(self.calls)
+
     def test_only_plan_limit_links_to_chatgpt_usage(self):
         error = AIError('test')
         error.status = 429

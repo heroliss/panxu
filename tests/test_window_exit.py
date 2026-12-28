@@ -53,6 +53,21 @@ class WindowExitTest(unittest.TestCase):
         with self.assertRaises(UserError):
             self.jobs.start('delete', lambda j: True)
 
+    def test_job_results_are_released_only_after_delivery(self):
+        job = self.start('checkup')
+        self.assertFalse(self.jobs.received(job.id))
+        self.assertTrue(self.jobs.stop())
+        snapshot = self.jobs.status(job.id)
+        self.assertEqual(snapshot['result'], {'result': 12})
+        self.assertTrue(self.jobs.received(job.id))
+        self.assertEqual(snapshot['result'], {'result': 12})
+        self.assertIsNone(self.jobs.status(job.id)['result'])
+        self.assertEqual(self.jobs.status(job.id)['status'], 'done')
+        self.assertFalse(job.progress)
+        job.finished -= self.jobs.KEEP_SECONDS + 1
+        self.assertFalse(self.jobs.running())
+        self.assertEqual(self.jobs.status(job.id)['status'], 'missing')
+
     def test_stay_and_tray_then_stop_after_recording_progress(self):
         job = self.start()
         ticket = self.prompt()

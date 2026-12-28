@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 import uuid
 
@@ -79,15 +80,31 @@ def _file(data_dir, ticket):
     return os.path.join(data_dir, 'restart-' + ticket[:32] + '.json.gz')
 
 
-def _sweep_stale(data_dir: str) -> None:
+def _ordinary(filename):
+    if fsops.has_reparse_ancestor(filename):
+        return False
+    st = os.lstat(filename)
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def sweep_stale(data_dir: str) -> None:
+    """Only expired, single-use hand-offs, never a similarly named archive or link."""
     now = time.time()
+    if fsops.has_reparse_ancestor(data_dir):
+        return
     try:
         with os.scandir(data_dir) as it:
             for e in it:
-                if e.name.startswith('restart-') and e.name.endswith('.json.gz'):
+                if re.fullmatch(r'restart-[0-9a-f]{32}\.json\.gz', e.name):
                     try:
-                        if now - e.stat(follow_symlinks=False).st_mtime > TTL:
-                            os.unlink(e.path)
+                        if not _ordinary(e.path) or now - e.stat(follow_symlinks=False).st_mtime <= TTL:
+                            continue
+                        # Gzip stores the original base name in our generated files.
+                        with open(e.path, 'rb') as stream:
+                            header = stream.read(80)
+                        if header.startswith(b'\x1f\x8b\x08\x08') and header[10:].startswith(
+                                e.name[:-3].encode('ascii') + b'\x00'):
+                            fsops.remove_file(e.path, fsops.DeleteStats())
                     except OSError:
                         pass
     except OSError:
@@ -96,35 +113,46 @@ def _sweep_stale(data_dir: str) -> None:
 
 def discard(data_dir, ticket):
     try:
-        os.unlink(_file(data_dir, ticket))
+        path = _file(data_dir, ticket)
+        if _ordinary(path):
+            fsops.remove_file(path, fsops.DeleteStats())
     except (FileNotFoundError, ValueError, OSError):
         pass
 
 
 def save(backend):
-    _sweep_stale(backend.data_dir)
+    if fsops.has_reparse_ancestor(backend.data_dir):
+        raise ValueError('检查结果保存位置不可用，请关闭后手动以管理员身份启动')
+    sweep_stale(backend.data_dir)
     ticket = uuid.uuid4().hex + ':' + '0' * 64
     filename = _file(backend.data_dir, ticket)
     payload = {'version': __version__, 'created': time.time(), 'identity': identity(backend),
                'ui': ui_state(**backend.restart_ui), 'scan': scan_data(backend.scan),
                'results': {k: getattr(backend, k) for k in FIELDS}}
+    created = False
     try:
-        with gzip.open(filename, 'wt', encoding='utf-8', compresslevel=1) as fh:
+        with gzip.open(filename, 'xt', encoding='utf-8', compresslevel=1) as fh:
+            created = True
             json.dump(payload, fh, ensure_ascii=False, separators=(',', ':'))
             fh.flush()
             if fh.buffer.tell() > MAX_BYTES:
                 raise ValueError('检查结果过大，无法保留结果重启；请先关闭后以管理员身份打开')
+        digest = hashlib.sha256()
         with open(filename, 'rb') as fh:
-            digest = hashlib.file_digest(fh, 'sha256').hexdigest()
-        return ticket[:33] + digest
+            while chunk := fh.read(1024 * 1024):
+                digest.update(chunk)
+        return ticket[:33] + digest.hexdigest()
     except Exception:
-        discard(backend.data_dir, ticket)
+        if created:
+            discard(backend.data_dir, ticket)
         raise
 
 
 def consume(backend, ticket):
     filename = _file(backend.data_dir, ticket)
     try:
+        if not _ordinary(filename):
+            raise ValueError('invalid hand-off file')
         st = os.lstat(filename)
         if fsops.st_is_link(st) or st.st_size > MAX_BYTES:
             raise ValueError('invalid hand-off file')
@@ -158,4 +186,4 @@ def consume(backend, ticket):
             backend.plan['resumed'] = True
     finally:
         discard(backend.data_dir, ticket)
-        _sweep_stale(backend.data_dir)
+        sweep_stale(backend.data_dir)

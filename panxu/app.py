@@ -218,8 +218,10 @@ def _run_window(args, data_dir, title):
 
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
                       legacy_key_paths=None if sb else legacy_key_paths(data_dir))
-    if args.resume and sb is None:
+    if sb is None:
         from . import handoff
+        handoff.sweep_stale(data_dir)
+    if args.resume and sb is None:
         try:
             handoff.consume(backend, args.resume)
         except (OSError, ValueError, KeyError, TypeError, IndexError):
@@ -227,17 +229,12 @@ def _run_window(args, data_dir, title):
             backend.resume = {'restored': False, 'message': '上次检查结果未能恢复，请重新检查。'}
     window = create_app_window(backend, title)
     window_ref['w'] = window
-    # Separate WebView2 profile folders: an elevated and a normal WebView2 must
-    # never share one user-data folder.
-    storage = os.path.join(data_dir, 'webview-admin' if winapi.is_admin() else 'webview')
-    options = dict(gui='edgechromium' if winapi.IS_WINDOWS else None, debug=args.debug)
-    extra = {'storage_path': storage}
+    from .view_cache import private_storage
+    options = dict(gui='edgechromium' if winapi.IS_WINDOWS else None, debug=args.debug, private_mode=True)
     # The packaged exe carries the icon itself; from source the window would show Python's.
     icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets', 'panxu.ico')
     if not getattr(sys, 'frozen', False) and os.path.isfile(icon):
-        extra['icon'] = icon
-    try:
-        webview.start(**extra, **options)
-    except TypeError:  # very old pywebview without storage_path
-        webview.start(**options)
+        options['icon'] = icon
+    with private_storage(data_dir, winapi.is_admin()) as storage:
+        webview.start(storage_path=storage, **options)
     return 0

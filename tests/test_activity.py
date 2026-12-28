@@ -19,6 +19,16 @@ class ActivityTest(TempDirTest):
         self.addCleanup(sandbox.deactivate)
         self.addCleanup(self.backend.jobs.stop)
 
+    def test_icons_are_cached_only_in_bounded_per_window_lists(self):
+        with patch('panxu.icons.file_icon', return_value=None) as pic, patch('panxu.icons.type_icon', return_value=None):
+            self.backend.m_file_icons(['file.exe', 'file.exe'])
+            self.assertEqual(pic.call_count, 1)
+            for prefix in ('a', 'b'):
+                self.backend.m_file_icons([f'{prefix}{i}.exe' for i in range(300)])
+                self.backend.m_type_icons([f'.{prefix}{i}' for i in range(200)])
+            self.assertEqual(self.backend._icon.cache_info().currsize, 512)
+            self.assertEqual(self.backend._type_icon.cache_info().currsize, 256)
+
     def test_checkup_blocks_writers_before_reading_inputs_but_keeps_results_readable(self):
         rows = [{'id': 'user_temp', 'size': 123}]
         self.backend.junk_rows = rows
