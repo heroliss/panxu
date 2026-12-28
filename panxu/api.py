@@ -1375,7 +1375,8 @@ class Backend:
                 checkpoint = scan.visited
                 seconds = min(REF_PASS_SECONDS, max(0, deadline - time.monotonic()))
                 stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p, batch=batch, batches=slices),
-                                     skip=skip, follow_up=True, max_seconds=seconds, max_files=REF_MAX_FILES,
+                                     skip=skip, follow_up=True, concurrent_reads=continuous,
+                                     max_seconds=seconds, max_files=REF_MAX_FILES,
                                      max_bytes=REF_MAX_BYTES)
                 if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
                     raise UserError('结果或排除范围已更改，请重新核对。')

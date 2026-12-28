@@ -419,6 +419,117 @@ class DuplicateScopeTest(TempDirTest):
         self.assertFalse(scan.paused)
         self.assertFalse(scan.pending)
 
+    def test_concurrent_reference_reads_respect_file_and_byte_limits_and_keep_evidence_order(self):
+        from panxu import references
+        item = self.reference_project('many', 11)
+        serial = references.ReferenceScan({'k': [item]})
+        serial.advance(follow_up=True)
+        scan = references.ReferenceScan({'k': [item]})
+        opened, callers = [], set()
+        pair = threading.Barrier(2, timeout=5)
+        real_open = open
+
+        def record(path, *a, **kw):
+            opened.append(path)
+            callers.add(threading.get_ident())
+            pair.wait()
+            return real_open(path, *a, **kw)
+
+        with patch('panxu.references.open', record):
+            first = scan.advance(follow_up=True, concurrent_reads=True, max_files=6, max_bytes=18)
+            self.assertEqual((first['searched'], first['bytes'], len(opened)), (2, 18, 2))
+            self.assertEqual(len(callers), 2)
+            second = scan.advance(follow_up=True, concurrent_reads=True, max_files=2, max_bytes=100)
+            self.assertEqual((second['searched'], second['bytes'], len(opened)), (4, 36, 4))
+        self.assertEqual(len(set(opened)), 4)
+        self.assertTrue(scan.advance(follow_up=True, concurrent_reads=True)['complete'])
+        self.assertEqual(scan.evidence('k', item['path']), serial.evidence('k', item['path']))
+        self.assertEqual(scan.visited, serial.visited)
+
+    def test_concurrent_review_pause_discards_inflight_bytes_checks_scope_again_and_resumes_once(self):
+        from panxu import references
+        stop = threading.Event()
+        item = self.reference_project('batch', 9)
+        scan = references.ReferenceScan({'k': [item]})
+        real_open, opened = open, []
+
+        def record(path, *a, **kw):
+            opened.append(path)
+            return real_open(path, *a, **kw)
+
+        def pause(raw):
+            stop.set()
+            return references.decode_source(raw)
+
+        with patch('panxu.references.open', record):
+            scan.advance(follow_up=True, concurrent_reads=True, cancel=stop, decode=pause)
+        self.assertTrue(scan.paused)
+        self.assertLessEqual(len(opened), 4)
+        self.assertEqual(scan.evidence('k', item['path'])['count'], 0)
+        stop.clear()
+        with open(scan.locations['k'].sources[1][0], 'ab') as stream:
+            stream.write(b'changed')
+        result = scan.advance(follow_up=True, concurrent_reads=True, cancel=stop)
+        self.assertFalse(scan.pending)
+        self.assertEqual(result['searched'], 8)
+        self.assertEqual(scan.evidence('k', item['path'])['count'], 8)
+        self.assertEqual(scan.evidence('k', item['path'])['issues'], ['changed'])
+
+    def test_concurrent_review_stays_in_small_batches_and_never_runs_in_the_automatic_or_large_pass(self):
+        from panxu import references
+        item = self.reference_project('limits', 7)
+        targets = {'k': [item]}
+        batches = []
+        original = references.ThreadPoolExecutor.map
+
+        def record(pool, fn, batch):
+            batches.append((len(batch), sum(stamp[0] for _, stamp in batch)))
+            return original(pool, fn, batch)
+
+        with patch.object(references.ThreadPoolExecutor, 'map', record), patch.object(references, 'REF_BATCH_BYTES', 23):
+            scan = references.ReferenceScan(targets)
+            scan.advance(follow_up=True, concurrent_reads=True)
+        self.assertEqual(batches, [(2, 18)] * 3)
+        self.assertEqual(scan.searched, 7)
+        with patch.object(references, 'ThreadPoolExecutor', side_effect=AssertionError('unexpected workers')):
+            references.ReferenceScan(targets).advance(concurrent_reads=True)
+            references.ReferenceScan(targets).advance(follow_up=True)
+            references.ReferenceScan(targets, large_only=True).advance(follow_up=True, concurrent_reads=True)
+
+    def test_concurrent_review_never_opens_a_replaced_parent_or_an_excluded_file(self):
+        from panxu import references
+        item = self.reference_project('parent', 8)
+        scan = references.ReferenceScan({'k': [item]})
+        scan.advance(follow_up=True, concurrent_reads=True, max_files=2, skip=lambda p: p.endswith('ref-1.js'))
+        self.assertNotIn('ref-1.js', scan.evidence('k', item['path'])['found'])
+        self.assertFalse(any(path.endswith('ref-1.js') for path, _ in scan.locations['k'].sources))
+        with patch('panxu.references.fsops.has_reparse_ancestor', return_value=True), \
+                patch('panxu.references.open', side_effect=AssertionError('opened a source under a link')):
+            result = scan.advance(follow_up=True, concurrent_reads=True)
+        self.assertEqual(result['searched'], 2)
+        self.assertFalse(scan.pending)
+        self.assertEqual(scan.evidence('k', item['path'])['issues'], ['excluded', 'link'])
+
+    def test_concurrent_review_keeps_neighboring_hits_when_one_file_is_unreadable(self):
+        from panxu import references
+        item = self.reference_project('locked', 6)
+        real_open = open
+
+        def selective(path, *a, **kw):
+            if path.endswith('ref-2.js'):
+                raise PermissionError
+            return real_open(path, *a, **kw)
+
+        scan = references.ReferenceScan({'k': [item]})
+        with patch('panxu.references.open', selective):
+            result = scan.advance(follow_up=True, concurrent_reads=True)
+        self.assertFalse(result['complete'])
+        self.assertFalse(scan.pending)
+        evidence = scan.evidence('k', item['path'])
+        self.assertEqual((result['searched'], result['bytes'], evidence['count']), (5, 45, 5))
+        self.assertEqual(evidence['issues'], ['unreadable'])
+        self.assertNotIn('ref-2.js', evidence['found'])
+
     def test_reference_scope_distinguishes_ignored_dependencies_from_exclusions(self):
         f = self.reference_project('bundle', 2)
         self.make('bundle/node_modules/demo/package.json', 100)

@@ -5,6 +5,8 @@ import os
 import stat
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 
 from . import fsops, paths, winapi
 
@@ -23,6 +25,8 @@ REF_LARGE_FILE = 16 * 1024 * 1024  # explicit second pass only, not a larger aut
 REF_MAX_FILES = 20000
 REF_MAX_BYTES = 200 * 1024 * 1024
 REF_SLICE_SECONDS = 0.15
+REF_READERS = 4
+REF_BATCH_BYTES = 1024 * 1024
 
 
 def decode_source(raw: bytes) -> str:
@@ -46,6 +50,28 @@ def _eligible(name):
 
 def _stamp(st):
     return st.st_size, st.st_mtime_ns
+
+
+def _read_source(path, stamp, cancel):
+    """Return raw bytes for the caller to consume in order. Workers never change the scan."""
+    fsops.check_cancel(cancel)
+    try:
+        st = os.lstat(fsops.long_path(path))
+        if fsops.st_is_link(st):
+            return None, 'link', 0
+        if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            return None, 'offline', 0
+        if _stamp(st) != stamp:
+            return None, 'changed', 0
+        fsops.check_cancel(cancel)
+        with open(fsops.long_path(path), 'rb') as fh:
+            raw = fh.read(stamp[0] + 1)
+            stable = _stamp(os.fstat(fh.fileno())) == stamp
+    except OSError:
+        return None, 'unreadable', 0
+    if not stable or len(raw) != stamp[0]:
+        return None, 'changed', min(len(raw), stamp[0])
+    return raw, None, len(raw)
 
 
 def combine_large_evidence(original, extra, finished):
@@ -170,28 +196,7 @@ class _Location:
                 return
         self.directories.pop()
 
-    def _read(self, path, stamp, decode, cancel):
-        try:
-            st = os.lstat(fsops.long_path(path))
-            if fsops.st_is_link(st):
-                self.issues.add('link')
-                return
-            if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-                self.issues.add('offline')
-                return
-            if _stamp(st) != stamp:
-                self.issues.add('changed')
-                return
-            with open(fsops.long_path(path), 'rb') as fh:
-                raw = fh.read(stamp[0] + 1)
-                stable = _stamp(os.fstat(fh.fileno())) == stamp
-        except OSError:
-            self.issues.add('unreadable')
-            return
-        self.bytes += min(len(raw), stamp[0])
-        if not stable or len(raw) != stamp[0]:
-            self.issues.add('changed')
-            return
+    def _match(self, path, raw, decode, cancel):
         fsops.check_cancel(cancel)
         text = decode(raw).lower()
         matched = []
@@ -212,7 +217,7 @@ class _Location:
             if os.path.basename(path).lower() == name:
                 self.self_hits.add(paths.key(path))
 
-    def step(self, skip, cancel, decode, allowance, limited, shared):
+    def step(self, skip, cancel, decode, allowance, limited, shared, readers, slots):
         if not self.sources:
             self._list(skip, cancel, shared)
             return None
@@ -221,8 +226,35 @@ class _Location:
             return 'location_limit'
         if allowance is not None and stamp[0] > allowance:
             return 'budget'
-        self._read(path, stamp, decode, cancel)
-        self.sources.popleft()
+        # Only an explicit continuous review may overlap reads. Limit one group
+        # to a single directory, four files and 1 MiB, inside BOTH round caps.
+        batch = []
+        if readers:
+            folder = os.path.dirname(path)
+            link = fsops.has_reparse_ancestor(folder)
+            if link or (skip and skip(folder)):
+                self.issues.add('link' if link else 'excluded')
+                self.sources.clear()
+                self.directories.clear()
+                return None
+            left = min(REF_BATCH_BYTES, allowance) if allowance is not None else REF_BATCH_BYTES
+            for item in islice(self.sources, slots):
+                if item[1][0] > left:
+                    break
+                batch.append(item)
+                left -= item[1][0]
+        if len(batch) > 1:
+            results = readers.map(lambda pair: _read_source(*pair, cancel), batch)
+        else:
+            results = (_read_source(path, stamp, cancel),)
+        for raw, issue, amount in results:
+            self.bytes += amount
+            if issue:
+                self.issues.add(issue)
+            else:
+                self._match(self.sources[0][0], raw, decode, cancel)
+            # Pending or interrupted reads stay queued. Raw data never enters the cursor.
+            self.sources.popleft()
         return None
 
     def evidence(self, path):
@@ -252,6 +284,7 @@ class ReferenceScan:
     """Shared by the automatic check and explicit follow-up. Only the latter can retain a cursor."""
 
     def __init__(self, targets, *, large_only=False):
+        self.large_only = large_only
         self.locations = {key: _Location(files[0]['place_root'], files, large_only) for key, files in targets.items()}
         self.pending = deque(self.locations)
         self.searched = self.bytes = 0
@@ -291,7 +324,7 @@ class ReferenceScan:
         return self.locations[key].evidence(path)
 
     def advance(self, *, skip=None, cancel=None, progress=None, max_bytes=None, max_files=None,
-                max_seconds=None, follow_up=False, decode=decode_source):
+                max_seconds=None, follow_up=False, decode=decode_source, concurrent_reads=False):
         self.passes += 1
         if self.passes == 1 and follow_up and len(self.locations) > 1:
             self._share_nested()
@@ -307,6 +340,8 @@ class ReferenceScan:
         # Nothing from a previous call is opened until the parent chain and
         # exclusions have been checked again. All queued files share one parent.
         revalidate = set(self.pending) if self.passes > 1 else set()
+        readers = ThreadPoolExecutor(max_workers=REF_READERS, thread_name_prefix='reference') \
+            if follow_up and concurrent_reads and not self.large_only else None
         try:
             while self.pending:
                 fsops.check_cancel(cancel)
@@ -338,12 +373,16 @@ class ReferenceScan:
                     rotate_bytes = self.bytes
                 if not loc.finished:
                     old_b, old_n = loc.bytes, loc.searched
+                    queued = len(loc.sources)
+                    slots = REF_READERS if max_files is None else min(REF_READERS, max_files - (self.searched - start_files))
                     try:
-                        blocked = loc.step(skip, cancel, decode, left, not follow_up, self.shared)
-                        if not blocked:
+                        blocked = loc.step(skip, cancel, decode, left, not follow_up, self.shared, readers, slots)
+                        if not queued and not blocked:
                             # A large tree may consume an entire slice before the next eligible source.
                             self.visited += 1
                     finally:
+                        if queued:
+                            self.visited += queued - len(loc.sources)
                         self.bytes += loc.bytes - old_b
                         self.searched += loc.searched - old_n
                 if loc.finished:
@@ -363,6 +402,9 @@ class ReferenceScan:
                 raise
             self.paused = True
             reason = 'stopped'
+        finally:
+            if readers:
+                readers.shutdown(wait=True, cancel_futures=True)
         self.pending.extend(delayed)
         for key in self.pending:
             self.locations[key].pause_reason = self.reasons.setdefault(key, reason)
