@@ -160,7 +160,7 @@ def summary(plan: dict) -> dict:
     return {'time': time.time(), 'categories': cats,
             'duplicates': {k: v for k, v in duplicates.items()
                            if isinstance(v, (bool, int, float))
-                           or k in ('read_issue_counts', 'reference_issue_counts', 'reference_review')},
+                           or k in ('managed_build_counts', 'read_issue_counts', 'reference_issue_counts', 'reference_review')},
             'auto': sorted(item['id'] + ' ' + item['title'] for item in plan['items'] if item['selected'])}
 
 
@@ -204,6 +204,10 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                      f'{dups.get("candidate_errors", 0):,} 个已变化或无法读取。')
         lines.append(f'内容比对读取 {dups.get("hashed_bytes", 0) / GB:.2f} GiB，'
                      f'确认 {dups.get("groups", 0):,} 组相同文件。副本占用不计入自动清理。')
+        managed = dups.get('managed_build_counts', {})
+        if managed:
+            lines.append(f'单独保护 {managed.get("unity", 0):,} 个 Unity 工程缓存、'
+                         f'{managed.get("cargo", 0) + managed.get("external_cargo", 0):,} 个 Rust 构建目录，未逐个查重。')
         stages = {'directory': '列目录', 'entry': '读属性', 'identity': '核对文件信息', 'sample': '抽样', 'full': '全文比对'}
         reasons = {'denied': '拒绝访问', 'busy': '被占用', 'missing': '已不存在', 'size': '大小变化',
                    'mtime': '修改时间不一致', 'protected': '受保护或离线', 'replaced': '文件已替换', 'unreadable': '读取失败'}

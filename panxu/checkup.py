@@ -298,6 +298,15 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
     system_trees = paths._ROOT_SYSTEM_SUBTREES | {'program files', 'program files (x86)', 'programdata',
                                                 'config.msi', 'msocache', 'documents and settings'}
     chosen = {paths.key(r) for r in roots or []}
+    builds = {}
+
+    def build(path):
+        if ntpath.basename(path).lower() not in ('debug', 'library'):
+            return False
+        kind = devcache.build_kind(path)
+        if kind:
+            builds[paths.key(path)] = kind
+        return bool(kind)
 
     def skip(path):
         if policy.allowed_roots and not any(paths.is_within(path, root) for root in policy.allowed_roots):
@@ -324,9 +333,21 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             return True
         if key not in chosen and managed_dir(ntpath.basename(path.rstrip('\\/'))):
             return True
-        if ntpath.basename(path).lower() in ('debug', 'library') and devcache.build_kind(path):
+        if build(path):
             return True
+        # An explicit subfolder can start below the normal pruning point.
+        # Only inspect ancestors of chosen roots, never every file in a drive.
+        if key in chosen:
+            parent = os.path.dirname(os.path.abspath(path))
+            while parent and parent != os.path.dirname(parent):
+                if policy.allowed_roots and not any(paths.is_within(parent, p) for p in policy.allowed_roots):
+                    break
+                if ntpath.basename(parent).lower() in ('debug', 'library') and (
+                        fsops.has_reparse_ancestor(parent) or build(parent)):
+                    return True
+                parent = os.path.dirname(parent)
         return False
+    skip.managed_builds = builds
     return skip
 
 

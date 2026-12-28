@@ -443,6 +443,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     queue.homes, queue.near = homes, near
     queue.containers, queue.paired_assets = containers, paired_assets
     stats = {'files': files_seen, 'roots': list(roots), 'min_size': min_size, 'file_limit': max_files,
+             'managed_build_counts': dict(Counter(getattr(skip, 'managed_builds', {}).values())),
              'file_limit_reached': truncated, 'candidates': total_candidates, 'read_errors': sum(issues.counts.values()),
              'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
     result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
