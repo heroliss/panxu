@@ -92,6 +92,12 @@
       } });
     launch.appendChild(field('管理员模式', h('label.check', adminStart, '启动时请求管理员权限'),
       '下次启动时由 Windows 询问是否允许；取消后仍可普通运行。演练环境不请求提权。'));
+    const minimize = h('input', { type: 'checkbox', id: 'minimize-to-tray', checked: s.minimize_to_tray,
+      disabled: !PX.trayAvailable?.(), onchange: async () => {
+        if (!await save({ minimize_to_tray: minimize.checked })) minimize.checked = !minimize.checked;
+      } });
+    launch.appendChild(field('系统托盘', h('label.check', minimize, '最小化时收起到系统托盘'),
+      '桌面版可从标题栏单次收起。任务会继续，点击托盘图标或再次打开盘序即可返回。任务中关闭窗口会先询问。'));
     const mkShortcutBtn = (where, label) => h('button.btn', { type: 'button', onclick: async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;

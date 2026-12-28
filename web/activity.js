@@ -14,6 +14,8 @@
     chatgpt_login: ['登录 ChatGPT', 'settings', '等待浏览器授权…'],
     chatgpt_logout: ['退出 ChatGPT', 'settings', '正在退出…'],
     ai_sample_review: ['试用示例复核', 'settings', '正在复核虚构示例…'],
+    update_download: ['下载更新', 'settings', '正在下载更新…'],
+    ai_ask: ['AI 顾问', null, '正在等待回答…'],
     dup_scan: ['查找重复文件', 'dups', '正在查找重复文件…'],
     app_residues_scan: ['查找软件残留', 'apps', '正在查找软件残留…'],
     ai_analyze: ['AI 分析目录', 'space', 'AI 正在分析目录…'],
@@ -41,7 +43,8 @@
     delete: ['home', 'space', 'large', 'mine', 'dups', 'apps'] };
   const finished = new Set();
   const jobOrigin = {};
-  let job = null, win = {}, statusButton, maxButton, controls, polling = false;
+  let job = null, win = {}, statusButton, maxButton, trayButton, controls, polling = false;
+  let lastExit = '', exitDialog = null;
   const label = (j) => LABELS[j.kind]?.[0] || '检查';
   const ownerPage = (j) => (j ? j.originPage || jobOrigin[j.id] || LABELS[j.kind]?.[1] || null : null);
   const runningText = (j) => {
@@ -132,12 +135,82 @@
   };
 
   async function windowAction(action) {
-    try { updateWindow(await PX.api.call('window_action', { action })); } catch (e) { PX.fail(e); }
+    try {
+      updateWindow(await PX.api.call('window_action', { action }));
+      if (action === 'close') offerExit((await PX.api.call('activity')).exit_request);
+    } catch (e) { PX.fail(e); }
   }
+  PX.exitInfo = (items) => {
+    const types = new Set(items.map((x) => x.kind));
+    const changes = items.some((j) => ['delete', 'junk_clean', 'plan_execute'].includes(j.kind));
+    const messages = [];
+    if (!items.length) messages.push('盘序正在完成当前操作。请稍后再退出。');
+    if (changes) {
+      const done = items.reduce((n, j) => n + (['delete', 'junk_clean', 'plan_execute'].includes(j.kind) ? j.done || 0 : 0), 0);
+      messages.push((done ? `已处理 ${done} 项。` : '') + '停止后会先处理完当前步骤并写入操作记录。已删除、移入回收站或更改的项目不会自动恢复。');
+    }
+    else if (types.has('chatgpt_login')) messages.push('停止后不再等待浏览器授权。回到盘序后可以重新登录。');
+    else if (types.has('chatgpt_logout')) messages.push('请等本机凭证处理完毕。关闭窗口不会跳过正在进行的退出操作。');
+    else if (types.has('update_download')) messages.push('退出会取消未完成的下载。已安装的版本不会改变。');
+    else if (items.some((j) => !j.kind.includes('ai_'))) messages.push('现在退出会丢失这次检查的进度和窗口中的结果。下次打开需要重新检查。');
+    const init = PX.state?.init;
+    const provider = init?.presets?.find((p) => p.id === init.settings?.ai?.preset);
+    if (!init?.sandbox && !provider?.local && items.some((j) => j.kind.includes('ai_') || j.reviewing)) {
+      messages.push('已经发出的模型请求仍可能计入用量。');
+    }
+    if (items.length && !messages.length) messages.push('停止后，本轮未返回的回答将不会显示。');
+    return { changes, messages, tasks: [...new Set(items.map(label))].join('、') || '当前操作' };
+  };
+
+  function offerExit(request) {
+    if (exitDialog && exitDialog.ticket !== request?.ticket) exitDialog.expire();
+    if (!request || lastExit === request.ticket) return;
+    lastExit = request.ticket;
+    const { changes, messages, tasks } = PX.exitInfo(request.jobs);
+    const state = h('p.small.muted', { role: 'status' },
+      request.tray ? '收起到托盘后任务会继续。点击任务栏右侧的盘序图标即可返回。' : '留在盘序可以继续查看进度。');
+    let replied = false;
+    async function answer(choice) {
+      if (choice === 'stop') state.textContent = '正在等待任务安全停止，请稍候…';
+      replied = true;
+      try {
+        const response = await PX.api.call('window_exit', { ticket: request.ticket, choice });
+        if (response?.state === 'waiting') {
+          PX.modal({ title: '已保留窗口', body: h('p', '当前步骤还没有结束。已请求停止，盘序会继续等待，避免中断文件处理或记录。任务结束后请再退出。'),
+            actions: [{ label: '查看进度', kind: 'primary' }] });
+        }
+      } catch (e) {
+        lastExit = '';
+        PX.fail(e);
+      }
+    }
+    const dialog = PX.modal({ title: request.jobs.length ? '任务还在进行，要退出盘序吗？' : '请等当前操作结束',
+      body: h('div.exit-review', h('div.exit-activity', PX.icon(changes ? 'shield' : 'info'), h('b', tasks)),
+        messages.map((text) => h('p', text)), state),
+      actions: [{ label: '留在盘序', kind: 'primary', onClick: () => answer('stay') },
+        ...(request.tray ? [{ label: '收起到托盘', onClick: () => answer('tray') }] : []),
+        ...(request.jobs.length ? [{ label: '停止并退出', kind: 'exit-stop', onClick: () => answer('stop') }] : [])],
+      onClose: () => {
+        if (exitDialog?.ticket === request.ticket) exitDialog = null;
+        if (!replied) answer('stay');
+      } });
+    exitDialog = { ticket: request.ticket, expire() {
+      if (replied) return;
+      replied = true;
+      dialog.close();
+      PX.toast('任务状态已变化，已保留窗口供你查看。');
+    } };
+  }
+
+  PX.trayAvailable = () => !!win.tray;
   function updateWindow(state) {
     win = state || {};
     if (!controls) return;
     controls.hidden = !win.available || !win.custom;
+    document.body.classList.toggle('native-controls', !controls.hidden);
+    trayButton.hidden = !win.tray;
+    const option = document.getElementById('minimize-to-tray');
+    if (option) option.disabled = !win.tray;
     const title = win.maximized ? '还原窗口' : '最大化';
     if (maxButton.title !== title) {
       maxButton.title = title;
@@ -170,6 +243,8 @@
       el.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${svg}</svg>`;
       return el;
     };
+    trayButton = button('收起到系统托盘', 'tray', '<path d="M8 1v8M4.5 5.5 8 9l3.5-3.5M2 10v3h12v-3"/>');
+    trayButton.hidden = true;
     button('最小化', 'minimize', '<path d="M2 8h12"/>');
     maxButton = button('最大化', 'toggle_maximize', '<path d="M2 2h12v12H2z"/>');
     button('关闭窗口', 'close', '<path d="m3 3 10 10M13 3 3 13"/>', '.window-close');
@@ -179,6 +254,7 @@
       try {
         const result = await PX.api.call('activity');
         updateWindow(result.window);
+        offerExit(result.exit_request);
         PX.updater?.update(result.update);
         PX.aiStatus?.update(result.ai_health);
         const active = result.jobs?.[0];

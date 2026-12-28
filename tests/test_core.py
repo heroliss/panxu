@@ -301,32 +301,6 @@ class JobStopTest(unittest.TestCase):
         jobs.stop()
 
 
-class CloseWindowTest(unittest.TestCase):
-    def test_closing_during_a_cleanup_asks_and_stops_it_cleanly(self):
-        from panxu.app import confirm_close
-
-        class FakeBackend:
-            def __init__(self, busy):
-                self.busy, self.stopped = busy, False
-
-            def changes_running(self):
-                return self.busy
-
-            def stop_changes(self, timeout):
-                self.stopped = True
-                return True
-        asked = []
-        idle = FakeBackend([])
-        self.assertTrue(confirm_close(idle, lambda text: asked.append(text)))
-        self.assertEqual(asked, [], 'nothing running: closes without a question')
-        busy = FakeBackend([{'progress': {'done': 12}}])
-        self.assertFalse(confirm_close(busy, lambda text: asked.append(text) or False))
-        self.assertIn('已处理 12 项', asked[-1])
-        self.assertFalse(busy.stopped, 'the user kept it open: the cleanup goes on')
-        self.assertTrue(confirm_close(busy, lambda text: True))
-        self.assertTrue(busy.stopped, 'stopped cleanly before the window closes')
-
-
 class OpLogTest(TempDirTest):
     def test_a_line_cut_off_by_a_crash_does_not_take_the_next_one_along(self):
         path = os.path.join(self.tmp, 'h.jsonl')

@@ -63,9 +63,39 @@ class JobManager:
         self._lock = threading.Lock()
         self._submit_lock = threading.RLock()
         self.synchronize = synchronize
+        self._exiting = False
+
+    def begin_exit(self, confirmed=()) -> bool:
+        """Reserve shutdown only for jobs the user actually saw.
+
+        Called by the native UI thread too. A synchronous operation may itself be
+        waiting on that thread, so never block it on the submission lock.
+        """
+        if not self._submit_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._lock:
+                active = [j for j in self._jobs.values() if j.status == 'running']
+                if {j.id for j in active} != set(confirmed):
+                    return False
+                self._exiting = True
+                for job in active:
+                    job.cancel.set()
+                return True
+        finally:
+            self._submit_lock.release()
+
+    def abort_exit(self):
+        with self._lock:
+            self._exiting = False
+
+    def _check_exit(self):
+        if self._exiting:
+            raise UserError('正在安全退出，暂时不能开始新任务')
 
     def _check_busy(self):
         with self._lock:
+            self._check_exit()
             for job in self._jobs.values():
                 if job.synchronized and job.status == 'running':
                     raise BusyError(job)
@@ -82,6 +112,7 @@ class JobManager:
         jobs that must not overlap (e.g. anything that deletes)."""
         with self._submit_lock:
             with self._lock:
+                self._check_exit()
                 self._prune()
                 synchronized = self.synchronize and kind != 'ai_ask'
                 if synchronized:
@@ -148,8 +179,8 @@ class JobManager:
             jobs = [j for j in self._jobs.values() if j.status == 'running' and (group is None or j.group == group)]
         for j in jobs:
             j.cancel.set()
-        end = time.time() + timeout
-        while time.time() < end and any(j.finished is None for j in jobs):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and any(j.finished is None for j in jobs):
             time.sleep(0.05)
         return all(j.finished is not None for j in jobs)
 

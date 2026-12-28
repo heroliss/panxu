@@ -1146,10 +1146,24 @@
   // locked: a dialog about work in progress -- a click beside it or Esc must not hide it (the work goes on unseen)
   PX.modal = function ({ title, body, actions, wide, onClose, locked, initialFocus }) {
     const layer = document.getElementById('layer');
-    const appEl = document.getElementById('app');
+    const modalInert = (value) => {
+      // Keep the native caption controls usable during a locked progress dialog.
+      const targets = document.body.classList.contains('native-controls')
+        ? '#main, #rail, #appbar > :not(.window-controls, .appbar-drag)' : '#app';
+      if (value) {
+        for (const el of document.querySelectorAll(targets)) {
+          if (!el.inert) { el.inert = true; el.dataset.modalInert = '1'; }
+        }
+      } else {
+        for (const el of document.querySelectorAll('[data-modal-inert]')) {
+          el.inert = false;
+          delete el.dataset.modalInert;
+        }
+      }
+    };
     const prevFocus = document.activeElement;
     const under = layer.querySelector('.backdrop:not([inert])');
-    if (appEl) appEl.inert = true;
+    modalInert(true);
     if (under) under.inert = true;
     const foot = h('div.foot');
     const box = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', tabindex: -1, 'aria-modal': 'true', 'aria-label': title },
@@ -1164,7 +1178,7 @@
       document.removeEventListener('keydown', onKey);
       const remaining = [...layer.querySelectorAll('.backdrop')].pop();
       if (remaining) remaining.inert = false;
-      else if (appEl) appEl.inert = false;
+      else modalInert(false);
       if (wasActive) {
         if (prevFocus?.isConnected && !prevFocus.closest('[inert]')) prevFocus.focus({ preventScroll: true });
         else (remaining?.querySelector('.modal') || document.getElementById('main'))?.focus({ preventScroll: true });

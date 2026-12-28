@@ -1,0 +1,104 @@
+"""A transient WinForms notification icon. No agent, auto-start or hidden helper process."""
+from __future__ import annotations
+
+import logging
+
+log = logging.getLogger(__name__)
+
+_NAMES = {
+    'checkup': '体检', 'dup_scan': '查重', 'dup_continue': '比对副本', 'dup_references': '补查工程引用',
+    'space_scan': '分析空间', 'insights_scan': '整理文件', 'junk_scan': '扫描缓存',
+    'junk_clean': '清理文件', 'delete': '处理文件', 'plan_execute': '执行方案',
+    'chatgpt_login': '等待浏览器授权', 'chatgpt_logout': '退出账号', 'ai_ask': '等待 AI 回答',
+    'update_download': '下载更新',
+}
+
+
+def caption(title, active):
+    if not active:
+        return title + ' · 点击打开'
+    name = active[0].get('kind', '')
+    label = _NAMES.get(name, 'AI 复核' if 'ai' in name else '执行任务')
+    extra = f' 等 {len(active)} 项' if len(active) > 1 else ''
+    return f'{title} · {label}{extra}'
+
+
+class TrayIcon:
+    """All methods and events on the form's UI thread. Never hide before the icon is ready."""
+    def __init__(self, form, running):
+        from System.Windows.Forms import ContextMenuStrip, MouseButtons, NotifyIcon, Timer
+        self.form = form
+        self.running = running
+        self.visible = False
+        self.previous = False
+        self.was_maximized = False
+        self.title = str(form.Text)[:28]
+        self.menu = ContextMenuStrip()
+        self.status = self.menu.Items.Add(self.title)
+        self.status.Enabled = False
+        self.menu.Items.Add('打开盘序').Click += self.restore
+        self.menu.Items.Add('退出盘序').Click += self._quit
+        self.icon = NotifyIcon()
+        self.icon.Icon = form.Icon
+        self.icon.ContextMenuStrip = self.menu
+        self.icon.MouseClick += lambda s, e: self.restore() if e.Button == MouseButtons.Left else None
+        self.icon.BalloonTipClicked += self.restore
+        self.timer = Timer()
+        self.timer.Interval = 1500
+        self.timer.Tick += self._update
+        form.VisibleChanged += self._shown
+        form.FormClosed += self.dispose
+
+    def _update(self, *_):
+        try:
+            active = self.running()
+            value = caption(self.title, active)
+            self.icon.Text = value
+            self.status.Text = value
+            if self.previous and not active:
+                self.icon.ShowBalloonTip(3500, self.title, '本轮任务已结束，点击图标查看结果。', self.icon.BalloonTipIcon)
+            self.previous = bool(active)
+        except Exception:
+            log.exception('could not refresh tray status')
+            self.timer.Stop()
+
+    def hide(self, was_maximized=False):
+        if self.visible:
+            return
+        if self.icon.Icon is None:
+            raise RuntimeError('missing application icon')
+        self.was_maximized = was_maximized or str(self.form.WindowState) == 'Maximized'
+        self.previous = False
+        self._update()
+        self.icon.Visible = True
+        if not self.icon.Visible:
+            raise RuntimeError('tray not available')
+        self.visible = True
+        self.timer.Start()
+        self.form.Hide()
+
+    def _shown(self, *_):
+        if self.form.Visible and self.visible:
+            self.visible = False
+            self.timer.Stop()
+            self.icon.Visible = False
+
+    def restore(self, *_):
+        from System.Windows.Forms import FormWindowState
+        self.form.Show()
+        if str(self.form.WindowState) == 'Minimized':
+            self.form.WindowState = FormWindowState.Maximized if self.was_maximized else FormWindowState.Normal
+        self.form.Activate()
+        self._shown()
+
+    def _quit(self, *_):
+        from System import Action
+        self.restore()
+        self.form.BeginInvoke(Action(self.form.Close))
+
+    def dispose(self, *_):
+        self.timer.Stop()
+        self.timer.Dispose()
+        self.icon.Visible = False
+        self.icon.Dispose()
+        self.menu.Dispose()

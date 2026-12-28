@@ -27,6 +27,7 @@ from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, 
 from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_large_evidence
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
+from .window_exit import WindowExit
 from .ai_health import AIHealth
 from .review_budget import request_limit
 from . import review_sample
@@ -131,7 +132,9 @@ class Backend:
         self._icons: dict[tuple, str | None] = {}
         self._type_icons: dict[str, str | None] = {}
         self._window = window_provider
-        self.window_controls = WindowControls(window_provider)
+        self.window_controls = WindowControls(window_provider, self.jobs.running,
+                                              lambda: self.settings.get()['minimize_to_tray'])
+        self.window_exit = WindowExit(self.jobs, self.window_controls)
         self._relaunch = relaunch
         self.restart_ui = {}
         self.resume = None
@@ -457,7 +460,8 @@ class Backend:
 
     def m_activity(self):
         return {'jobs': [j for j in self.jobs.running() if j.get('synchronized')],
-                'window': self.window_controls.state(), 'ai_health': self.ai_health.status(),
+                'window': self.window_controls.state(), 'exit_request': self.window_exit.pending(),
+                'ai_health': self.ai_health.status(),
                 'update': self.updater.status()}
 
     def m_ai_health(self):
@@ -520,6 +524,9 @@ class Backend:
     def m_window_action(self, action: str):
         return self.window_controls.perform(action)
 
+    def m_window_exit(self, ticket: str, choice: str):
+        return self.window_exit.reply(ticket, choice)
+
     def m_cancel_job(self, job_id: str):
         return self.jobs.cancel(job_id)
 
@@ -530,6 +537,8 @@ class Backend:
             raise UserError('演练环境不会请求真实管理员权限')
         with self.jobs.submission():
             self.jobs._check_busy()
+            if self.jobs.running():
+                raise UserError('请等 AI 顾问回答完成，再以管理员身份重启')
             from .handoff import ui_state
             self.restart_ui = ui_state(selection, page)
         if self._relaunch is None or not self._relaunch():
@@ -652,10 +661,6 @@ class Backend:
     def changes_running(self) -> list[dict]:
         """Jobs that delete or move files right now (closing PanXu would cut them off)."""
         return self.jobs.running('modify')
-
-    def stop_changes(self, timeout: float = 8.0) -> bool:
-        """Stop them cleanly: each finishes the file it is on and writes its 操作记录 entry."""
-        return self.jobs.stop('modify', timeout)
 
     def m_flash_window(self):
         """Flash PanXu's taskbar button (a slow job finished while another window was in front)."""
