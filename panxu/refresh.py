@@ -15,7 +15,8 @@ from . import downloads, fsops, updater, winapi
 from .installation import Installation, read_small, regular
 from .updater import UpdateError
 
-MAX_AGE = 48 * 3600
+MAX_AGE = 48 * 3600  # after this a fresh signed announcement is required
+RETENTION = 30 * 86400
 _STAGES = ('preparing', 'ready', 'applying')
 _INVALID = '自动更新记录无法核验，已保留原文件，请检查更新缓存或手动更新'
 _CHANGED = '自动更新文件有变化或仍在使用，已保留原文件，稍后可重试'
@@ -34,6 +35,17 @@ class Pending:
 
     def usable(self, current, now):
         return self.previous == current and 0 <= now - self.prepared < MAX_AGE
+
+    def retained(self, current, now):
+        return self.previous == current and 0 <= now - self.prepared < RETENTION
+
+    def confirmed(self, document):
+        """A repeat announcement must identify the very same package AND installed inventory."""
+        try:
+            return bool(document) and signed_package(document, self.previous) == (
+                self.version, self.package, self.index_sha)
+        except (UpdateError, ValueError, TypeError, RecursionError):
+            return False
 
 
 def signed_package(document, previous):
@@ -72,6 +84,13 @@ class RefreshStore:
         self.hold = hold
         self.elevated = elevated
         self.space = space
+        self._maintained = False
+
+    def maintain(self):
+        if not self._maintained:
+            from .update_cache import maintain
+            maintain(self)
+            self._maintained = True
 
     def _receipt(self, stage):
         return self.root / (stage + '.json')
@@ -100,7 +119,7 @@ class RefreshStore:
             previous, token = row['previous'], row['token']
             created = updater._timestamp(row['prepared'])
             if (not created or not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){2}', previous)
-                    or not re.fullmatch('[0-9a-f]{32}', token) or row['copy'] != self.installation.key):
+                    or not re.fullmatch('[0-9a-f]{32}', token) or row['copy'] != self.root.name):
                 raise UpdateError(_INVALID)
             target, package, index_sha = signed_package(row['release'], previous)
             return Pending(stage, previous, target, created, token, package, index_sha)
@@ -117,6 +136,8 @@ class RefreshStore:
         if self.read() != pending:
             raise UpdateError(_INVALID)
         if pending.stage == 'applying':
+            if self.root.name != self.installation.key:
+                raise UpdateError(_INVALID)
             from .update_recovery import retire
             snapshot = json.loads(read_small(self._receipt('applying'))).get('previous_files')
             retire(self.installation, self.current, pending, snapshot, self.elevated())
@@ -153,6 +174,22 @@ class RefreshStore:
                 or (download and self.space(self.profile).free < package['size'] + (64 << 20))):
             raise UpdateError('可用空间不足，暂未更新。请先为新版和回退文件留出空间')
 
+    def _begin(self, document, prepared, snapshot):
+        if self.root.name != self.installation.key:
+            raise UpdateError(_INVALID)
+        downloads._folder(downloads._folder(self.profile, 'refresh'), self.installation.key)
+        if not downloads._empty(self.root):
+            raise UpdateError('更新目录有其他文件，已保留。请检查自动更新缓存')
+        token = secrets.token_hex(16)
+        row = {'previous': self.current, 'copy': self.installation.key, 'token': token,
+               'prepared': prepared, 'release': document, 'previous_files': snapshot}
+        # Flush before creating the uniquely named part. A crash cannot turn a partial file into a ready one.
+        with self._receipt('preparing').open('xb') as fh:
+            fh.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+            fh.flush()
+            os.fsync(fh.fileno())
+        return self.read()
+
     def prepare(self, document, job):
         target, package, _ = signed_package(document, self.current)
         if self.read() is not None:
@@ -161,20 +198,9 @@ class RefreshStore:
         job.update(stage='preflight', stage_label='检查程序目录', total=package['size'])
         self.installation.verify(self.current, job.cancel)
         fsops.check_cancel(job.cancel)
-        downloads._folder(downloads._folder(self.profile, 'refresh'), self.installation.key)
-        if not downloads._empty(self.root):
-            raise UpdateError('更新目录有其他文件，已保留。请检查自动更新缓存')
-        token = secrets.token_hex(16)
-        row = {'previous': self.current, 'copy': self.installation.key, 'token': token,
-               'prepared': self.clock(), 'release': document, 'previous_files': self.installation.snapshot()}
-        # Flush before creating the uniquely named part. A crash cannot turn a partial file into a ready one.
-        with self._receipt('preparing').open('xb') as fh:
-            fh.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
-            fh.flush()
-            os.fsync(fh.fileno())
-        pending = self.read()
+        pending = self._begin(document, self.clock(), self.installation.snapshot())
         try:
-            self.transfer(self.root, dict(package, _refresh_token=token), job)
+            self.transfer(self.root, dict(package, _refresh_token=pending.token), job)
             fsops.check_cancel(job.cancel)
             self._move(pending, 'ready')
         except Exception:
@@ -182,10 +208,12 @@ class RefreshStore:
             raise
         return target
 
-    def apply(self, pending, reopen):
+    def apply(self, pending, reopen, *, confirmation=None):
         """Only the normal user's process, at a window boundary, can hand off a signed update."""
-        if (self.elevated() or not pending or pending.stage != 'ready'
-                or not pending.usable(self.current, self.clock()) or self.read() != pending):
+        now = self.clock()
+        if (self.elevated() or self.root.name != self.installation.key or not pending or pending.stage != 'ready'
+                or pending.previous != self.current or pending.prepared > now or self.read() != pending
+                or not (pending.usable(self.current, now) or pending.confirmed(confirmation))):
             return False
         count = self.installation.verify(self.current)
         if (self.installation.snapshot() != json.loads(read_small(self._receipt('ready'))).get('previous_files')

@@ -333,6 +333,40 @@ def fetch_stable(current_version: str) -> dict:
     return fetch_latest_payload(current_version)
 
 
+def reconfirm_cached(current_version: str, *, budget=2.0):
+    """Bound the wait before normal startup even if DNS does not respect socket timeouts.
+
+    Only for an already prepared release older than 48 hours. No settings writes, GitHub API,
+    package downloads or late callbacks. Regular checking resumes in the application.
+    """
+    done = threading.Event()
+    deadline = time.monotonic() + budget
+    result = None
+
+    def check():
+        nonlocal result
+        try:
+            for url, source in ((STABLE_URL, 'cloud'), (SITE_FEED_URL, 'site')):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    release = _mirror_payload(url, source, min(1.3, remaining), current_version)
+                    result = dict(release, signature=release.signature)
+                    break
+                except urllib.error.HTTPError as exc:
+                    exc.close()
+                except (UpdateError, OSError, ValueError, RecursionError, http.client.HTTPException):
+                    continue
+        finally:
+            done.set()
+
+    threading.Thread(target=check, daemon=True, name='panxu-confirm-ready').start()
+    if done.wait(budget):
+        return result
+    return None
+
+
 def _limited_until(at):
     return '更新源暂时限流，预计 ' + time.strftime('%H:%M:%S', time.localtime(at)) + ' 后可重试'
 
@@ -436,7 +470,8 @@ class UpdateChecker:
         stored = self._stored()
         last = _timestamp(stored.get('checked_at'))
         retry = _timestamp(stored.get('retry_at'))
-        return max(now, last + AUTO_CHECK_INTERVAL if 0 < last <= now else 0,
+        failed = _timestamp(stored.get('failed_at'))
+        return max(now, last + AUTO_CHECK_INTERVAL if 0 < last <= now and not last < failed <= now else 0,
                    retry if now < retry <= now + 86400 else 0, self._cooldown(stored, now))
 
     def signed_release(self):
@@ -454,7 +489,9 @@ class UpdateChecker:
         retry_at = _timestamp(stored.get('retry_at'))
         now = self.clock()
         interval = MANUAL_INTERVAL if force else AUTO_CHECK_INTERVAL
-        if (self._cooldown(stored, now) or (checked_at > 0 and 0 <= now - checked_at < interval)
+        failed = _timestamp(stored.get('failed_at'))
+        if (self._cooldown(stored, now) or (checked_at > 0 and 0 <= now - checked_at < interval
+                                           and not checked_at < failed <= now)
                 or (not force and now < retry_at <= now + 86400)):
             return self.status()
         with self._lock:

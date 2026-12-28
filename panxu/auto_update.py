@@ -47,12 +47,14 @@ def _record(settings, store, version='', message='', *, retry_at=0, attempt=0):
         settings.update({key: row})
 
 
-def apply_ready(settings, store, *, reopen):
+def apply_ready(settings, store, *, reopen, confirm=None):
     """Run before UAC or after a normal quit, never on restart-for-elevation or inside a scan."""
     if not store or store.elevated():
         return False
     pending = None
     try:
+        if reopen:
+            store.maintain()
         pending = store.read()
         if reopen and pending and pending.stage == 'applying':
             if pending.version == store.current:
@@ -63,10 +65,23 @@ def apply_ready(settings, store, *, reopen):
             return False
         prefs = settings.get()
         row = prefs.get(_key(store), {})
-        if (pending and pending.stage == 'ready' and pending.usable(store.current, store.clock())
+        now = store.clock()
+        if (pending and pending.stage == 'ready' and pending.previous == store.current and pending.prepared <= now
                 and _eligible(prefs, store, pending.version)
                 and not (row.get('version') == pending.version and row.get('blocked'))):
-            return store.apply(pending, reopen)
+            document = None
+            if not pending.usable(store.current, now):
+                state = prefs['update_state']
+                if not confirm or any(now < updater._timestamp(state.get(k)) <= now + 86400
+                                      for k in ('retry_at', 'limited_until')):
+                    return False
+                try:
+                    document = confirm(store.current)
+                except (OSError, UpdateError):
+                    return False
+                if not _eligible(settings.get(), store, pending.version):
+                    return False
+            return store.apply(pending, reopen, confirmation=document)
     except (OSError, UpdateError, ValueError) as exc:
         # Keep a failed handoff from re-triggering on every start, even if disposal must wait.
         if pending:
@@ -122,7 +137,7 @@ class AutoUpdate:
                 current = self.store.read()
                 if current and current.stage != 'applying' and (current.stage != 'ready'
                         or not _eligible(self.settings.get(), self.store, current.version)
-                        or not current.usable(self.store.current, self.clock())):
+                        or not current.retained(self.store.current, self.clock())):
                     self.store.discard(current)
             except (UpdateError, OSError):
                 log.warning('Update cleanup deferred')
@@ -204,6 +219,7 @@ class AutoUpdate:
         return self._deadline - now
 
     def _reconcile(self, prefs, now):
+        self.store.maintain()
         pending = self.store.read()
         if not pending:
             self.store.prune()
@@ -217,9 +233,20 @@ class AutoUpdate:
                 return True
             if pending.previous == self.store.current:
                 _record(self.settings, self.store, pending.version, _FAILED)
-        if (pending.stage == 'ready' and pending.usable(self.store.current, now)
+        if (pending.stage == 'ready' and pending.retained(self.store.current, now)
                 and _eligible(prefs, self.store, pending.version)
                 and not self._blocked(prefs, pending.version)):
+            if not pending.usable(self.store.current, now):
+                document = self.checker.signed_release()
+                if not pending.confirmed(document):
+                    if document:
+                        # The same version no longer designates this exact file and inventory.
+                        self.store.discard(pending)
+                        _record(self.settings, self.store, pending.version, '正式版清单已变化，请重新检查后手动重试')
+                        self._show('blocked', pending.version, '正式版清单已变化，请重新检查后手动重试')
+                    else:
+                        self._show('waiting', pending.version, '更新包已保留，等待重新核对正式版清单')
+                    return True
             self._show('ready', pending.version, '更新已校验。下次普通启动时切换版本' if self.admin
                        else '更新已校验。完全退出盘序后更新，下次打开即生效')
             return True
@@ -267,9 +294,23 @@ class AutoUpdate:
         if self.busy():
             self._show('waiting', version, '等待当前任务完成，再准备更新')
             return min(delay, 30)
+        if not requested and not self.network():
+            self._show('metered', version, '当前网络按流量计费，或无法确认计费方式。已暂停自动下载')
+            return min(delay, 60)
         document = self.checker.signed_release()
         if not document:
-            if requested and not status['limited_until'] and not self._recheck:
+            # Display metadata survives a restart, the live signature does not. Reacquire it once
+            # when a transfer becomes possible, without bypassing rate limits or trusting settings.
+            if not self._recheck and (requested or status['source'] in ('cloud', 'site')):
+                due = max(self._grace, status['limited_until'] or 0,
+                          (status['checked_at'] or 0) + updater.MANUAL_INTERVAL
+                          if (status['checked_at'] or 0) <= now else 0)
+                retry = status['retry_at'] or 0
+                if not requested and now < retry <= now + 86400:
+                    due = max(due, retry)
+                if due > now:
+                    self._show('waiting', version, '等待重新核对正式版清单', retry_at=due)
+                    return min(delay, due - now)
                 self._recheck = True
                 self.checker.check(force=True)
                 return 1
@@ -277,9 +318,6 @@ class AutoUpdate:
                 self._requested = ''
             self._show('waiting', version, '暂未取得已签名的新版清单。下次检查会再核对，也可以手动下载')
             return delay
-        if not requested and not self.network():
-            self._show('metered', version, '当前网络按流量计费，或无法确认计费方式。已暂停自动下载')
-            return min(delay, 300)
         with self._lock:
             self._requested = ''
             if self._stop.is_set() or not _eligible(self.settings.get(), self.store, version):

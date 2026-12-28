@@ -98,6 +98,233 @@ class RefreshTest(unittest.TestCase):
     def assert_clean(self):
         self.assertFalse(os.path.lexists(self.profile / 'refresh'))
 
+    def restart_service(self, installation=None, **options):
+        self.settings = Settings(str(self.profile))
+        self.checker = UpdateChecker(self.settings, CURRENT, self.probe, lambda: self.now)
+        self.store = RefreshStore(self.profile, installation or self.setup, CURRENT, clock=lambda: self.now,
+                                  transfer=self.transfer, launch=self.launch, hold=lambda _: contextlib.nullcontext(),
+                                  elevated=lambda: False, space=lambda _: SimpleNamespace(free=2 << 30))
+        self.service = AutoUpdate(self.checker, store=self.store, clock=lambda: self.now,
+                                  network=lambda: True, jitter=lambda a, b: a, **options)
+
+    def test_weekly_admin_user_reconfirms_before_elevation_without_redownloading(self):
+        self.service.admin = True
+        self.store.elevated = lambda: True
+        self.ready()
+        self.assertTrue(self.service.stop())
+        self.now += 7 * 86400
+        self.restart_service()
+        confirm = Mock(return_value=self.doc)
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=True, confirm=confirm))
+        confirm.assert_called_once_with(CURRENT)
+        self.assertEqual(self.transfer.call_count, 1)
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertIn('/PXOPEN=1', self.launch.call_args.args[1])
+
+    def test_stale_package_waits_for_fresh_signature_and_obeys_backoff(self):
+        pending = self.ready()
+        self.now += MAX_AGE
+        confirm = Mock(return_value=self.doc)
+        for pref in ({'update_state': {'limited_until': self.now + 90}},
+                     {'update_state': {'limited_until': 0, 'retry_at': self.now + 500}},
+                     {'update_state': {'retry_at': 0, 'ignored_version': NEXT}},
+                     {'update_state': {'ignored_version': ''}, 'update_mode': 'manual'}):
+            self.settings.update(pref)
+            self.assertFalse(apply_ready(self.settings, self.store, reopen=True, confirm=confirm))
+        confirm.assert_not_called()
+        self.settings.update({'update_mode': 'auto'})
+        for doc in (None, dict(self.doc, signature='0' * 128), release(self.key, version='2.7.2'),
+                    release(self.key, marker=MARKER.replace('c' * 64, '1' * 64))):
+            with self.subTest(doc=doc is None):
+                self.assertFalse(apply_ready(self.settings, self.store, reopen=True, confirm=lambda _: doc))
+                self.assertTrue(self.store._target(pending).is_file())
+        self.launch.assert_not_called()
+        self.restart_service()
+        self.probe.side_effect = UpdateError('offline')
+        self.now += 30
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'waiting')
+        self.assertTrue(self.service.stop())
+        self.assertTrue(self.store._target(pending).is_file())
+        self.assertEqual(self.transfer.call_count, 1)
+        self.now += 31 * 86400
+        self.restart_service()
+        self.service.tick()
+        self.assert_clean()
+
+    def test_reconfirmed_in_background_can_apply_on_exit(self):
+        self.ready()
+        self.now += MAX_AGE + 1
+        self.restart_service()
+        self.now += 60
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        self.assertTrue(self.service.stop())
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=False,
+                                    confirm=lambda _: self.checker.signed_release()))
+        self.assertEqual(self.transfer.call_count, 1)
+
+    def test_metered_to_wifi_after_restart_checks_once_and_prepares(self):
+        self.check()
+        self.service.network = lambda: False
+        self.service.tick()
+        self.assertTrue(self.service.stop())
+        self.now += 300
+        self.restart_service()
+        self.service.tick()
+        self.assertEqual(self.probe.call_count, 1)
+        self.now += 15
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.transfer.call_count, 1)
+
+    def test_transfer_recheck_is_bounded_and_waits_for_network_and_cooldown(self):
+        self.check()
+        self.restart_service()
+        self.now += 13
+        self.service.tick()
+        self.assertEqual(self.probe.call_count, 1)
+        self.now += 50
+        self.service.network = lambda: False
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'metered')
+        self.settings.update({'update_state': {'limited_until': self.now + 150}})
+        self.service.network = lambda: True
+        self.service.tick()
+        self.assertEqual(self.probe.call_count, 1)
+        self.now += 151
+        self.probe.side_effect = UpdateError('offline')
+        self.service.tick()
+        self.checker.wait()
+        for _ in range(10):
+            self.service.tick()
+            self.now += 90
+        self.assertEqual(self.probe.call_count, 2)
+        self.transfer.assert_not_called()
+        self.now += 901
+        self.probe.side_effect = lambda _: updater._VerifiedRelease(
+            updater.verify_stable(self.doc), 'cloud', self.doc['signature'])
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        self.assertEqual(self.probe.call_count, 3)
+
+    def test_retry_during_minute_cooldown_is_not_lost_or_replayed_after_consent_expires(self):
+        self.check()
+        self.restart_service()
+        self.now += 30
+        self.service.network = lambda: False
+        self.service.retry(NEXT)
+        self.service.tick()
+        self.probe.assert_called_once()
+        self.assertEqual(self.service.status()['automatic']['retry_at'], self.now + 30)
+        self.now += 30
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.transfer.call_count, 1)
+        self.store.discard(self.store.read())
+        self.restart_service()
+        self.settings.update({'update_state': {'limited_until': self.now + 300}})
+        self.service.network = lambda: False
+        self.service.retry(NEXT)
+        self.service.tick()
+        self.now += 301
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.transfer.call_count, 1)
+        self.assertEqual(self.service.status()['automatic']['phase'], 'metered')
+
+    def test_superseded_stale_download_never_runs_and_respects_user_opt_out(self):
+        pending = self.ready()
+        self.now += 7 * 86400
+        self.doc = release(self.key, version='2.7.2')
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True, confirm=lambda _: self.doc))
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.service.tick()
+        self.assertFalse(self.store._target(pending).exists())
+        self.assertEqual(self.store.read().version, '2.7.2')
+        self.settings.update({'update_mode': 'manual'})
+        self.service.stop()
+        self.assert_clean()
+        self.launch.assert_not_called()
+
+    def test_moved_portable_recovers_verified_package_without_extra_download(self):
+        portable = stage(self.base / 'before' / 'PanXu', portable=True)
+        self.settings.update({'portable_update_mode': 'auto'})
+        self.restart_service(portable, admin=True)
+        pending = self.ready()
+        old = self.store.root
+        self.assertTrue(self.service.stop())
+        moved = self.base / '新 位置' / 'PanXu'
+        moved.parent.mkdir()
+        portable.root.rename(moved)
+        self.now += 72 * 3600
+        self.restart_service(Installation(moved, True))
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=True, confirm=lambda _: self.doc))
+        self.assertFalse(old.exists())
+        self.assertEqual(self.transfer.call_count, 1)
+        self.assertIn(f'/PXPORTABLE="{moved}"', self.launch.call_args.args[1])
+        self.assertEqual(self.store.read().package, pending.package)
+        self.store.current = NEXT
+        self.assertTrue(self.store.finish(attempts=1))
+        self.assert_clean()
+
+    def test_unrelated_portable_keeps_its_package_until_retention_deadline(self):
+        portable = stage(self.base / 'before' / 'PanXu', portable=True)
+        self.settings.update({'portable_update_mode': 'auto'})
+        self.restart_service(portable)
+        pending = self.ready()
+        old = self.store
+        extra = old.root / 'keep.txt'
+        extra.write_bytes(b'keep')
+        self.restart_service(stage(self.base / 'after' / 'PanXu', portable=True))
+        self.service.tick()
+        self.assertTrue(old._target(pending).is_file())
+        self.assertIsNone(self.store.read())
+        self.now += 31 * 86400
+        self.restart_service()
+        self.service.tick()
+        self.assertFalse(old._target(pending).exists())
+        self.assertEqual(extra.read_bytes(), b'keep')
+        self.launch.assert_not_called()
+
+    def test_other_cache_never_adopts_changed_content_or_discards_inflight_switch(self):
+        portable = stage(self.base / 'before' / 'PanXu', portable=True)
+        self.settings.update({'portable_update_mode': 'auto'})
+        self.restart_service(portable)
+        pending = self.ready()
+        old = self.store
+        moved = self.base / 'after' / 'PanXu'
+        moved.parent.mkdir()
+        portable.root.rename(moved)
+        old._target(pending).write_bytes(b'changed')
+        self.restart_service(Installation(moved, True))
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.assertEqual(old._target(pending).read_bytes(), b'changed')
+        self.assertIsNone(self.store.read())
+        old._target(pending).write_bytes(DATA)
+        old._move(pending, 'applying')
+        self.now += 31 * 86400
+        self.restart_service()
+        self.service.tick()
+        self.assertEqual(old.read().stage, 'applying')
+        self.assertTrue(old._target(pending).is_file())
+        self.launch.assert_not_called()
+
     def test_installed_handoff_checks_signature_and_removes_only_its_own_package(self):
         manual = self.profile / 'updates' / SHA
         manual.mkdir(parents=True)
