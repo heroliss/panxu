@@ -232,6 +232,14 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                          f'受保护或无法进入 {review["skipped"]:,} 个。')
             lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有同名引用线索。'
                          '仅作本地提示，原体检判断和勾选不变。')
+            if review.get('shared_files'):
+                lines.append(f'嵌套位置共享了 {review["shared_files"]:,} 次文件查阅，'
+                             f'对应 {review["shared_bytes"] / GB:.2f} GiB。')
+            completed = dups.get('reference_completed', 0) + review['complete']
+            total = dups.get('reference_locations', 0)
+            if total:
+                lines.append(f'合计在限定范围内查完 {completed:,} / {total:,} 个位置，'
+                             f'其余 {total - completed:,} 个位置有跳过项或尚未查完。')
     titles = {'safe': '会自动勾选（放心清理）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]
@@ -260,7 +268,7 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
 
 def follow_references(bridge, groups, max_passes=40) -> dict:
     """Exercise the same bounded, cancellable review used by the UI. Never log source text or paths."""
-    from panxu.api import REF_CONTINUOUS_SLICES
+    from panxu.api import REF_CONTINUOUS_SLICES, REF_EXTENDED_SLICES
     if type(max_passes) is not int or not 1 <= max_passes <= 240:
         raise ValueError('reference passes must be 1..240')
     retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed'}
@@ -268,7 +276,7 @@ def follow_references(bridge, groups, max_passes=40) -> dict:
                               if f.get('ref_key') and not f.get('blocked') and not f.get('account')
                               and retry.intersection((f.get('refs') or {}).get('issues', ()))))
     total = dict(requested=len(keys), complete=0, partial=0, skipped=0, pending=len(keys), files=0,
-                 hits=0, copies=0, bytes=0, passes=0, omitted=0)
+                 hits=0, copies=0, bytes=0, passes=0, omitted=0, shared_files=0, shared_bytes=0)
     gaps = Counter()
     for i in range(0, len(keys), 256):
         if total['passes'] >= max_passes:
@@ -276,8 +284,10 @@ def follow_references(bridge, groups, max_passes=40) -> dict:
         chosen = keys[i:i + 256]
         cursor = ''
         while True:
+            remaining = max_passes - total['passes']
             job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor, 'continuous': True,
-                              'slice_limit': min(REF_CONTINUOUS_SLICES, max_passes - total['passes'])})
+                              'extended': remaining > REF_CONTINUOUS_SLICES,
+                              'slice_limit': min(REF_EXTENDED_SLICES, remaining)})
             if not job['ok']:
                 raise RuntimeError('无法启动工程引用补查')
             last_progress = 0.0
@@ -302,6 +312,8 @@ def follow_references(bridge, groups, max_passes=40) -> dict:
                 break
         total['files'] += current['searched']
         total['bytes'] += current['bytes']
+        total['shared_files'] += current.get('shared_files', 0)
+        total['shared_bytes'] += current.get('shared_bytes', 0)
         total['skipped'] += len(current['skipped'])
         total['pending'] -= len(chosen) - current['remaining']
         for row in current['reports'].values():

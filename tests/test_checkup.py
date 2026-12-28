@@ -205,6 +205,16 @@ class CheckupTest(TempDirTest):
         for cap in (0, True, '1', 1.5, 13):
             self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': True,
                                                                   'slice_limit': cap})['ok'])
+        for params in ({'extended': True}, {'continuous': True, 'extended': 1},
+                       {'continuous': True, 'extended': True, 'slice_limit': 161}):
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, **params})['ok'])
+        with patch('panxu.api.REF_MAX_FILES', 1), patch('panxu.api.REF_EXTENDED_SLICES', 4):
+            longer = self.wait(self.call('dup_references', ref_keys=keys, continuous=True, extended=True))
+            self.assertEqual((longer['slices'], longer['added_files']), (4, 4))
+            finish = self.wait(self.call('dup_references', ref_keys=keys, resume_id=longer['resume_id'],
+                                         continuous=True, extended=True))
+            self.assertTrue(finish['complete'])
+            self.assertEqual((finish['slices'], finish['shared_files']), (2, 0))
         with patch('panxu.api.REF_MAX_FILES', 1):
             more = self.wait(self.call('dup_references', ref_keys=keys))
         self.call('exclude_path', path=roots[0])

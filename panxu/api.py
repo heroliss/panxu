@@ -41,6 +41,8 @@ from .startup import StartupManager
 
 log = logging.getLogger(__name__)
 REF_CONTINUOUS_SLICES = 12
+REF_EXTENDED_SLICES = 160
+REF_PASS_SECONDS = 45
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
@@ -1295,12 +1297,14 @@ class Backend:
         return targets, omitted
 
     def m_dup_references(self, ref_key: str = '', ref_keys=None, resume_id: str = '', continuous: bool = False,
-                         slice_limit: int | None = None):
+                         slice_limit: int | None = None, extended: bool = False):
         """Read explicitly chosen scanned locations. Never accept paths or change the check-up."""
         result = self.dups
         keys = ref_keys if ref_keys is not None else [ref_key]
         limit = 256 if continuous is True else 64
-        slices = REF_CONTINUOUS_SLICES if continuous else 1
+        if not isinstance(extended, bool) or extended and continuous is not True:
+            raise UserError('请明确选择连续补查方式。')
+        slices = REF_EXTENDED_SLICES if extended else REF_CONTINUOUS_SLICES if continuous else 1
         if slice_limit is not None:
             if type(slice_limit) is not int or not 1 <= slice_limit <= slices:
                 raise UserError('补查轮数不在允许范围内。')
@@ -1328,14 +1332,16 @@ class Backend:
         def run(job):
             self._reference_session = session
             before, steps = scan.searched, scan.visited
+            deadline = time.monotonic() + REF_PASS_SECONDS * slices
             for batch in range(1, slices + 1):
                 checkpoint = scan.visited
+                seconds = min(REF_PASS_SECONDS, max(0, deadline - time.monotonic()))
                 stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p, batch=batch, batches=slices),
-                                     skip=skip, follow_up=True, max_seconds=45, max_files=REF_MAX_FILES,
+                                     skip=skip, follow_up=True, max_seconds=seconds, max_files=REF_MAX_FILES,
                                      max_bytes=REF_MAX_BYTES)
                 if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
                     raise UserError('结果或排除范围已更改，请重新核对。')
-                if not scan.pending or scan.paused or scan.visited == checkpoint:
+                if not scan.pending or scan.paused or scan.visited == checkpoint or time.monotonic() >= deadline:
                     break
             reports = {}
             for key, files in targets.items():
@@ -1348,6 +1354,8 @@ class Backend:
                 self._reference_session = None
             common = {'resume_id': session['token'], 'paused': scan.paused, 'passes': scan.passes,
                       'slices': batch, 'added_steps': scan.visited - steps, 'added_files': scan.searched - before,
+                      'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
+                      'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
                       'remaining': scan.unfinished}
             if ref_keys is None:
                 return {**reports[ref_key], **common}

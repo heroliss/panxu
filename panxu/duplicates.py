@@ -687,7 +687,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
     failed = stats.get('candidate_errors', 0) + reader.errors
     issues.extend(reader.issues)
     stats.update(
-        read_issue_counts=dict(issues.counts),
+        scan_id=uuid.uuid4().hex, read_issue_counts=dict(issues.counts),
         groups=len(groups), wasted=sum(g['wasted'] for g in groups),
         truncated=bool(stats['file_limit_reached'] or pending), timed_out=timed_out, paused=paused,
         sampled_files=stats.get('sampled_files', 0) + reader.sampled, read_errors=stats['read_errors'] + reader.errors,
