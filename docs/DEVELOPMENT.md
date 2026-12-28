@@ -133,6 +133,21 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 - `package_smoke.py` 给临时解压文件逐个添加 Internet 来源标记，再用独立演练目录打开窗口。`installer_smoke.ps1` 使用相同逻辑编译隔离安装程序，在临时目录、临时快捷方式和独立 HKCU 项中核对锁、降级防护、修复、文件摘要和卸载。还要按 [验收清单](ACCEPTANCE.md) 核对交互，记录实际运行和未验证的环境。
 - 版本号在 `panxu/__init__.py`。更新 [CHANGELOG](../CHANGELOG.md) 并核对 README。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
 
+### 发布到盘序下载站
+
+1. 先完成上述正式版流程。再将同一批带版本号的 ZIP、安装程序、SHA256SUMS 上传到独立的 `panxu-releases` 标准存储桶根目录。不要覆盖历史包，不要把开发目录或用户数据上传。通过 `https://panxu-dl.lumaliss.com/` 逐份重新下载并核对大小、摘要。
+2. 用当前正式版的 GitHub API 原始 JSON 和已核对的两个包生成 `stable.json`。在新的临时目录中运行以下命令，`$repo` 指向工程根目录，`$packages` 指向本地发行文件目录。
+
+```powershell
+gh api repos/heroliss/panxu/releases/latest | Set-Content -Encoding utf8 release.json
+& $python $repo\tools\sign_stable.py --release release.json --packages $packages --out stable.json
+```
+
+3. 确认签名工具显示的版本，再将生成的 `stable.json` 作为最后一项上传到桶根目录。客户端下载时只信任内置公钥和固定来源。签名只保护版本清单，不代表 Windows Authenticode 签名。保留旧清单供核对。需要撤回时应按正式流程发布修正版，严禁把同一个文件名换成不同内容。
+4. 运行作品站现有的 Pages 部署流程。站点自动核对 GitHub 最新正式版和下载站签名，发布 `updates/panxu/stable.json` 备份。核对两个入口、发布记录、签名和下载摘要。网络错误可以回落到官方发布源。重定向不可信、包内容错误、磁盘错误或取消下载时不再尝试其他来源。
+
+发布私钥由当前用户的 Windows DPAPI 保护，位于工程外 `%LOCALAPPDATA%\PanXuRelease\stable-ed25519.dpapi`。应保管好此 Windows 用户环境。常规发布只运行签名命令。`--init` 只用于首次建立独立的发布身份，不能覆盖现有密钥。新身份必须同步替换客户端和站点构建脚本中的公钥，并通过原有可信渠道完成过渡。
+
 ## 维护规则
 
 加清理规则、修正误报按 [RULES.md](RULES.md) 的步骤做（Claude Code 里是 `maintain-rules` 技能）。新规则的目标必须是公认可以重建的缓存或临时数据；不确定的位置放进 `knowledge.py` 作为说明，而不是规则。

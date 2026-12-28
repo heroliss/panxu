@@ -129,7 +129,7 @@
     },
   };
 
-  // ---- GitHub Releases. No download until the user confirms a specific package. ----
+  // ---- Signed release feed and GitHub fallback. No download until the user confirms a specific package. ----
   let upState = null, upChip = null, upManual = false;
   const packageHint = (setup) => setup
     ? '退出盘序后运行安装程序，按提示安装到当前用户。'
@@ -153,7 +153,7 @@
         (step) => {
           if (stopped) return;
           const moving = step.stage === 'transfer' && step.total > 0;
-          line.textContent = moving ? `已下载 ${PX.fmt.bytes(step.received)} / ${PX.fmt.bytes(step.total)}`
+          line.textContent = moving ? `${step.fallback ? '已切换至 GitHub' : step.stage_label || '下载更新'} · ${PX.fmt.bytes(step.received)} / ${PX.fmt.bytes(step.total)}`
             : (step.stage_label || '准备下载') + '…';
           PX.clear(progress).append(PX.progressBar(moving ? step.received / step.total : null, 'update-' + id));
         }, (jobId) => { id = jobId; if (stopped) PX.api.cancel(id).catch(PX.fail); });
@@ -170,7 +170,7 @@
     }
     PX.modal({ title: result.simulated ? '演练下载完成' : result.reused ? '已有文件已重新校验' : '已下载并通过校验',
       body: h('div', h('p', h('b', result.name), ' · ' + p.size_label),
-        h('p', result.simulated ? '未连接 GitHub，没有写入或运行文件。' : packageHint(result.kind === 'setup')),
+        h('p', result.simulated ? '未连接下载站，没有写入或运行文件。' : packageHint(result.kind === 'setup')),
         !result.simulated ? h('p.small.muted', '稍后可到「设置 → 关于与更新 → 已下载更新」再次找到。') : null,
         !result.simulated ? h('div.update-proof', h('b', 'SHA-256'), h('code', result.sha256),
           h('button.btn.quiet.small', { onclick: () => PX.copyText(result.sha256, '已复制 SHA-256') }, '复制校验值')) : null),
@@ -213,18 +213,23 @@
     for (const el of document.querySelectorAll('[data-update-panel]')) {
       const checking = upState.state === 'checking';
       const failed = upState.state === 'error';
+      const limited = upState.limited_until * 1000 > Date.now();
+      const source = PX.state.init?.sandbox ? '演练数据' : ({ cloud: '盘序下载站 · 清单签名已验证',
+        site: '作品站备份 · 清单签名已验证', github: 'GitHub 正式版' })[upState.source];
       const statusText = checking ? '正在检查新版本…' : failed ? upState.message : upState.has_update
         ? `发现新版本 v${upState.latest_version}` : upState.state === 'up_to_date' ? '当前已是最新版本' : '';
       PX.clear(el).append(
         h('div.inline.update-row',
           h('span', '盘序 ' + (PX.state.init?.version || upState.current_version || '')),
           statusText ? h('span.update-badge' + (failed ? '.is-error' : upState.has_update ? '.has-update' : ''), statusText) : null,
-          h('button.btn.small', { type: 'button', 'data-update-check': '', disabled: checking,
-            onclick: () => PX.updater.check() }, checking ? '检查中…' : '检查更新'),
+          h('button.btn.small', { type: 'button', 'data-update-check': '', disabled: checking || limited,
+            onclick: () => PX.updater.check() }, checking ? '检查中…' : limited ? '稍后再试' : '检查更新'),
           upState.has_update ? h('button.btn.primary.small', { type: 'button', disabled: checking,
             onclick: () => PX.updater.openModal() }, (failed ? '上次发现 ' : '查看并下载 ') + 'v' + upState.latest_version) : null,
           h('button.btn.small.quiet', { type: 'button', onclick: () => PX.updater.openUrl('latest') }, '官方发布页')),
-        upState.checked_at ? h('div.small.muted.update-time', '上次成功检查 ' + new Date(upState.checked_at * 1000).toLocaleString('zh-CN')) : null);
+        upState.checked_at ? h('div.small.muted.update-time', '上次成功检查 ' + new Date(upState.checked_at * 1000).toLocaleString('zh-CN')
+          + (source ? ' · ' + source : '')) : null,
+        failed ? h('div.small.muted.update-time', '不影响本地扫描和清理。' + (limited ? '无需重复点击，' : '') + '也可以直接查看官方发布页。') : null);
     }
   }
 
@@ -265,7 +270,9 @@
             h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null,
           selected ? picker : null,
           h('p.small.muted', !selected ? '没有适合在盘序内校验的文件。请查看官方发布页。' : PX.state.init.sandbox
-            ? '仅模拟下载，不联网、不保存文件。' : '从 GitHub 下载并核对 SHA-256。请自行决定何时安装，两种版本共用已有设置和记录。')),
+            ? '仅模拟下载，不联网、不保存文件。'
+            : (['cloud', 'site'].includes(s.source) ? '清单签名已验证。优先从盘序下载站获取，连接失败时改用 GitHub。' : '从 GitHub 正式版获取。')
+              + '下载后核对 SHA-256，不自动安装。两种版本共用已有设置和记录。')),
         actions,
       });
     },
@@ -283,6 +290,13 @@
     },
     update(next) {
       if (!next) return;
+      if (upState?.limited_until !== next.limited_until) {
+        clearTimeout(this.retryTimer);
+        const delay = next.limited_until * 1000 - Date.now();
+        if (delay > 0 && delay <= 86400000) {
+          this.retryTimer = setTimeout(() => PX.api.call('update_status').then(s => this.update(s)).catch(renderUpdate), delay + 300);
+        }
+      }
       const changed = JSON.stringify(upState) !== JSON.stringify(next);
       upState = next;
       if (changed) renderUpdate();

@@ -204,8 +204,8 @@ class Backend:
     def _probe_update(self, current_version: str):
         if self.sandbox is not None:
             return self.sandbox.update_probe(current_version)
-        from .updater import fetch_latest_payload
-        return fetch_latest_payload(current_version)
+        from .updater import fetch_stable
+        return fetch_stable(current_version)
 
     def _match_app(self, folder_name: str) -> str | None:
         if self._app_index is None or time.time() - self._app_index[0] > 60:
