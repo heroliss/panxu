@@ -15,6 +15,7 @@ import stat
 import time
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from . import fsops, paths, winapi
@@ -142,9 +143,9 @@ def place_of(path: str, homes: dict, near: dict | None = None) -> dict | None:
         d = up
 
 
-def _hash_partial(path: str, size: int) -> bytes | None:
+def _hash_partial(path: str, size: int, *, handle=None) -> bytes | None:
     try:
-        with open(fsops.long_path(path), 'rb') as fh:
+        with (nullcontext(handle) if handle is not None else open(fsops.long_path(path), 'rb')) as fh:
             h = hashlib.blake2b(digest_size=16)
             if size <= 2 * EDGE:
                 block = fh.read(size + 1)
@@ -164,9 +165,9 @@ def _hash_partial(path: str, size: int) -> bytes | None:
         return None
 
 
-def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadline=None) -> bytes | None:
+def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadline=None, *, handle=None) -> bytes | None:
     try:
-        with open(fsops.long_path(path), 'rb') as fh:
+        with (nullcontext(handle) if handle is not None else open(fsops.long_path(path), 'rb')) as fh:
             h = hashlib.blake2b(digest_size=20)
             read = 0
             while True:
@@ -318,7 +319,7 @@ class _ReadIssues:
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
-                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None) -> dict:
+                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None, memo=None) -> dict:
     """Return {'groups': [...], 'stats': {...}}.
 
     ``skip(path) -> bool`` excludes directories (system folders, user exclusions).
@@ -448,7 +449,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
              'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
     result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
                       ref_skip, max_reference_bytes, max_reference_seconds,
-                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues)
+                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues, memo=memo)
     if backlog is None:
         result['stats'].pop('continuation_id', None)
     result['stats']['seconds'] = round(time.time() - started, 1)
@@ -456,7 +457,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
 
 
 def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=None, ref_skip=None,
-                        max_reference_bytes=1024 ** 3, max_reference_seconds=120):
+                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None):
     """Compare only outstanding batches. Publish fresh results and a new token atomically."""
     stats = previous['stats'].copy()
     if not backlog.batches or stats.get('continuation_id') != backlog.token:
@@ -471,7 +472,7 @@ def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=N
 
     issues = _ReadIssues(Counter(stats.get('read_issue_counts', {})), list(previous.get('read_examples', ())))
     result = _compare(backlog.batches, remaining, stats, previous['groups'], cancel, report,
-                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues)
+                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues, memo=memo)
     stats['seconds'] = round(stats['seconds'] + time.time() - started, 1)
     return result, remaining if remaining.batches else None
 
@@ -516,10 +517,15 @@ class _HashDeadline(Exception):
     pass
 
 
+class _BudgetChanged(Exception):
+    """A possible index hit turned out to require a real read beyond the current limit."""
+
+
 class _Comparison:
     """Read one size / volume batch at a time. Never publish half of a batch."""
 
-    def __init__(self, batches, queue, cancel, report, resuming, skip, limit, seconds):
+    def __init__(self, batches, queue, cancel, report, resuming, skip, limit, seconds, memo=None):
+        self.memo = memo
         self.queue, self.cancel, self.report = queue, cancel, report
         self.resuming, self.skip = resuming, skip
         self.limit = limit
@@ -548,6 +554,34 @@ class _Comparison:
             self.report('full', bytes_done=self.read, bytes_total=self.upper, completed_files=self.completed,
                         total_files=self.total, confirmed=len(self.groups))
 
+    def missing(self, items, size, full, count=None):
+        needed = len(items) if count is None else count
+        if not self.memo or not self.memo.index.rows:
+            return needed
+        for i, item in enumerate(items):
+            if i % 256 == 0:
+                self.check()
+            if self.memo.estimate(item, size, full):
+                needed -= 1
+                if not needed:
+                    break
+        return needed
+
+    def digest(self, item, size, full):
+        cost = size if full else min(size, 2 * EDGE)
+
+        def compute(handle):
+            # A stale or missing revision is never a free read.
+            if not self.fits(cost):
+                raise _BudgetChanged
+            opts = {'handle': handle} if handle is not None else {}
+            if full:
+                return _hash_full(item[0], self.cancel, self.on_bytes, expected_size=size, deadline=self.deadline, **opts)
+            self.read += cost
+            return _hash_partial(item[0], size, **opts)
+
+        return self.memo.read(item, size, full, compute, cost) if self.memo else compute(None)
+
     def matching(self, items, size, issues, *, full):
         buckets = {}
         stage = 'full' if full else 'sample'
@@ -557,11 +591,8 @@ class _Comparison:
             if reason:
                 issues.add(stage, item[0], reason)
                 continue
-            if full:
-                digest = _hash_full(item[0], self.cancel, self.on_bytes, expected_size=size, deadline=self.deadline)
-            else:
-                digest = _hash_partial(item[0], size)
-                self.read += min(size, 2 * EDGE)
+            digest = self.digest(item, size, full)
+            if not full:
                 self.sampled += 1
                 if self.sampled % 200 == 0:
                     self.report('quick', done=self.sampled, total=self.total, completed_files=self.completed,
@@ -596,21 +627,22 @@ class _Comparison:
                         confirmed=len(self.groups), bytes_done=self.read, batch_files=len(items))
             self.check()
         # Sampling only part of the batch could strand a lone peer in the next pass.
-        minimum = len(items) * min(size, 2 * EDGE) + (2 * size if size > 2 * EDGE else 0)
-        if self.limit is not None and not self.fits(minimum):
-            probe = len(items) * 2 * EDGE
-            if (size <= 2 * EDGE or 2 * size <= self.limit or probe > self.probe_left
-                    or not self.fits(probe)):
-                self.queue.batches.append((size, items))
-                return
-            self.probe_left -= probe
+        if self.limit is not None:
+            probe = self.missing(items, size, False) * min(size, 2 * EDGE)
+            minimum = probe + (self.missing(items, size, True, 2) * size if size > 2 * EDGE else 0)
+            if not self.fits(minimum):
+                if (size <= 2 * EDGE or 2 * size <= self.limit or probe > self.probe_left
+                        or not self.fits(probe)):
+                    self.queue.batches.append((size, items))
+                    return
+                self.probe_left -= probe
         issues = _ReadIssues()
         quick = self.matching(items, size, issues, full=False)
         verified, pending = [], []
         for prefix, peers in quick:
             if size <= 2 * EDGE:
                 verified.append(self.group(size, prefix, peers))
-            elif self.fits(size * len(peers)):
+            elif self.limit is None or self.fits(size * self.missing(peers, size, True)):
                 complete = self.matching(peers, size, issues, full=True)
                 verified.extend(self.group(size, digest, group) for digest, group in complete)
             else:
@@ -624,21 +656,32 @@ class _Comparison:
 
 
 def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_reference_bytes,
-             max_reference_seconds, *, issues, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None):
-    reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds)
+             max_reference_seconds, *, issues, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None,
+             memo=None):
+    reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds, memo)
     timed_out = paused = False
     for index, (size, items) in enumerate(batches):
         try:
+            if memo:
+                memo.checkpoint(reader.total - reader.completed)
             reader.compare(size, items)
+        except _BudgetChanged:
+            queue.batches.append((size, items))
         except (_HashDeadline, fsops.Cancelled) as exc:
             paused = isinstance(exc, fsops.Cancelled)
             if paused and not resuming:
+                if memo:
+                    memo.checkpoint(reader.total - reader.completed, finish=True)
                 raise
             timed_out = not paused
             # The in-flight batch was never published, even if some reads finished.
             queue.batches.extend(batches[index:])
             break
 
+    if memo:
+        memo.checkpoint(sum(len(items) for _, items in queue.batches), finish=True)
+        stats['reused_digests'] = stats.get('reused_digests', 0) + memo.hits
+        stats['saved_reads'] = stats.get('saved_reads', 0) + memo.saved_bytes
     added = sorted(reader.groups, key=lambda g: g['wasted'], reverse=True)
     first_id = max((g['id'] for g in existing), default=-1) + 1
     for index, group in enumerate(added, start=first_id):

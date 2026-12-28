@@ -278,6 +278,9 @@
   const planGroups = [{ id: 'safe', name: '放心清理' }, { id: 'review', name: '建议你看看' }, { id: 'info', name: '仅供了解' }];
   let plan = null;
   let duplicateResult = null;
+  const lastScan = location.hash.includes('saved-scan');
+  const dupCache = { entries: lastScan ? 192 : 0, bytes: lastScan ? 21048 : 0, remember: lastScan,
+    resume: lastScan ? { id: 'demo-resume', roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB, pending: 1238, cross_drives: true, saved: now - day } : null };
   let scanSerial = 0;
   const sampleSize = (path) => {
     const group = duplicateResult?.groups.find((g) => g.files.some((f) => f.path === path));
@@ -808,6 +811,20 @@
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
+    dup_cache_info: () => ({ ...dupCache }),
+    dup_cache_clear: () => Object.assign(dupCache, { resume: null, entries: 0, bytes: 0 }),
+    dup_cache_configure: ({ remember }) => {
+      dupCache.remember = remember;
+      if (!remember) Object.assign(dupCache, { resume: null, entries: 0, bytes: 0 });
+      else if (duplicateResult) Object.assign(dupCache, { entries: 132, bytes: 11028,
+        resume: { id: 'demo', roots: duplicateResult.stats.roots, min_size: MB, pending: 1238, cross_drives: true, saved: now } });
+      return { ...dupCache };
+    },
+    dup_recover: () => job(12, () => {
+      duplicateResult = exampleDuplicates();
+      Object.assign(duplicateResult.stats, { reused_digests: 192, saved_reads: 3.5 * GB, recovered_scope: true });
+      return duplicateResult;
+    }, f => ({ phase: 'listing', files: Math.round(f * 7800) })),
     dup_preview_clear: () => ({}),
     dup_preview: ({ scan_id, group_id, content_id, index, detail, warm }) => {
       const group = duplicateResult?.groups.find(g => g.id === group_id && g.content_id === content_id);

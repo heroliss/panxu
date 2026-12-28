@@ -1,0 +1,329 @@
+"""Bounded, optional cross-session duplicate read cache. Never used to authorise removal."""
+from __future__ import annotations
+
+from collections import OrderedDict
+import hashlib
+import json
+import os
+import stat
+import struct
+import tempfile
+import threading
+import time
+import uuid
+
+from . import fsops, paths, winapi
+
+# An opaque file ID, change stamp, creation time of the entry, digest length and digest.
+_RECORD = struct.Struct('<20sQIB20s')
+_MAX_RECORDS = 100_000
+_MAX_HEADER = 32 * 1024
+_MAX_FILE = 6 * 1024 * 1024
+_TTL = 14 * 86400
+_MARKER = b'PanXu-duplicate-index-v1\n'
+_PLAIN = b'PanXu-duplicate-content-v1\n'
+
+
+def _same_file(st, item, size):
+    return (stat.S_ISREG(st.st_mode) and not fsops.st_is_link(st) and st.st_nlink >= 1
+            and not getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES
+            and (st.st_dev, st.st_ino) == item[3] and st.st_mtime_ns == item[4] and st.st_size == size)
+
+
+def _identifier(item, size, full):
+    # The same path can be reused by another file. No filename, path or source data in this key.
+    identity = item[3]
+    if not identity or not all(identity):
+        return None
+    raw = f'{identity[0]}:{identity[1]}:{size}:{item[4]}:{int(full)}'.encode('ascii')
+    return hashlib.blake2b(raw, digest_size=20, person=b'PanXu-files-v1').digest()
+
+
+def _local_path(path):
+    if (not isinstance(path, str) or not 0 < len(path) <= 32767 or '\0' in path
+            or path.startswith(('\\\\', '//')) or not os.path.isabs(path)
+            or os.path.normpath(path) != path):
+        return False
+    if os.name != 'nt':
+        return True
+    drive, tail = os.path.splitdrive(path)
+    return (len(drive) == 2 and drive[0].isalpha() and drive[1] == ':' and ':' not in tail
+            and not any(part.endswith((' ', '.')) for part in tail.split('\\')))
+
+
+def _root_ids(roots):
+    """Bind consent to the original folders, even if a drive letter or folder name gets reused."""
+    result = []
+    for root in roots:
+        if fsops.has_reparse_ancestor(root):
+            return None
+        try:
+            st = os.lstat(fsops.long_path(root))
+        except (OSError, ValueError):
+            return None
+        if (not stat.S_ISDIR(st.st_mode) or not st.st_dev or not st.st_ino or fsops.st_is_link(st)
+                or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES):
+            return None
+        raw = f'{st.st_dev}:{st.st_ino}'.encode('ascii')
+        result.append(hashlib.blake2b(raw, digest_size=16, person=b'PanXu-roots-v1').hexdigest())
+    return result
+
+
+def _location(roots, volumes):
+    if not roots or len(roots) > 64 or not all(isinstance(r, str) and os.path.isabs(r) for r in roots):
+        return None
+    # Only retain the outermost selected locations. The next enumeration applies today's folder priorities.
+    top = []
+    for root in sorted(roots, key=len):
+        root = os.path.normpath(root)
+        if not _local_path(root) or not paths.within_any(root, volumes):
+            return None
+        if not any(paths.is_within(root, parent) for parent in top):
+            top.append(root)
+    ids = _root_ids(top)
+    return {'roots': top, 'root_ids': ids} if ids else None
+
+
+def _valid_scope(scope, now):
+    return (isinstance(scope, dict)
+            and set(scope) == {'id', 'roots', 'root_ids', 'min_size', 'cross_drives', 'pending', 'saved'}
+            and isinstance(scope['id'], str) and len(scope['id']) == 32 and isinstance(scope['roots'], list)
+            and 1 <= len(scope['roots']) <= 64 and all(_local_path(r) for r in scope['roots'])
+            and isinstance(scope['root_ids'], list) and len(scope['roots']) == len(scope['root_ids'])
+            and all(isinstance(key, str) and len(key) == 32 for key in scope['root_ids'])
+            and type(scope['min_size']) is int and 0 < scope['min_size'] <= 2 ** 43
+            and type(scope['pending']) is int and 0 < scope['pending'] <= 2 ** 31
+            and type(scope['saved']) is int and now - _TTL < scope['saved'] <= now + 300
+            and type(scope['cross_drives']) is bool)
+
+
+class DuplicateIndex:
+    """One per backend. Persistence requires opt-in and Windows user protection."""
+
+    def __init__(self, data_dir, remember=False, *, clock=time.time, protect=None, unprotect=None,
+                 allow_disk=True):
+        self.directory = os.path.abspath(data_dir)
+        self.path = os.path.join(self.directory, 'duplicate-index-v1.bin')
+        self.clock = clock
+        self.protect = protect or winapi.protect_secret
+        self.unprotect = unprotect or winapi.unprotect_secret
+        self.allow_disk = allow_disk
+        self.remember = allow_disk and remember
+        self.lock = threading.RLock()
+        self.generation = 0
+        self.rows = OrderedDict()
+        self.scope = None
+        self.loaded = not self.remember
+        self.size = 0
+        self.warning = ''
+
+    def _inspect(self):
+        if fsops.has_reparse_ancestor(self.directory):
+            raise ValueError
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return None
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or fsops.st_is_link(st)
+                or st.st_size > _MAX_FILE or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES):
+            raise ValueError
+        with open(self.path, 'rb') as f:
+            if not os.path.samestat(st, os.fstat(f.fileno())) or f.read(len(_MARKER)) != _MARKER:
+                raise ValueError
+        return st
+
+    def _read(self):
+        st = self._inspect()
+        if st is None:
+            return
+        with open(self.path, 'rb') as f:
+            if not os.path.samestat(st, os.fstat(f.fileno())) or f.read(len(_MARKER)) != _MARKER:
+                raise ValueError
+            blob = f.read(_MAX_FILE + 1)
+        if not blob or len(blob) + len(_MARKER) != st.st_size:
+            raise ValueError
+        raw = self.unprotect(blob, 'dpapi')
+        if not raw.startswith(_PLAIN) or len(raw) > _MAX_FILE:
+            raise ValueError
+        length, = struct.unpack_from('<I', raw, len(_PLAIN))
+        pos = len(_PLAIN) + 4
+        if length > _MAX_HEADER or pos + length > len(raw):
+            raise ValueError
+        scope = json.loads(raw[pos:pos + length].decode('utf-8'))
+        rows = memoryview(raw)[pos + length:]
+        if len(rows) > _MAX_RECORDS * _RECORD.size or len(rows) % _RECORD.size:
+            raise ValueError
+        now = self.clock()
+        result = OrderedDict()
+        for key, revision, saved, n, digest in _RECORD.iter_unpack(rows):
+            if revision and n in (16, 20) and now - _TTL < saved <= now + 300:
+                result[key] = (revision, saved, digest[:n])
+        self.rows = result
+        self.scope = scope if _valid_scope(scope, now) else None
+        self.size = st.st_size
+        if not self.scope and not self.rows:
+            self._discard()
+
+    def _load(self):
+        if not self.loaded:
+            self.loaded = True
+            try:
+                self._read()
+            except (OSError, ValueError, struct.error, RecursionError, OverflowError):
+                self.warning = '无法读取已保存的查重缓存，本次直接核对文件。'
+
+    def _discard(self):
+        if self.allow_disk and self._inspect() and not fsops.remove_file(self.path, fsops.DeleteStats()):
+            raise OSError
+        self.size = 0
+
+    def _write(self):
+        if not self.remember:
+            return
+        try:
+            if not self.rows and not self.scope:
+                self._discard()
+                self.warning = ''
+                return
+            self._inspect()
+            header = json.dumps(self.scope, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+            if len(header) > _MAX_HEADER:
+                raise ValueError
+            payload = bytearray(_PLAIN + struct.pack('<I', len(header)) + header)
+            for key, (revision, saved, digest) in self.rows.items():
+                payload.extend(_RECORD.pack(key, revision, saved, len(digest), digest))
+            blob, scheme = self.protect(bytes(payload))
+            if scheme != 'dpapi' or not blob or len(blob) + len(_MARKER) > _MAX_FILE:
+                raise ValueError
+            fd, tmp = tempfile.mkstemp(prefix='px-dup-', suffix='.part', dir=self.directory)
+            try:
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(_MARKER)
+                    f.write(blob)
+                    f.flush()
+                    os.fsync(f.fileno())
+                self._inspect()
+                os.replace(tmp, self.path)
+                self.size = len(_MARKER) + len(blob)
+                self.warning = ''
+            finally:
+                if os.path.lexists(tmp) and not fsops.has_reparse_ancestor(self.directory):
+                    fsops.remove_file(tmp, fsops.DeleteStats())
+        except (OSError, ValueError, struct.error, OverflowError):
+            self.warning = '无法安全保存查重进度，请在退出前完成比对。已保留本次内存缓存。'
+
+    def info(self):
+        with self.lock:
+            self._load()
+            scope = self.scope if self.remember and _valid_scope(self.scope, self.clock()) else None
+            resume = dict(scope, roots=list(scope['roots'])) if scope else None
+            if resume:
+                resume.pop('root_ids')
+            return {'entries': len(self.rows), 'bytes': self.size, 'remember': self.remember,
+                    'resume': resume, 'warning': self.warning, 'allow_disk': self.allow_disk}
+
+    def matches(self, ticket, roots):
+        """Check at the time of the confirmed restore, never probe saved locations on page load."""
+        with self.lock:
+            self._load()
+            return (self.remember and _valid_scope(self.scope, self.clock()) and self.scope['id'] == ticket
+                    and roots == self.scope['roots'] and _root_ids(roots) == self.scope['root_ids'])
+
+    def clear(self):
+        with self.lock:
+            self.generation += 1
+            self.loaded = True
+            self.rows.clear()
+            self.scope = None
+            self.warning = ''
+            try:
+                self._discard()
+            except (OSError, ValueError):
+                self.warning = '内存缓存已清空，未能移除本机的查重缓存文件。'
+            return self.info()
+
+    def configure(self, enabled):
+        with self.lock:
+            if self.allow_disk and enabled != self.remember:
+                self.remember = enabled
+                if enabled:
+                    self._write()
+                else:
+                    self.clear()
+            return self.info()
+
+    def begin(self, roots, minimum, cross_drives, volumes):
+        with self.lock:
+            self._load()
+            return IndexPass(self, roots, minimum, cross_drives, volumes)
+
+
+class IndexPass:
+    """One search. An estimate is not a hit until the opened file's revision is rechecked."""
+
+    def __init__(self, index, roots, minimum, cross_drives, volumes):
+        self.index, self.generation = index, index.generation
+        self.minimum, self.cross = minimum, cross_drives
+        self.volumes = {paths.key(root) for root in volumes}
+        self.location = _location(list(roots), self.volumes)
+        self.next_save = time.monotonic() + 30
+        self.hits = self.saved_bytes = 0
+
+    def eligible(self, path):
+        return paths.within_any(path, self.volumes)
+
+    def estimate(self, item, size, full):
+        return _identifier(item, size, full) in self.index.rows and self.eligible(item[0])
+
+    def read(self, item, size, full, compute, cost):
+        key = _identifier(item, size, full)
+        if not key or not self.eligible(item[0]):
+            return compute(None)
+        try:
+            with open(fsops.long_path(item[0]), 'rb') as fh:
+                st = os.fstat(fh.fileno())
+                if not _same_file(st, item, size):
+                    return None
+                if st.st_nlink > 1:
+                    return compute(fh)  # never memoize a hard link
+                revision = winapi.file_revision(fh, st)
+                if not revision:
+                    return compute(fh)
+                with self.index.lock:
+                    cached = self.index.rows.get(key)
+                now = int(self.index.clock())
+                hit = (cached and cached[0] == revision and now - _TTL < cached[1] <= now + 300
+                       and len(cached[2]) == (20 if full else 16))
+                if cached and not hit:
+                    with self.index.lock:
+                        self.index.rows.pop(key, None)
+                digest = cached[2] if hit else compute(fh)
+                end = os.fstat(fh.fileno())
+                if (not digest or end.st_nlink != 1 or not _same_file(end, item, size)
+                        or winapi.file_revision(fh, end) != revision):
+                    return None
+                with self.index.lock:
+                    if self.index.generation == self.generation:
+                        self.index.rows[key] = cached if hit else (revision, now, digest)
+                        self.index.rows.move_to_end(key)
+                        if len(self.index.rows) > _MAX_RECORDS:
+                            self.index.rows.popitem(last=False)
+                if hit:
+                    self.hits += 1
+                    self.saved_bytes += cost
+                return digest
+        except OSError:
+            return None
+
+    def checkpoint(self, pending, *, finish=False):
+        if not finish and (not self.index.remember or time.monotonic() < self.next_save):
+            return
+        self.next_save = time.monotonic() + 30
+        with self.index.lock:
+            if self.index.generation != self.generation:
+                return
+            self.index.scope = None
+            if pending and self.location:
+                self.index.scope = dict(self.location, id=uuid.uuid4().hex, min_size=self.minimum,
+                                        cross_drives=self.cross, pending=pending, saved=int(self.index.clock()))
+            self.index._write()

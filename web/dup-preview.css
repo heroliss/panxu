@@ -3,7 +3,15 @@
   display: flex; align-items: center; gap: 7px;
 }
 .dup-thumbnail-toggle { white-space: nowrap; cursor: pointer; }
+.dup-index-options, .dup-return { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.dup-index-options { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--rule-2); }
+.dup-return { border: 1px solid var(--rule); border-radius: var(--r-l); background: var(--cobalt-tint);
+  padding: 14px 16px; margin-bottom: 12px; }
+.dup-index-options > svg, .dup-return > svg { width: 20px; height: 20px; color: var(--cobalt); flex: none; }
+.dup-index-options .grow, .dup-return .grow { flex: 1 1 235px; }
+.dup-index-options .small.muted, .dup-return .small.muted { margin-top: 3px; line-height: 1.6; }
 .dup-media-tools { flex-wrap: wrap; gap: 8px 14px; margin-top: 14px; scroll-margin-top: 18px; }
+#main:has(.sandbox-banner) .dup-media-tools { scroll-margin-top: 76px; }
 .dup-media-tools svg, .dup-view-safe svg { width: 15px; height: 15px; flex: none; color: var(--verdigris); }
 .dup-thumbnail-toggle select, .dup-type-filter { max-width: 100%; min-height: 32px; font-size: 13px; }
 .dup-media-tools + .dup-filter-row { margin-top: 7px; }

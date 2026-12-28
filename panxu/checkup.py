@@ -1325,7 +1325,9 @@ def run(backend, job, options: dict | None = None) -> dict:
         min_mb = float(settings.get('duplicates', {}).get('min_size_mb', 1))
         excl_keys = {paths.key(p) for p in policy.excluded}
         backlog = DuplicateBacklog(frozenset(excl_keys))
-        dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024),
+        memo = backend.duplicate_pass(broad_roots, int(min_mb * 1024 * 1024),
+                                      opts.get('cross_drive_duplicates', True), drives)
+        dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024), memo=memo,
                                cross_drives=opts.get('cross_drive_duplicates', True), drive_roots=[d['root'] for d in drives],
                                skip=system_skip(env, policy, broad_roots),
                                ref_skip=system_skip(env, policy),
@@ -1337,6 +1339,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         for g in dups['groups']:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
+        backend.preview_cache.clear()
         backend.dups = dups
         backend.dup_backlog = backlog if backlog.batches else None
         backend.dup_ai = {}  # a new scan must not reuse AI judgments when the user turned review off
