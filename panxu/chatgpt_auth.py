@@ -10,7 +10,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from . import __version__, winapi
+from . import __version__, chatgpt_callback, winapi
 from .ai_client import AIError, send
 from .fsops import Cancelled
 
@@ -74,13 +74,7 @@ def _receive(listener, address, state, cancel, seconds=180):
                     if b'\r\n\r\n' in request:
                         answer = _callback(bytes(request), address, state)
                         break
-                page = ('<meta charset=utf-8><title>盘序</title><p>请返回盘序查看授权结果。可以关闭此页。</p>'
-                        if answer else '<p>Invalid callback.</p>').encode('utf-8')
-                status = '200 OK' if answer else '400 Bad Request'
-                conn.sendall((f'HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n'
-                              f'Content-Length: {len(page)}\r\nConnection: close\r\nCache-Control: no-store\r\n'
-                              "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
-                              'Referrer-Policy: no-referrer\r\n\r\n').encode('ascii') + page)
+                conn.sendall(chatgpt_callback.response(answer))
             except OSError:
                 pass  # a browser may close its tab after delivering the code
             if answer:

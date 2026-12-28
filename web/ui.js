@@ -1175,6 +1175,35 @@
 
   // --- modal ---
   // locked: a dialog about work in progress -- a click beside it or Esc must not hide it (the work goes on unseen)
+  // A fast click can arrive before the bridge returns a job id. Latch it for that job only.
+  PX.cancelOnStart = (line, waiting, cancel = (id) => PX.api.cancel(id)) => {
+    let id, clicked, sent = false;
+    const send = async () => {
+      if (!id || !clicked || sent) return;
+      sent = true;
+      try {
+        if (await cancel(id) === false) line.textContent = '任务已结束，正在读取结果…';
+      } catch (err) {
+        line.textContent = '未能请求停止，请重试。';
+        clicked.disabled = false;
+        sent = false;
+        clicked = null;
+      }
+    };
+    return {
+      started(value) { id = value; return send(); },
+      async stop(button) {
+        if (!clicked) {
+          clicked = button;
+          button.disabled = true;
+          line.textContent = waiting;
+          await send();
+        }
+        return false;
+      },
+    };
+  };
+
   PX.modal = function ({ title, body, actions, wide, onClose, locked, initialFocus }) {
     const layer = document.getElementById('layer');
     const modalInert = (value) => {

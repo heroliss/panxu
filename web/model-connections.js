@@ -64,24 +64,25 @@
         body: h('p', init.sandbox ? '只会退出模拟账号。' : '盘序会尝试撤销这次授权，并清除本机凭证。保留账号对应关系，下次可重新登录。') })) return;
       const line = h('p', init.sandbox ? '只操作演练账号，不会打开浏览器。'
         : loggingIn ? '请在系统浏览器里登录，并确认是否允许盘序使用订阅。' : '正在撤销授权并清除凭证…');
-      let jobId;
+      const cancel = PX.cancelOnStart(line, '正在取消登录，请关闭用于登录的浏览器标签页。');
+      const elapsed = h('span.num', '0 秒');
+      const since = Date.now();
+      const timer = loggingIn && !init.sandbox ? setInterval(() => {
+        elapsed.textContent = Math.floor((Date.now() - since) / 1000) + ' 秒';
+      }, 1000) : null;
       const modal = PX.modal({ title: init.sandbox ? '演练账号' : loggingIn ? '正在等待 ChatGPT 授权' : '退出 ChatGPT', body: h('div', line,
-        loggingIn && !init.sandbox ? h('p.small.muted', '每次授权最多等待三分钟。请勿把密码、验证码或令牌粘贴到盘序。') : null),
-      locked: true, actions: loggingIn ? [{ label: '取消登录', onClick: async (button) => {
-        if (jobId) {
-          button.disabled = true;
-          try { await PX.api.cancel(jobId); line.textContent = '正在取消…'; } finally { button.disabled = false; }
-        }
-        return false;
-      } }] : [] });
+        loggingIn && !init.sandbox ? h('div', PX.progressBar(null),
+          h('p.small.muted', '已等待 ', elapsed, '。单次浏览器授权最多等待 3 分钟。'),
+          h('p.small.muted', '没有看到网页时，请查看默认浏览器。请勿把密码、验证码或令牌粘贴到盘序。')) : null),
+      locked: true, actions: loggingIn ? [{ label: '取消登录', onClick: cancel.stop }] : [] });
       let result;
       try {
-        result = await PX.api.run(kind, { account: ident }, null, (id) => { jobId = id; });
+        result = await PX.api.run(kind, { account: ident }, null, cancel.started);
       } catch (err) {
         if (err.cancelled) PX.toast('已取消授权');
         else PX.fail(err);
         return;
-      } finally { modal.close(); }
+      } finally { clearInterval(timer); modal.close(); }
       if (!result) return;
       subscription = result.accounts;
       catalog = null;

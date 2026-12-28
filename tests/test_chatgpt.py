@@ -24,6 +24,27 @@ from panxu.chatgpt_client import ChatGPTClient, stream_result
 
 
 class BrowserTest(unittest.TestCase):
+    def test_return_page_is_static_private_and_distinguishes_cancellation(self):
+        for answer, title in ((None, '链接已失效'), ({'error': 'access_denied'}, '已取消'),
+                              ({'error': 'unknown'}, '授权未完成'), ({'code': 'sensitive-code'}, '返回盘序')):
+            with self.subTest(title=title):
+                if answer:
+                    answer['state'] = 'sensitive-state'
+                    answer['error_description'] = '<script>private_input()</script>'
+                headers, page = auth.chatgpt_callback.response(answer).split(b'\r\n\r\n', 1)
+                self.assertIn(title, page.decode('utf-8'))
+                self.assertNotIn(b'sensitive-', page)
+                self.assertNotIn(b'private_input', page)
+                self.assertNotIn(b'http:', page)
+                self.assertNotIn(b'https:', page)
+                self.assertIn(b'history.replaceState', page)
+                self.assertIn(f'Content-Length: {len(page)}'.encode(), headers)
+                self.assertIn(b'Cache-Control: no-store', headers)
+                self.assertIn(b'Referrer-Policy: no-referrer', headers)
+                self.assertIn(b"script-src 'sha256-", headers)
+                self.assertIn(b"default-src 'none'", headers)
+                self.assertNotIn(b'unsafe-inline', headers)
+
     def attempt(self, account, reply, enable=False):
         seen = {}
         responses = []

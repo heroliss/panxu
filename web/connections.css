@@ -4,16 +4,21 @@
 .connection-catalog + .connection-catalog { border-top: 1px solid var(--rule-2); margin-top: 15px; padding-top: 15px; }
 .connection-catalog p { margin: 4px 0 9px; }
 .connection-catalog .btn > svg { width: 15px; height: 15px; }
-.sample-groups { margin: 14px 0; border-block: 1px solid var(--rule); font-size: 13px; }
-.sample-groups section { padding: 13px 0 10px; }
+.sample-groups { margin: 12px 0 2px; border-top: 1px solid var(--rule); font-size: 13px; container-type: inline-size; }
+.sample-groups section { padding: 10px 0; }
 .sample-groups section + section { border-top: 1px solid var(--rule-2); }
 .sample-name, .sample-copy { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }
 .sample-name { margin-bottom: 5px; }
 .sample-name b { font-size: 14.5px; }
-.sample-copy { padding: 4px 0; }
+.sample-copy { padding: 4px 0; line-height: 1.55; }
+.sample-copy.answered { display: grid; grid-template-columns: minmax(0,1.5fr) minmax(0,1fr) 6.5em; }
 .sample-copy > span { flex: none; text-align: right; }
-.sample-copy .grow { min-width: 0; overflow-wrap: anywhere; line-height: 1.55; }
-.sample-path { font-family: Consolas, 'Microsoft YaHei UI', monospace; color: var(--ink-2); }
+.sample-path, .sample-reason, .receipt-body b { min-width: 0; overflow-wrap: anywhere; }
+.sample-path { font-family: Consolas, 'Microsoft YaHei UI', monospace; color: var(--ink); }
+@container (max-width: 610px) {
+  .sample-copy.answered { grid-template-columns: minmax(0,1fr) auto; row-gap: 1px; }
+  .sample-reason { grid-column: 1 / -1; grid-row: 2; }
+}
 .sample-judgment { font-weight: 600; color: var(--amber); }
 .sample-judgment[data-verdict=keep] { color: var(--verdigris); }
 .sample-judgment[data-verdict=delete] { color: var(--ink-2); }

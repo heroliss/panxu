@@ -171,7 +171,7 @@
     PX.modal({ title: result.simulated ? '演练下载完成' : result.reused ? '已有文件已重新校验' : '已下载并通过校验',
       body: h('div', h('p', h('b', result.name), ' · ' + p.size_label),
         h('p', result.simulated ? '未连接 GitHub，没有写入或运行文件。' : packageHint(result.kind === 'setup')),
-        !result.simulated ? h('p.small.muted', '稍后可到「设置 → 关于盘序 → 已下载更新」再次找到。') : null,
+        !result.simulated ? h('p.small.muted', '稍后可到「设置 → 关于与更新 → 已下载更新」再次找到。') : null,
         !result.simulated ? h('div.update-proof', h('b', 'SHA-256'), h('code', result.sha256),
           h('button.btn.quiet.small', { onclick: () => PX.copyText(result.sha256, '已复制 SHA-256') }, '复制校验值')) : null),
       actions });

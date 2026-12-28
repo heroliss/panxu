@@ -488,6 +488,7 @@
       plan.ai.limit = settings.ai.max_requests;
       plan.ai.attempts = Math.min(plan.ai.limit, plan.ai.scopes.length);
       plan.ai.model = settings.ai.model;
+      plan.ai.preset = settings.ai.preset;
       plan.ai.breakdown = plan.ai.scopes.map((scope, i) => ({ scope, requests: i < plan.ai.attempts ? 1 : 0,
         answered: i < plan.ai.attempts ? 6 : 0, cached: 2, remaining: i < plan.ai.attempts ? 0 : 6 }));
       startupAI = plan.ai.scopes.includes('startup') ? Object.fromEntries(startup.filter((item) => item.enabled).map((item) => [item.id,
@@ -689,14 +690,7 @@
     drives: () => handlers.init().drives,
     init: () => ({ version: '2.6.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
-      presets: [{ id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com', protocol: 'openai', models: ['deepseek-flash', 'deepseek-v4-pro'], json_mode: true, thinking_toggle: true, key_url: 'x' },
-        { id: 'kimi', name: 'Kimi（月之暗面）', base_url: 'https://api.moonshot.cn/v1', protocol: 'openai', models: [], json_mode: true },
-        { id: 'openai', name: 'OpenAI', base_url: 'https://api.openai.com/v1', protocol: 'openai', models: [], json_mode: true },
-        { id: 'anthropic', name: 'Anthropic Claude', base_url: 'https://api.anthropic.com/v1', protocol: 'anthropic', models: [], json_mode: false },
-        { id: 'ollama', name: 'Ollama', base_url: 'http://127.0.0.1:11434/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
-        { id: 'lmstudio', name: 'LM Studio', base_url: 'http://127.0.0.1:1234/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
-        { id: 'local', name: '本机兼容服务', base_url: 'http://127.0.0.1:8080/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
-        { id: 'chatgpt', name: 'ChatGPT 订阅', base_url: 'https://api.openai.com/v1', protocol: 'responses', models: [], json_mode: false, needs_key: false, requires_login: true }],
+      presets: /* build_preview:presets */ [],
       drives: [{ root: 'C:\\', label: '', fstype: 'NTFS', total: 476 * GB, used: 389 * GB - freedNow, free: 87 * GB + freedNow, system: true, removable: false, fixed: true },
         { root: 'D:\\', label: '数据', fstype: 'NTFS', total: 931 * GB, used: 512 * GB, free: 419 * GB, system: false, removable: false, fixed: true },
         { root: 'E:\\', label: '工作', fstype: 'NTFS', total: 954 * GB, used: 702 * GB, free: 252 * GB, system: false, removable: false, fixed: true }],
@@ -906,6 +900,7 @@
     ai_clear_cache: () => { cacheSize = 0; return true; },
     ai_sample_preview: () => ({ signature: 'mock', model: settings.ai.model, simulated: true, groups: sampleFiles() }),
     ai_sample_review: () => job(4, () => {
+      mockAIState = 'ready';
       const groups = sampleFiles();
       for (const g of groups) {
         g.files[0].advice = { verdict: 'keep', verdict_label: '建议保留', reason: '请保留原位置的副本' };

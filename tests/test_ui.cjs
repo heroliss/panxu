@@ -14,6 +14,9 @@ assert.match(PX.guide.find('引用补查')[0].tip, /本机.*动态加载/);
 assert.match(PX.guide.find('连续补查')[0].tip, /连续补查/);
 assert.match(PX.guide.find('Ollama')[0].tip, /本机模型/);
 assert.match(PX.guide.find('Claude')[0].tip, /手动咨询/);
+assert.strictEqual(PX.guide.find('托盘')[0].section, 'general');
+assert.strictEqual(PX.guide.find('更新包')[0].section, 'about');
+assert.match(PX.guide.find('试复核')[0].tip, /虚构副本/);
 assert.strictEqual(PX.guide.find('Gradle')[0].page, 'junk');
 assert.strictEqual(PX.guide.find('隐私')[0].page, 'settings');
 assert.strictEqual(PX.guide.find('隐私')[0].section, 'ai');
@@ -659,6 +662,27 @@ assert.deepStrictEqual(PX.driveHealth({ total: 500 * GB, free: 6 * GB, system: t
 assert.deepStrictEqual(PX.driveHealth({ total: 1000 * GB, free: 90 * GB, system: false }), ['tight', '空间紧张', 'warn']);
 assert.deepStrictEqual(PX.driveHealth({ total: 1000 * GB, free: 40 * GB, system: false }), ['crit', '空间告急', 'bad']);
 
-Promise.resolve(aiStatusDone).then(() => {
+async function earlyCancellation() {
+  const line = {}, button = {}, calls = [];
+  const pending = PX.cancelOnStart(line, '正在停止', async (id) => { calls.push(id); return true; });
+  assert.strictEqual(await pending.stop(button), false);
+  assert.strictEqual(button.disabled, true);
+  assert.strictEqual(line.textContent, '正在停止');
+  assert.deepStrictEqual(calls, []);
+  await pending.started('one');
+  await pending.stop(button);
+  assert.deepStrictEqual(calls, ['one']);
+  const retry = PX.cancelOnStart(line, '正在停止', async (id) => {
+    if (calls.push(id) === 2) throw Error('offline');
+    return false;
+  });
+  await retry.started('two');
+  await retry.stop(button);
+  assert.strictEqual(button.disabled, false);
+  await retry.stop(button);
+  assert.match(line.textContent, /任务已结束/);
+  assert.deepStrictEqual(calls, ['one', 'two', 'two']);
+}
+Promise.all([aiStatusDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

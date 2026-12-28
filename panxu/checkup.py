@@ -1395,7 +1395,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                                  ('dups', bool(unclear)), ('startup', bool(enabled)), ('apps', bool(app_items)),
                                  ('services', bool(service_items))) if on]
         ai_info['used'], ai_info['scopes'] = bool(steps), steps
-        ai_info.update(limit=budget, breakdown=[])
+        ai_info.update(limit=budget, breakdown=[], preset=settings['ai'].get('preset'))
 
         def allocate(name, cap=None):
             return client.allocate(len(steps) - steps.index(name) - 1, cap)
