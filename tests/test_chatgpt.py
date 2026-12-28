@@ -237,6 +237,30 @@ class AccountTest(TempDirTest):
         self.assertEqual(len(set(self.hosts)), 1)
         self.assertTrue(self.hosts[0].startswith('urn:uuid:'))
 
+    def test_expired_authorization_code_gets_one_fresh_attempt_with_same_issued_id(self):
+        selected, codes = [], []
+        expired = AIError('expired')
+        expired.invalid_grant = True
+
+        def grant(host, account, cancel, enable):
+            selected.append(account.get('client_id'))
+            return {'client_id': 'issued', 'code': str(len(selected))}, 'nonce-' + str(len(selected))
+
+        def exchange(url, form):
+            codes.append(form['code'])
+            raise expired
+
+        with self.assertRaisesRegex(AIError, '失效'):
+            self.manager.login('', threading.Event(), grant=grant, exchange=exchange)
+        self.assertEqual(selected, [None, 'issued'])
+        self.assertEqual(codes, ['1', '2'])
+        self.assertEqual(self.manager.status()['accounts'], [])
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(fsops.Cancelled):
+            self.manager.login('', cancelled, grant=grant, exchange=exchange)
+        self.assertEqual(len(codes), 2)
+
     def test_simultaneous_refresh_rotates_once_and_failed_refresh_distinguishes_outage(self):
         ident = self.login()['selected']
         marker = self.manager.marker(ident)
@@ -309,11 +333,29 @@ class AccountTest(TempDirTest):
         error.status = 429
         with patch('panxu.chatgpt_client.send', side_effect=error) as transport:
             for _ in range(2):
-                with self.assertRaisesRegex(AIError, '暂停'):
+                with self.assertRaisesRegex(AIError, '暂停') as error_info:
                     client.complete('sys', 'ask')
+                self.assertEqual(error_info.exception.status, 429)
         self.assertEqual(transport.call_count, 1)
         self.assertTrue(self.manager.status()['accounts'][0]['paused'])
+        self.assertEqual(self.manager.status()['accounts'][0]['pause_code'], 429)
         self.assertTrue(self.manager.token(client.ident, client.marker, test=True))
+
+    def test_permissions_are_not_reported_as_billing_limits_after_pause(self):
+        client = self.client()
+        for status in (401, 403):
+            error = AIError('fixture')
+            error.status = status
+            with patch('panxu.chatgpt_client.send', side_effect=error) as transport:
+                for _ in range(2):
+                    with self.assertRaises(AIError) as caught:
+                        client.complete('sys', 'ask')
+                    self.assertEqual(caught.exception.status, status)
+                    self.assertNotIn('管理用量', str(caught.exception))
+                self.assertEqual(transport.call_count, 1)
+            self.assertEqual(self.manager.status()['accounts'][0]['pause_code'], status)
+            self.manager.pause(client.ident, client.marker, 0)
+            self.assertEqual(self.manager.status()['accounts'][0]['pause_code'], 0)
 
     def test_only_completed_output_and_no_partial_json(self):
         def read(*events):
@@ -325,6 +367,14 @@ class AccountTest(TempDirTest):
                 read(delta, {'type': end})
         with self.assertRaises(AIError):
             read(delta)
+        for output in (42, {}, [], [None], [{'type': 'function_call'}],
+                       [{'type': 'message', 'content': 'bad'}],
+                       [{'type': 'message', 'content': [{'type': 'refusal'}]}]):
+            with self.subTest(output=output), self.assertRaises(AIError):
+                read(delta, {'type': 'response.completed', 'response': {'status': 'completed', 'output': output}})
+        with self.assertRaises(AIError):
+            read(delta, {'type': 'response.output_text.delta', 'delta': []},
+                 {'type': 'response.completed', 'response': {'status': 'completed'}})
         self.assertEqual(read(delta, {'type': 'response.completed', 'response': {'status': 'completed', 'output': [
             {'type': 'message', 'content': [{'type': 'output_text', 'text': 'done'}]}]}})[0], 'done')
 

@@ -7,6 +7,7 @@ import urllib.request
 
 from . import __version__
 from .ai_client import AIError, Client, send
+from .chatgpt_accounts import paused_error
 from .chatgpt_auth import RESOURCE
 
 
@@ -14,17 +15,26 @@ def _completed(response, deltas):
     if not isinstance(response, dict) or response.get('status') != 'completed' or response.get('error'):
         raise AIError('ChatGPT 回答未完成，已丢弃不完整的结果')
     texts = []
-    for item in response.get('output') or []:
-        if not isinstance(item, dict) or item.get('type') != 'message':
+    items = response.get('output', [])
+    if not isinstance(items, list):
+        raise AIError('ChatGPT 返回的格式不正确')
+    for item in items:
+        if not isinstance(item, dict):
+            raise AIError('ChatGPT 返回的格式不正确')
+        if item.get('type') == 'reasoning':
             continue
-        if item.get('status', 'completed') != 'completed' or item.get('role', 'assistant') != 'assistant':
+        if (item.get('type') != 'message' or item.get('status', 'completed') != 'completed'
+                or item.get('role', 'assistant') != 'assistant' or not isinstance(item.get('content'), list)):
             raise AIError('ChatGPT 没有返回完整回答')
-        for piece in item.get('content') or []:
+        for piece in item['content']:
             if not isinstance(piece, dict) or piece.get('type') == 'refusal':
                 raise AIError('ChatGPT 无法回答此问题，请调整问题后再试')
-            if piece.get('type') == 'output_text' and isinstance(piece.get('text'), str):
-                texts.append(piece['text'])
-    content = ''.join(texts or deltas).strip()
+            if piece.get('type') != 'output_text' or not isinstance(piece.get('text'), str):
+                raise AIError('ChatGPT 返回的格式不正确')
+            texts.append(piece['text'])
+    content = ''.join(texts if 'output' in response else deltas).strip()
+    if len(content) > 1024 * 1024:
+        raise AIError('ChatGPT 回答过长，已停止读取')
     if not content:
         raise AIError('ChatGPT 没有返回文字内容')
     return content, response.get('usage') or {}
@@ -56,12 +66,17 @@ def stream_result(response, deadline):
             event = json.loads(data.decode('utf-8'))
         except (ValueError, RecursionError):
             raise AIError('ChatGPT 的流式响应格式不正确') from None
-        kind = event.get('type') if isinstance(event, dict) else None
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+            raise AIError('ChatGPT 的流式响应格式不正确')
+        kind = event['type']
         if kind == 'response.completed':
             return _completed(event.get('response'), deltas)
-        if kind in ('response.failed', 'error', 'response.incomplete', 'response.cancelled', 'response.refusal.delta'):
+        if kind in ('response.failed', 'error', 'response.incomplete', 'response.cancelled',
+                    'response.refusal.delta', 'response.refusal.done'):
             raise AIError('ChatGPT 回答未完成，已丢弃不完整的结果')
-        if kind == 'response.output_text.delta' and isinstance(event.get('delta'), str):
+        if kind == 'response.output_text.delta':
+            if not isinstance(event.get('delta'), str):
+                raise AIError('ChatGPT 的流式响应格式不正确')
             size += len(event['delta'])
             if size > 1024 * 1024:
                 raise AIError('ChatGPT 回答过长，已停止读取')
@@ -80,7 +95,7 @@ class ChatGPTClient(Client):
                          timeout=min(float(ai.get('timeout') or 120), 300), discovery=purpose == 'models')
 
     def _call(self, body=None):
-        token = self.accounts.token(self.ident, self.marker, test=self.manual_test)
+        token = self.accounts.token(self.ident, self.marker, test=self.manual_test or body is None)
         headers = {'User-Agent': f'PanXu/{__version__}', 'Authorization': 'Bearer ' + token,
                    'Accept': 'application/json' if body is None else 'text/event-stream'}
         try:
@@ -94,13 +109,8 @@ class ChatGPTClient(Client):
         except AIError as exc:
             code = getattr(exc, 'status', None)
             if code in (401, 403, 429):
-                self.accounts.pause(self.ident, self.marker, True)
-                message = {401: 'ChatGPT 授权不可用，请重新登录',
-                           403: '当前 ChatGPT 账号或工作区暂不允许此请求，请检查订阅权限',
-                           429: 'ChatGPT 额度或请求频率受限，已暂停调用。请管理用量，再手动测试连接'}[code]
-                err = AIError(message)
-                err.status = code
-                raise err from None
+                self.accounts.pause(self.ident, self.marker, code)
+                raise paused_error(code) from None
             raise
 
     def list_models(self):

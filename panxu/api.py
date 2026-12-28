@@ -179,7 +179,7 @@ class Backend:
         if reply.get('ok') is not True:
             raise ai_client.AIError('连接测试未返回确认信息')
         if preset.get('requires_login') and purpose == 'manual_test':
-            self.accounts.pause(ai['chatgpt_account'], key, False)
+            self.accounts.pause(ai['chatgpt_account'], key, 0)
         return {'reply': reply, 'usage': client.usage.as_dict(), 'model': client.model}
 
     def _probe_update(self, current_version: str):

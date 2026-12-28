@@ -93,9 +93,25 @@ def _signed_out(account):
     return {k: account[k] for k in ('label', 'client_id', 'subject')}
 
 
+def paused_error(code):
+    exc = AIError({401: 'ChatGPT 授权不可用，请重新登录',
+                   403: '当前 ChatGPT 账号或工作区暂不允许此请求，请检查订阅权限',
+                   429: 'ChatGPT 额度或请求频率受限，已暂停调用。请管理用量，再手动测试连接'}[code])
+    exc.status = code
+    return exc
+
+
+def _pause_code(account):
+    if not account.get('paused'):
+        return 0
+    code = account.get('pause_code')
+    return code if code in (401, 403, 429) else 429
+
+
 def _public(data):
     return {'accounts': [{'id': ident, 'label': account['label'], 'signed_in': bool(account.get('session')),
-                          'enabled': _ready(account), 'paused': bool(account.get('paused'))}
+                          'enabled': _ready(account), 'paused': bool(account.get('paused')),
+                          'pause_code': _pause_code(account)}
                          for ident, account in data['accounts'].items()]}
 
 
@@ -123,15 +139,26 @@ class Accounts:
             if ident and not selected:
                 raise AIError('找不到这个账号，请刷新连接列表')
         # Do not lock the vault or disturb the active account while the browser is open.
-        form, nonce = grant(host, selected, cancel, enable=bool(selected.get('session') and not _ready(selected)))
-        if cancel.is_set():
-            raise Cancelled()
-        try:
-            response = exchange(auth.TOKEN, form)
-        except AIError as exc:
-            if getattr(exc, 'invalid_grant', False):
-                raise AIError('本次授权码已失效，请重新登录 ChatGPT') from None
-            raise AIError('未能完成 ChatGPT 授权，请检查网络、账号或工作区权限') from None
+        pending = selected
+        for attempt in range(2):
+            if cancel.is_set():
+                raise Cancelled()
+            form, nonce = grant(host, pending, cancel, enable=bool(selected.get('session') and not _ready(selected)))
+            if cancel.is_set():
+                raise Cancelled()
+            if pending.get('client_id') and form['client_id'] != pending['client_id']:
+                raise AIError('授权对应的客户端已改变，请重新登录 ChatGPT')
+            try:
+                response = exchange(auth.TOKEN, form)
+                break
+            except AIError as exc:
+                if not getattr(exc, 'invalid_grant', False):
+                    raise AIError('未能完成 ChatGPT 授权，请检查网络、账号或工作区权限') from None
+                if attempt:
+                    raise AIError('本次授权码已失效，请重新登录 ChatGPT') from None
+                # A one-use code cannot be submitted twice. Keep the issued ID
+                # in this pending attempt only, with fresh nonce, state and PKCE.
+                pending = {'client_id': form['client_id']}
         account = auth.credentials(response, form['client_id'], selected, nonce)
         if cancel.is_set():
             auth.revoke(account)
@@ -163,19 +190,27 @@ class Accounts:
     def _bound(data, ident, marker):
         account = data['accounts'].get(ident, {})
         if not marker or marker != account.get('session') or not _ready(account):
-            raise AIError('请在设置中登录 ChatGPT 并授权使用订阅')
+            exc = AIError('请在设置中登录 ChatGPT 并授权使用订阅')
+            exc.status = 401
+            raise exc
         return account
+
+    @staticmethod
+    def _check_pause(account, test):
+        code = _pause_code(account)
+        if code and not test:
+            raise paused_error(code)
 
     def token(self, ident, marker, *, test=False):
         account = self._bound(self.vault.read(), ident, marker)
-        if account.get('paused') and not test:
-            raise AIError('ChatGPT 订阅调用已暂停。请管理用量，再手动测试连接')
+        self._check_pause(account, test)
         if account['expires_at'] > time.time() + 90:
             return account['access_token']
         failure = None
         # Double check under the OS lock. A second window or thread may already have rotated it.
         with self.vault.edit() as data:
             account = self._bound(data, ident, marker)
+            self._check_pause(account, test)
             if account['expires_at'] <= time.time() + 90:
                 try:
                     renewed = auth.refresh(account)
@@ -188,6 +223,7 @@ class Accounts:
                 else:
                     if account.get('paused'):
                         renewed['paused'] = True
+                        renewed['pause_code'] = _pause_code(account)
                     data['accounts'][ident] = account = renewed
                     if not _ready(account):
                         failure = '需要重新授权 ChatGPT 订阅用量'
@@ -195,7 +231,10 @@ class Accounts:
             raise AIError(failure)
         return account['access_token']
 
-    def pause(self, ident, marker, paused):
+    def pause(self, ident, marker, code):
+        if code not in (0, 401, 403, 429):
+            raise ValueError('未知的订阅暂停原因')
         with self.vault.edit() as data:
             row = self._bound(data, ident, marker)
-            row['paused'] = bool(paused)
+            row['paused'] = bool(code)
+            row['pause_code'] = code

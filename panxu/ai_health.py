@@ -88,7 +88,7 @@ class AIHealth:
         # Provider errors sometimes echo credentials. Publish our own explanations, never raw bodies.
         code = getattr(exc, 'status', None)
         if preset == 'chatgpt':
-            if code == 429 or '已暂停' in str(exc):
+            if code == 429:
                 return 'ChatGPT 订阅调用已暂停', '请在「管理用量」中查看订阅或应用限制，恢复后手动测试连接。'
             if code == 403:
                 return '当前账号或工作区不允许此请求', '请确认 ChatGPT 账号、工作区和订阅权限。'
@@ -124,7 +124,9 @@ class AIHealth:
             if signature != self._signature:
                 return  # an old request must not certify different settings
             message, help_text = self.error_text(error, config[1]['preset']) if error else ('模型连接正常', 'AI 分析与问 AI 可以使用。')
-            self._state.update(state='error' if error else 'ready', message=message, help=help_text, checked_at=self.clock())
+            limit = config[1]['preset'] == 'chatgpt' and getattr(error, 'status', None) == 429
+            self._state.update(state='error' if error else 'ready', message=message, help=help_text,
+                               plan_limit=limit, checked_at=self.clock())
 
     def check(self, force=False, manual=False):
         config = self.configuration()
@@ -137,7 +139,7 @@ class AIHealth:
             if self._running and self._active == config[0] and self._pending is None:
                 return self.status()
             self._pending = config
-            self._state.update(state='checking', message='正在检测模型连接', help='仅发送固定测试消息，不包含文件名或文件内容。')
+            self._state.update(state='checking', plan_limit=False, message='正在检测模型连接', help='仅发送固定测试消息，不包含文件名或文件内容。')
             if not self._running:
                 self._running = True
                 threading.Thread(target=self._run, daemon=True, name='ai-connection-check').start()

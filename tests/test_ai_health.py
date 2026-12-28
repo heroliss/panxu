@@ -24,6 +24,22 @@ class HealthTest(TempDirTest):
     def key(self):
         self.settings.set_secret('ai_key:deepseek', 'test-secret')
 
+    def test_only_plan_limit_links_to_chatgpt_usage(self):
+        error = AIError('test')
+        error.status = 429
+        self.key()
+        self.health.record(self.health.configuration()[0], error)
+        self.assertFalse(self.health.status()['plan_limit'])
+        self.health.accounts = SimpleNamespace(marker=lambda _: 'approved')
+        self.settings.update({'ai': {'preset': 'chatgpt', 'chatgpt_account': 'sample', 'model': 'model'}})
+        signature = self.health.configuration()[0]
+        for status, limited in ((429, True), (401, False), (403, False)):
+            error.status = status
+            self.health.record(signature, error)
+            self.assertIs(self.health.status()['plan_limit'], limited)
+        self.health.record(signature)
+        self.assertFalse(self.health.status()['plan_limit'])
+
     def finish(self):
         end = time.time() + 5
         while self.health._running and time.time() < end:
