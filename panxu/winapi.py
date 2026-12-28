@@ -51,6 +51,9 @@ if IS_WINDOWS:
 
     _shell32 = ctypes.WinDLL('shell32', use_last_error=True)
     _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _kernel32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                       wintypes.DWORD]
+    _kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
     _crypt32 = ctypes.WinDLL('crypt32', use_last_error=True)
     _version = ctypes.WinDLL('version', use_last_error=True)
     _ole32 = ctypes.WinDLL('ole32', use_last_error=True)
@@ -187,6 +190,22 @@ KNOWN_FOLDERS = {
 }
 _KNOWN_FALLBACK = {'desktop': 'Desktop', 'documents': 'Documents', 'downloads': 'Downloads',
                    'pictures': 'Pictures', 'videos': 'Videos', 'music': 'Music'}
+
+
+def file_revision(handle, st):
+    """Additional change stamp for an already open file. No path or extra filesystem access."""
+    if not st.st_ino or not st.st_dev:
+        return None
+    if not IS_WINDOWS:
+        return st.st_ctime_ns or None
+    import msvcrt
+    # FILE_BASIC_INFO = four LARGE_INTEGER timestamps, attributes and padding.
+    # st_ctime on Windows is creation, not the NT change time. Never key on mtime alone.
+    info = (ctypes.c_int64 * 5)()
+    if _kernel32.GetFileInformationByHandleEx(msvcrt.get_osfhandle(handle.fileno()), 0, ctypes.byref(info),
+                                              ctypes.sizeof(info)):
+        return int(info[3]) if info[3] > 0 else None
+    return None
 
 
 def co_initialize():

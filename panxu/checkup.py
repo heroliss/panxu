@@ -306,8 +306,6 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
     builds = {}
 
     def build(path):
-        if ntpath.basename(path).lower() not in ('debug', 'library'):
-            return False
         kind = devcache.build_kind(path)
         if kind:
             builds[paths.key(path)] = kind
@@ -336,9 +334,10 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
         if any(paths.is_within(path, parent) and key != parent for parent in user_parents) \
                 and not any(paths.is_within(path, p) or paths.is_within(p, path) for p in personal):
             return True
-        if key not in chosen and managed_dir(ntpath.basename(path.rstrip('\\/'))):
+        name = ntpath.basename(key)
+        if devcache.build_candidate(name) and build(path):
             return True
-        if build(path):
+        if key not in chosen and managed_dir(name):
             return True
         # An explicit subfolder can start below the normal pruning point.
         # Only inspect ancestors of chosen roots, never every file in a drive.
@@ -347,7 +346,7 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             while parent and parent != os.path.dirname(parent):
                 if policy.allowed_roots and not any(paths.is_within(parent, p) for p in policy.allowed_roots):
                     break
-                if ntpath.basename(parent).lower() in ('debug', 'library') and (
+                if devcache.build_candidate(ntpath.basename(parent).lower()) and (
                         fsops.has_reparse_ancestor(parent) or build(parent)):
                     return True
                 parent = os.path.dirname(parent)
@@ -359,9 +358,11 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
         name = ntpath.basename(key)
         if paths.key_within_any(key, excluded):
             return 'excluded_path'
+        if key in builds:
+            return 'managed_path'
         if name.startswith('.'):
             return 'dot_path'
-        if key in builds or paths.key_within_any(key, managed) or managed_dir(name):
+        if paths.key_within_any(key, managed) or managed_dir(name):
             return 'managed_path'
         return 'protected_path'
 
@@ -1025,9 +1026,12 @@ class PlanBuilder:
         if not scan or not scan.complete:
             return
         known = [(kind, p, scan.find(p)) for kind, p in devcache.managed(env)]
-        for kind, path, node in known + list(devcache.from_scan(scan)):
-            if node is None or not node.size:
+        reported = set()
+        locations = known + list(devcache.from_scan(scan))
+        for kind, path, node in sorted(locations, key=lambda row: len(row[1])):
+            if node is None or not node.size or paths.within_any(path, reported):
                 continue
+            reported.add(paths.key(path))
             self._claim([path])
             if node.size < 100 * 1024 ** 2:
                 continue
@@ -1325,7 +1329,9 @@ def run(backend, job, options: dict | None = None) -> dict:
         min_mb = float(settings.get('duplicates', {}).get('min_size_mb', 1))
         excl_keys = {paths.key(p) for p in policy.excluded}
         backlog = DuplicateBacklog(frozenset(excl_keys))
-        dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024),
+        memo = backend.duplicate_pass(broad_roots, int(min_mb * 1024 * 1024),
+                                      opts.get('cross_drive_duplicates', True), drives)
+        dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024), memo=memo,
                                cross_drives=opts.get('cross_drive_duplicates', True), drive_roots=[d['root'] for d in drives],
                                skip=system_skip(env, policy, broad_roots),
                                ref_skip=system_skip(env, policy),
@@ -1337,6 +1343,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         for g in dups['groups']:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
+        backend.preview_cache.clear()
         backend.dups = dups
         backend.dup_backlog = backlog if backlog.batches else None
         backend.dup_ai = {}  # a new scan must not reuse AI judgments when the user turned review off

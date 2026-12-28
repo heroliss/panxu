@@ -278,6 +278,9 @@
   const planGroups = [{ id: 'safe', name: '放心清理' }, { id: 'review', name: '建议你看看' }, { id: 'info', name: '仅供了解' }];
   let plan = null;
   let duplicateResult = null;
+  const lastScan = location.hash.includes('saved-scan');
+  const dupCache = { entries: lastScan ? 192 : 0, bytes: lastScan ? 21048 : 0, remember: lastScan,
+    resume: lastScan ? { id: 'demo-resume', roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB, pending: 1238, cross_drives: true, saved: now - day } : null };
   let scanSerial = 0;
   const sampleSize = (path) => {
     const group = duplicateResult?.groups.find((g) => g.files.some((f) => f.path === path));
@@ -308,13 +311,24 @@
       { stage: 'identity', reason: 'mtime', path: 'D:\\演示资料\\编辑中的文件.db' },
       { stage: 'sample', reason: 'missing', path: 'E:\\临时导出\\预览.tmp' },
     ], stats: { files: 18233, groups: 6, wasted: Math.round(1.4 * GB + 719 * MB), seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
-      managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1 },
+      managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1, venv: 4, node: 13 },
       scan_id: String(++scanSerial), hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
       candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
       read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },
       deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
         { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
       references_complete: false, reference_completed: 1, reference_locations: 2 } });
+
+  function updateDupCache(stats) {
+    const count = stats.checked_files * 2;
+    Object.assign(dupCache, {
+      entries: count,
+      bytes: dupCache.remember ? 420 + count * 53 : 0,
+      resume: dupCache.remember && stats.deferred_files ? { id: 'demo-' + stats.scan_id,
+        roots: stats.roots, min_size: stats.min_size, pending: stats.deferred_files,
+        cross_drives: stats.cross_drives !== false, saved: now } : null,
+    });
+  }
 
   function exampleDuplicates() {
     const result = basicDuplicates();
@@ -334,7 +348,7 @@
     const photos = location.hash.includes('manyphotos') ? 6000 : 2;
     for (let i = 0; i < photos + 2; i++) {
       const name = i === 1 ? '展览清单.md' : i === 2 ? '图册原稿.zip' : '海边旅行-' + String(i + 1).padStart(4, '0') + '.png';
-      const size = Math.round((2.3 + (i % 5) / 8) * MB);
+      const size = Math.round((i % 11 === 0 ? 12.8 : 2.3 + (i % 5) / 8) * MB);
       result.groups.push({ id: i + 1000, content_id: 'gallery-' + i, size, wasted: size,
         files: [{ path: 'D:\\相册\\旅行\\' + name, mtime: now - 82 * day },
           { path: 'D:\\资料\\整理\\' + name, mtime: now - 3 * day }] });
@@ -344,6 +358,16 @@
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
+    const extraFiles = 2 * (photos + 2 + pairs);
+    result.stats.files += extraFiles;
+    result.stats.checked_files += extraFiles;
+    result.stats.candidates += extraFiles;
+    if (photos > 100) {
+      // Show an incremental pass so the many-photo fixture also fits the first-pass read limit.
+      result.stats.reused_digests = photos * 4;
+      result.stats.saved_reads = result.groups.slice(-photos - 2).reduce((bytes, g) => bytes + 2 * g.size, 0);
+    }
+    updateDupCache(result.stats);
     return result;
   }
 
@@ -448,17 +472,17 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.7.0', latest_version: '2.7.1', tag_name: 'v2.7.1', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.7.1',
-      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.7.1/PanXu-2.7.1-win-x64.zip',
-      asset_name: 'PanXu-2.7.1-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
-      packages: [{ kind: 'setup', name: 'PanXu-2.7.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.7.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['演示更新内容，改进磁盘体检界面', '补充常见缓存的使用说明'], message: '发现新版本 v2.7.1（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.7.0', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.7.1', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.8.0',
+      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.8.0/PanXu-2.8.0-win-x64.zip',
+      asset_name: 'PanXu-2.8.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-12-29',
+      packages: [{ kind: 'setup', name: 'PanXu-2.8.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.8.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['重复图片自动预览，用方向键连续翻看', '可选加密保存查重进度'], message: '发现新版本 v2.8.0（15.5 MB）' }
+    : { state: 'up_to_date', current_version: '2.8.0', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
-      message: '当前已是最新版本 v2.7.0' };
+      message: '当前已是最新版本 v2.8.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   function demoUpdate() {
@@ -532,6 +556,7 @@
       if (opts.duplicates !== false) {
         duplicateResult = exampleDuplicates();
         duplicateResult.stats.cross_drives = opts.cross_drive_duplicates !== false;
+        updateDupCache(duplicateResult.stats);
       }
       plan.coverage = { whole_drives: roots,
         junk: { rules: rules.length, unavailable: 1 }, startup: { count: startup.length, error: '', ai_count: Object.keys(startupAI).length },
@@ -723,7 +748,7 @@
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
     drives: () => handlers.init().drives,
-    init: () => ({ version: '2.7.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
+    init: () => ({ version: mockUpdate.current_version, admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
       package: sandbox ? null : { kind: location.hash.includes('setup') ? 'setup' : 'portable',
         guide: 'C:\\PanXu\\QuickStart.html' },
@@ -808,13 +833,30 @@
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
-    dup_preview: ({ scan_id, group_id, content_id, index, detail }) => {
+    dup_cache_info: () => ({ ...dupCache }),
+    dup_cache_clear: () => Object.assign(dupCache, { resume: null, entries: 0, bytes: 0 }),
+    dup_cache_configure: ({ remember }) => {
+      dupCache.remember = remember;
+      if (!remember) Object.assign(dupCache, { resume: null, entries: 0, bytes: 0 });
+      else if (duplicateResult) updateDupCache(duplicateResult.stats);
+      return { ...dupCache };
+    },
+    dup_recover: () => job(12, () => {
+      duplicateResult = exampleDuplicates();
+      Object.assign(duplicateResult.stats, { reused_digests: 192, saved_reads: 3.5 * GB, recovered_scope: true });
+      return duplicateResult;
+    }, f => ({ phase: 'listing', files: Math.round(f * 7800) })),
+    dup_preview_clear: () => ({}),
+    dup_preview: ({ scan_id, group_id, content_id, index, detail, warm }) => {
       const group = duplicateResult?.groups.find(g => g.id === group_id && g.content_id === content_id);
       const path = group?.files[index]?.path;
       if (!path || scan_id !== duplicateResult.stats.scan_id) throw Error('请重新打开本组。');
-      if (detail && path.endsWith('.md')) return { kind: 'text', truncated: true,
+      if (warm) return { prepared: true };
+      if (path.endsWith('.wav')) return { kind: 'wave', seconds: 41, channels: 2, rate: 44100, bits: 16,
+        peaks: Array.from({ length: 96 }, (_, i) => Math.round(15 + 76 * Math.abs(Math.sin(0.19 * i) * Math.cos(i * 0.64)))) };
+      if (path.endsWith('.md')) return { kind: 'text', truncated: true,
         text: '冬季展览 · 拍摄清单\n\n01  岸边的日出\n02  远处的灯塔\n03  潮汐观测站\n\n补充记录\n原图与导出版分开保存。' };
-      if (detail && path.endsWith('.zip')) return { kind: 'zip', count: 3,
+      if (path.endsWith('.zip')) return { kind: 'zip', count: 3,
         entries: ['封面.png', '版式/目录.pdf', '说明.txt'].map((name, i) => ({ name, size: 384000 / (i + 1) })) };
       if (!path.endsWith('.png')) throw Error('没有可用的图片预览。');
       const c = document.createElement('canvas'), a = c.getContext('2d');
@@ -865,15 +907,20 @@
       Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
         added_groups: 1, supplemental_groups: 1, groups: duplicateResult.groups.length, wasted: stats.wasted + 24 * MB });
       delete stats.continuation_id;
+      updateDupCache(stats);
       return duplicateResult;
     }, (f) => ({ phase: 'full', completed_files: Math.round(1238 * f), total_files: 1238,
       confirmed: Math.floor(f * 2), bytes_done: f * 11 * GB })),
-    dup_scan: () => job(12, () => {
+    dup_scan: ({ roots, min_size_mb }) => job(12, () => {
       if (plan?.coverage.duplicates) {
         delete plan.coverage.duplicates.continuation_id;
         plan.coverage.duplicates.superseded = true;
       }
-      return duplicateResult = exampleDuplicates(); }, (f) => f > 0.7
+      duplicateResult = exampleDuplicates();
+      Object.assign(duplicateResult.stats, { roots, min_size: Math.floor(min_size_mb * MB) });
+      updateDupCache(duplicateResult.stats);
+      return duplicateResult;
+    }, (f) => f > 0.7
       ? { phase: 'refs', searched: Math.round(f * 310), done: 1, total: 2 }
       : { phase: f < 0.3 ? 'listing' : f < 0.55 ? 'quick' : 'full', files: Math.round(f * 18233),
         done: Math.round(f * 300), total: 300, bytes_done: f * 4 * GB, bytes_total: 4 * GB }),

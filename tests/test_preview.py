@@ -6,13 +6,14 @@ import io
 import os
 import struct
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from panxu import duplicates, icons, preview as p
+from panxu import duplicates, icons, preview as p, sandbox
 from panxu.api import Backend, Bridge
 from panxu.jobs import UserError
 
@@ -106,6 +107,153 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(UserError, '变化'):
             self.read()
 
+    def test_edit_or_replace_during_decode_never_reaches_viewer_or_cache(self):
+        self.server.preview_cache = p.PreviewCache()
+        for action in ('edit', 'replace', 'remove'):
+            with self.subTest(action=action):
+                self.pair()
+                before = self.path.stat()
+                def change(data, _detail):
+                    time.sleep(.02)  # allow even coarse file change clocks to advance
+                    if action == 'remove':
+                        self.path.unlink()
+                    else:
+                        if action == 'replace':
+                            self.path.rename(self.root / 'old.png')
+                        self.path.write_bytes(data[:-1] + b'!')
+                        os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    return {'kind': 'image', 'data': 'stale'}
+                self.codec.side_effect = change
+                with self.assertRaisesRegex(UserError, '变化'):
+                    self.read(detail=True)
+                self.assertFalse(self.server.preview_cache.entries)
+
+    def test_verified_memory_cache_prefetch_is_bounded_and_validates_on_every_hit(self):
+        self.pair()
+        now = [0]
+        cache = self.server.preview_cache = p.PreviewCache(count=2, clock=lambda: now[0])
+        self.assertTrue(self.read(detail=True, warm=True)['prepared'])
+        self.assertEqual(self.read(detail=True)['kind'], 'image')
+        self.assertEqual(self.codec.call_count, 1)
+        self.read()
+        self.assertEqual(len(cache.entries), 2)
+        self.assertEqual(self.codec.call_count, 2)
+        self.policy.reason.return_value = '排除'
+        with self.assertRaises(UserError):
+            self.read(detail=True)
+        self.policy.reason.return_value = None
+        self.read(index=1)
+        self.assertEqual(len(cache.entries), 2)
+        self.read(detail=True)
+        self.assertEqual(self.codec.call_count, 4)
+        now[0] += 181
+        self.read(detail=True)
+        self.assertEqual(self.codec.call_count, 5)
+        cache.clear()
+        self.assertEqual((len(cache.entries), cache.size), (0, 0))
+        self.read(detail=True)
+        self.assertEqual(self.codec.call_count, 6)
+
+    def test_cache_never_replays_an_edited_same_size_file_with_restored_mtime(self):
+        self.pair()
+        self.server.preview_cache = p.PreviewCache()
+        self.read(detail=True)
+        st = self.path.stat()
+        self.path.write_bytes(png()[:-1] + b'!')
+        os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaisesRegex(UserError, '变化'):
+            self.read(detail=True)
+        self.assertEqual(self.codec.call_count, 1)
+
+    def test_no_reliable_stamp_means_no_cache_and_clearing_blocks_late_results(self):
+        self.pair()
+        self.server.preview_cache = cache = p.PreviewCache()
+        with patch.object(p.winapi, 'file_revision', return_value=None):
+            self.read()
+            self.read()
+        self.assertEqual(self.codec.call_count, 2)
+        self.assertEqual(cache.size, 0)
+        def clear(*_):
+            cache.clear()
+            return {'kind': 'image', 'data': 'stale'}
+        self.codec.side_effect = clear
+        with self.assertRaisesRegex(UserError, '变化'):
+            self.read()
+        self.assertFalse(cache.entries)
+
+    def test_list_excerpts_are_opt_in_and_unavailable_when_disabled(self):
+        self.pair('txt', b'A' * 1500)
+        opts = self.server.settings.get.return_value['duplicates']
+        with self.assertRaises(UserError):
+            self.read()
+        opts['list_excerpts'] = True
+        self.assertEqual(self.read()['text'], 'A' * 240)
+        self.assertEqual(self.read(detail=True)['text'], 'A' * 1500)
+        opts['thumbnails'] = False
+        with self.assertRaises(UserError):
+            self.read()
+        with self.assertRaises(UserError):
+            self.read(detail=True, warm=True)
+        self.assertEqual(self.read(detail=True)['text'], 'A' * 1500)
+
+    def test_office_excerpts_only_open_primary_parts_and_respect_privacy(self):
+        self.server.preview_cache = p.PreviewCache()
+        self.pair('docx', sandbox.docx(['一段文字', '这 <不是> 标记'], pad=100000))
+        with self.assertRaises(UserError):
+            self.read()
+        self.assertEqual(self.read(detail=True)['text'], '一段文字\n这 <不是> 标记')
+        self.server.settings.get.return_value['duplicates']['list_excerpts'] = True
+        self.assertEqual(self.read()['label'], '文档摘录')
+        self.pair('pptx', sandbox.pptx(['第一页', '第二页', '第三页', '第四页', '第五页']))
+        slide = self.read(detail=True)
+        self.assertEqual(slide['text'], '第一页\n第二页\n第三页\n第四页')
+        self.assertTrue(slide['truncated'])
+        raw = sandbox._zip_bytes({
+            'xl/workbook.xml': b'<workbook><sheets><sheet name="Sheet 1"/><sheet name="Hidden" state="hidden"/>'
+                               b'<sheet name="Other" state="veryHidden"/></sheets></workbook>',
+            'xl/sharedStrings.xml': b'<sst><si><t>Private</t></si></sst>'})
+        self.pair('xlsx', raw)
+        self.assertEqual(self.read()['text'], 'Sheet 1')
+        self.assertEqual(self.read(detail=True)['label'], '可见工作表')
+        self.pair('docx', sandbox._zip_bytes({'word/document.xml': (
+            b'<w:document xmlns:w="urn:example"><w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r>'
+            b'<w:del><w:t>deleted</w:t></w:del><w:r><w:t>visible</w:t></w:r></w:p></w:document>')}))
+        self.assertEqual(self.read(detail=True)['text'], 'visible')
+
+    def test_office_rejects_doctype_oversize_and_unrelated_members(self):
+        for data in (b'<!DOCTYPE a [<!ENTITY notused "hidden">]><a/>', b'x' * (p.MB + 1),
+                     b'<document><hyperlink>file:///a</hyperlink></document>', b'<document>'):
+            self.pair('docx', sandbox._zip_bytes({'word/document.xml': data}))
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+        self.pair('docx', sandbox._zip_bytes({'word/media/picture.png': b'fake'}))
+        with self.assertRaises(UserError):
+            self.read(detail=True)
+
+    def test_pcm_waveform_is_small_and_does_not_include_raw_samples(self):
+        raw = struct.pack('<hh', 0, -32768) * 8000
+        body = b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 2, 8000, 32000, 4, 16) + b'data' + struct.pack('<I', len(raw)) + raw
+        data = b'RIFF' + struct.pack('<I', len(body)) + body
+        self.pair('wav', data)
+        with self.assertRaises(UserError):
+            self.read()
+        result = self.read(detail=True)
+        self.assertEqual(result, {'kind': 'wave', 'peaks': [100] * 96, 'rate': 8000, 'bits': 16, 'channels': 2, 'seconds': 1})
+        for bad in (data[:-10], data[:20] + b'\3\0' + data[22:], data[:32] + b'\0\0' + data[34:], b'bad'):
+            self.pair('wav', bad)
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+
+    def test_larger_raster_uses_the_list_but_never_prefetches_big_source(self):
+        self.pair('png', png() + b'\0' * (9 * p.MB))
+        self.assertEqual(self.read()['kind'], 'image')
+        with self.assertRaises(UserError):
+            self.read(detail=True, warm=True)
+        self.assertEqual(self.codec.call_count, 1)
+        small = p.PreviewCache(limit=512)
+        small.store(small.begin('a'), 'x', {'kind': 'image', 'data': 'x' * 513})
+        self.assertEqual(small.size, 0)
+
     def test_preview_switch_large_files_invalid_signatures_and_limits(self):
         self.pair()
         self.server.settings.get.return_value['duplicates']['thumbnails'] = False
@@ -158,6 +306,20 @@ class PreviewTests(unittest.TestCase):
         struct.pack_into('<HH', data, len(data) - 14, 65535, 65535)
         with self.assertRaises(UserError):
             p._archive(bytes(data))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows WIC')
+    def test_wic_reusable_buffer_clears_bytes_then_releases_on_exit(self):
+        self.pair('png', sandbox._sample_screen(9 * p.MB))
+        self.server.preview_cache = cache = p.PreviewCache()
+        p.preview(self.server, **self.args)
+        saved = p._SCRATCH
+        self.assertGreaterEqual(len(saved), 9 * p.MB)
+        self.assertLessEqual(len(saved), 24 * p.MB)
+        self.assertFalse(any(saved[i] for i in (*range(16), *range(9 * p.MB - 24, 9 * p.MB))))
+        p.preview(self.server, **self.args, detail=True)
+        self.assertIs(saved, p._SCRATCH)
+        cache.clear()
+        self.assertIsNone(p._SCRATCH)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows WIC')
     def test_real_windows_raster_size_metadata_and_decoder_failure(self):

@@ -96,9 +96,12 @@ class CheckPlanTest(unittest.TestCase):
         self.assertIn('1,234', warnings[0]['text'])
         self.assertIn('工程引用', warnings[1]['text'])
         stats.update(reference_files=1453, reference_completed=2, reference_locations=5,
+                     reused_digests=1221, saved_reads=3 * real_check.GB, managed_build_counts={'node': 4, 'venv': 1},
                      reference_exclusions={'dot_path': 2, 'managed_path': 3, 'nonexistent': 1})
         text = real_check.render({'items': [], 'coverage': {'duplicates': stats}}, warnings, WIN_ENV,
                                  0, False, None, False)
+        self.assertIn('复用 1,221 条摘要，少读 3.00 GiB', text)
+        self.assertIn('单独保护 1 个 Python 虚拟环境、4 个 Node.js 依赖目录', text)
         self.assertIn('核对工程引用，查阅了 1,453 个文件，已完成 2 / 5 个位置', text)
         self.assertIn('点号开头的文件或目录 2 个，工具或应用管理的位置 3 个', text)
         self.assertNotIn('nonexistent', text)

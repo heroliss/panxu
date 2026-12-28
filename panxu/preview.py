@@ -2,32 +2,33 @@
 from __future__ import annotations
 
 import codecs
+from collections import OrderedDict
 import ctypes
 import hashlib
-import io
 import ntpath
 import os
 import re
 import stat
-import struct
 import threading
-import zipfile
+import time
 
 from . import fsops, winapi
 from .duplicates import EDGE
 from .jobs import UserError
+from .preview_formats import BIDI as _BIDI, OFFICE, archive as _archive, waveform
 
 MB = 1024 * 1024
-THUMB_LIMIT = 8 * MB
+PREFETCH_LIMIT = 8 * MB
+SCRATCH_LIMIT = 24 * MB
+THUMB_LIMIT = 24 * MB
 DETAIL_LIMIT = 24 * MB
-IMAGE = {'jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'webp'}
+IMAGE = {'jpg', 'jpeg', 'jpe', 'jfif', 'png', 'bmp', 'gif', 'webp', 'tif', 'tiff', 'avif', 'heic', 'heif'}
 TEXT = set('txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml yml toml ini html htm css js ts jsx tsx '
            'py rs c cpp h hpp cs java go sql vue tex'.split())
 _UNAVAILABLE = '这份文件受保护、已排除或不在本地，未读取内容。'
 _CHANGED = '文件或查重结果已变化，请重新扫描后查看。'
 _UNSUPPORTED = '无法生成预览。文件可能损坏，或本机缺少对应的图像解码器。'
 _PRIVATE_NAME = re.compile(r'(?:^|[._ -])(?:passwords?|secrets?|credentials?|tokens?|id_rsa|私钥|密码)(?:[._ -]|$)', re.I)
-_BIDI = re.compile(r'[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
 # One native decoder at a time, even during rapid scrolling or a detail request.
 _SLOTS = threading.BoundedSemaphore(2)
 _DECODER = threading.Lock()
@@ -35,9 +36,74 @@ _SCRATCH = None  # Reused only under _DECODER, cleared before releasing the lock
 _DECODED_PIXELS = 0
 
 
+class PreviewCache:
+    """Per window. Only sanitised results, no source buffers or on-disk thumbnails."""
+
+    def __init__(self, limit=12 * MB, count=64, clock=time.monotonic):
+        self.limit, self.count, self.clock = limit, count, clock
+        self.entries = OrderedDict()
+        self.size = self.generation = 0
+        self.scan = None
+        self.lock = threading.Lock()
+
+    def clear(self):
+        global _SCRATCH
+        with self.lock:
+            self._reset(None)
+        # Do not wait on the native codec when leaving the page. Its local reference is still valid.
+        _SCRATCH = None
+
+    def _reset(self, scan):
+        self.generation += 1
+        self.scan = scan
+        self.entries.clear()
+        self.size = 0
+
+    def begin(self, scan):
+        with self.lock:
+            if scan != self.scan:
+                self._reset(scan)
+            return self.generation
+
+    def lookup(self, generation, key):
+        with self.lock:
+            if self.generation != generation:
+                raise UserError(_CHANGED)
+            item = self.entries.pop(key, None)
+            if item:
+                row, weight, valid_until = item
+                if self.clock() < valid_until:
+                    self.entries[key] = item
+                    return row
+                self.size -= weight
+            return None
+
+    def store(self, generation, key, row):
+        with self.lock:
+            if self.generation != generation:
+                raise UserError(_CHANGED)
+            if key is None:
+                return
+            # JPEG/PNG data URLs are ASCII. Reserve four bytes per Unicode character elsewhere.
+            weight = 1024 + len(row.get('peaks', ())) * 40 + len(row.get('data', '')) + 4 * (len(row.get('text', '')) +
+                     sum(len(e['name']) + 100 for e in row.get('entries', ())))
+            if weight > self.limit:
+                return
+            old = self.entries.pop(key, None)
+            self.size += weight - (old[1] if old else 0)
+            self.entries[key] = (row, weight, self.clock() + 180)
+            while len(self.entries) > self.count or self.size > self.limit:
+                self.size -= self.entries.popitem(last=False)[1][1]
+
+
 def _raster(data, ext):
-    if ext in ('jpg', 'jpeg', 'jfif'):
+    if ext in ('jpg', 'jpeg', 'jpe', 'jfif'):
         return data.startswith(b'\xff\xd8\xff')
+    if ext in ('tif', 'tiff'):
+        return data.startswith((b'II*\0', b'MM\0*'))
+    if ext in ('heic', 'heif', 'avif'):
+        return data[4:8] == b'ftyp' and data[8:12] in (
+            b'heic', b'heix', b'mif1', b'msf1', b'avif', b'avis')
     if ext == 'webp':
         return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
     if ext == 'gif':
@@ -60,12 +126,12 @@ def _windows_image(data: bytes, detail: bool) -> dict:
                                               TransformedBitmap)
 
     global _SCRATCH, _DECODED_PIXELS
-    if len(data) <= THUMB_LIMIT:
-        if _SCRATCH is None or len(_SCRATCH) < len(data):
-            _SCRATCH = Array.CreateInstance(Byte, min(THUMB_LIMIT, 1 << (len(data) - 1).bit_length()))
-        buf = _SCRATCH
-    else:
-        buf = Array.CreateInstance(Byte, len(data))
+    if len(data) > SCRATCH_LIMIT:
+        raise UserError(_UNSUPPORTED)
+    buf = _SCRATCH
+    if buf is None or len(buf) < len(data):
+        buf = Array.CreateInstance(Byte, min(SCRATCH_LIMIT, 1 << (len(data) - 1).bit_length()))
+        _SCRATCH = buf
     stream = MemoryStream(buf, 0, len(data), False, False)
     output = MemoryStream()
     try:
@@ -76,7 +142,7 @@ def _windows_image(data: bytes, detail: bool) -> dict:
         frame = decoder.Frames[0]
         w, h = int(frame.PixelWidth), int(frame.PixelHeight)
         jpeg = data[:2] == b'\xff\xd8'
-        max_pixels = (50_000_000 if detail else 24_000_000) if jpeg else 16_000_000
+        max_pixels = 50_000_000 if jpeg else 16_000_000
         if min(w, h) < 1 or max(w, h) > 32768 or w * h > max_pixels:
             raise UserError('图片像素过多，为控制内存占用，未生成预览。')
         # WIC can retain native surfaces even when managed allocations are small.
@@ -155,34 +221,35 @@ def _text(data, *, has_more=False):
     raise UserError('没有识别出可读的纯文本。')
 
 
-def _archive(data):
-    # Bound the central directory before letting zipfile allocate entries. No extraction or decompression.
-    end = data.rfind(b'PK\x05\x06', max(0, len(data) - 65557))
-    if end < 0 or len(data) < end + 22:
-        raise UserError('无法读取这份 ZIP 的目录。')
-    disk, start_disk, count_here, count, size, offset, comment = struct.unpack_from('<4H2LH', data, end + 4)
-    if (disk or start_disk or count_here != count or count > 2000 or size > 256 * 1024
-            or offset + size != end or end + 22 + comment != len(data) or data[max(0, end - 20):end - 16] == b'PK\x06\x07'):
-        raise UserError('分卷、特殊格式或目录过大的 ZIP 不展开预览。')
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        if len(archive.filelist) != count:
-            raise UserError(_CHANGED)
-        rows = [i for i in archive.infolist() if not i.is_dir()]
-        if any(i.flag_bits & 1 for i in rows):
-            raise UserError('加密压缩包不展示目录。')
-        return {'kind': 'zip', 'count': len(rows), 'entries': [
-            {'name': _BIDI.sub('', re.sub(r'[\x00-\x1f]', ' ', item.filename))[:180], 'size': item.file_size}
-            for item in rows[:12]]}
-
-
-def _read(path, group, item, kind):
-    size = group['size']
-    filename = fsops.long_path(path)
+def _snapshot(filename):
     before = os.lstat(filename)
     attrs = getattr(before, 'st_file_attributes', 0)
     if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or fsops.st_is_link(before)
             or attrs & (winapi.CLOUD_ATTRIBUTES | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM)):
         raise UserError(_UNAVAILABLE)
+    return before
+
+
+def _verify_snapshot(filename, previous, revision=None):
+    """Check the actual file again after slow decoding, without holding the source open meanwhile."""
+    try:
+        after = _snapshot(filename)
+        if (not os.path.samestat(previous, after) or after.st_mtime_ns != previous.st_mtime_ns
+                or after.st_size != previous.st_size):
+            raise UserError(_CHANGED)
+        if revision:
+            with open(filename, 'rb') as fh:
+                last = os.fstat(fh.fileno())
+                if not os.path.samestat(previous, last) or winapi.file_revision(fh, last) != revision:
+                    raise UserError(_CHANGED)
+    except OSError:
+        raise UserError(_CHANGED) from None
+
+
+def _read(path, group, item, kind, cache, generation, detail):
+    size = group['size']
+    filename = fsops.long_path(path)
+    before = _snapshot(filename)
     if before.st_size != size or before.st_mtime != item.get('mtime'):
         raise UserError(_CHANGED)
     digest = hashlib.blake2b(digest_size=16 if size <= 2 * EDGE else 20)
@@ -190,7 +257,13 @@ def _read(path, group, item, kind):
         opened = os.fstat(fh.fileno())
         if not os.path.samestat(before, opened) or opened.st_size != size or opened.st_mtime_ns != before.st_mtime_ns:
             raise UserError(_CHANGED)
-        if kind == 'text':
+        revision = winapi.file_revision(fh, opened)
+        key = (group['id'], group['content_id'], path, before.st_dev, before.st_ino, size, before.st_mtime_ns,
+               revision, kind, detail and kind == 'image') if cache and revision else None
+        cached = cache.lookup(generation, key) if key else None
+        if cached is not None:
+            chunk = None
+        elif kind == 'text':
             chunk = fh.read(min(size, 16384))
             digest.update(chunk)
             while tail := fh.read(min(256 * 1024, size - fh.tell() + 1)):
@@ -200,19 +273,17 @@ def _read(path, group, item, kind):
         else:
             chunk = fh.read(size + 1)
             digest.update(chunk)
-        if fh.tell() != size or digest.hexdigest() != group.get('content_id'):
+        if (cached is None and (fh.tell() != size or digest.hexdigest() != group.get('content_id'))
+                or revision and revision != winapi.file_revision(fh, os.fstat(fh.fileno()))):
             raise UserError(_CHANGED)
-    after = os.lstat(filename)
-    if not os.path.samestat(before, after) or after.st_mtime_ns != before.st_mtime_ns or after.st_size != size:
-        raise UserError(_CHANGED)
-    return chunk
+    return chunk, cached, key, before, revision
 
 
-def preview(backend, scan_id, group_id, content_id, index, detail=False, *, decode=None):
+def preview(backend, scan_id, group_id, content_id, index, detail=False, *, decode=None, warm=False):
     """Only a current group member may be read. No client paths, codec names or requested sizes."""
     result = backend.dups
     if (not result or not isinstance(scan_id, str) or not scan_id or result['stats'].get('scan_id') != scan_id
-            or not isinstance(content_id, str) or not content_id or type(detail) is not bool
+            or not isinstance(content_id, str) or not content_id or type(detail) is not bool or type(warm) is not bool
             or type(group_id) is not int or group_id < 0 or type(index) is not int or index < 0):
         raise UserError(_CHANGED)
     rows = result['groups']
@@ -225,13 +296,19 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
     path = item['path']
     name = ntpath.basename(path)
     ext = ntpath.splitext(name)[1][1:].lower()
-    kind = 'image' if ext in IMAGE else 'text' if ext in TEXT else 'zip' if ext == 'zip' else None
-    if not kind or (not detail and kind != 'image'):
+    kind = ('image' if ext in IMAGE else 'text' if ext in TEXT else 'archive' if ext in OFFICE or ext == 'zip'
+            else 'wave' if ext == 'wav' else None)
+    prefs = backend.settings.get()['duplicates']
+    if not kind or ((not detail or warm) and kind != 'image' and not prefs.get('list_excerpts')):
         raise UserError('此类型不自动读取内容。')
-    if not detail and backend.settings.get()['duplicates'].get('thumbnails') is False:
-        raise UserError('图片缩略图已关闭。')
+    if (not detail or warm) and prefs.get('thumbnails') is False:
+        raise UserError('自动预览已关闭。')
+    if warm and (not detail or group['size'] > PREFETCH_LIMIT):
+        raise UserError('不预取这份文件。')
+    if ext == 'gif' and group['size'] > 4 * MB:
+        raise UserError('GIF 超过 4 MiB，仅显示文件信息。')
     if not 0 < group['size'] <= (DETAIL_LIMIT if detail else THUMB_LIMIT):
-        raise UserError('文件超过预览上限，可在资源管理器中查看。' if detail else '较大图片仅在点开时读取。')
+        raise UserError('文件超过预览上限，可在资源管理器中查看。' if detail else '较大文件可点开核对详细信息。')
     if (item.get('account') or item.get('blocked') or path.startswith(('\\\\', '//')) or _PRIVATE_NAME.search(name)
             or not backend.local_preview_drive(path) or fsops.has_reparse_ancestor(path)):
         raise UserError(_UNAVAILABLE)
@@ -240,11 +317,17 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
     if not _SLOTS.acquire(blocking=False):
         raise UserError('正在载入其他预览，请稍后点开查看。')
     try:
-        data = _read(path, group, item, kind)
-        if kind == 'text':
+        cache = getattr(backend, 'preview_cache', None)
+        generation = cache.begin(scan_id) if cache else None
+        data, cached, key, before, revision = _read(path, group, item, kind, cache, generation, detail)
+        if cached is not None:
+            result_row = cached
+        elif kind == 'text':
             result_row = _text(data, has_more=len(data) < group['size'])
-        elif kind == 'zip':
-            result_row = _archive(data)
+        elif kind == 'archive':
+            result_row = _archive(data, ext)
+        elif kind == 'wave':
+            result_row = waveform(data)
         else:
             if not _raster(data, ext):
                 raise UserError(_UNSUPPORTED)
@@ -252,8 +335,18 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
                 result_row = (decode or _windows_image)(data, detail)
         if (backend.dups is not result or result['stats'].get('scan_id') != scan_id
                 or index >= len(group['files']) or group['files'][index] is not item
-                or len(group['files']) < 2 or backend.policy().reason(path)):
+                or len(group['files']) < 2 or item.get('blocked') or item.get('account')
+                or backend.policy().reason(path) or fsops.has_reparse_ancestor(path)):
             raise UserError(_CHANGED)
+        _verify_snapshot(fsops.long_path(path), before, revision if cached is None else None)
+        if cache:
+            cache.store(generation, key if cached is None else None, result_row)
+        if warm:
+            return {'prepared': bool(key)}
+        if not detail and result_row['kind'] == 'text':
+            return {**result_row, 'text': result_row['text'][:240]}
+        if not detail and result_row['kind'] == 'zip':
+            return {**result_row, 'entries': result_row['entries'][:2]}
         return result_row
     except UserError:
         raise

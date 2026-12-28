@@ -24,6 +24,7 @@ from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
+from .duplicate_index import DuplicateIndex
 from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
 from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_large_evidence
 from .jobs import BusyError, JobManager, UserError
@@ -51,7 +52,7 @@ REF_PASS_SECONDS = 45
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
-SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue dup_references app_residues_scan
+SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue dup_recover dup_cache_clear dup_cache_configure dup_references app_residues_scan
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
@@ -120,6 +121,12 @@ class Backend:
                                        source=sandbox.services if sandbox is not None else None,
                                        runner=sandbox.sc if sandbox is not None else None)
         self.apps = AppManager(registry=registry, env=self.env, admin=self.admin, oplog=self.oplog)
+        from .preview import PreviewCache
+        self.preview_cache = PreviewCache()
+        initial = self.settings.get()
+        self._dup_exclusions = {paths.key(p) for p in initial['excluded_paths'] if isinstance(p, str)}
+        self.dup_index = DuplicateIndex(data_dir, initial['duplicates']['remember_progress'],
+                                        allow_disk=winapi.IS_WINDOWS and (sandbox is not None or not paths.is_foreign_user()))
         self.cache = VerdictCache(os.path.join(data_dir, 'ai_cache.json'))
         self.cache.select(self.settings.get()['ai'])
         self.analyst = Analyst(self.cache, self.env, self.knowledge, app_matcher=self._match_app)
@@ -1345,6 +1352,7 @@ class Backend:
 
     # ------------------------------------------------------------------ duplicates
     def _forget_dup_backlog(self):
+        self.preview_cache.clear()
         self.dup_backlog = None
         self._reference_session = None
         self._reference_bases.clear()
@@ -1370,11 +1378,14 @@ class Backend:
         ref_skip = checkup.system_skip(self.env, policy)
 
         def run(job):
+            stats = previous['stats']
+            memo = self.duplicate_pass(stats['roots'], stats['min_size'], stats['cross_drives'], self.m_drives())
             result, pending = continue_duplicates(
                 previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
-                skip=skip, ref_skip=ref_skip)
+                skip=skip, ref_skip=ref_skip, memo=memo)
             if self.dup_backlog is not backlog or previous is not self.dups:
                 raise UserError('查找范围已变化，请重新查找。')
+            self.preview_cache.clear()
             self.dups, self.dup_backlog = result, pending
             self._reference_session = None
             self._reference_bases.clear()
@@ -1527,9 +1538,14 @@ class Backend:
         return (len(drive) == 2 and drive[1] == ':' and
                 winapi.drive_type(drive + '\\') in (winapi.DRIVE_FIXED, winapi.DRIVE_REMOVABLE, winapi.DRIVE_RAMDISK))
 
-    def m_dup_preview(self, scan_id: str, group_id: int, content_id: str, index: int, detail: bool = False):
+    def m_dup_preview(self, scan_id: str, group_id: int, content_id: str, index: int,
+                      detail: bool = False, warm: bool = False):
         from .preview import preview
-        return preview(self, scan_id, group_id, content_id, index, detail)
+        return preview(self, scan_id, group_id, content_id, index, detail, warm=warm)
+
+    def m_dup_preview_clear(self):
+        self.preview_cache.clear()
+        return True
 
     def m_dup_default_roots(self):
         """The same places as 「我的文件」 and the check-up's default: the local fixed disks, the user's folders and
@@ -1540,7 +1556,48 @@ class Backend:
         whole = [d['root'] for d in checkup.selected_drives(drives, settings.get('checkup', {}))]
         return checkup.space_roots(self.env, settings, drives, whole_drives=whole)
 
+    @staticmethod
+    def _cache_volumes(drives):
+        return [d['root'] for d in drives if d.get('root') and d.get('fixed') is True
+                and str(d.get('fstype', '')).upper() in ('NTFS', 'REFS')]
+
+    def duplicate_pass(self, roots, minimum, cross_drives, drives):
+        volumes = self._cache_volumes(drives)
+        return self.dup_index.begin(roots, minimum, cross_drives, volumes) if volumes else None
+
+    def m_dup_cache_info(self):
+        return self.dup_index.info()
+
+    def m_dup_cache_clear(self):
+        self.preview_cache.clear()
+        return self.dup_index.clear()
+
+    def m_dup_cache_configure(self, remember: bool):
+        if type(remember) is not bool:
+            raise UserError('请选择是否在本机保存查重进度。')
+        if not self.dup_index.allow_disk:
+            raise UserError('请在自己的 Windows 账户下管理查重进度。')
+        self.settings.update({'duplicates': {'remember_progress': remember}})
+        return self.dup_index.configure(remember)
+
+    def m_dup_recover(self, ticket: str):
+        """Resume from a reviewed local scope, never restore a trusted list of file paths."""
+        info = self.dup_index.info()
+        saved = info.get('resume')
+        if not saved or not isinstance(ticket, str) or ticket != saved['id']:
+            raise UserError('查重进度已失效。请核对范围后重新查找。')
+        roots = saved['roots']
+        volumes = self._cache_volumes(self.m_drives())
+        if not all(any(paths.is_within(root, v) for v in volumes) for root in roots):
+            raise UserError('上次的本机磁盘现不可用。请重新选择查找范围。')
+        if not self.dup_index.matches(ticket, roots):
+            raise UserError('原来的磁盘或文件夹已变化，无法继续上次的查重。请重新选择查找范围。')
+        return self._start_dup_scan(roots, saved['min_size'], saved['cross_drives'], recovering=True)
+
     def m_dup_scan(self, roots: list, min_size_mb: float = 1):
+        return self._start_dup_scan(roots, int(float(min_size_mb) * 1024 * 1024), True)
+
+    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False):
         if not isinstance(roots, list) or not roots:
             raise UserError('请至少选择一个存在的文件夹')
         if any(not isinstance(r, str) or not r or fsops.has_reparse_ancestor(r) or not os.path.isdir(r) for r in roots):
@@ -1561,9 +1618,13 @@ class Backend:
 
         def run(job):
             backlog = DuplicateBacklog(frozenset(paths.key(p) for p in policy.excluded))
-            result = find_duplicates(ordered, backlog=backlog, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
+            memo = self.duplicate_pass(ordered, minimum, cross_drives, drives)
+            result = find_duplicates(ordered, backlog=backlog, min_size=minimum, skip=skip, memo=memo,
+                                     drive_roots=[d['root'] for d in drives], cross_drives=cross_drives,
                                      ref_skip=ref_skip, container_roots=containers, **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
+            if recovering:
+                result['stats']['recovered_scope'] = True
             # Only restore previously displayed advice. A local-only search never starts an AI request.
             advice = {}
             for g in result['groups']:
@@ -2283,6 +2344,7 @@ class Backend:
         except (RuntimeError, OSError) as exc:
             raise UserError(f'重建失败：{exc}') from None
         self._forget_dup_backlog()
+        self.dup_index.clear()
         self.scan, self.ai_results, self.dups, self.junk_rows = None, {}, None, None
         self.large_ai = {}
         self.startup_ai, self.app_ai, self.service_ai = {}, {}, {}
@@ -2347,6 +2409,11 @@ class Backend:
 
     def _refresh_exclusions(self):
         """Sync in-memory plan and residue items when excluded_paths changes so the UI reflects it without rescanning."""
+        self.preview_cache.clear()
+        current = {paths.key(p) for p in self.settings.get()['excluded_paths'] if isinstance(p, str)}
+        if current != self._dup_exclusions:
+            self.dup_index.clear()
+            self._dup_exclusions = current
         policy = self.policy()
         self._reference_session = None
         self._reference_bases.clear()
@@ -2446,6 +2513,9 @@ class Backend:
             raise UserError('设置格式不正确')
         changes = {k: v for k, v in changes.items() if k not in (
             'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
+        # Saved scan scopes have a dedicated, serialized opt-in and removal operation.
+        if isinstance(changes.get('duplicates'), dict):
+            changes['duplicates'] = {k: v for k, v in changes['duplicates'].items() if k != 'remember_progress'}
         for key in ('update_mode', 'portable_update_mode'):
             if key in changes and changes[key] not in UPDATE_MODES:
                 raise UserError('请选择有效的更新方式')
@@ -2496,6 +2566,8 @@ class Backend:
                 changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
                 edits['send_file_content'] = False
         s = self.settings.update(changes)
+        if 'duplicates' in changes:
+            self.preview_cache.clear()
         if {'update_mode', 'portable_update_mode', 'update_check_on_start'}.intersection(changes):
             self.update_service.changed()
         if 'ai' in changes:

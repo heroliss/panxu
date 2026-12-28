@@ -179,6 +179,63 @@ class FieldCleanupTest(TempDirTest):
             self.assertEqual(devcache.build_kind(libraries[0]), '')
             self.assertFalse(any('Bee' + os.sep + 'artifacts' in c.args[0] for c in probe.call_args_list))
 
+    def test_development_environments_are_pruned_and_reported_once_without_recommending_deletion(self):
+        from panxu.duplicates import find_duplicates
+        expected = {'py/.venv': 'venv', 'py/venv-3.13': 'venv', 'docs/env': 'venv',
+                    'web/node_modules': 'node', 'app/node_modules': 'node'}
+        for rel in ('py/.venv/pyvenv.cfg', 'py/.venv/Scripts/python.exe', 'py/.venv/Lib/site-packages/p/demo.py',
+                    'py/venv-3.13/pyvenv.cfg', 'py/venv-3.13/Lib/site-packages/p/example.py',
+                    'docs/env/pyvenv.cfg', 'docs/env/bin/activate', 'docs/env/lib/python3/site-packages/lib.py',
+                    'web/package.json', 'web/pnpm-lock.yaml', 'web/node_modules/pkg/main.js',
+                    'web/node_modules/pkg/node_modules/.package-lock.json', 'web/node_modules/pkg/node_modules/a/file.js',
+                    'app/node_modules/.modules.yaml', 'app/node_modules/lib/common.js'):
+            self.make(rel, 211 if rel.endswith(('.js', '.py')) else 10)
+        policy = paths.ProtectionPolicy(self.env)
+        for folder, kind in expected.items():
+            path = self.path(folder)
+            self.assertEqual(devcache.build_kind(path), kind)
+            skip = checkup.system_skip(self.env, policy, [path])
+            self.assertTrue(skip(path))
+            self.assertEqual(skip.explain_exclusion(path), 'managed_path')
+        for rel in ('py/.venv/Lib/site-packages/p', 'web/node_modules/pkg'):
+            child = self.path(rel)
+            self.assertTrue(checkup.system_skip(self.env, policy, [child])(child))
+        found = find_duplicates([self.tmp], min_size=200, skip=checkup.system_skip(self.env, policy, [self.tmp]))
+        self.assertEqual(found['stats']['managed_build_counts'], {'venv': 3, 'node': 2})
+        self.assertEqual((found['stats']['candidates'], found['stats']['read_errors']), (0, 0))
+        scan = SpaceScan(self.tmp).run()
+        for rel in (*expected, 'web/node_modules/pkg/node_modules'):
+            scan.find(self.path(rel)).size = 140 * 1024**2
+        with patch.object(devcache, 'build_kind', wraps=devcache.build_kind) as probe:
+            b = checkup.PlanBuilder(policy, Knowledge(self.env), threshold=0)
+            b.add_developer_info(scan, self.env)
+        self.assertNotIn(self.path('web/node_modules/pkg/node_modules'), [c.args[0] for c in probe.call_args_list])
+        self.assertEqual({i['location'] for i in b.items}, {self.path(rel) for rel in expected})
+        self.assertTrue(all(i['action'] == 'none' and not i['selected'] and i['group'] == 'info' for i in b.items))
+        for rel in ('web', 'web/node_modules/pkg', 'py/.venv/Lib', 'docs/env'):
+            self.assertFalse(b.add({'paths': [self.path(rel)], 'score': 10, 'eligible': True}))
+        self.assertTrue(b.add({'paths': [self.path('web/package.json')], 'score': 0, 'eligible': False}))
+
+    def test_developer_markers_require_evidence_and_do_not_descend_through_unsafe_parents(self):
+        for rel in ('web/package.json', 'web/node_modules/image.png', 'docs/env/story.txt',
+                    'stuff/.venv/pyvenv.cfg', 'project/venv/Scripts/python.exe'):
+            self.make(rel)
+        for rel in ('web/node_modules', 'docs/env', 'stuff/.venv', 'project/venv'):
+            path = self.path(rel)
+            self.assertFalse(devcache.build_kind(path))
+            self.assertFalse(checkup.system_skip(self.env, paths.ProtectionPolicy(self.env), [path])(path))
+        self.make('web/package-lock.json')
+        self.make('project/venv/pyvenv.cfg')
+        with patch.object(fsops, 'has_reparse_ancestor', return_value=True), \
+                patch.object(devcache, '_plain', side_effect=AssertionError('probed through link')):
+            self.assertFalse(devcache.build_kind(self.path('web/node_modules')))
+            self.assertFalse(devcache.build_kind(self.path('project/venv')))
+        plain = devcache._plain
+        with patch.object(devcache, '_plain', side_effect=lambda path, **kw: not path.endswith('Scripts')
+                          and plain(path, **kw)) as probe:
+            self.assertFalse(devcache.build_kind(self.path('project/venv')))
+            self.assertFalse(any(c.args[0].endswith('python.exe') for c in probe.call_args_list))
+
     def test_uv_is_tool_managed_even_in_aggressive_mode(self):
         cache = self.make(self.home + 'uv/cache/archive-v0/package/a.dll', 18, 60)
         self.make(self.home + 'uv/cache/CACHEDIR.TAG', 20, 60)

@@ -58,6 +58,7 @@ def files(root: Path):
         dirs.sort()
         for name in sorted(dirs + names):
             if (not re.fullmatch(r'[A-Za-z0-9_.@+() -]+', name) or name.endswith(('.', ' '))
+                    or name.casefold().startswith(('duplicate-index-', 'px-dup-'))
                     or name.casefold() in {'settings.json', 'secrets.json', 'chatgpt.dpapi', 'history.jsonl',
                                           'ai_cache.json', 'panxu.log', 'uninstall.exe', 'panxu.install', '.env',
                                           '.git', '__pycache__', 'dev', 'sandbox'}):
