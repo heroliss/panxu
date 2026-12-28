@@ -255,7 +255,7 @@
     sec5.appendChild(field('版本更新', h('label.inline',
       PX.switchEl(s.update_check_on_start !== false, (e) => save({ update_check_on_start: e.target.checked }), false, '启动时自动检查新版本'),
       h('span', '启动时自动检查新版本')),
-    '向 GitHub 查询正式版，附带盘序版本号，不发送扫描结果。成功后 12 小时内复用结果，失败后暂停自动重试。'));
+    '优先读取盘序下载站的签名清单，失败时尝试作品站和 GitHub。不会发送扫描结果。自动检查间隔 12 小时，手动检查 1 分钟内复用上次成功结果。'));
     if (PX.updater?.files) sec5.appendChild(field('已下载更新', PX.updater.files(),
       '显示盘序内下载的安装程序和压缩包。移除前会重新检查文件内容。'));
     sec5.appendChild(field('数据文件夹', h('div.inline', h('span.mono-path.small', init.data_dir),

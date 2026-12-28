@@ -132,6 +132,7 @@
     opts = opts || {};
     const main = document.getElementById('main');
     if (current) scrolled[current] = restoring ? restoring.top : main.scrollTop;
+    PX.pages[current]?.leave?.();
     if (restoring) restoring.stop();
     const top = opts.top || (opts.fromRail && id === current) ? 0 : scrolled[id] || 0;
     // light the entry up only when the page changes from somewhere other than the rail itself

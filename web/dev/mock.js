@@ -330,6 +330,17 @@
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
     }
+    // Optional stress fixture exercises paging, repeated extensions and lazy decodes.
+    const photos = location.hash.includes('manyphotos') ? 6000 : 2;
+    for (let i = 0; i < photos + 2; i++) {
+      const name = i === 1 ? '展览清单.md' : i === 2 ? '图册原稿.zip' : '海边旅行-' + String(i + 1).padStart(4, '0') + '.png';
+      const size = Math.round((2.3 + (i % 5) / 8) * MB);
+      result.groups.push({ id: i + 1000, content_id: 'gallery-' + i, size, wasted: size,
+        files: [{ path: 'D:\\相册\\旅行\\' + name, mtime: now - 82 * day },
+          { path: 'D:\\资料\\整理\\' + name, mtime: now - 3 * day }] });
+      result.stats.groups++;
+      result.stats.wasted += size;
+    }
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
@@ -437,17 +448,17 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.6.0', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: true, ignored: false,
+    ? { state: 'available', current_version: '2.6.1', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: true, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.7.0',
       download_url: 'https://github.com/heroliss/panxu/releases/download/v2.7.0/PanXu-2.7.0-win-x64.zip',
       asset_name: 'PanXu-2.7.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
       packages: [{ kind: 'setup', name: 'PanXu-2.7.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
         { kind: 'portable', name: 'PanXu-2.7.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
       notes: ['演示更新内容，改进磁盘体检界面', '补充常见缓存的使用说明'], message: '发现新版本 v2.7.0（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.6.0', latest_version: '2.6.0', tag_name: 'v2.6.0', has_update: false, ignored: false,
+    : { state: 'up_to_date', current_version: '2.6.1', latest_version: '2.6.1', tag_name: 'v2.6.1', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
-      message: '当前已是最新版本 v2.6.0' };
+      message: '当前已是最新版本 v2.6.1' };
 
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
@@ -689,14 +700,17 @@
         { path: `C:\\ProgramData\\${folder}`, where: '所有用户的应用数据', size: 662 * MB, files: 2, mtime: now - day, caution: null, blocked: null },
       ];
     }),
-    ai_ask: ({ messages }) => job(4, { answer: messages.length > 1 ? '可以。删除后下次打开相关程序时会慢一些，因为缓存要重新生成。'
-      : '可以删除。\n\n• 这是什么：Unity 编辑器为导入的资源生成的缓存。\n• 能不能删：可以，Unity 会在打开项目时重新生成。\n• 删了会怎样：第一次打开项目会比较慢。\n• 在哪里操作：首页的清理方案里勾选这一项，或在「空间分析」中选中它。',
-    cached: false, usage: { requests: 1 }, model: settings.ai.model }),
+    ai_ask: ({ target, messages }) => {
+      const rule = target?.type === 'rule' && catalogue.find(r => r.id === target.id);
+      const answer = rule ? [rule.name, rule.description, rule.note].filter(Boolean).join('\n')
+        : messages.length > 1 ? '可根据前面的说明继续核对用途和影响，拿不准时先保留。' : '请先确认用途，重要文件应保留备份。';
+      return job(4, { answer: '（预览模拟回答）' + answer, cached: false, usage: { requests: 1 }, model: settings.ai.model });
+    },
     sandbox_recycle_list: () => recycled,
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
     drives: () => handlers.init().drives,
-    init: () => ({ version: '2.6.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
+    init: () => ({ version: '2.6.1', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
       package: sandbox ? null : { kind: location.hash.includes('setup') ? 'setup' : 'portable',
         guide: 'C:\\PanXu\\QuickStart.html' },
@@ -781,6 +795,30 @@
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
+    dup_preview: ({ scan_id, group_id, content_id, index, detail }) => {
+      const group = duplicateResult?.groups.find(g => g.id === group_id && g.content_id === content_id);
+      const path = group?.files[index]?.path;
+      if (!path || scan_id !== duplicateResult.stats.scan_id) throw Error('请重新打开本组。');
+      if (detail && path.endsWith('.md')) return { kind: 'text', truncated: true,
+        text: '冬季展览 · 拍摄清单\n\n01  岸边的日出\n02  远处的灯塔\n03  潮汐观测站\n\n补充记录\n原图与导出版分开保存。' };
+      if (detail && path.endsWith('.zip')) return { kind: 'zip', count: 3,
+        entries: ['封面.png', '版式/目录.pdf', '说明.txt'].map((name, i) => ({ name, size: 384000 / (i + 1) })) };
+      if (!path.endsWith('.png')) throw Error('没有可用的图片预览。');
+      const c = document.createElement('canvas'), a = c.getContext('2d');
+      c.width = detail ? 960 : 144;
+      c.height = detail ? 600 : 90;
+      a.scale(c.width / 960, c.height / 600);
+      const tone = [['#83c3ea', '#fff2cd', '#43969c', '#195672'], ['#a0aadf', '#ffccc0', '#927596', '#35386e'],
+        ['#f6ad82', '#fff3bf', '#d37355', '#653844'], ['#c1dbf8', '#faf3fc', '#748dbd', '#365075']][group_id % 4];
+      const sky = a.createLinearGradient(0, 0, 0, 380);
+      sky.addColorStop(0, tone[0]); sky.addColorStop(1, tone[1]); a.fillStyle = sky; a.fillRect(0, 0, 960, 405);
+      a.fillStyle = '#fff5ce'; a.beginPath(); a.arc(240 + group_id % 6 * 95, 196, 73, 0, Math.PI * 2); a.fill();
+      a.fillStyle = tone[2]; a.beginPath(); a.moveTo(0, 280); a.lineTo(255, 365); a.lineTo(625, 231);
+      a.lineTo(960, 310); a.lineTo(960, 600); a.lineTo(0, 600); a.fill();
+      a.fillStyle = tone[3]; a.beginPath(); a.moveTo(0, 373); a.lineTo(290, 305); a.lineTo(732, 440);
+      a.lineTo(960, 334); a.lineTo(960, 600); a.lineTo(0, 600); a.fill();
+      return { kind: 'image', width: 3840, height: 2400, data: c.toDataURL('image/png') };
+    },
     dup_references: (p) => job(6, () => {
       const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
       const finished = !!(p.large_only || p.resume_id || p.continuous), searched = p.large_only ? 1 : finished ? 312 : 210;

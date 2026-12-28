@@ -1,6 +1,7 @@
-"""Non-blocking GitHub release update check, independent of file scans and cleanup jobs."""
+"""Non-blocking signed update check, independent of file scans and cleanup jobs."""
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import threading
@@ -13,6 +14,10 @@ REPO = 'heroliss/panxu'
 RELEASES_URL = f'https://github.com/{REPO}/releases'
 LATEST_RELEASE_URL = f'{RELEASES_URL}/latest'
 LATEST_API_URL = f'https://api.github.com/repos/{REPO}/releases/latest'
+CLOUD_BASE = 'https://panxu-dl.lumaliss.com/'
+STABLE_URL = CLOUD_BASE + 'stable.json'
+SITE_FEED_URL = 'https://heroliss.github.io/liss-works/updates/panxu/stable.json'
+STABLE_PUBLIC_KEY = '8717536da97c38e365edb9da2c73ce17384c49ef23b4fda9078eb23c3e96e30e'
 NUMBER = r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}'
 ASSET_RE = re.compile(rf'PanXu(?:-v?({NUMBER}))?-(?:Windows|win)-x64\.zip', re.IGNORECASE | re.ASCII)
 VERSION_RE = re.compile(rf'^[vV]?({NUMBER})$')
@@ -22,6 +27,7 @@ DIGEST_RE = re.compile(r'[0-9a-f]{64}')
 MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 AUTO_CHECK_INTERVAL = 12 * 3600
 FAILURE_INTERVAL = 30 * 60
+MANUAL_INTERVAL = 60
 MAX_RESPONSE_BYTES = 512 * 1024
 
 
@@ -74,10 +80,64 @@ def _cached_packages(rows, tag, version):
     if not isinstance(rows, list):
         return []
     # Cached descriptors can only be used for display. Download authorization
-    # comes from the API in this process, never from settings.json or the UI.
+    # comes from a verified response in this process, never from settings.json or the UI.
     return _packages([{'state': 'uploaded', 'name': row.get('name'), 'size': row.get('size'),
                        'browser_download_url': row.get('url'), 'digest': 'sha256:' + str(row.get('sha256') or '')}
                       for row in rows[:3] if isinstance(row, dict)], tag, version)
+
+
+def stable_fields(release: object) -> dict:
+    """Normalize the two Windows artifacts. Only these signed fields ever reach the client."""
+    if (not isinstance(release, dict) or release.get('draft') is not False or release.get('prerelease') is not False
+            or not isinstance(release.get('tag_name'), str)
+            or not re.fullmatch(r'v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}', release['tag_name'])
+            or not isinstance(release.get('published_at'), str)
+            or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', release['published_at'])
+            or not isinstance(release.get('assets'), list)):
+        raise UpdateError('正式版清单格式异常')
+    tag = release['tag_name']
+    assets = []
+    for suffix in ('setup-x64.exe', 'win-x64.zip'):
+        name = f'PanXu-{tag[1:]}-{suffix}'
+        matches = [a for a in release['assets'] if isinstance(a, dict) and a.get('name') == name]
+        row = matches[0] if len(matches) == 1 else None
+        if (not row or not _clean_package(row, tag, tag[1:]) or not isinstance(row.get('digest'), str)
+                or not re.fullmatch(r'sha256:[0-9a-f]{64}', row['digest'])):
+            raise UpdateError('正式版的文件、来源或校验信息不完整')
+        assets.append({key: row[key] for key in ('name', 'size', 'digest', 'browser_download_url', 'state')})
+    body = release.get('body')
+    return {'schema': 1, 'repository': REPO, 'draft': False, 'prerelease': False, 'tag_name': tag,
+            'published_at': release['published_at'], 'body': body[:4096] if isinstance(body, str) else '', 'assets': assets}
+
+
+def stable_bytes(fields: dict) -> bytes:
+    return b'PanXu stable v1\n' + json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+
+
+def verify_stable(payload: object) -> dict:
+    """Verify a public mirror without trusting its advertised hosts, extras or local settings."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if (not isinstance(payload, dict) or type(payload.get('schema')) is not int or payload['schema'] != 1
+            or payload.get('repository') != REPO or not isinstance(payload.get('signature'), str)
+            or not re.fullmatch('[0-9a-f]{128}', payload['signature'])):
+        raise UpdateError('无法验证正式版清单的来源')
+    fields = stable_fields(payload)
+    try:
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(STABLE_PUBLIC_KEY))
+        key.verify(bytes.fromhex(payload['signature']), stable_bytes(fields))
+    except (ValueError, InvalidSignature):
+        raise UpdateError('正式版清单签名不符') from None
+    return fields
+
+
+class _VerifiedRelease(dict):
+    """Only the in-process verifier can mark a response as ready for mirror downloads."""
+
+    def __init__(self, fields, source):
+        super().__init__(fields)
+        self.source = source
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -172,6 +232,7 @@ def parse_release_payload(payload: object, current_version: str) -> dict:
     if not re.match(r'^\d{4}-\d{2}-\d{2}$', published_at):
         published_at = ''
     return {
+        'source': payload.source if isinstance(payload, _VerifiedRelease) else 'github',
         'latest_version': latest,
         'tag_name': tag_name,
         'has_update': is_newer(latest, current_version),
@@ -210,17 +271,20 @@ def fetch_latest_payload(current_version: str, timeout: float = 8.0) -> dict:
             return json.loads(raw.decode('utf-8'))
     except urllib.error.HTTPError as exc:
         exc.close()
-        if exc.code in (403, 429):
+        headers = exc.headers or {}
+        if exc.code == 429 or (exc.code == 403 and (headers.get('X-RateLimit-Remaining') == '0'
+                                                   or headers.get('Retry-After'))):
             now = time.time()
-            reset = (exc.headers or {}).get('X-RateLimit-Reset') or ''
-            delay = (exc.headers or {}).get('Retry-After') or ''
-            at = int(reset) if re.fullmatch('[0-9]{10}', reset) else 0
+            reset = headers.get('X-RateLimit-Reset') or ''
+            delay = headers.get('Retry-After') or ''
+            at = int(reset) if headers.get('X-RateLimit-Remaining') == '0' and re.fullmatch('[0-9]{10}', reset) else 0
             if re.fullmatch('[0-9]{1,5}', delay):
                 at = max(at, now + int(delay))
-            if now < at <= now + 86400:
-                when = time.strftime('%H:%M:%S', time.localtime(at))
-                raise UpdateError(f'GitHub 暂时限制查询，预计 {when} 后可重试', retry_at=at) from None
-            raise UpdateError('GitHub 暂时限制查询，请稍后再试或查看官方发布页') from None
+            if not now < at <= now + 86400:
+                at = now + MANUAL_INTERVAL
+            raise UpdateError(_limited_until(at), retry_at=at) from None
+        if exc.code == 403:
+            raise UpdateError('GitHub 拒绝了本次查询，可直接查看官方发布页') from None
         if exc.code == 404:
             raise UpdateError('暂未找到公开的正式版发布信息') from None
         raise UpdateError(f'无法获取版本信息（状态码 {exc.code}）') from None
@@ -236,10 +300,45 @@ def fetch_latest_payload(current_version: str, timeout: float = 8.0) -> dict:
         raise UpdateError('网络暂时不可用，请稍后再试') from None
 
 
+def _mirror_payload(url: str, source: str, timeout: float, current: str):
+    req = urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'PanXu-Updater'})
+    with urllib.request.build_opener(_FixedAPI).open(req, timeout=timeout) as resp:
+        if resp.status != 200 or resp.url != url:
+            raise UpdateError('无法确认更新源')
+        raw = resp.read(65537)
+    if not raw or len(raw) > 65536:
+        raise UpdateError('版本清单大小不正确')
+    data = json.loads(raw.decode('utf-8'))
+    verified = verify_stable(data)
+    if is_newer(current, verified['tag_name']):
+        raise UpdateError('更新源正在同步')
+    if source == 'site':
+        # Snapshot age only controls fallback. The signature covers the release itself.
+        if not -300 <= time.time() - _timestamp(data.get('generated_at')) <= 48 * 3600:
+            raise UpdateError('备用版本清单已过期')
+    return _VerifiedRelease(verified, source)
+
+
+def fetch_stable(current_version: str) -> dict:
+    """One bounded try per origin. Only the last resort uses the anonymous REST API."""
+    for url, source, timeout in ((STABLE_URL, 'cloud', 4.0), (SITE_FEED_URL, 'site', 3.0)):
+        try:
+            return _mirror_payload(url, source, timeout, current_version)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+        except (UpdateError, OSError, ValueError, RecursionError, http.client.HTTPException):
+            pass
+    return fetch_latest_payload(current_version)
+
+
+def _limited_until(at):
+    return '更新源暂时限流，预计 ' + time.strftime('%H:%M:%S', time.localtime(at)) + ' 后可重试'
+
+
 class UpdateChecker:
     """Thread-safe, cached, non-blocking release checker."""
 
-    def __init__(self, settings, current_version: str, probe=fetch_latest_payload, clock=time.time):
+    def __init__(self, settings, current_version: str, probe=fetch_stable, clock=time.time):
         self.settings = settings
         self.current_version = current_version
         self.probe = probe
@@ -248,11 +347,17 @@ class UpdateChecker:
         self._running = False
         self._error = ''
         self._verified = None
+        self._limited = 0
         self._done = threading.Condition(self._lock)
 
     def _stored(self) -> dict:
         raw = self.settings.get().get('update_state')
         return dict(raw) if isinstance(raw, dict) else {}
+
+    def _cooldown(self, stored, now):
+        # Respect explicit server backoff even for downloads and manual retries.
+        limit = max(self._limited, _timestamp(stored.get('limited_until')))
+        return limit if now < limit <= now + 86400 else 0
 
     def status(self) -> dict:
         stored = self._stored()
@@ -263,7 +368,12 @@ class UpdateChecker:
         checked_at = _timestamp(stored.get('checked_at'))
         failed_at = _timestamp(stored.get('failed_at'))
         retry_at = _timestamp(stored.get('retry_at'))
-        if not error and failed_at > checked_at:
+        now = self.clock()
+        limited = self._cooldown(stored, now)
+        source = stored.get('source')
+        if limited:
+            error = _limited_until(limited)
+        elif (not error or '限流' in error) and failed_at > checked_at:
             error = '上次检查未成功，可手动重试或查看官方发布页'
         has_update = bool(latest and is_newer(latest, self.current_version))
         ignored_ver = clean_version(stored.get('ignored_version', ''))
@@ -304,6 +414,8 @@ class UpdateChecker:
             'ignored': ignored,
             'checked_at': checked_at if checked_at > 0 else None,
             'retry_at': retry_at or None,
+            'limited_until': limited or None,
+            'source': source if source in ('cloud', 'site', 'github') else '',
             'release_url': release_url,
             'download_url': portable.get('url', release_url),
             'asset_name': portable.get('name', ''),
@@ -320,8 +432,9 @@ class UpdateChecker:
         checked_at = _timestamp(stored.get('checked_at'))
         retry_at = _timestamp(stored.get('retry_at'))
         now = self.clock()
-        if not force and ((checked_at > 0 and 0 <= now - checked_at < AUTO_CHECK_INTERVAL)
-                          or now < retry_at <= now + 86400):
+        interval = MANUAL_INTERVAL if force else AUTO_CHECK_INTERVAL
+        if (self._cooldown(stored, now) or (checked_at > 0 and 0 <= now - checked_at < interval)
+                or (not force and now < retry_at <= now + 86400)):
             return self.status()
         with self._lock:
             if self._running:
@@ -342,17 +455,18 @@ class UpdateChecker:
             err = str(exc)
             retry_at = exc.retry_at
         except Exception:  # noqa: BLE001 - never surface raw network/OS tracebacks
-            err = '无法连接 GitHub 检查更新，请稍后再试'
+            err = '暂时无法检查更新，请稍后再试或查看官方发布页'
         if parsed is not None:
             with self._lock:
                 self._verified = (self.clock(), parsed)
+                self._limited = 0
             prev = self._stored()
             ignored_ver = clean_version(prev.get('ignored_version', ''))
             if ignored_ver and is_newer(parsed['latest_version'], ignored_ver):
                 ignored_ver = ''
             try:
                 self.settings.update({'update_state': {
-                    'checked_at': self.clock(),
+                    'checked_at': self.clock(), 'limited_until': 0, 'source': parsed['source'],
                     'latest_version': parsed['latest_version'],
                     'tag_name': parsed['tag_name'],
                     'release_url': parsed['release_url'],
@@ -371,9 +485,11 @@ class UpdateChecker:
         else:
             with self._lock:
                 self._verified = None
+                self._limited = retry_at
             try:
                 now = self.clock()
-                self.settings.update({'update_state': {'failed_at': now, 'retry_at': retry_at or now + FAILURE_INTERVAL}})
+                self.settings.update({'update_state': {'failed_at': now, 'limited_until': retry_at,
+                                                       'retry_at': retry_at or now + FAILURE_INTERVAL}})
             except OSError:
                 pass
         with self._lock:
@@ -382,7 +498,7 @@ class UpdateChecker:
             self._done.notify_all()
 
     def package(self, version, kind, sha256):
-        """Pin a confirmed choice to fresh, in-memory metadata from the official API."""
+        """Pin a confirmed choice to fresh, in-memory metadata from a trusted source."""
         if kind not in ('portable', 'setup') or not isinstance(version, str) or not is_newer(version, self.current_version):
             raise UpdateError('请选择比现有版本更新的正式版')
         with self._lock:
@@ -392,11 +508,26 @@ class UpdateChecker:
         if verified and 0 <= self.clock() - verified[0] <= 15 * 60:
             parsed = verified[1]
         else:
-            parsed = parse_release_payload(self.probe(self.current_version), self.current_version)
+            until = self._cooldown(self._stored(), self.clock())
+            if until:
+                raise UpdateError(_limited_until(until), retry_at=until)
+            try:
+                parsed = parse_release_payload(self.probe(self.current_version), self.current_version)
+            except UpdateError as exc:
+                if exc.retry_at:
+                    self._limited = exc.retry_at
+                    try:
+                        self.settings.update({'update_state': {'failed_at': self.clock(), 'limited_until': exc.retry_at,
+                                                               'retry_at': exc.retry_at}})
+                    except OSError:
+                        pass
+                raise
+            with self._lock:
+                self._verified = (self.clock(), parsed)
         if parsed['latest_version'] == version:
             for package in parsed['packages']:
                 if package['kind'] == kind and package['sha256'] and package['sha256'] == sha256:
-                    return dict(package)
+                    return dict(package, mirror=True) if parsed['source'] in ('cloud', 'site') else dict(package)
         raise UpdateError('正式版信息有变化或缺少校验值，请重新检查更新')
 
     def wait(self, timeout: float = 15.0) -> dict:

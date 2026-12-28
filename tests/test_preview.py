@@ -1,0 +1,178 @@
+"""Local duplicate previews are bounded, read-only and tied to the content checked by the scanner."""
+import base64
+import copy
+import hashlib
+import io
+import os
+import struct
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from panxu import duplicates, icons, preview as p
+from panxu.api import Backend, Bridge
+from panxu.jobs import UserError
+
+
+def png():
+    return icons.encode_png(250, 150, b'\xae\xce\xff\xff' * (250 * 150))
+
+
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.policy = Mock()
+        self.policy.reason.return_value = None
+        self.server = SimpleNamespace(local_preview_drive=Mock(return_value=True), policy=lambda: self.policy,
+                                      _other_account_file=Mock(return_value=False),
+                                      settings=Mock(get=Mock(return_value={'duplicates': {'thumbnails': True}})))
+        self.codec = Mock(return_value={'kind': 'image', 'data': 'bounded'})
+
+    def pair(self, ext='png', data=None, *, filename='copy'):
+        raw = png() if data is None else data
+        self.path = self.root / f'{filename}.{ext}'
+        self.path.write_bytes(raw)
+        other = self.root / f'other.{ext}'
+        other.write_bytes(raw)
+        size = len(raw)
+        digest = hashlib.blake2b(raw, digest_size=16 if size <= 2 * duplicates.EDGE else 20).hexdigest()
+        self.g = {'id': 17, 'size': size, 'content_id': digest, 'files': [
+            {'path': str(path), 'mtime': path.stat().st_mtime} for path in (self.path, other)]}
+        self.server.dups = {'groups': [self.g], 'stats': {'scan_id': 'active'}}
+        self.args = {'scan_id': 'active', 'group_id': 17, 'content_id': digest, 'index': 0}
+
+    def read(self, **edit):
+        return p.preview(self.server, decode=self.codec, **{**self.args, **edit})
+
+    def test_checked_duplicate_id_is_required_and_no_client_path_or_size_is_accepted(self):
+        self.pair()
+        for changes in ({'scan_id': 'stale'}, {'group_id': 0}, {'index': -1}, {'index': True}, {'index': 2},
+                        {'content_id': 'forged'}, {'detail': 1}, {'group_id': False}):
+            with self.subTest(changes), self.assertRaises(UserError):
+                self.read(**changes)
+        self.assertFalse(self.codec.called)
+        view = Bridge(SimpleNamespace(m_dup_preview=lambda **kw: Backend.m_dup_preview(self.server, **kw)))
+        with patch('panxu.api.log.exception'):
+            for override in ({'path': str(self.path)}, {'width': 9000}, {'decode': 'bad'}):
+                self.assertFalse(view.call('dup_preview', {**self.args, **override})['ok'])
+        before = copy.deepcopy(self.server.dups)
+        self.assertEqual(self.read()['kind'], 'image')
+        self.codec.assert_called_once_with(png(), False)
+        self.assertEqual(self.server.dups, before)
+
+    def test_skip_private_excluded_cloud_hardlinked_and_unavailable_before_decode(self):
+        self.pair()
+        for prop in ('account', 'blocked'):
+            self.g['files'][0][prop] = 'protected'
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+            del self.g['files'][0][prop]
+        for field in (self.policy.reason, self.server._other_account_file, self.server.local_preview_drive):
+            original = field.return_value
+            field.return_value = not original
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+            field.return_value = original
+        with patch.object(p.fsops, 'has_reparse_ancestor', return_value=True), self.assertRaises(UserError):
+            self.read(detail=True)
+        os.link(self.path, self.root / 'another.png')
+        with self.assertRaises(UserError):
+            self.read()
+        self.assertFalse(self.codec.called)
+        self.pair('txt', b'private', filename='passwords')
+        with self.assertRaises(UserError):
+            self.read(detail=True)
+
+    def test_changed_file_with_restored_timestamp_and_same_size_never_decodes(self):
+        self.pair()
+        st = self.path.stat()
+        self.path.write_bytes(png()[:-1] + b'!')
+        os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaisesRegex(UserError, '变化'):
+            self.read()
+        self.assertFalse(self.codec.called)
+
+    def test_result_replacement_while_decoding_discards_preview(self):
+        self.pair()
+        def change(_data, _detail):
+            self.server.dups = None
+            return {'data': 'stale'}
+        self.codec.side_effect = change
+        with self.assertRaisesRegex(UserError, '变化'):
+            self.read()
+
+    def test_preview_switch_large_files_invalid_signatures_and_limits(self):
+        self.pair()
+        self.server.settings.get.return_value['duplicates']['thumbnails'] = False
+        with self.assertRaises(UserError):
+            self.read()
+        self.read(detail=True)
+        self.server.settings.get.return_value['duplicates']['thumbnails'] = True
+        self.g['size'] = p.THUMB_LIMIT + 1
+        with self.assertRaisesRegex(UserError, '点开'):
+            self.read()
+        self.g['size'] = p.DETAIL_LIMIT + 1
+        with self.assertRaisesRegex(UserError, '上限'):
+            self.read(detail=True)
+        for ext in ('svg', 'exe', 'db', 'mp4', 'jpg', 'bmp', 'pdf', 'gif', 'webp'):
+            self.pair(ext, b'<html><script>bad()</script></html>')
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+        self.assertEqual(self.codec.call_count, 1)
+
+    def test_text_requires_explicit_action_and_limits_unicode_and_binary(self):
+        for encoding in ('utf-8-sig', 'utf-16', 'gb18030'):
+            self.pair('html', ('<em>标题</em>\n' + '例' * 80000).encode(encoding))
+            with self.assertRaises(UserError):
+                self.read()
+            result = self.read(detail=True)
+            self.assertTrue(result['truncated'])
+            self.assertTrue(result['text'].startswith('<em>标题</em>'))
+            self.assertEqual(len(result['text']), 3000)
+        self.pair('txt', b'zero\0bytes')
+        with self.assertRaises(UserError):
+            self.read(detail=True)
+        self.pair('json', '安全\u202e.txt'.encode())
+        self.assertEqual(self.read(detail=True)['text'], '安全.txt')
+
+    def test_zip_directory_listing_does_not_open_extract_or_decompress_members(self):
+        content = io.BytesIO()
+        with zipfile.ZipFile(content, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            for i in range(15):
+                archive.writestr(f'../<sample>{i}.txt', b'1234' * 10000)
+        self.pair('zip', content.getvalue())
+        with self.assertRaises(UserError):
+            self.read()
+        with patch.object(zipfile.ZipFile, 'open', side_effect=AssertionError):
+            view = self.read(detail=True)
+        self.assertEqual(view['count'], 15)
+        self.assertEqual(len(view['entries']), 12)
+        self.assertEqual(view['entries'][0], {'name': '../<sample>0.txt', 'size': 40000})
+        self.assertEqual(len(list(self.root.iterdir())), 2)
+        data = bytearray(content.getvalue())
+        struct.pack_into('<HH', data, len(data) - 14, 65535, 65535)
+        with self.assertRaises(UserError):
+            p._archive(bytes(data))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows WIC')
+    def test_real_windows_raster_size_metadata_and_decoder_failure(self):
+        self.pair()
+        for detail, width in ((False, 144), (True, 250)):
+            view = p.preview(self.server, **self.args, detail=detail)
+            self.assertEqual((view['width'], view['height']), (250, 150))
+            self.assertTrue(view['data'].startswith('data:image/png;base64,'))
+            decoded = base64.b64decode(view['data'].split(',')[1], validate=True)
+            self.assertEqual(struct.unpack('>I', decoded[16:20])[0], width)
+            self.assertNotIn(b'tEXt', decoded)
+            self.assertFalse(any(p._SCRATCH[i] for i in range(32)))
+        before = p._SCRATCH
+        self.pair(data=png()[:24])
+        with self.assertRaisesRegex(UserError, '无法生成'):
+            p.preview(self.server, **self.args)
+        self.assertIs(before, p._SCRATCH)
+        self.assertFalse(any(p._SCRATCH[i] for i in range(32)))

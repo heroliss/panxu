@@ -28,6 +28,8 @@
         }
         else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
         else if (k === 'dataset') Object.assign(el.dataset, v);
+        // Unlike an input, a textarea has no HTML value attribute for its displayed text.
+        else if (tag === 'textarea' && k === 'value') el.value = v;
         else if (k in el && typeof v !== 'string') el[k] = v;
         else el.setAttribute(k, v === true ? '' : v);
       }
@@ -49,6 +51,11 @@
   // --- icons (static, trusted markup) ---
   const P = {
     mark: '<rect width="24" height="24" rx="6" fill="#315be0" stroke="none"/><path d="M5.5 6.6h13m-13 5.4H16M5.5 17.4H12" stroke="white" stroke-width="2.6"/>',
+    photo: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 5-5 3 3 4-5 5 6"/>',
+    video: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 9 5 3-5 3z"/>',
+    audio: '<path d="M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4"/>',
+    archive: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4"/>',
+    document: '<path d="M5 3h10l4 4v14H5zM9 8h3m-3 4h6m-6 4h5"/>',
     scan: '<path d="M3 8V5q0-2 2-2h3m8 0h3q2 0 2 2v3m0 8v3q0 2-2 2h-3m-8 0H5q-2 0-2-2v-3M3 12h18"/>',
     arrow: '<path d="M4 12h16m-6-6 6 6-6 6"/>',
     sliders: '<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',

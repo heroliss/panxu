@@ -1,0 +1,263 @@
+"""Bounded local previews of one verified duplicate. Never open a viewer or pass a path to the UI codec."""
+from __future__ import annotations
+
+import codecs
+import ctypes
+import hashlib
+import io
+import ntpath
+import os
+import re
+import stat
+import struct
+import threading
+import zipfile
+
+from . import fsops, winapi
+from .duplicates import EDGE
+from .jobs import UserError
+
+MB = 1024 * 1024
+THUMB_LIMIT = 8 * MB
+DETAIL_LIMIT = 24 * MB
+IMAGE = {'jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'webp'}
+TEXT = set('txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml yml toml ini html htm css js ts jsx tsx '
+           'py rs c cpp h hpp cs java go sql vue tex'.split())
+_UNAVAILABLE = '这份文件受保护、已排除或不在本地，未读取内容。'
+_CHANGED = '文件或查重结果已变化，请重新扫描后查看。'
+_UNSUPPORTED = '无法生成预览。文件可能损坏，或本机缺少对应的图像解码器。'
+_PRIVATE_NAME = re.compile(r'(?:^|[._ -])(?:passwords?|secrets?|credentials?|tokens?|id_rsa|私钥|密码)(?:[._ -]|$)', re.I)
+_BIDI = re.compile(r'[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
+# One native decoder at a time, even during rapid scrolling or a detail request.
+_SLOTS = threading.BoundedSemaphore(2)
+_DECODER = threading.Lock()
+_SCRATCH = None  # Reused only under _DECODER, cleared before releasing the lock.
+_DECODED_PIXELS = 0
+
+
+def _raster(data, ext):
+    if ext in ('jpg', 'jpeg', 'jfif'):
+        return data.startswith(b'\xff\xd8\xff')
+    if ext == 'webp':
+        return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
+    if ext == 'gif':
+        return data.startswith((b'GIF87a', b'GIF89a')) and len(data) <= 4 * MB
+    return ((ext == 'png' and data.startswith(b'\x89PNG\r\n\x1a\n') and data[12:16] == b'IHDR') or
+            (ext == 'bmp' and data.startswith(b'BM')))
+
+
+def _windows_image(data: bytes, detail: bool) -> dict:
+    """Use the existing .NET runtime and Windows Imaging Component, with memory streams only."""
+    import clr
+    for name in ('WindowsBase', 'PresentationCore'):
+        clr.AddReference(name + ', Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
+    from System import Array, Byte, Convert, GC, GCCollectionMode, IntPtr
+    from System.IO import MemoryStream
+    from System.Runtime.InteropServices import Marshal
+    from System.Windows.Media import MatrixTransform
+    from System.Windows.Media.Imaging import (BitmapCacheOption, BitmapCreateOptions, BitmapDecoder,
+                                              BitmapFrame, BitmapImage, JpegBitmapEncoder, PngBitmapEncoder,
+                                              TransformedBitmap)
+
+    global _SCRATCH, _DECODED_PIXELS
+    if len(data) <= THUMB_LIMIT:
+        if _SCRATCH is None or len(_SCRATCH) < len(data):
+            _SCRATCH = Array.CreateInstance(Byte, min(THUMB_LIMIT, 1 << (len(data) - 1).bit_length()))
+        buf = _SCRATCH
+    else:
+        buf = Array.CreateInstance(Byte, len(data))
+    stream = MemoryStream(buf, 0, len(data), False, False)
+    output = MemoryStream()
+    try:
+        # Copy once and expose only this file's bytes to WIC, even when the buffer is larger.
+        Marshal.Copy(IntPtr(ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p).value), buf, 0, len(data))
+        options = BitmapCreateOptions.IgnoreColorProfile
+        decoder = BitmapDecoder.Create(stream, options, getattr(BitmapCacheOption, 'None'))
+        frame = decoder.Frames[0]
+        w, h = int(frame.PixelWidth), int(frame.PixelHeight)
+        jpeg = data[:2] == b'\xff\xd8'
+        max_pixels = (50_000_000 if detail else 24_000_000) if jpeg else 16_000_000
+        if min(w, h) < 1 or max(w, h) > 32768 or w * h > max_pixels:
+            raise UserError('图片像素过多，为控制内存占用，未生成预览。')
+        # WIC can retain native surfaces even when managed allocations are small.
+        # After a large batch, let the runtime decide if a background collection is useful.
+        if _DECODED_PIXELS >= 40_000_000:
+            GC.Collect(2, GCCollectionMode.Optimized, False)
+            _DECODED_PIXELS = 0
+        _DECODED_PIXELS += w * h
+        orientation = 1
+        if jpeg:
+            try:
+                orientation = int(frame.Metadata.GetQuery('/app1/ifd/{ushort=274}') or 1)
+            except Exception:  # A missing EXIF directory is normal.
+                pass
+        stream.Position = 0
+        img = BitmapImage()
+        img.BeginInit()
+        img.CacheOption = BitmapCacheOption.OnLoad
+        img.CreateOptions = options
+        img.StreamSource = stream
+        edge = 1200 if detail else 144
+        if w >= h:
+            img.DecodePixelWidth = min(w, edge)
+        else:
+            img.DecodePixelHeight = min(h, edge)
+        img.EndInit()
+        img.Freeze()
+        rotations = {2: (-1, 0, 0, 1), 3: (-1, 0, 0, -1), 4: (1, 0, 0, -1),
+                     5: (0, 1, 1, 0), 6: (0, 1, -1, 0), 7: (0, -1, -1, 0), 8: (0, -1, 1, 0)}
+        if orientation in rotations:
+            img = TransformedBitmap(img, MatrixTransform(*rotations[orientation], 0, 0))
+            if orientation >= 5:
+                w, h = h, w
+        if img.PixelWidth > edge or img.PixelHeight > edge:
+            raise UserError(_UNSUPPORTED)
+        # Encode a new frame without original metadata, color profile, animation or embedded thumbnails.
+        as_jpeg = detail and jpeg
+        encoder = JpegBitmapEncoder() if as_jpeg else PngBitmapEncoder()
+        if as_jpeg:
+            encoder.QualityLevel = 87
+        encoder.Frames.Add(BitmapFrame.Create(img, None, None, None))
+        encoder.Save(output)
+        if output.Length > (2 * MB if detail else 128 * 1024):
+            if not detail:
+                raise UserError(_UNSUPPORTED)
+            # High-entropy RGBA files can exceed the bridge budget. Keep transparency and reduce dimensions.
+            output.SetLength(0)
+            factor = 600 / max(img.PixelWidth, img.PixelHeight)
+            small = TransformedBitmap(img, MatrixTransform(factor, 0, 0, factor, 0, 0))
+            encoder = PngBitmapEncoder()
+            encoder.Frames.Add(BitmapFrame.Create(small, None, None, None))
+            encoder.Save(output)
+            if output.Length > 2 * MB:
+                raise UserError(_UNSUPPORTED)
+            as_jpeg = False
+        mime = 'jpeg' if as_jpeg else 'png'
+        return {'kind': 'image', 'width': w, 'height': h, 'data': f'data:image/{mime};base64,'
+                + Convert.ToBase64String(output.GetBuffer(), 0, int(output.Length))}
+    finally:
+        Array.Clear(buf, 0, len(data))
+        output.Dispose()
+        stream.Dispose()
+
+
+def _text(data, *, has_more=False):
+    sample = data[:16384]
+    encodings = ('utf-16',) if sample.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)) else ('utf-8-sig', 'gb18030')
+    for encoding in encodings:
+        try:
+            value = codecs.getincrementaldecoder(encoding)().decode(sample, final=not has_more and len(sample) == len(data))
+        except UnicodeError:
+            continue
+        if not value.strip() or re.search(r'[\0-\x08\x0b\x0e-\x1f\x7f]', value):
+            break
+        return {'kind': 'text', 'text': _BIDI.sub('', value[:3000]), 'truncated': has_more or len(value) > 3000 or len(data) > len(sample)}
+    raise UserError('没有识别出可读的纯文本。')
+
+
+def _archive(data):
+    # Bound the central directory before letting zipfile allocate entries. No extraction or decompression.
+    end = data.rfind(b'PK\x05\x06', max(0, len(data) - 65557))
+    if end < 0 or len(data) < end + 22:
+        raise UserError('无法读取这份 ZIP 的目录。')
+    disk, start_disk, count_here, count, size, offset, comment = struct.unpack_from('<4H2LH', data, end + 4)
+    if (disk or start_disk or count_here != count or count > 2000 or size > 256 * 1024
+            or offset + size != end or end + 22 + comment != len(data) or data[max(0, end - 20):end - 16] == b'PK\x06\x07'):
+        raise UserError('分卷、特殊格式或目录过大的 ZIP 不展开预览。')
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if len(archive.filelist) != count:
+            raise UserError(_CHANGED)
+        rows = [i for i in archive.infolist() if not i.is_dir()]
+        if any(i.flag_bits & 1 for i in rows):
+            raise UserError('加密压缩包不展示目录。')
+        return {'kind': 'zip', 'count': len(rows), 'entries': [
+            {'name': _BIDI.sub('', re.sub(r'[\x00-\x1f]', ' ', item.filename))[:180], 'size': item.file_size}
+            for item in rows[:12]]}
+
+
+def _read(path, group, item, kind):
+    size = group['size']
+    filename = fsops.long_path(path)
+    before = os.lstat(filename)
+    attrs = getattr(before, 'st_file_attributes', 0)
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or fsops.st_is_link(before)
+            or attrs & (winapi.CLOUD_ATTRIBUTES | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM)):
+        raise UserError(_UNAVAILABLE)
+    if before.st_size != size or before.st_mtime != item.get('mtime'):
+        raise UserError(_CHANGED)
+    digest = hashlib.blake2b(digest_size=16 if size <= 2 * EDGE else 20)
+    with open(filename, 'rb') as fh:
+        opened = os.fstat(fh.fileno())
+        if not os.path.samestat(before, opened) or opened.st_size != size or opened.st_mtime_ns != before.st_mtime_ns:
+            raise UserError(_CHANGED)
+        if kind == 'text':
+            chunk = fh.read(min(size, 16384))
+            digest.update(chunk)
+            while tail := fh.read(min(256 * 1024, size - fh.tell() + 1)):
+                if fh.tell() > size:
+                    raise UserError(_CHANGED)
+                digest.update(tail)
+        else:
+            chunk = fh.read(size + 1)
+            digest.update(chunk)
+        if fh.tell() != size or digest.hexdigest() != group.get('content_id'):
+            raise UserError(_CHANGED)
+    after = os.lstat(filename)
+    if not os.path.samestat(before, after) or after.st_mtime_ns != before.st_mtime_ns or after.st_size != size:
+        raise UserError(_CHANGED)
+    return chunk
+
+
+def preview(backend, scan_id, group_id, content_id, index, detail=False, *, decode=None):
+    """Only a current group member may be read. No client paths, codec names or requested sizes."""
+    result = backend.dups
+    if (not result or not isinstance(scan_id, str) or not scan_id or result['stats'].get('scan_id') != scan_id
+            or not isinstance(content_id, str) or not content_id or type(detail) is not bool
+            or type(group_id) is not int or group_id < 0 or type(index) is not int or index < 0):
+        raise UserError(_CHANGED)
+    rows = result['groups']
+    group = rows[group_id] if group_id < len(rows) and rows[group_id]['id'] == group_id else next(
+        (g for g in rows if g['id'] == group_id), None)
+    if (not group or group.get('content_id') != content_id or len(group['files']) < 2
+            or index >= len(group['files'])):
+        raise UserError(_CHANGED)
+    item = group['files'][index]
+    path = item['path']
+    name = ntpath.basename(path)
+    ext = ntpath.splitext(name)[1][1:].lower()
+    kind = 'image' if ext in IMAGE else 'text' if ext in TEXT else 'zip' if ext == 'zip' else None
+    if not kind or (not detail and kind != 'image'):
+        raise UserError('此类型不自动读取内容。')
+    if not detail and backend.settings.get()['duplicates'].get('thumbnails') is False:
+        raise UserError('图片缩略图已关闭。')
+    if not 0 < group['size'] <= (DETAIL_LIMIT if detail else THUMB_LIMIT):
+        raise UserError('文件超过预览上限，可在资源管理器中查看。' if detail else '较大图片仅在点开时读取。')
+    if (item.get('account') or item.get('blocked') or path.startswith(('\\\\', '//')) or _PRIVATE_NAME.search(name)
+            or not backend.local_preview_drive(path) or fsops.has_reparse_ancestor(path)):
+        raise UserError(_UNAVAILABLE)
+    if backend.policy().reason(path) or backend._other_account_file(path):
+        raise UserError(_UNAVAILABLE)
+    if not _SLOTS.acquire(blocking=False):
+        raise UserError('正在载入其他预览，请稍后点开查看。')
+    try:
+        data = _read(path, group, item, kind)
+        if kind == 'text':
+            result_row = _text(data, has_more=len(data) < group['size'])
+        elif kind == 'zip':
+            result_row = _archive(data)
+        else:
+            if not _raster(data, ext):
+                raise UserError(_UNSUPPORTED)
+            with _DECODER:
+                result_row = (decode or _windows_image)(data, detail)
+        if (backend.dups is not result or result['stats'].get('scan_id') != scan_id
+                or index >= len(group['files']) or group['files'][index] is not item
+                or len(group['files']) < 2 or backend.policy().reason(path)):
+            raise UserError(_CHANGED)
+        return result_row
+    except UserError:
+        raise
+    except Exception:  # A parser or codec message can contain file contents or paths.
+        raise UserError(_UNSUPPORTED if kind == 'image' else '暂时无法预览这份文件。') from None
+    finally:
+        _SLOTS.release()

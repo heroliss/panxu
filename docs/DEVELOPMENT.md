@@ -29,6 +29,7 @@ panxu/
   scanner.py      空间扫描
   knowledge.py    内置的位置知识（决定哪些不必问 AI）
   duplicates.py   重复文件：位置、工程引用检查、每份副本的风险
+  preview.py      当前查重分组的本机预览、内容复验和 Windows 图像解码
   references.py   工程文本遍历、嵌套位置共享、分轮预算和续查
   startup.py      开机启动项
   services.py     服务
@@ -58,6 +59,7 @@ web/              界面（原生 JS，无构建步骤；启动时内联成一�
   guide.js        工具与帮助检索、键盘导航和设置入口
   ui.js           共享选择、容量估计、对话框和列表控件
   page-dups.js    查重范围、待比对清单、暂停和分组复核
+  dup-preview.js  按类型筛选、可见区域缩略图、单组预览和键盘导航
   review-ui.js    AI 复核数据预览与结果说明
   app.css         主题、窗口和各工具布局
   results.css     体检、查重概览、读取原因和引用补查
@@ -112,6 +114,8 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 - `--large-references` 需要 `--continue-references`，普通文本完成后在剩余轮次内继续核对 2 MiB 以上、16 MiB 以内的受支持文本。只使用同次查重中可补查的位置。两个阶段的记录可能重叠，累计查完位置只加第二阶段新增完成的部分。每轮仍受相同限制。
 - `real_check.py --ai` 会向配置的模型发送实机摘要。只读验收无需这个开关。它和 `sandbox_e2e.py --live` 都不读取 ChatGPT 订阅凭证，不向本机服务转交云端环境密钥。没有真实授权时用离线演练和单元测试。
 - 桌面演练从「设置 → AI 与隐私」依次检查 API、本机模型、ChatGPT，通过虚构副本核对 AI 单次请求、未答项和保护原因。验证退出同一账号再登录时关闭三项外发许可。真实账号只由用户在浏览器确认授权，登录提示页、授权回调和模型请求分别记录验证范围。
+- 在重复文件的浏览器演示页加 `#manyphotos` 可模拟 6,000 组图片。检查滚动时只加载视口附近的缩略图（每页 40 组，一次一个请求）。缓存最多 24 张，编码数据合计最多 2 MiB，离开查重页清空。图片详情不入缓存。
+- 本机预览只接受本次查重的批次、组号、内容摘要和副本序号。读取前检查文件身份、时间、大小和保护规则，读取后比对摘要。WIC 通过内存流读取，缩略图输入上限 8 MiB、长边 144 像素，大图输入上限 24 MiB、长边 1,200 像素，GIF 另限 4 MiB。解码器串行复用至多 8 MiB 的输入缓冲区，用后清零。文本最多显示 3,000 字符，按纯文本插入。ZIP 最多列 12 个文件，不解压。避免把任何预览正文或图片传给 AI、日志或操作记录。
 - 浏览器预览可用 `#retry-init` 模拟第一次连接失败，用 `#update` 和 `#update-setup` 核对免安装版和安装版更新选择，用 `#receipts` 查看无法核实还原状态的操作记录。切换片段后重新加载页面。预览中的账号、更新和下载都是模拟的。
 
 ## 打包和发布
@@ -132,6 +136,21 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 - `tools/release_files.py` 从同一份清单生成打包、安装和卸载操作。拒绝链接、用户数据和危险文件名。`-VerifyRelease` 对照清单核对原生库、Python 归档、许可和构建工具，升级依赖后要先核实来源与再分发条件，更新 [第三方说明](../THIRD_PARTY_NOTICES.md)。
 - `package_smoke.py` 给临时解压文件逐个添加 Internet 来源标记，再用独立演练目录打开窗口。`installer_smoke.ps1` 使用相同逻辑编译隔离安装程序，在临时目录、临时快捷方式和独立 HKCU 项中核对锁、降级防护、修复、文件摘要和卸载。还要按 [验收清单](ACCEPTANCE.md) 核对交互，记录实际运行和未验证的环境。
 - 版本号在 `panxu/__init__.py`。更新 [CHANGELOG](../CHANGELOG.md) 并核对 README。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
+
+### 发布到盘序下载站
+
+1. 先完成上述正式版流程。再将同一批带版本号的 ZIP、安装程序、SHA256SUMS 上传到独立的 `panxu-releases` 标准存储桶根目录。不要覆盖历史包，不要把开发目录或用户数据上传。通过 `https://panxu-dl.lumaliss.com/` 逐份重新下载并核对大小、摘要。
+2. 用当前正式版的 GitHub API 原始 JSON 和已核对的两个包生成 `stable.json`。在新的临时目录中运行以下命令，`$repo` 指向工程根目录，`$packages` 指向本地发行文件目录。
+
+```powershell
+gh api repos/heroliss/panxu/releases/latest | Set-Content -Encoding utf8 release.json
+& $python $repo\tools\sign_stable.py --release release.json --packages $packages --out stable.json
+```
+
+3. 确认签名工具显示的版本，再将生成的 `stable.json` 作为最后一项上传到桶根目录。客户端下载时只信任内置公钥和固定来源。签名只保护版本清单，不代表 Windows Authenticode 签名。保留旧清单供核对。需要撤回时应按正式流程发布修正版，严禁把同一个文件名换成不同内容。
+4. 运行作品站现有的 Pages 部署流程。站点自动核对 GitHub 最新正式版和下载站签名，发布 `updates/panxu/stable.json` 备份。核对两个入口、发布记录、签名和下载摘要。网络错误可以回落到官方发布源。重定向不可信、包内容错误、磁盘错误或取消下载时不再尝试其他来源。
+
+发布私钥由当前用户的 Windows DPAPI 保护，位于工程外 `%LOCALAPPDATA%\PanXuRelease\stable-ed25519.dpapi`。应保管好此 Windows 用户环境。常规发布只运行签名命令。`--init` 只用于首次建立独立的发布身份，不能覆盖现有密钥。新身份必须同步替换客户端和站点构建脚本中的公钥，并通过原有可信渠道完成过渡。
 
 ## 维护规则
 

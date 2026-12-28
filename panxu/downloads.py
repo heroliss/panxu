@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from . import fsops
-from .updater import DIGEST_RE, MAX_PACKAGE_BYTES, NUMBER, UpdateError, safe_github_url
+from .updater import CLOUD_BASE, DIGEST_RE, MAX_PACKAGE_BYTES, NUMBER, UpdateError, safe_github_url
 
 _NAME = re.compile(rf'PanXu-{NUMBER}-(?:win-x64\.zip|setup-x64\.exe)')
 _CHUNK = 256 * 1024
@@ -44,18 +44,29 @@ class _AssetRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _Unavailable(UpdateError):
+    """Retry only transport failures. Never retry a trust, disk or cancellation error."""
+
+
+class _NoMirrorRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise UpdateError('盘序下载站跳转到了其他地址，已停止')
+
+
 def _open(url):
-    if not safe_github_url(url):
+    cloud = isinstance(url, str) and url.startswith(CLOUD_BASE) and _NAME.fullmatch(url[len(CLOUD_BASE):])
+    if not cloud and not safe_github_url(url):
         raise UpdateError('更新下载地址不正确')
     req = urllib.request.Request(url, headers={'User-Agent': 'PanXu-Updater', 'Accept': 'application/octet-stream'})
     try:
-        stream = urllib.request.build_opener(_AssetRedirect).open(req, timeout=12)
+        stream = urllib.request.build_opener(_NoMirrorRedirect if cloud else _AssetRedirect).open(req, timeout=8 if cloud else 12)
     except urllib.error.HTTPError as exc:
         exc.close()
-        raise UpdateError(f'下载失败（状态码 {exc.code}），请重新检查版本或访问发布页') from None
+        raise _Unavailable(f'下载失败（状态码 {exc.code}），请重新检查版本或访问发布页') from None
     except (OSError, http.client.HTTPException, ValueError):
-        raise UpdateError('无法连接 GitHub 下载更新，请稍后再试') from None
-    if stream.status != 200 or not (stream.url == url or _destination(stream.url)):
+        raise _Unavailable('无法连接更新下载站，请稍后再试') from None
+    if stream.status != 200 or not (stream.url == url or (not cloud and _destination(stream.url))):
         stream.close()
         raise UpdateError('下载来源或响应异常，已停止')
     return stream
@@ -118,13 +129,16 @@ def _publish(tmp, target):
         os.link(tmp, target)
 
 
-def _receive(package, folder, target, job, opener):
+def _receive(package, folder, target, job, opener, *, cloud=False):
     tmp = None
     try:
         expected, sha = package['size'], package['sha256']
         count = 0
         deadline = time.monotonic() + 600
-        with opener(package['url']) as src:
+        url = CLOUD_BASE + package['name'] if cloud else package['url']
+        stage_label = '盘序下载站' if cloud else 'GitHub'
+        job.update(stage='connect', stage_label='正在连接' + stage_label, received=0, total=expected)
+        with opener(url) as src:
             length = getattr(src, 'headers', {}).get('Content-Length')
             if length is not None and length != str(expected):
                 raise UpdateError('下载大小与正式版记录不符，已停止')
@@ -138,14 +152,14 @@ def _receive(package, folder, target, job, opener):
                     try:
                         block = src.read(_CHUNK)
                     except (OSError, http.client.HTTPException):
-                        raise UpdateError('下载连接中断，请检查网络后重试') from None
+                        raise _Unavailable('下载连接中断，请检查网络后重试') from None
                     if not block:
                         break
                     count += len(block)
                     if count > expected:
                         raise UpdateError('下载超过正式版大小，已停止')
                     dest.write(block)
-                    job.update(stage='transfer', stage_label='下载更新', received=count, total=expected)
+                    job.update(stage='transfer', stage_label=stage_label, received=count, total=expected)
                 dest.flush()
                 os.fsync(dest.fileno())
         fsops.check_cancel(job.cancel)
@@ -181,7 +195,15 @@ def download(data_dir, package, job, opener=_open):
             if not _content_matches(target, size, sha, job.cancel) or not _marked(target):
                 raise UpdateError('同名文件已变动或来源标记缺失，已保留原文件。请到官方发布页重新下载')
         else:
-            _receive(package, folder, target, job, opener)
+            if package.get('mirror') is True:
+                try:
+                    _receive(package, folder, target, job, opener, cloud=True)
+                except _Unavailable:
+                    fsops.check_cancel(job.cancel)
+                    job.update(fallback=True, stage='fallback', stage_label='下载站暂不可用，改用 GitHub', received=0)
+                    _receive(package, folder, target, job, opener)
+            else:
+                _receive(package, folder, target, job, opener)
         return {'kind': package['kind'], 'name': name, 'path': str(target), 'size': size, 'sha256': sha,
                 'reused': reused}
     except (OSError, http.client.HTTPException):
