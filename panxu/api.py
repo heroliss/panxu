@@ -87,8 +87,8 @@ class Backend:
             sandbox_mod.activate(sandbox)
         self.env = env or paths.environment()
         self.admin = winapi.is_admin()
-        self.settings = Settings(data_dir)
-        if legacy_key_paths:
+        self.settings = Settings(data_dir, session_secrets=sandbox is not None)
+        if legacy_key_paths and sandbox is None:
             try:
                 self.settings.import_legacy_key(legacy_key_paths)
             except Exception:  # noqa: BLE001 - a broken old file must not stop the program
@@ -148,7 +148,7 @@ class Backend:
 
     def _model_client(self, ai, key, purpose):
         preset = ai_client.PRESET_BY_ID.get(ai.get('preset'), {})
-        if self.sandbox is not None and (preset.get('local') or preset.get('requires_login')):
+        if self.sandbox is not None and (preset.get('requires_login') or not self.sandbox.allow_live_model):
             return self.sandbox.simulated_model(ai, key, purpose)
         if preset.get('requires_login'):
             return ChatGPTClient(ai, self.accounts, key, purpose)
@@ -2268,7 +2268,7 @@ class Backend:
     def _public_settings(self, s):
         ai = s['ai']
         subscription = ai['preset'] == 'chatgpt'
-        return {'settings': s, 'has_key': not subscription and self.settings.has_secret('ai_key:' + ai['preset']),
+        return {'settings': s, 'has_key': not subscription and bool(self.settings.get_secret('ai_key:' + ai['preset'], ai=ai)),
                 'has_login': subscription and bool(self.accounts.marker(ai.get('chatgpt_account')))}
 
     def m_settings_save(self, changes: dict):
@@ -2276,36 +2276,53 @@ class Backend:
             raise UserError('设置格式不正确')
         if isinstance(changes.get('ai'), dict):
             prior = self.settings.get()['ai']
-            draft = {**prior, **changes['ai']}
-            preset = ai_client.PRESET_BY_ID.get(draft.get('preset'), {})
             edits = dict(changes['ai'])
-            if preset.get('local'):
-                try:
-                    edits['base_url'], _ = ai_client.endpoint(draft.get('base_url') or preset['base_url'], True)
-                except ai_client.AIError as exc:
-                    raise UserError(str(exc)) from None
-                edits['protocol'] = preset['protocol']
+            service = edits.get('preset', prior['preset'])
+            if not isinstance(service, str) or service not in ai_client.PRESET_BY_ID:
+                raise UserError('未知的模型服务')
+            preset = ai_client.PRESET_BY_ID[service]
+            if service != prior['preset']:
+                edits.setdefault('base_url', preset['base_url'])
+                edits.setdefault('model', (preset.get('models') or [''])[0])
+                edits.setdefault('protocol', preset['protocol'])
+                edits.setdefault('json_mode', preset.get('json_mode', False))
+            draft = {**prior, **edits}
             if preset.get('requires_login'):
                 edits.update(base_url=preset['base_url'], protocol='responses', json_mode=False)
+            elif 'base_url' in edits or preset.get('local'):
+                address = draft.get('base_url') or preset['base_url']
+                try:
+                    edits['base_url'] = ai_client.endpoint(address, bool(preset.get('local')))[0] if address else ''
+                except ai_client.AIError as exc:
+                    raise UserError(str(exc)) from None
+                if preset.get('local'):
+                    edits['protocol'] = preset['protocol']
             changes = {**changes, 'ai': edits}
             # Switching to another service or subscription never implicitly opts into paid startup
             # requests or automatic analysis of file metadata.
-            if (draft['preset'] != prior['preset'] or (preset.get('requires_login') and
+            if (draft['preset'] != prior['preset'] or edits.get('base_url', prior['base_url']) != prior['base_url']
+                    or (preset.get('requires_login') and
                     draft.get('chatgpt_account') != prior.get('chatgpt_account'))):
                 changes['ai_check_on_start'] = False
                 changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
+                edits['send_file_content'] = False
         s = self.settings.update(changes)
         if 'excluded_paths' in changes:
             self._refresh_exclusions()
         return self._public_settings(s)
 
-    def m_set_api_key(self, preset: str, key: str):
+    def m_set_api_key(self, preset: str, key: str, base_url: str | None = None):
         if preset not in ai_client.PRESET_BY_ID:
             raise UserError('未知的模型服务')
         if ai_client.PRESET_BY_ID[preset].get('requires_login'):
             raise UserError('请使用 ChatGPT 登录，不要粘贴 API Key 或登录凭证')
-        self.settings.set_secret('ai_key:' + preset, (key or '').strip())
-        return self.settings.has_secret('ai_key:' + preset)
+        ai = self.settings.get()['ai']
+        if preset != ai['preset'] or (base_url is not None and base_url != ai['base_url']):
+            raise UserError('服务地址已经变化，请再次核对后保存密钥')
+        if key and not ai['base_url']:
+            raise UserError('请先填写完整的接口地址，再保存密钥')
+        self.settings.set_secret('ai_key:' + preset, (key or '').strip(), ai=ai)
+        return bool(self.settings.get_secret('ai_key:' + preset, ai=ai))
 
     def m_has_api_key(self, preset: str):
         return self.settings.has_secret('ai_key:' + str(preset))

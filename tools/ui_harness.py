@@ -26,11 +26,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from panxu import sandbox, ui_bundle  # noqa: E402
+from panxu import ai_client, sandbox, ui_bundle  # noqa: E402
 from panxu.api import Backend, Bridge  # noqa: E402
 from panxu.app import default_data_dir  # noqa: E402
 from panxu.settings import Settings  # noqa: E402
-from sandbox_e2e import ScriptedModel, live_key  # noqa: E402
+from sandbox_e2e import live_key  # noqa: E402
 
 SHIM = """<script>
 window.pywebview = { api: { call: async (method, params) => {
@@ -103,15 +103,13 @@ def main():
         backend.jobs.start = delayed_start
     if args.live:
         ai, key, source = live_key()
-        if not key and ai.get('preset') != 'ollama':
+        if not key and not ai_client.PRESET_BY_ID.get(ai.get('preset'), {}).get('local'):
             raise SystemExit('--live: 没有找到 API Key')
+        sb.allow_live_model = True
         backend.settings.update({'ai': ai})
         backend.settings.set_secret('ai_key:' + ai['preset'], key)
         print(f'model: {ai["preset"]} / {ai["model"]} (key from {source})')
     else:
-        model = ScriptedModel()
-        backend.client_or_none = lambda purpose='classify': model
-        backend._client = lambda purpose='classify': model
         backend.settings.set_secret('ai_key:' + backend.settings.get()['ai']['preset'], 'scripted')
     if args.ai_status_demo:
         backend.settings.set_secret('ai_key:' + backend.settings.get()['ai']['preset'], '' if args.ai_status_demo == 'missing' else 'scripted')

@@ -34,38 +34,17 @@ def legacy_key_paths(data_dir: str) -> list[str]:
 
 
 def prepare_sandbox(root: str, real_data_dir: str):
-    """Open (or build) the simulation and its own data folder.
-
-    The first time, the configured model and its key are copied from the real
-    data folder, so the simulation works with AI straight away. Nothing else
-    (history, exclusions, cache) is shared.
-    """
+    """A fresh demo works offline. Never import credentials or identifiers from the real profile."""
     from . import sandbox
     from .settings import Settings
     sb = sandbox.Sandbox(root)
     sandbox.activate(sb)
     data_dir = os.path.join(sb.root, 'data')
     if not os.path.isdir(data_dir):
-        os.makedirs(data_dir)
-        sim = Settings(data_dir)
-        patch_data: dict = {'extra_personal_paths': [sb.native('D/资料'), sb.native('D/下载')]}
-        if os.path.isdir(real_data_dir):
-            raw_ai = Settings._read(os.path.join(real_data_dir, 'settings.json')).get('ai')
-            if isinstance(raw_ai, dict):
-                patch_data['ai'] = raw_ai
-            sim.update(patch_data)
-            preset = sim.get()['ai'].get('preset', '')
-            raw_sec = Settings._read(os.path.join(real_data_dir, 'secrets.json')).get('ai_key:' + preset)
-            if isinstance(raw_sec, dict):
-                try:
-                    import base64 as _b64
-                    key = winapi.unprotect_secret(_b64.b64decode(raw_sec['data']), raw_sec['scheme']).decode('utf-8')
-                    if key:
-                        sim.set_secret('ai_key:' + preset, key)
-                except (ValueError, OSError, KeyError, TypeError):
-                    pass
-        else:
-            sim.update(patch_data)
+        from .ai_client import PRESET_BY_ID
+        Settings(data_dir).update({
+            'extra_personal_paths': [sb.native('D/资料'), sb.native('D/下载')],
+            'ai': {'preset': 'ollama', 'base_url': PRESET_BY_ID['ollama']['base_url'], 'model': 'demo-local'}})
     return sb, data_dir
 
 

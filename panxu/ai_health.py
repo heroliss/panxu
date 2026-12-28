@@ -30,7 +30,7 @@ class AIHealth:
         if preset.get('requires_login'):
             key = self.accounts.marker(ai.get('chatgpt_account')) if self.accounts else ''
         else:
-            key = self.settings.get_secret('ai_key:' + ai['preset'])
+            key = self.settings.get_secret('ai_key:' + ai['preset'], ai=ai)
         signature = self.signature(ai, key)
         missing = []
         if not str(ai.get('base_url') or '').strip() and not preset.get('requires_login'):

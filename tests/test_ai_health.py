@@ -65,6 +65,10 @@ class HealthTest(TempDirTest):
         self.assertEqual(self.health.status()['state'], 'ready')
         for changes in ({'model': 'another'}, {'base_url': 'https://test.invalid/v1'}, {'json_mode': False}):
             self.settings.update({'ai': changes})
+            if 'base_url' in changes:
+                self.assertEqual(self.health.status()['state'], 'unconfigured')
+                self.assertEqual(self.health.configuration()[2], '')
+                self.settings.set_secret('ai_key:deepseek', 'separate-endpoint')
             self.assertEqual(self.health.status()['state'], 'untested')
             self.health.test()
         self.settings.set_secret('ai_key:deepseek', 'other-key')
@@ -145,6 +149,32 @@ class HealthTest(TempDirTest):
 
 
 class HealthApiTest(TempDirTest):
+    def test_api_key_never_follows_a_change_of_origin_port_or_api_path(self):
+        from panxu.api import UserError
+        backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        url = 'https://provider.invalid/v1'
+        preset = {'preset': 'custom', 'base_url': url, 'model': 'demo'}
+        backend.m_settings_save({'ai': preset})
+        self.assertTrue(backend.m_set_api_key('custom', 'first', url))
+        backend.m_settings_save({'ai_check_on_start': True, 'checkup': {'use_ai': True}, 'ai': {'send_file_content': True}})
+        for other in ('https://other.invalid/v1', 'https://provider.invalid:3001/v1', url + '/alternate'):
+            changed = backend.m_settings_save({'ai': {'base_url': other}})
+            self.assertFalse(changed['has_key'])
+            self.assertFalse(changed['settings']['ai_check_on_start'])
+            self.assertFalse(changed['settings']['checkup']['use_ai'])
+            self.assertFalse(changed['settings']['ai']['send_file_content'])
+            with self.assertRaises(UserError):
+                backend.m_set_api_key('custom', 'stale-input', url)
+            self.assertTrue(backend.m_set_api_key('custom', 'second', other))
+        self.assertEqual(backend.settings.get_secret('ai_key:custom', ai=preset), 'first')
+        self.assertTrue(backend.m_settings_save({'ai': {'base_url': url + '/'}})['has_key'])
+        self.assertEqual(backend.ai_health.configuration()[2], 'first')
+        with self.assertRaises(UserError):
+            backend.m_settings_save({'ai': {'base_url': url + '?token=invalid'}})
+        self.assertFalse(backend.m_settings_save({'ai': {'preset': 'local'}})['has_key'])
+        self.assertEqual(backend.ai_health.configuration()[2], '')
+
     def test_probe_with_real_transport_for_openai_and_anthropic_against_fake_server(self):
         from http.server import HTTPServer
         from test_ai import FakeHandler, chat

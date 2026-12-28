@@ -15,7 +15,6 @@ PC's (fake) folder and file names are sent; the key is never printed.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import shutil
 import sys
@@ -30,65 +29,6 @@ from panxu.api import Backend, Bridge  # noqa: E402
 from panxu.app import default_data_dir, legacy_key_paths  # noqa: E402
 from panxu.settings import DEFAULTS, Settings  # noqa: E402
 
-
-class ScriptedModel:
-    """Plausible answers without a network: caches are 'clean', unknown folders 'review'."""
-    model = '演练内置模型'
-
-    def __init__(self):
-        self.usage = ai_client.Usage()
-
-    def complete_json(self, system, user):
-        self.usage.add({})
-        out = []
-        for row in json.loads(user.split('\n', 1)[1]):
-            if 'subdirs' in row:
-                low = row['path'].lower()
-                cache = any(w in low for w in ('unity', 'playwright', 'cache'))
-                out.append({
-                    'id': row['id'],
-                    'verdict': 'clean' if cache else 'review',
-                    'app': 'Unity' if 'unity' in low else '',
-                    'reason': '程序自动生成的缓存目录，清理后下次使用时会重新生成' if cache else '目录中可能包含个人或配置数据，建议先打开确认',
-                    'effect': '首次重新打开相关程序或工程时会稍慢' if cache else '',
-                    'confidence': 0.85 if cache else 0.5,
-                })
-            elif 'group' in row:
-                out.append({'id': row['id'], 'verdict': 'review', 'what': '个人文档或下载文件',
-                            'reason': '属于个人文件，请确认不再需要后再移到回收站'})
-            elif 'copies' in row:  # duplicates: keep the first copy, the loose ones may go
-                out.append({'id': row['id'], 'copies': [
-                    {'n': c['n'],
-                     'verdict': 'keep' if c['n'] == 1 else 'careful' if c.get('place') else 'delete',
-                     'reason': ('保留这一份副本' if c['n'] == 1
-                                else '位于程序或工程目录内，删除前请确认是否仍被引用' if c.get('place')
-                                else '零散重复副本，另一处已有内容相同的文件')}
-                    for c in row['copies']]})
-            elif row.get('type') == '系统服务':  # updaters need not start at boot
-                is_updater = 'update' in row['name'].lower() or '更新' in row['name']
-                out.append({'id': row['id'],
-                            'what': '软件后台自动更新服务' if is_updater else '程序运行所需服务',
-                            'reason': '改为手动启动后，仍可在对应软件内正常检查更新' if is_updater else '相关程序功能可能依赖此服务，建议保持当前设置',
-                            'suggestion': 'disable' if is_updater else 'keep'})
-            elif row.get('type') == '已安装的程序':  # the ad-ridden viewer may go
-                is_adware = row['name'] == '快看图大师'
-                out.append({'id': row['id'],
-                            'what': '第三方看图软件' if is_adware else '常用软件或运行组件',
-                            'reason': '带有常驻更新服务与资讯组件，平时不用可以考虑卸载' if is_adware else '日常使用或被其他程序依赖，建议保留',
-                            'suggestion': 'uninstall' if is_adware else 'keep'})
-            else:
-                out.append({'id': row['id'], 'what': '随系统登录自启的程序', 'suggestion': 'optional',
-                            'reason': '关闭开机自启后开机更快，需要时手动打开即可'})
-        return {'results': out}
-
-    def chat(self, system, messages):
-        self.usage.add({})
-        q = (messages[-1].get('content') if messages else '') or ''
-        if '卸载' in q:
-            return '（演练模拟回答）这是一个示例程序。如果平时不用，可以点击「卸载…」运行它自带的卸载程序。'
-        if '禁用' in q or '服务' in q:
-            return '（演练模拟回答）禁用或改为手动启动后不会随开机自动运行，需要用到对应软件时仍可正常使用，且随时可在「操作记录」中撤销。'
-        return '（演练模拟回答）可以按需处理。缓存目录清理后会自动重建；个人文件建议确认不再需要后再移入回收站。'
 
 
 class Run:
@@ -129,6 +69,13 @@ def gb(n):
 
 def live_key() -> tuple[dict, str, str]:
     real_ai = Settings(default_data_dir()).get()['ai'] if os.path.isdir(default_data_dir()) else dict(DEFAULTS['ai'])
+    preset = ai_client.PRESET_BY_ID.get(real_ai.get('preset'), {})
+    if preset.get('requires_login'):
+        raise SystemExit('--live 不读取订阅凭证。请在盘序设置页手动测试订阅连接。')
+    if preset.get('local'):
+        # A cloud key in the environment does not belong on a local server.
+        key = Settings(default_data_dir()).get_secret('ai_key:' + real_ai['preset'])
+        return real_ai, key, '本机模型服务'
     key = os.environ.get('PANXU_AI_KEY', '').strip()
     if key:
         return real_ai, key, 'PANXU_AI_KEY'
@@ -136,8 +83,8 @@ def live_key() -> tuple[dict, str, str]:
         real = Settings(default_data_dir())
         real_ai = real.get()['ai']
         key = real.get_secret('ai_key:' + real_ai['preset'])
-        if key or real_ai.get('preset') == 'ollama':
-            return real_ai, key, '盘序保存的 Key' if key else '本地 Ollama（无需 Key）'
+        if key:
+            return real_ai, key, '盘序保存的 Key'
     tmp = tempfile.mkdtemp(prefix='panxu-key-')
     try:
         probe = Settings(tmp)
@@ -166,15 +113,14 @@ def main():
     try:
         if args.live:
             real_ai, key, source = live_key()
-            if not key and real_ai.get('preset') != 'ollama':
+            if not key and not ai_client.PRESET_BY_ID.get(real_ai.get('preset'), {}).get('local'):
                 raise SystemExit('--live: 没有找到 API Key（PANXU_AI_KEY、盘序设置或 0.x 设置）')
+            sb.allow_live_model = True
             backend.settings.update({'ai': real_ai})
             backend.settings.set_secret('ai_key:' + real_ai['preset'], key)
             run.note(f'模型：{real_ai["preset"]} / {real_ai["model"]}（Key 来源：{source}）')
         else:
-            model = ScriptedModel()
-            backend.client_or_none = lambda purpose='classify': model
-            backend._client = lambda purpose='classify': model
+            backend.settings.set_secret('ai_key:' + backend.settings.get()['ai']['preset'], 'scripted')
             run.note('模型：脚本（不联网）')
 
         init = run.call('init')

@@ -494,6 +494,31 @@ class SettingsTest(TempDirTest):
         self.assertEqual(s.get_secret('ai_key:deepseek'), 'sk-legacy')
         self.assertEqual(s.get()['ai']['model'], 'deepseek-flash')
         self.assertIsNone(s.import_legacy_key([old]), 'only when no key is configured yet')
+        self.assertFalse(s.get()['ai_check_on_start'])
+        self.assertFalse(s.get()['checkup']['use_ai'])
+        s.set_secret('ai_key:deepseek', '')
+        reopened = Settings(os.path.dirname(s.path))
+        self.assertIsNone(reopened.import_legacy_key([old]))
+        self.assertFalse(reopened.has_secret('ai_key:deepseek'))
+        existing = Settings(os.path.join(self.tmp, 'existing'))
+        existing.update({'ai': {'preset': 'local', 'base_url': 'http://127.0.0.1:8080/v1'}})
+        self.assertIsNone(existing.import_legacy_key([old]))
+        self.assertEqual(existing.get()['ai']['preset'], 'local')
+        self.assertFalse(existing.has_secret('ai_key:deepseek'))
+
+    def test_failed_writes_do_not_change_active_credentials_or_settings(self):
+        s = Settings(self.tmp)
+        s.set_secret('ai_key:deepseek', 'old')
+        before = s.get()
+        with patch.object(s, '_write', side_effect=OSError('disk full')):
+            for value in ('new', ''):
+                with self.assertRaises(OSError):
+                    s.set_secret('ai_key:deepseek', value)
+                self.assertEqual(s.get_secret('ai_key:deepseek'), 'old')
+            with self.assertRaises(OSError):
+                s.update({'ai': {'base_url': 'https://new.invalid'}})
+            self.assertEqual(s.get(), before)
+        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), 'old')
 
     def test_secret_roundtrip(self):
         s = Settings(self.tmp)
@@ -501,6 +526,20 @@ class SettingsTest(TempDirTest):
         self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), 'sk-123')
         s.set_secret('ai_key:deepseek', '')
         self.assertFalse(s.has_secret('ai_key:deepseek'))
+
+    def test_existing_custom_endpoint_keeps_its_encrypted_key_only_at_that_address(self):
+        s = Settings(self.tmp)
+        url = 'https://configured.invalid/v1'
+        s.set_secret('ai_key:deepseek', 'example')
+        s._write(s.path, {'version': 4, 'ai': {'preset': 'deepseek', 'base_url': url}})
+        previous = Settings._read(s.secret_path)
+        upgraded = Settings(self.tmp)
+        self.assertEqual(upgraded.get_secret('ai_key:deepseek'), 'example')
+        self.assertEqual(list(Settings._read(s.secret_path).values()), list(previous.values()))
+        upgraded.update({'ai': {'base_url': 'https://api.deepseek.com'}})
+        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), '')
+        upgraded.update({'ai': {'base_url': url}})
+        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), 'example')
 
 
 class CrashReportTest(TempDirTest):

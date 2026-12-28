@@ -705,9 +705,86 @@ class DemoAccounts:
         return {**self.status(), 'revoked': True}
 
 
+class DemoModel:
+    """Scripted answers for the desktop simulation and offline developer tests."""
+
+    def __init__(self, ai):
+        from .ai_client import Usage
+        self.usage = Usage()
+        self.model = ai.get('model') or '演练内置模型'
+        self.preset = ai.get('preset')
+
+    def list_models(self):
+        if self.preset == 'chatgpt':
+            return [{'id': 'demo-text', 'name': '示例文字模型'}, {'id': 'demo-fast', 'name': '示例快速模型'}]
+        if self.preset in ('ollama', 'lmstudio', 'local'):
+            return ['demo-local', 'demo-local-small']
+        return ['demo-api', 'demo-api-small']
+
+    def complete_json(self, system, user):
+        self.usage.add({})
+        out = []
+        if '\n' not in user:
+            return {'ok': True}
+        for row in json.loads(user.split('\n', 1)[1]):
+            if 'subdirs' in row:
+                low = row['path'].lower()
+                cache = any(w in low for w in ('unity', 'playwright', 'cache'))
+                out.append({
+                    'id': row['id'],
+                    'verdict': 'clean' if cache else 'review',
+                    'app': 'Unity' if 'unity' in low else '',
+                    'reason': '程序自动生成的缓存目录，清理后下次使用时会重新生成' if cache else '目录中可能包含个人或配置数据，建议先打开确认',
+                    'effect': '首次重新打开相关程序或工程时会稍慢' if cache else '',
+                    'confidence': 0.85 if cache else 0.5,
+                })
+            elif 'group' in row:
+                out.append({'id': row['id'], 'verdict': 'review', 'what': '个人文档或下载文件',
+                            'reason': '属于个人文件，请确认不再需要后再移到回收站'})
+            elif 'copies' in row:  # duplicates: keep the first copy, the loose ones may go
+                out.append({'id': row['id'], 'copies': [
+                    {'n': c['n'],
+                     'verdict': 'keep' if c['n'] == 1 else 'careful' if c.get('place') else 'delete',
+                     'reason': ('保留这一份副本' if c['n'] == 1
+                                else '位于程序或工程目录内，删除前请确认是否仍被引用' if c.get('place')
+                                else '零散重复副本，另一处已有内容相同的文件')}
+                    for c in row['copies']]})
+            elif row.get('type') == '系统服务':  # updaters need not start at boot
+                is_updater = 'update' in row['name'].lower() or '更新' in row['name']
+                out.append({'id': row['id'],
+                            'what': '软件后台自动更新服务' if is_updater else '程序运行所需服务',
+                            'reason': '改为手动启动后，仍可在对应软件内正常检查更新' if is_updater else '相关程序功能可能依赖此服务，建议保持当前设置',
+                            'suggestion': 'disable' if is_updater else 'keep'})
+            elif row.get('type') == '已安装的程序':  # the ad-ridden viewer may go
+                is_adware = row['name'] == '快看图大师'
+                out.append({'id': row['id'],
+                            'what': '第三方看图软件' if is_adware else '常用软件或运行组件',
+                            'reason': '带有常驻更新服务与资讯组件，平时不用可以考虑卸载' if is_adware else '日常使用或被其他程序依赖，建议保留',
+                            'suggestion': 'uninstall' if is_adware else 'keep'})
+            else:
+                out.append({'id': row['id'], 'what': '随系统登录自启的程序', 'suggestion': 'optional',
+                            'reason': '关闭开机自启后开机更快，需要时手动打开即可'})
+        return {'results': out}
+
+    def chat(self, system, messages):
+        self.usage.add({})
+        q = (messages[-1].get('content') if messages else '') or ''
+        if '卸载' in q:
+            return '（演练模拟回答）这是一个示例程序。如果平时不用，可以点击「卸载…」运行它自带的卸载程序。'
+        if '禁用' in q or '服务' in q:
+            return '（演练模拟回答）禁用或改为手动启动后不会随开机自动运行，需要用到对应软件时仍可正常使用，且随时可在「操作记录」中撤销。'
+        return '（演练模拟回答）程序和工程文件请先保留。个人文件请确认有备份且不再需要，优先移入回收站。'
+
+    def complete(self, system, user, want_json=False):
+        if want_json:
+            return json.dumps(self.complete_json(system, user), ensure_ascii=False)
+        return self.chat(system, [{'role': 'user', 'content': user}])
+
+
 class Sandbox:
     def __init__(self, root: str):
         self.root = os.path.abspath(root)
+        self.allow_live_model = False  # opt-in from the two --live developer harnesses only
         self.lock = threading.RLock()
         self.state: dict = {}
         self.registry = SandboxRegistry(self)
@@ -808,25 +885,15 @@ class Sandbox:
 
     @staticmethod
     def simulated_model(ai, key, purpose):
-        from .ai_client import AIError, Client
-        is_plan = ai.get('preset') == 'chatgpt'
-        if is_plan and not key:
+        from .ai_client import AIError, PRESET_BY_ID
+        preset = PRESET_BY_ID.get(ai.get('preset'), {})
+        if preset.get('requires_login') and not key:
             raise AIError('请先在演练环境中模拟登录')
-
-        class DemoModel(Client):
-            def list_models(self):
-                if is_plan:
-                    return [{'id': 'demo-text', 'name': '示例文字模型'}, {'id': 'demo-fast', 'name': '示例快速模型'}]
-                return ['demo-local', 'demo-local-small']
-
-            def _request(self, *args, **kwargs):
-                raise AIError('演练环境不会连接真实模型')
-
-            def chat(self, system, messages, want_json=False):
-                self.usage.add({})
-                return '{"ok":true,"items":[]}' if want_json else '这是演练回答。请保留程序组件，先核对普通文件。'
-
-        return DemoModel('http://127.0.0.1', ai.get('model', ''), discovery=purpose == 'models')
+        if preset.get('needs_key', True) and not key:
+            raise AIError('请在演练中填写模拟 API Key，无需真实密钥')
+        if purpose != 'models' and not ai.get('model'):
+            raise AIError('请选择演练模型')
+        return DemoModel(ai)
 
     def ai_probe(self, ai, key):
         """Fixed fake connectivity response; the simulation never calls a model endpoint."""

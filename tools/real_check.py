@@ -372,10 +372,15 @@ def main(argv=None) -> int:
             backend.settings.update({'excluded_paths': [os.path.abspath(p) for p in args.exclude]})
         print(f'管理员模式 {backend.admin}', file=sys.stderr, flush=True)
         if args.ai:
+            from panxu.ai_client import PRESET_BY_ID
             real = Settings(real_data)
             ai = real.get()['ai']
-            key = os.environ.get('PANXU_AI_KEY', '') or real.get_secret('ai_key:' + ai['preset'])
-            if not key and ai.get('preset') != 'ollama':
+            preset = PRESET_BY_ID.get(ai.get('preset'), {})
+            if preset.get('requires_login'):
+                print('--ai 不读取订阅凭证。请在盘序设置页手动测试订阅连接。', file=sys.stderr)
+                return 2
+            key = ('' if preset.get('local') else os.environ.get('PANXU_AI_KEY', '')) or real.get_secret('ai_key:' + ai['preset'])
+            if not key and preset.get('needs_key', True):
                 print('--ai: 盘序里没有保存 API Key', file=sys.stderr)
                 return 2
             backend.settings.update({'ai': ai})
