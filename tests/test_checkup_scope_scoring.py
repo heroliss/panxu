@@ -321,6 +321,35 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(unbounded, stats)
         self.assertEqual(second['refs']['found'], ['ref-0.js'])
 
+    def test_reference_exclusions_are_explained_without_opening_or_naming_protected_data(self):
+        from panxu.references import ReferenceScan, combine_large_evidence, decode_source
+        sample = self.reference_project('demo', 2)
+        self.make('demo/.private/account.json', 12)
+        self.make('demo/ImageCache/hidden.json', 12)
+        hidden = self.make('demo/skip-me.txt', 13)
+        env = self.posix_env()
+        skip = checkup.system_skip(env, paths.ProtectionPolicy(env, excluded=[hidden]))
+        scan = ReferenceScan({'here': [sample]})
+        reads = []
+
+        def decode(raw):
+            reads.append(raw)
+            return decode_source(raw)
+
+        scan.advance(skip=skip, follow_up=True, concurrent_reads=True, decode=decode)
+        self.assertEqual(reads, [b'ASSET.BIN', b'ASSET.BIN'])
+        evidence = scan.evidence('here', sample['path'])
+        self.assertEqual(evidence['count'], 2)
+        self.assertFalse(evidence['complete'])
+        self.assertEqual(evidence['issues'], ['excluded'])
+        self.assertEqual(evidence['exclusions'], ['dot_path', 'excluded_path', 'managed_path'])
+        self.assertNotIn('account.json', str(evidence))
+        self.assertNotIn(hidden, str(evidence))
+        later = {**evidence, 'exclusions': ['managed_path', 'protected_copy']}
+        combined = combine_large_evidence(evidence, later, True)
+        self.assertEqual(combined['exclusions'], ['dot_path', 'excluded_path', 'managed_path', 'protected_copy'])
+        self.assertFalse(combined['complete'])
+
     def test_explicit_reference_scan_continues_after_budgets_without_reopening_sources(self):
         from panxu.references import ReferenceScan, decode_source
         a, b = self.reference_project('small', 2), self.reference_project('big', 9)

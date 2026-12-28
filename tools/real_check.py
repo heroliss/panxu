@@ -160,7 +160,8 @@ def summary(plan: dict) -> dict:
     return {'time': time.time(), 'categories': cats,
             'duplicates': {k: v for k, v in duplicates.items()
                            if isinstance(v, (bool, int, float))
-                           or k in ('managed_build_counts', 'read_issue_counts', 'reference_issue_counts', 'reference_review')},
+                           or k in ('managed_build_counts', 'read_issue_counts', 'reference_issue_counts',
+                                    'reference_exclusions', 'reference_review')},
             'auto': sorted(item['id'] + ' ' + item['title'] for item in plan['items'] if item['selected'])}
 
 
@@ -182,6 +183,15 @@ def compare(old: dict, new: dict) -> list[str]:
 
 def _pts(item: dict) -> str:
     return f'[{points(item["score"])}分]' if item.get('score') is not None else ''
+
+
+def _describe_exclusions(lines, phase, counts):
+    labels = {'dot_path': '点号开头的文件或目录', 'managed_path': '工具或应用管理的位置',
+              'protected_path': '系统或账户保护', 'excluded_path': '排除范围',
+              'practice': '演练目录', 'protected_copy': '受保护的副本'}
+    parts = [f'{label} {counts[code]:,} 个' for code, label in labels.items() if counts and counts.get(code)]
+    if parts:
+        lines.append(phase + '跳过的位置可能有多种原因。' + '，'.join(parts) + '。')
 
 
 def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_paths: bool, drive: dict | None,
@@ -225,6 +235,7 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
             if dups.get('reference_cut_short') or dups.get('reference_skipped'):
                 lines.append(f'其中 {dups.get("reference_cut_short", 0):,} 个位置因本轮上限或暂停而未查完，'
                              f'{dups.get("reference_skipped", 0):,} 个位置有跳过项或局部上限，两类可能重叠。')
+            _describe_exclusions(lines, '首轮', dups.get('reference_exclusions'))
         review = dups.get('reference_review')
         if review:
             lines.append(f'另行补查 {review["requested"]:,} 个位置。范围内查完 {review["complete"]:,} 个，'
@@ -232,6 +243,7 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                          f'受保护或无法进入 {review["skipped"]:,} 个。')
             lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有同名引用线索。'
                          '仅作本地提示，原体检判断和勾选不变。')
+            _describe_exclusions(lines, '常规补查', review.get('exclusions'))
             if review.get('shared_files'):
                 lines.append(f'嵌套位置共享了 {review["shared_files"]:,} 次文件查阅，'
                              f'对应 {review["shared_bytes"] / GB:.2f} GiB。')
@@ -243,6 +255,7 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                              f'待继续 {larger["pending"]:,} 个，受保护或无法进入 {larger["skipped"]:,} 个。')
                 lines.append(f'另读 {larger["files"]:,} 份较大文本，{larger["added_hits"]:,} 份副本新增同名线索。'
                              '两次补查的位置可能重叠。')
+                _describe_exclusions(lines, '较大文本补查', larger.get('exclusions'))
             total = dups.get('reference_locations', 0)
             if total:
                 lines.append(f'合计在限定范围内查完 {completed:,} / {total:,} 个位置，'
@@ -309,7 +322,7 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
                  hits=0, copies=0, bytes=0, passes=0, omitted=0, shared_files=0, shared_bytes=0)
     if large_only:
         total['added_hits'] = 0
-    gaps = Counter()
+    gaps, exclusions = Counter(), Counter()
     for i in range(0, len(keys), 256):
         if total['passes'] >= max_passes:
             break
@@ -360,9 +373,12 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
             total['omitted'] += row.get('omitted', 0)
             total['hits'] += sum(bool(entry['count']) for entry in row['copies'].values())
             gaps.update({reason for entry in row['copies'].values() for reason in entry.get('issues', ())})
+            exclusions.update({code for entry in row['copies'].values() for code in entry.get('exclusions', ())})
         if current['paused'] or (cursor and not current['added_steps']):
             break
     total['issues'] = dict(gaps)
+    if exclusions:
+        total['exclusions'] = dict(exclusions)
     return total
 
 

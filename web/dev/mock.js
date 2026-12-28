@@ -325,7 +325,8 @@
         const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large']][index] || ['budget'];
         return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
           ref_key: 'demo-workspace-' + index,
-          refs: { found: [], count: 0, searched: 12, complete: false, issues, inventory: 'sample' } };
+          refs: { found: [], count: 0, searched: 12, complete: false, issues, inventory: 'sample',
+            exclusions: index === 0 ? ['excluded_path'] : index === 2 ? ['dot_path', 'managed_path'] : [] } };
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
     }
@@ -786,7 +787,8 @@
         const complete = !issues.length;
         const found = p.large_only ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
         reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished, large_only: !!p.large_only,
-          copies: { [file.path]: { found, count: found.length, searched: p.large_only ? 313 : searched, complete, issues } } };
+          copies: { [file.path]: { found, count: found.length, searched: p.large_only ? 313 : searched, complete, issues,
+            exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
       }
       return { reports, complete: Object.values(reports).every((row) => row.complete),
         skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,

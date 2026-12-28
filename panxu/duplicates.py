@@ -669,7 +669,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
     checked = {}
     ref_tokens = {paths.key(f['place_root']): f['ref_key'] for g in existing
                   for f in g['files'] if f.get('ref_key')}
-    gap_reasons = {}
+    gap_reasons, excluded_by = {}, {}
     for group in groups:
         for f in group['files']:
             if f.get('place') in ('project', 'near'):
@@ -678,6 +678,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
                 checked[root] = checked.get(root, True) and bool(evidence.get('complete'))
                 if not evidence.get('complete'):
                     gap_reasons.setdefault(root, set()).update(evidence.get('issues', []))
+                    excluded_by.setdefault(root, set()).update(evidence.get('exclusions', []))
                     if group['id'] >= first_id:
                         # Bind an on-demand check to a scanned location, never a UI-supplied path.
                         if root not in ref_tokens:
@@ -699,6 +700,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
         reference_completed=sum(checked.values()),
         reference_issue_counts=dict(Counter(code for reasons in gap_reasons.values() for code in reasons)),
+        reference_exclusions=dict(Counter(code for reasons in excluded_by.values() for code in reasons)),
         reference_cut_short=sum(bool(reasons & {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()),
         reference_skipped=sum(bool(reasons - {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()))
     if resuming:

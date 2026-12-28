@@ -425,12 +425,13 @@
     for (const group of groups) for (const f of group.files) {
       if (!f.place_root || f.refs?.complete !== false) continue;
       const id = f.ref_key || f.place_root.toLowerCase();
-      if (!locations.has(id)) locations.set(id, { root: f.place_root, key: f.ref_key, files: [], issues: new Set() });
+      if (!locations.has(id)) locations.set(id, { root: f.place_root, key: f.ref_key, files: [], issues: new Set(), exclusions: new Set() });
       const row = locations.get(id);
       row.files.push(f);
       if (!row.file && PX.canReviewRefs(f)) row.file = f;
       if (!row.largeFile && PX.canReviewLarge(f)) row.largeFile = f;
       for (const reason of f.refs.issues || []) row.issues.add(reason);
+      for (const code of f.refs.exclusions || []) row.exclusions.add(code);
     }
     return [...locations.values()].sort((a, b) => Number(!!b.file) - Number(!!a.file) || b.files.length - a.files.length);
   };
@@ -496,15 +497,36 @@
   };
   const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
     excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
-    offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MB，未检查较大文本',
-    oversized: '有文件超过 16 MB，已跳过',
+    offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MiB，未检查较大文本',
+    oversized: '有文件超过 16 MiB，已跳过',
     location_limit: '达到单个位置的读取上限' };
-  PX.referenceGaps = (refs) => (refs?.issues || []).map((code) => REF_GAPS[code]).filter(Boolean).join('、');
+  const boundaries = { excluded_path: '排除范围', dot_path: '点号开头的文件或目录', managed_path: '工具或应用管理的位置',
+    protected_path: '系统或账户保护', practice: '演练目录', protected_copy: '受保护的副本' };
+  const boundaryCodes = (refs) => [...new Set(refs?.exclusions || [])].filter((key) => Object.hasOwn(boundaries, key));
+  PX.referenceGaps = (refs) => {
+    const reasons = boundaryCodes(refs);
+    return [...(refs?.issues || [])].map((code) => code === 'excluded' && reasons.length
+      ? '跳过了' + reasons.map((why) => boundaries[why]).join('、') : REF_GAPS[code]).filter(Boolean).join('、');
+  };
+  PX.referenceBoundaryHint = (code) => ({
+    dot_path: '这类文件可能是隐藏配置或本地凭据。补查会继续跳过它们，请在工程工具中核对后再决定。',
+    managed_path: '这些目录由工具或应用管理。重新补查仍会跳过，建议在对应软件中核对用途。',
+    protected_path: '操作系统和账户保护仍然有效。请保留相关副本，管理员权限也不会取消这些限制。',
+    practice: '演练数据不参与正式检查，不必为了这些目录反复补查。',
+    protected_copy: '部分副本受保护，本轮不会读取。请保留这些副本。',
+    excluded_path: '位于排除范围内，重复补查仍会跳过。可在「设置 → 排除目录」查看自己的排除列表。',
+    changed: '请先等下载、编译或同步结束，再重新查找该工程。',
+    offline: '不自动下载云端文件。如需检查，请先在对应服务中确认文件已在本机可用。',
+    link: '不会沿链接进入其他位置。请先确认链接实际指向哪里。',
+    unreadable: '文件可能正被使用，或盘序没有访问权限。请保留副本，等原因消除后再查。',
+    oversized: '超过 16 MiB 的文本不在补查范围内。如有需要，请在工程工具中查找引用。',
+    large: '可单独补查 2 到 16 MiB 的文本。盘序会保留已经找到的线索。',
+  })[code];
   PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
     && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'changed', 'unreadable'].includes(code)));
   PX.canReviewLarge = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
     && f.refs.inventory && f.refs.issues?.includes('large') && !PX.canReviewRefs(f));
-  const gapLabels = { excluded: '受保护或已排除', large: '超过 2 MB', oversized: '超过 16 MB', link: '链接', offline: '云端或特殊文件',
+  const gapLabels = { ...boundaries, excluded: '受保护或已排除', large: '超过 2 MiB', oversized: '超过 16 MiB', link: '链接', offline: '云端或特殊文件',
     unreadable: '读取失败', changed: '文件已变化', unavailable: '位置不可用', unknown: '其他限制' };
   // Count locations, not copies. Use the last report instead of repeating an old time limit.
   PX.referenceReview = (rows, reports = new Map(), unavailable = new Set(), resumeKeys = []) => {
@@ -528,6 +550,13 @@
         : r.largeFile)) larger.push(r);
       if (report?.omitted) issues.push('excluded');
       const codes = new Set(unavailable.has(r.key) ? ['unavailable'] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
+      if (codes.has('excluded')) {
+        const reasons = report ? [...new Set(Object.values(report.copies).flatMap(boundaryCodes))] : boundaryCodes(r);
+        if (reasons.length) {
+          codes.delete('excluded');
+          for (const code of reasons) codes.add(code);
+        }
+      }
       if (!codes.size) codes.add('unknown');
       for (const code of codes) {
         if (!causes.has(code)) causes.set(code, { code, label: gapLabels[code], rows: [] });

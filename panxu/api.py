@@ -1403,7 +1403,7 @@ class Backend:
         scan = saved['scan'] if resume_id else ReferenceScan(targets, large_only=large_only)
         for key, count in omitted.items():
             if count:
-                scan.locations[key].issues.add('excluded')
+                scan.locations[key].exclude(kind='protected_copy')
         session = {'keys': keys, 'excluded': policy.excluded, 'targets': targets, 'scan': scan, 'token': '',
                    'large_only': large_only}
 

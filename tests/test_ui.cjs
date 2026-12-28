@@ -311,7 +311,19 @@ assert(!PX.canReviewRefs({ ...skippedRef, account: 'other' }));
 assert(!PX.canReviewRefs({ ...skippedRef, blocked: '已排除' }));
 assert(!PX.canReviewRefs({ ...skippedRef, ref_key: undefined }));
 assert(!PX.canReviewRefs({ ...skippedRef, refs: { complete: false, issues: ['excluded', 'large'] } }));
-assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MB/);
+assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MiB/);
+{
+  const one = { ref_key: 'exclude', place_root: 'D:\\demo', refs: { complete: false, issues: ['excluded'],
+    exclusions: ['dot_path', 'managed_path'] } };
+  const rows = PX.reviewLocations([{ files: [one, { ...one }] }]);
+  assert.match(PX.referenceGaps(rows[0]), /点号.*管理/);
+  assert.match(PX.referenceBoundaryHint('dot_path'), /跳过/);
+  assert.deepStrictEqual(PX.referenceReview(rows).causes.map((c) => c.code).sort(), ['dot_path', 'managed_path']);
+  const reports = new Map([['exclude', { finished: true, copies: { a: { issues: ['excluded'],
+    exclusions: ['excluded_path'] } } }]]);
+  assert.deepStrictEqual(PX.referenceReview(rows, reports).causes.map((c) => c.code), ['excluded_path']);
+  assert.strictEqual(PX.canReviewRefs(one), false);
+}
 {
   const loc = (key, issues) => ({ ref_key: key, place_root: 'D:\\' + key, refs: { complete: false, issues } });
   const limited = loc('assets', ['large', 'excluded']);

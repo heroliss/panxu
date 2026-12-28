@@ -90,6 +90,9 @@ def combine_large_evidence(original, extra, finished):
               'complete': finished and not issues}
     if issues:
         result['issues'] = sorted(issues)
+    exclusions = set(original.get('exclusions', ())) | set(extra.get('exclusions', ()))
+    if exclusions:
+        result['exclusions'] = sorted(exclusions)
     return result
 
 
@@ -103,6 +106,7 @@ class _Location:
         self.directories = [root]
         self.sources = deque()
         self.issues = set()
+        self.exclusions = set()
         self.searched = self.bytes = 0
         self.hits = Counter()
         self.examples = {}
@@ -133,11 +137,18 @@ class _Location:
         return {'searched': sum(loc.searched for loc in locations), 'bytes': sum(loc.bytes for loc in locations),
                 'finished': finished, 'complete': finished and not any(loc.issues for loc in locations)}
 
+    def exclude(self, skip=None, path=None, *, kind=None):
+        self.issues.add('excluded')
+        explain = getattr(skip, 'explain_exclusion', None)
+        code = kind or (explain(path) if explain and path else None)
+        if code in ('excluded_path', 'managed_path', 'dot_path', 'protected_path', 'practice', 'protected_copy'):
+            self.exclusions.add(code)
+
     def _list(self, skip, cancel, shared):
         folder = self.directories[-1]
         child = shared.get(os.path.normcase(os.path.abspath(folder))) if shared else None
         if skip and skip(folder):
-            self.issues.add('excluded')
+            self.exclude(skip, folder)
         elif child is not None and self in child.parents:
             if fsops.has_reparse_ancestor(folder):
                 self.issues.add('link')
@@ -155,7 +166,7 @@ class _Location:
             for _, files, dirs in fsops.walk_files(folder, cancel, recursive=False, skip_dirs=REF_SKIP_DIRS,
                                                    on_error=denied, on_omitted=self.issues.add):
                 if paths.sandbox_layout([e.name for e in files], [e.name for e in dirs]):
-                    self.issues.add('excluded')
+                    self.exclude(kind='practice')
                     break
                 sources = []
                 for i, entry in enumerate(files):
@@ -165,7 +176,7 @@ class _Location:
                         continue
                     path = os.path.join(folder, entry.name)
                     if skip and skip(path):
-                        self.issues.add('excluded')
+                        self.exclude(skip, path)
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)
@@ -233,7 +244,10 @@ class _Location:
             folder = os.path.dirname(path)
             link = fsops.has_reparse_ancestor(folder)
             if link or (skip and skip(folder)):
-                self.issues.add('link' if link else 'excluded')
+                if link:
+                    self.issues.add('link')
+                else:
+                    self.exclude(skip, folder)
                 self.sources.clear()
                 self.directories.clear()
                 return None
@@ -260,6 +274,7 @@ class _Location:
     def evidence(self, path):
         name, mine = os.path.basename(path).lower(), paths.key(path)
         found, issues, count, searched = [], set(), 0, 0
+        exclusions = set()
         listed = inventory = 0
         for loc in self.scope():
             if len(found) < 5:
@@ -269,12 +284,15 @@ class _Location:
             listed += loc.listed
             inventory ^= loc.inventory
             issues.update(loc.issues)
+            exclusions.update(loc.exclusions)
             if not loc.finished:
                 issues.add(loc.pause_reason)
         result = {'found': [os.path.relpath(p, self.root) for p in found[:5]],
                   'count': count, 'searched': searched, 'complete': not issues}
         if issues:
             result['issues'] = sorted(issues)
+        if exclusions:
+            result['exclusions'] = sorted(exclusions)
         if self.large_only or 'large' in issues:
             result['inventory'] = f'{listed}:{inventory:x}'
         return result
@@ -360,7 +378,10 @@ class ReferenceScan:
                         folder = os.path.dirname(loc.sources[0][0])
                         excluded = skip and skip(folder)
                         if excluded or fsops.has_reparse_ancestor(folder):
-                            loc.issues.add('excluded' if excluded else 'link')
+                            if excluded:
+                                loc.exclude(skip, folder)
+                            else:
+                                loc.issues.add('link')
                             loc.sources.clear()
                             loc.directories.clear()
                 if progress and now >= next_report:

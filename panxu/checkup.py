@@ -286,10 +286,12 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
     home = env.get('USERPROFILE')
     if home:
         bases.append(ntpath.join(home, 'AppData'))
-    bases = {paths.key(b) for b in bases if b} | {paths.key(b) for b in list(policy.subtrees) + list(policy.excluded)}
-    bases.update(paths.key(p) for _, p in devcache.managed(env))
-    bases.update(paths.key(p) for rule in RULES_BY_ID.values() for target in rule.targets if target.layout
-                 for p in resolve_target(target, env))
+    excluded = {paths.key(p) for p in policy.excluded}
+    bases = {paths.key(b) for b in bases if b} | {paths.key(b) for b in policy.subtrees} | excluded
+    managed = {paths.key(p) for _, p in devcache.managed(env)}
+    managed.update(paths.key(p) for rule in RULES_BY_ID.values() for target in rule.targets if target.layout
+                   for p in resolve_target(target, env))
+    bases.update(managed)
     # Shell folders can be redirected into another drive's Users tree. Trust
     # their confirmed locations and the ancestors needed to reach them, while
     # keeping sibling accounts outside the scan. Broad drive roots are not a
@@ -350,6 +352,20 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
                     return True
                 parent = os.path.dirname(parent)
         return False
+    def explain_exclusion(path):
+        # Classify a boundary already skipped. Do not open it, reveal a protected
+        # path, or modify which locations are allowed to participate in a search.
+        key = paths.key(path)
+        name = ntpath.basename(key)
+        if paths.key_within_any(key, excluded):
+            return 'excluded_path'
+        if name.startswith('.'):
+            return 'dot_path'
+        if key in builds or paths.key_within_any(key, managed) or managed_dir(name):
+            return 'managed_path'
+        return 'protected_path'
+
+    skip.explain_exclusion = explain_exclusion
     skip.managed_builds = builds
     return skip
 

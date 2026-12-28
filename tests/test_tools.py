@@ -95,10 +95,13 @@ class CheckPlanTest(unittest.TestCase):
         warnings = real_check.check_plan({'coverage': {'duplicates': stats}}, WIN_ENV)
         self.assertIn('1,234', warnings[0]['text'])
         self.assertIn('工程引用', warnings[1]['text'])
-        stats.update(reference_files=1453, reference_completed=2, reference_locations=5)
+        stats.update(reference_files=1453, reference_completed=2, reference_locations=5,
+                     reference_exclusions={'dot_path': 2, 'managed_path': 3, 'nonexistent': 1})
         text = real_check.render({'items': [], 'coverage': {'duplicates': stats}}, warnings, WIN_ENV,
                                  0, False, None, False)
         self.assertIn('核对工程引用，查阅了 1,453 个文件，已完成 2 / 5 个位置', text)
+        self.assertIn('点号开头的文件或目录 2 个，工具或应用管理的位置 3 个', text)
+        self.assertNotIn('nonexistent', text)
         errors = real_check.check_plan({'coverage': {'duplicates': {'read_errors': 3}}}, WIN_ENV)
         self.assertIn('3 处无法读取', errors[0]['text'])
 

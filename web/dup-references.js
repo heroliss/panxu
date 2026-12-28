@@ -10,7 +10,8 @@
   const summary = (report) => {
     const copies = Object.values(report.copies);
     return { hits: copies.filter((refs) => refs.count).length, copies: copies.length,
-      issues: [...new Set(copies.flatMap((refs) => refs.issues || []))] };
+      issues: [...new Set(copies.flatMap((refs) => refs.issues || []))],
+      exclusions: [...new Set(copies.flatMap((refs) => refs.exclusions || []))] };
   };
   const canResume = (key) => session?.keys.includes(key) && !reports.get(key)?.finished && !unavailable.has(key);
   const actionFor = (key) => PX.referenceAction(reports.get(key), canResume(key));
@@ -18,14 +19,15 @@
 
   function showReport(report, file, refresh, parent) {
     const rows = Object.entries(report.copies);
-    const { hits, issues } = summary(report);
+    const { hits, issues, exclusions } = summary(report);
     rows.sort(([a, x], [b, y]) => Number(b === file.path) - Number(a === file.path) || y.count - x.count);
     const body = h('div', heading(report.root),
       h('p', report.large_only ? `另查了 ${fmt.count(report.searched)} 个较大文本（${fmt.bytes(report.bytes)}）。合并先前的线索后，`
         : `已查阅 ${fmt.count(report.searched)} 个文件（${fmt.bytes(report.bytes)}）。`,
       `核对 ${fmt.count(rows.length)} 份副本，${fmt.count(hits)} 份找到同名引用。`),
       report.omitted ? h('p', `另有 ${fmt.count(report.omitted)} 份副本受保护或已排除，未纳入补查。`) : null,
-      report.complete ? null : PX.notice(PX.referenceGaps({ issues }) + (canResume(file.ref_key) ? '，可以接着查。' : '。') + '建议保留相关副本。', 'warn'),
+      report.complete ? null : PX.notice((PX.referenceGaps({ issues, exclusions }) || '部分范围未核实') +
+        (canResume(file.ref_key) ? '，可以接着查。' : '。') + '建议保留相关副本。', 'warn'),
       PX.reviewList(rows, ([path, refs]) => h('div.row.dup-ref-result', h('div.cell-main',
         h('div.mono-path', PX.displayPath(path)),
         h('div.small' + (refs.count ? '.caution-text' : '.muted'), refs.count
@@ -192,11 +194,12 @@
       : actionable ? '补查只在本机进行，不改动清理方案。'
       : skipped.length ? '当前没有可继续补查的位置，建议保留有跳过项的副本。'
         : complete ? '已查完这些位置的限定范围。' : '当前结果没有可显示的工程位置。';
+    const scopeStatus = h('span', { role: 'status' }, status);
     const body = h('div.ref-workspace', coverageStrip(result?.stats, state),
       message ? h('p.ref-update.small', PX.icon('info'), message) : null,
-      h('p', status, h('span.small.muted', ' ' + caution)),
+      h('p', scopeStatus, h('span.small.muted', ' ' + caution)),
       restarts ? h('p.small.muted', `待补查里有 ${restarts} 个位置的续查进度已失效，重新补查会从头读取。`) : null,
-      rows.length > 1 ? h('p.small.muted', `下方列出首轮未查完的 ${fmt.count(rows.length)} 个位置。`,
+      rows.length > 1 ? h('p.small.muted', `首轮有 ${fmt.count(rows.length)} 个位置未查完。`,
         session ? '继续时仍按原批次查阅。' : actionable ? '可筛选后补查。嵌套工程的文件数可能重叠。' : '') : null);
     const toolbar = body.appendChild(h('div.ref-actions'));
     const modal = PX.modal({ title: actionable ? '工程引用补查' : '工程引用检查结果', wide: true, body, actions: [{ label: '返回重复文件' }] });
@@ -228,7 +231,15 @@
       const caret = search.captureFocus();
       const entries = tabs.find(([key]) => key === choice)?.[2] || causes.find((c) => c.code === choice)?.rows || rows;
       const { shown, actionable } = PX.filterReferenceRows(entries, ready, search.query);
-      controls(actionable, PX.filterReferenceRows(entries, larger, search.query).actionable);
+      const extra = PX.filterReferenceRows(entries, larger, search.query).actionable;
+      controls(actionable, extra);
+      const filtered = search.query || choice !== 'all';
+      const summary = !shown.length ? '没有匹配的目录，试试其他名称或清除筛选。'
+        : session ? '继续时仍按原批次查阅。'
+          : actionable.length || extra.length ? [actionable.length && `可补查 ${fmt.count(actionable.length)} 个`,
+            extra.length && `可另查较大文本 ${fmt.count(extra.length)} 个`].filter(Boolean).join('，') + '。'
+            : '当前筛选内没有可补查的位置。';
+      scopeStatus.textContent = filtered ? `筛选后显示 ${fmt.count(shown.length)} / ${fmt.count(rows.length)} 个位置。${summary}` : status;
       PX.clear(list);
       if (tabs.length > 1 || rows.length > 8) list.appendChild(h('div.ref-filters',
         tabs.length > 1 ? PX.seg(tabs, choice, (key) => draw(key, true)) : null,
@@ -245,13 +256,13 @@
           byCause.appendChild(h('span.small.muted', '同一位置可能有多个原因'));
         }
       }
+      const hint = PX.referenceBoundaryHint(choice);
+      if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint));
       if (focus) {
         const target = typeof focus === 'string' ? list.querySelectorAll('.ref-causes button')[causes.findIndex((c) => c.code === focus)]
           : list.querySelector('.seg .on');
         target?.focus({ preventScroll: true });
       }
-      if (search.query) list.appendChild(h('p.small.muted', { role: 'status' },
-        shown.length ? `匹配 ${fmt.count(shown.length)} 个位置` : '没有匹配的目录，试试其他名称或清除筛选。'));
       if (!shown.length) return;
       list.appendChild(PX.reviewList(shown, (r) => {
         const report = reports.get(r.key);
@@ -259,7 +270,7 @@
         const note = report ? [report.large_only ? `另查 ${fmt.count(report.searched)} 个较大文本` : `已查阅 ${fmt.count(report.searched)} 个文件`, `${fmt.count(facts.hits)} 份有同名线索`,
           report.complete ? '限定范围已查完' : PX.referenceGaps(facts)].filter(Boolean).join(' · ')
           : unavailable.has(r.key) ? '位置受保护、已排除或不可访问'
-            : PX.referenceGaps({ issues: [...r.issues] }) || '覆盖不足';
+            : PX.referenceGaps(r) || '覆盖不足';
         return h('div.row.dup-ref-result',
           h('div.cell-main', h('div.mono-path', PX.displayPath(r.root)),
             h('div.small.muted', `${fmt.count(r.files.length)} 份副本 · ${note}`)),
