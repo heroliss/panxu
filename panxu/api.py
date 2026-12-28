@@ -1095,6 +1095,8 @@ class Backend:
         return out
 
     def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space'):
+        if source == 'ai' and mode != 'recycle':
+            raise UserError('AI 建议的文件夹只能选择移到回收站')
         return self._delete(items, mode, 'space' if source not in ('space', 'large_files', 'ai', 'plan', 'leftovers') else source)
 
     def _delete(self, items: list, mode: str, source: str, after=None, before=None):
@@ -1118,15 +1120,26 @@ class Backend:
             seen.add(k)
             selected.append(p)
 
+        # Home and the space tools share selections. A change of tabs must not bypass the check.
+        reviews = {paths.key(p): i['cache_review'] for i in (self.plan or {}).get('items', [])
+                   if i.get('cache_review') and i['status'] == 'pending' for p in i['paths']}
+        reviews.update({paths.key(s['path']): s['cache_review'] for s in self.ai_results.values()
+                        if s.get('cache_review')})
+        required = {p: reviews[paths.key(p)] for p in selected if paths.key(p) in reviews}
+
         def run(job):
             if before:
                 before(job)
-            total = len(selected)
             stats = fsops.DeleteStats()
+            changed = checkup.cache_changes(self, required, job.cancel)
+            for path, reason in changed.items():
+                stats.fail(path, reason)
+            ready = [p for p in selected if p not in changed]
+            total = len(ready)
             done = []
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
-            pending = self.oplog.begin(kind, f'{verb} {total} 项', items=selected)
+            pending = self.oplog.begin(kind, f'{verb} {total} 项', items=ready)
             try:
                 if mode == 'recycle':
                     def on_progress(s):
@@ -1135,12 +1148,12 @@ class Backend:
                         self.oplog.progress(pending, freed=s.bytes, done=s.files)
                     hwnd = self.window_controls.hwnd() or winapi.find_window(
                         APP_NAME + ('（演练环境）' if self.sandbox is not None else ''))
-                    part, recycled = fsops.recycle(selected, cancel=job.cancel, hwnd=hwnd,
+                    part, recycled = fsops.recycle(ready, cancel=job.cancel, hwnd=hwnd,
                                                    progress=on_progress)
                     done.extend(recycled)
                     stats.merge(part)
                 else:
-                    for i, p in enumerate(selected):
+                    for i, p in enumerate(ready):
                         fsops.check_cancel(job.cancel)
                         job.update(done=i, total=total, current=p, freed=stats.bytes)
                         self.oplog.progress(pending, freed=stats.bytes, done=len(done))

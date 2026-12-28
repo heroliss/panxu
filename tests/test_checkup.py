@@ -489,16 +489,28 @@ class CheckupTest(TempDirTest):
         unity = next(i for i in plan['items'] if i['kind'] == 'paths' and i['source'] == 'ai' and i['paths'][0].endswith('Unity'))
         self.assertTrue(unity['selected'], 'a leftover cache with no installed program is still pre-ticked')
 
+    def _scanned_cache_rows(self, cases):
+        from panxu.scanner import SpaceScan
+        local = self.backend.env['LOCALAPPDATA']
+        base = os.path.relpath(local, self.tmp).replace('\\', '/')
+        for name, days, _ in cases:
+            self.make(f'{base}/{name}/Cache/test.tmp', age_days=days)
+        scan = SpaceScan([os.path.join(local, name) for name, _, _ in cases]).run()
+        rows = []
+        for name, _, confidence in cases:
+            path = os.path.join(local, name)
+            node = scan.find(path)
+            rows.append({'path': path, 'size': node.size, 'files': node.files, 'verdict': 'clean',
+                         'verdict_label': '可清理', 'confidence': confidence, 'source': 'ai',
+                         'mtime': node.mtime, 'node_id': node.id, 'reason': '缓存'})
+        return scan, rows
+
     def test_recently_changed_folders_are_never_pre_ticked(self):
         from panxu import checkup
         builder = checkup.PlanBuilder(paths.ProtectionPolicy(self.backend.env, allowed_roots=[self.sb.root],
                                                              drive_roots=self.sb.drive_roots))
-        local = self.backend.env['LOCALAPPDATA']
-        now = time.time()
-        rows = [{'path': os.path.join(local, name), 'size': 10, 'files': 1, 'verdict': 'clean', 'verdict_label': '可清理',
-                 'confidence': 0.95, 'source': 'ai', 'mtime': mtime, 'reason': '缓存'}
-                for name, mtime in (('Busy', now - 3600), ('Quiet', now - 90 * 86400))]
-        builder.add_ai_dirs(rows, self.backend.env)
+        scan, rows = self._scanned_cache_rows([('Busy', 1, 0.95), ('Quiet', 90, 0.95)])
+        builder.add_ai_dirs(rows, self.backend.env, scan=scan)
         busy, quiet = builder.items
         self.assertFalse(busy['selected'])
         self.assertTrue(any('最近' in b for b in busy['basis']))
@@ -524,6 +536,36 @@ class CheckupTest(TempDirTest):
         self.assertTrue(foo['basis'][-1].startswith('没有自动勾选'), foo['basis'])
         self.assertTrue(any('仍在使用的程序' in line for line in foo['basis']), foo['basis'])
         self.assertTrue(next(s for s in rows if s['path'].endswith('Unity'))['selected'])
+
+    def test_plan_rechecks_preselected_cache_before_recycling_the_directory(self):
+        plan = self.checkup()
+        cache = next(i for i in plan['items'] if i['source'] == 'ai' and i['selected'] and i['kind'] == 'paths')
+        target = cache['paths'][0]
+        new_file = os.path.join(target, '私人资料.docx')
+        with open(new_file, 'wb') as fh:
+            fh.write(b'new user file')
+        report = self.wait(self.call('plan_execute', item_ids=[cache['id']]))
+        self.assertEqual(report['recycled']['count'], 0)
+        self.assertIn('重新', report['failures'][0]['reason'])
+        self.assertTrue(os.path.isfile(new_file))
+        self.assertEqual(self.call('sandbox_recycle_list'), [])
+
+    def test_space_rechecks_preselected_cache_when_only_the_file_type_changed(self):
+        self.checkup(use_ai=False)
+        ai = self.wait(self.call('ai_analyze', use_cache=False))
+        suggestion = next(s for s in ai['suggestions'] if s['path'].endswith('Unity') and s['selected'])
+        target = suggestion['path']
+        old = os.path.join(target, 'cache', 'packages', 'packages.unity.com', 'com.unity.render-pipelines', 'pkg.tgz')
+        private = old + '.docx'
+        os.rename(old, private)
+        for source in ('ai', 'space'):
+            result = self.wait(self.call('delete_paths', items=[target], source=source))
+            self.assertEqual(result['done'], [])
+            self.assertIn('重新', result['failures'][0]['reason'])
+            self.assertTrue(os.path.isfile(private))
+        rejected = self.bridge.call('delete_paths', {'items': [target], 'mode': 'permanent', 'source': 'ai'})
+        self.assertFalse(rejected['ok'])
+        self.assertTrue(os.path.isfile(private))
 
     def test_a_portable_program_in_downloads_is_left_alone(self):
         prog = os.path.join(self.backend.env['USERPROFILE'], 'Downloads', 'Snipaste-2.11.3-x64')
@@ -686,23 +728,19 @@ class CheckupTest(TempDirTest):
     def test_bold_ai_threshold_and_guards(self):
         from panxu import checkup
         policy = paths.ProtectionPolicy(self.backend.env, allowed_roots=[self.sb.root], drive_roots=self.sb.drive_roots)
-        local = self.backend.env['LOCALAPPDATA']
-        old = time.time() - 90 * 86400
-        rows = [{'path': os.path.join(local, name), 'size': 10, 'files': 1, 'verdict': 'clean', 'verdict_label': '可清理',
-                 'confidence': conf, 'source': 'ai', 'mtime': old, 'reason': '缓存'}
-                for name, conf in (('SureEnough', 0.72), ('Unsure', 0.6))]
+        scan, rows = self._scanned_cache_rows([('SureEnough', 90, 0.72), ('Unsure', 90, 0.6)])
         careful = checkup.PlanBuilder(policy, threshold=8)
-        careful.add_ai_dirs(rows, self.backend.env)
+        careful.add_ai_dirs(rows, self.backend.env, scan=scan)
         self.assertEqual([i['selected'] for i in careful.items], [False, False])
         bold = checkup.PlanBuilder(policy, threshold=5)
-        bold.add_ai_dirs(rows, self.backend.env)
+        bold.add_ai_dirs(rows, self.backend.env, scan=scan)
         self.assertEqual([i['selected'] for i in bold.items], [True, False])
         self.assertIn('70%', bold.items[1]['basis'][-1])
         # 「需要你确认」 is the model saying it cannot tell: its confidence in that is no reason to clean
-        unsure = [{**rows[0], 'path': os.path.join(local, name), 'verdict': 'review', 'verdict_label': '需要你确认',
-                   'confidence': conf} for name, conf in (('Sure', 0.95), ('Vague', 0.35))]
+        unsure = [{**row, 'verdict': 'review', 'verdict_label': '需要你确认', 'confidence': conf}
+                  for row, conf in zip(rows, (0.95, 0.35))]
         both = checkup.PlanBuilder(policy, threshold=5)
-        both.add_ai_dirs(unsure, self.backend.env)
+        both.add_ai_dirs(unsure, self.backend.env, scan=scan)
         self.assertEqual([i['score'] for i in both.items], [50, 50])
 
     def test_the_model_cannot_raise_an_older_version_it_only_knew_by_name(self):

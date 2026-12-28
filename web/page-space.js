@@ -770,7 +770,8 @@
         h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件夹`)),
         h('button.btn', { type: 'button', onclick: () => { for (const p of sel) ai.selected.delete(p); rerender(true); } }, '取消选择'),
         h('button.btn.primary', { type: 'button', onclick: async () => {
-          const r = await PX.deleteFlow({ paths: sel, title: `清理 ${sel.length} 个文件夹`, source: 'ai' });
+          const r = await PX.deleteFlow({ paths: sel, title: `移到回收站 · ${sel.length} 个文件夹`,
+            source: 'ai', allowPermanent: false, warning: '请核对文件夹内是否有需要保留的资料。盘序会再次检查可自动勾选的缓存目录，发现变化就保留。' });
           if (r) {
             for (const p of r.done) ai.selected.delete(p);
             state.types = null;

@@ -672,6 +672,57 @@ class DuplicateScopeTest(TempDirTest):
 
 
 class ScoringTest(TempDirTest):
+    def test_ai_folder_auto_selection_needs_cache_layout_and_only_known_files(self):
+        env = self.posix_env()
+        root = env['LOCALAPPDATA']
+        policy = paths.ProtectionPolicy(env, allowed_roots=[self.tmp])
+        cases = {
+            'Graphics': ['Cache/shader.cache', 'GPUCache/v1/a.tmp'],
+            'Unity': ['cache/packages/packages.unity.com/com.unity.render/pkg.tgz'],
+            'Mystery': ['a.tmp'],
+            'Mixed': ['Cache/a.tmp', 'work.tmp'],
+            'Other': ['Cache/a.tmp', 'workspace/data.tmp'],
+            'Profiles': ['Cache/a.tmp'],
+            'OldCache': ['nested/one/two/three/four/five/notes.docx', 'a.tmp'],
+            'ArchiveCache': ['backup.tgz'],
+            'AppCache': ['user.sqlite', 'log.log'],
+            'LicenseCache': ['config.json', 'license.dat'],
+            'DraftCache': ['unrecognised'],
+        }
+        for base, names in cases.items():
+            for name in names:
+                self.make(f'Users/alice/AppData/Local/{base}/{name}', age_days=400)
+        scan = SpaceScan(root).run()
+        rows = [{'path': scan.path_of(n), 'size': n.size, 'node_id': n.id, 'files': n.files,
+                 'source': 'cache', 'verdict': 'clean', 'confidence': 1} for n in scan.root.children]
+        builder = checkup.PlanBuilder(policy, threshold=0)
+        builder.add_ai_dirs(rows, env, scan=scan)
+        result = {os.path.basename(i['paths'][0]): i for i in builder.items}
+        self.assertEqual(set(result), set(cases))
+        self.assertEqual({name for name, i in result.items() if i['selected']}, {'Graphics', 'Unity'})
+        checkup.assess_ai_dirs(rows, policy, env, scan=scan, threshold=0)
+        for row in rows:
+            item = result[os.path.basename(row['path'])]
+            self.assertEqual(row['selected'], item['selected'])
+            if not item['selected']:
+                self.assertFalse(item['eligible'])
+                self.assertIn('没有自动勾选', item['basis'][-1])
+                self.assertLessEqual(item['score'], 30)
+
+    def test_ai_folder_suggestion_must_belong_to_current_scan(self):
+        env = self.posix_env()
+        policy = paths.ProtectionPolicy(env, allowed_roots=[self.tmp])
+        self.make('Users/alice/AppData/Local/OneCache/a.tmp', age_days=90)
+        self.make('Users/alice/AppData/Local/OtherCache/b.docx', age_days=90)
+        scan = SpaceScan(env['LOCALAPPDATA']).run()
+        for index in (None, -1, scan.find(os.path.join(env['LOCALAPPDATA'], 'OneCache')).id):
+            builder = checkup.PlanBuilder(policy, threshold=0)
+            builder.add_ai_dirs([{'path': os.path.join(env['LOCALAPPDATA'], 'OtherCache'), 'size': 10,
+                                  'node_id': index, 'mtime': time.time() - 90 * 86400,
+                                  'source': 'ai', 'verdict': 'clean', 'confidence': 1}], env, scan=scan)
+            self.assertFalse(builder.items[0]['eligible'])
+            self.assertFalse(builder.items[0]['selected'])
+
     def test_recorded_uninstall_does_not_autoselect_an_install_folder_named_cache(self):
         env = self.posix_env()
         env['ProgramFiles'] = os.path.join(self.tmp, 'Program Files')
@@ -746,7 +797,8 @@ class ScoringTest(TempDirTest):
             builder = checkup.PlanBuilder(policy, threshold=0)
             suggestion = {'path': os.path.join(env['LOCALAPPDATA'], 'oldcache'), 'size': 100,
                           'source': 'ai', 'verdict': 'clean', 'confidence': 1, 'node_id': 0}
-            scan = type('Scan', (), {'node': lambda _, n: node})()
+            scan = type('Scan', (), {'complete': True, 'node': lambda _, n: node,
+                                     'path_of': lambda *_: suggestion['path']})()
             builder.add_ai_dirs([suggestion], env, scan=scan)
             self.assertFalse(builder.items[0]['selected'])
             self.assertLessEqual(builder.items[0]['score'], 30)

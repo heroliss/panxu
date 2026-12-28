@@ -32,7 +32,7 @@ from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_dup
                          verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
-from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_PROGRAM, SpaceScan
+from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_OTHER_DATA, FLAG_PROGRAM, SpaceScan
 
 GROUPS = {'safe': '放心清理', 'review': '建议你看看', 'info': '仅供了解'}
 ACTIONS = {'delete': '永久删除', 'recycle': '移到回收站', 'disable': '禁用开机启动', 'service': '改为手动启动',
@@ -364,14 +364,6 @@ def _size_text(n: int) -> str:
     return f'{n / 1024 ** 3:.1f} GB' if n >= 1024 ** 3 else f'{max(1, round(n / 1024 ** 2))} MB'
 
 
-class _Stub:
-    """A scan-node stand-in when only a suggestion's modification time is known."""
-    children = ()
-
-    def __init__(self, mtime):
-        self.mtime = mtime
-
-
 def valuable_inside(node, depth: int = 4) -> str | None:
     """Name of a sub-folder that looks like saves, a profile or a backup (scan nodes only, no disk access)."""
     stack = [(c, 1) for c in node.children or ()]
@@ -389,6 +381,41 @@ def cache_like(name: str) -> bool:
     low = name.lower()
     return bool(re.search(r'(^|[^a-z])(caches?|temp|tmp|logs?|crash(?:es)?|dumps?|shaders?|thumbnails?)($|[^a-z])', low)
                 or low.endswith(('cache', 'caches')))
+
+
+def _cache_layout(path: str, node) -> bool:
+    """Accept a cache itself or an app directory containing only cache directories."""
+    name = os.path.basename(path.rstrip('\\/'))
+    if not node or not node.files or name.lower() in VALUABLE_DIRS or name.lower().startswith('savegame'):
+        return False
+    if cache_like(name):
+        return True
+    children = node.children or ()
+    return (bool(children) and all(cache_like(c.name) for c in children)
+            and node.files == sum(c.files for c in children))
+
+
+def _cache_review(node) -> list:
+    """Local metadata only. Keep this JSON-safe across an elevation handoff."""
+    return [node.files, node.dirs, node.size, node.logical_size, node.mtime, node.changed, node.flags]
+
+
+def cache_changes(backend, reviews: dict, cancel) -> dict:
+    """Check selected, previously eligible directories again, without reading file contents."""
+    if not reviews:
+        return {}
+    policy = backend.policy()
+    blocked = {p: reason for p in reviews if (reason := policy.reason(p))}
+    targets = [p for p in reviews if p not in blocked]
+    if not targets:
+        return blocked
+    scan = SpaceScan(targets, threads=2, skip=space_skip(backend.env, policy, backend.app_dirs)).run(cancel)
+    for p in targets:
+        node = scan.find(p)
+        if (not node or _cache_review(node) != reviews[p] or node.flags or not _cache_layout(p, node)
+                or valuable_inside(node) or policy.reason(p)):
+            blocked[p] = '目录已变化或无法完整核对，已保留整个目录。请重新扫描后确认'
+    return blocked
 
 
 def points(score) -> int | None:
@@ -603,6 +630,9 @@ class PlanBuilder:
         if getattr(node, 'flags', 0) & FLAG_PROGRAM:
             basis.append('里面有程序文件（.exe / .dll）：可能是程序本身，删掉后它就不能运行了')
             return '里面有程序文件'
+        if getattr(node, 'flags', 0) & FLAG_OTHER_DATA:
+            basis.append('有文件无法从类型和位置确认是缓存、日志或临时数据，可能包含设置或个人资料')
+            return '目录中可能混有需要保留的文件'
         if owner and not cache_like(os.path.basename(path.rstrip('\\/'))):
             # the whole folder of an installed program also holds its settings, licence or templates;
             # only its cache-named sub-folders may be ticked
@@ -641,19 +671,27 @@ class PlanBuilder:
                 score = min(score, 70)
                 basis.append(f'属于仍在使用的程序「{owner}」：里面可能还有设置或许可证')
             node = None
-            if scan is not None and s.get('node_id') is not None:
+            if getattr(scan, 'complete', False) and s.get('node_id') is not None:
                 try:
-                    node = scan.node(s['node_id'])
+                    candidate = scan.node(s['node_id'])
+                    if paths.key(scan.path_of(candidate)) == paths.key(s['path']):
+                        node = candidate
                 except (KeyError, IndexError):
                     node = None
-            if node is None and s.get('mtime'):
-                node = _Stub(s['mtime'])
-            changed = max(getattr(node, 'changed', 0), getattr(node, 'mtime', 0))
+            changed = max(node.changed, node.mtime) if node else s.get('mtime') or 0
             if s['verdict'] == 'clean' and changed and self.now - changed >= 180 * 86400:
                 score += 5
                 basis.append('至少半年没有新增或修改文件，清理后立即重建的可能性较低')
             score = min(score, 85)
             hold = self._folder_guards(s['path'], node, owner, basis)
+            if not hold and (not node or not changed):
+                hold = '缺少本次扫描的目录或时间记录'
+                basis.append('无法用本次扫描核实目录内容和最近活动，不能只凭 AI 建议勾选')
+            elif not hold and not _cache_layout(s['path'], node):
+                hold = '目录结构无法确认为仅含缓存或临时数据'
+                basis.append('没有找到明确的缓存目录结构，整目录移走可能影响其他资料')
+            elif not hold:
+                basis.append('已核对目录结构和文件类型，未发现缓存、日志或临时数据以外的文件')
             if hold:
                 score = min(score, 40 if hold.startswith('最近') else 30)
             if not in_app_data:
@@ -676,7 +714,8 @@ class PlanBuilder:
                 'action': 'recycle', 'source': 'ai', 'confidence': s.get('confidence'),
                 'paths': [s['path']], 'node_id': s.get('node_id'), 'score': score, 'basis': basis,
                 'eligible': hold is None,
-                'auto_reason': f'AI 判断可清理（把握 {round(confidence * 100)}%），不属于仍在使用的程序，最近也没有改动',
+                'cache_review': _cache_review(node) if not hold else None,
+                'auto_reason': f'本机检查符合缓存或临时数据特征，近期没有改动，AI 判断可清理（把握 {round(confidence * 100)}%）',
                 'hold_reason': hold})
 
     def add_heuristics(self, scan, analyst, env: dict, analysed: set[int]):
@@ -706,6 +745,7 @@ class PlanBuilder:
                             hold = hold or '旧版本数据可能包含设置或本地历史，需要你确认'
                         self.add({'id': _ident('dir', location), 'kind': 'paths', 'category': '旧版本数据', 'title': candidate.name,
                               'eligible': not hold,
+                              'cache_review': _cache_review(candidate) if not hold else None,
                               'size': candidate.size, 'logical_size': candidate.logical_size, 'count': candidate.files, 'what': '',
                               'why': f'可能是旧版本留下的：{_ago(n_changed, self.now)}没有修改过。',
                               'effect': '如果还在用旧版本，它的设置和缓存会丢失。', 'action': 'recycle',
@@ -745,6 +785,7 @@ class PlanBuilder:
                               'title': app['name'] + ' · ' + candidate.name, 'paths': [path],
                               'size': candidate.size, 'logical_size': candidate.logical_size, 'count': candidate.files,
                               'action': 'recycle', 'score': 30 if hold else 65, 'eligible': not hold,
+                              'cache_review': _cache_review(candidate) if not hold else None,
                               'basis': basis, 'hold_reason': hold, 'source': 'heuristic',
                               'why': '有卸载记录的剩余目录，确认不再需要其中的资料后可移到回收站。',
                               'effect': '重新安装时，原有设置、离线资料或存档可能无法恢复。'})
@@ -1088,9 +1129,12 @@ def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, sca
     builder.add_ai_dirs(suggestions, env, analyst, scan)
     by_path = {paths.key(item['paths'][0]): item for item in builder.items}
     for s in suggestions:
+        s.pop('cache_review', None)
         item = by_path.get(paths.key(s['path']))
         if item is not None:
             s.update(score=item['score'], basis=item['basis'], selected=item['selected'])
+            if item.get('cache_review'):
+                s['cache_review'] = item['cache_review']
         elif reason := policy.reason(s['path']):
             s.update(score=0, basis=['受保护的位置：' + reason, '没有自动勾选：保护规则不允许清理此位置'], selected=False)
         elif s.get('source') == 'knowledge':  # recognised without the model; may hold what someone parked there
@@ -1610,6 +1654,16 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                     to_recycle.append((item, p))
             if not item_ok and first_reason:
                 done(item, 'failed', first_reason)
+    reviews = {p: item.get('cache_review') for item, p in to_recycle
+               if item.get('eligible') and item['kind'] == 'paths' and item['source'] in ('ai', 'heuristic')}
+    if reviews:
+        job.update(stage='recycle', detail='重新核对已选缓存目录的范围和文件类型')
+        changed = cache_changes(backend, reviews, job.cancel)
+        for item, p in to_recycle:
+            if p in changed:
+                done(item, 'skipped', changed[p])
+                report['failures'].append({'title': item['title'], 'path': p, 'reason': changed[p]})
+        to_recycle = [(item, p) for item, p in to_recycle if p not in changed]
     if to_recycle:
         job.update(stage='recycle', detail='移到回收站')
         unique, taken = [], set()
