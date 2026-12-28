@@ -137,6 +137,47 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 - `package_smoke.py` 给临时解压文件逐个添加 Internet 来源标记，再用独立演练目录打开窗口。`installer_smoke.ps1` 使用相同逻辑编译隔离安装程序，在临时目录、临时快捷方式和独立 HKCU 项中核对锁、降级防护、修复、文件摘要和卸载。还要按 [验收清单](ACCEPTANCE.md) 核对交互，记录实际运行和未验证的环境。
 - 版本号在 `panxu/__init__.py`。更新 [CHANGELOG](../CHANGELOG.md) 并核对 README。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
 
+### 离线核对发行包
+
+如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
+
+```powershell
+$version = '2.6.1'
+python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
+```
+
+这个命令只读本地文件，用 `panxu/updater.py` 固定的公钥验签。签名、指定版本、名称、长度和 SHA-256 全部匹配才会成功。它不需要发布私钥，不下载、不执行、不解压文件。签名能证明与该密钥签发的版本一致，无法判断是不是最新版、发布者的真实身份或文件是否安全。新版发布后，旧版需要当时保存的签名清单。
+
+### Windows 代码签名检查
+
+`build.ps1 -VerifyRelease` 在生成最终摘要前，还会核对 ZIP 中的主程序与待安装主程序是否一致，并检查实际的 Windows Authenticode 签名。两个程序都未签名时会警告。签名无效、缺少时间戳或两者签名身份不一致时会停止。在 Windows 上可以单独复核。
+
+```powershell
+$packages = @{
+    PortableZip = "dist\PanXu-$version-win-x64.zip"
+    Installer = "dist\PanXu-$version-setup-x64.exe"
+}
+.\tools\verify_authenticode.ps1 @packages
+# 声明正式包已做 Windows 签名时，必须严格检查
+.\tools\verify_authenticode.ps1 @packages -RequireSigned
+```
+
+如需限定已核实的签名证书，可用 `-ExpectedSigner` 指定 40 位证书指纹，此时不接受未签名文件。指纹用于选择证书，文件校验仍用 SHA-256。脚本将 ZIP 里唯一的主程序写入随机命名的临时文件供 Windows 检查，结束后移除。不执行该程序，不更改信任库。系统可能联网检查证书链。Windows 的验证结果取决于检查机的信任配置。还应在没有导入自签证书的独立环境检查、用 [SignTool](https://learn.microsoft.com/windows/win32/seccrypto/signtool) 复核，并实际验证安装后的主程序与卸载程序。不要向用户分发根证书或要求关闭系统防护。
+
+### 可选的 Windows 签名
+
+默认构建无需证书，不调用签名服务。只有发布者已持有受公众信任的 Windows 代码签名证书，且证书及对应私钥可由 `CurrentUser\My` 使用时，才使用以下选项。`$sdkTool` 为微软签名的 Windows SDK x64 `signtool.exe` 完整路径。`$certId` 为已核验的证书指纹，`$tsa` 为提供方支持的 HTTPS RFC 3161 时间戳网址。不要把私钥、PFX 或口令写进仓库或命令行。
+
+```powershell
+.\build.ps1 -VerifyRelease -MakeNSIS $nsis -SignTool $sdkTool -SigningThumbprint $certId -TimestampUrl $tsa
+```
+
+三个参数必须一起提供。启用后强制运行发布检查，签名或时间戳失败时中止，不自动选用其他证书或降为无签名发布。签名本身及时间戳服务是否收费取决于提供方。该入口面向 Windows 证书库，不会注册任何服务或自动适配仅提供远程接口的平台。
+
+可以独立运行 `python -m tools.signing_smoke --compiler $nsis`。测试使用临时假载荷和模拟命令，核对 NSIS 对路径空格、签名失败、验签失败和演练安装程序的处理。不调用签名服务，也不运行生成的安装程序。通过此测试仍需使用正式证书进行实际签名验收。
+
+签名顺序如下。先为 `PanXu.exe` 签名并添加时间戳，再生成安装清单和 ZIP。NSIS 生成的卸载程序要在嵌入前处理，安装程序最后签名。所有文件固定后，再生成 SHA-256、发布到正式渠道和签发 `stable.json`。签名会改变文件字节，已发布版本不可原地补签。
+
 ### 发布到盘序下载站
 
 1. 先完成上述正式版流程。再将同一批带版本号的 ZIP、安装程序、SHA256SUMS 上传到独立的 `panxu-releases` 标准存储桶根目录。不要覆盖历史包，不要把开发目录或用户数据上传。通过 `https://panxu-dl.lumaliss.com/` 逐份重新下载并核对大小、摘要。

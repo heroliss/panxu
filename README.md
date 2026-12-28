@@ -18,6 +18,8 @@
 
 在[盘序下载页](https://heroliss.github.io/liss-works/projects/panxu/)选择安装版或免安装版，也可从 [GitHub 正式发布页](https://github.com/heroliss/panxu/releases/latest)下载。两个包内都有离线指南 `QuickStart.html`，也可以在「设置 → 关于与更新 → 定位离线指南」找到它。
 
+**运行前先核对。** 在[核对下载文件](https://heroliss.github.io/liss-works/projects/panxu/#verify-download)中选择本页版本的安装程序或原始 ZIP。浏览器先验证发布清单的 Ed25519 签名，再在本机核对文件长度与 SHA-256。文件不会被上传、解压或运行。若版本不同，请到对应的 GitHub 发布页核对该版的校验值。也可用[离线校验工具](docs/DEVELOPMENT.md#离线核对发行包)独立检查。
+
 | 适用情况 | 下载文件 | 使用方法 |
 |---|---|---|
 | 平时经常使用 | `PanXu-2.6.1-setup-x64.exe` | 为当前用户安装到 `%LOCALAPPDATA%\Programs\PanXu\app`，自动添加开始菜单入口。可选桌面快捷方式。已有同名入口时会尝试使用「盘序（安装版）」，原入口保留。 |
@@ -100,7 +102,7 @@ API Key 和订阅授权凭证由当前 Windows 用户的 DPAPI 分别加密保�
 
 ## 常见问题
 
-**Windows 提示「未知发布者」或拦截下载怎么办？** 盘序目前没有 Authenticode 代码签名。先暂停操作，检查文件来源、版本和 SHA-256，保持系统防护开启。摘要可以发现下载不一致，无法独立证明发布者身份。发现不一致或安全软件报警时请不要运行，附上版本、文件名、摘要和去掉隐私信息的提示到 [Issues](https://github.com/heroliss/panxu/issues) 反馈。
+**Windows 提示「未知发布者」或拦截下载怎么办？** 盘序 2.6.1 的安装程序和主程序均没有 Windows Authenticode 代码签名。发布清单验签通过也不能证明 Windows 发布者身份或保证程序安全。先暂停操作，检查文件来源、版本和 SHA-256，保持系统防护开启。摘要可以发现下载不一致，无法独立证明发布者身份。发现不一致或安全软件报警时请不要运行，附上版本、文件名、摘要和去掉隐私信息的提示到 [Issues](https://github.com/heroliss/panxu/issues) 反馈。
 
 **高分的个人文件为什么没勾选？** 个人文件默认由你决定。首页在「全部」视图清空搜索后，可展开「按分数勾选」，主动打开「包括我的文件」。其他账户、受保护的工程副本、备份和标记为需单独选择的项目仍要逐项决定。
 
@@ -163,4 +165,8 @@ python run.py              # --sandbox 进入演练环境，--debug 打开开发
 
 ## 许可
 
-由 Liss 有权许可的原创代码采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，版权通知见 [NOTICE](NOTICE)。第三方依赖遵循各自的许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。商业授权请联系 [Liss](https://github.com/heroliss)。
+盘序中由 Liss 有权许可的原创代码与随附原创指南采用 [PolyForm Noncommercial License 1.0.0](LICENSE)。源码公开，个人非商业使用免费。以下说明方便理解，具体权利和义务以 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 为准。
+
+- **自己用。** 可以为非商业目的使用、研究或修改。例如，在家整理个人照片和下载文件。许可证还列举了教育机构、公益慈善组织和政府机构等获准使用的情形。
+- **分享副本。** 为许可允许的目的分发原版或修改版时，请让接收者同时获得许可证全文或其网址，并附上 [NOTICE](NOTICE) 中的 `Required Notice:` 行。第三方组件仍按[各自许可](THIRD_PARTY_NOTICES.md)处理。
+- **工作和经营。** 如果要在公司日常业务中部署、用于收费维护服务或集成进商业产品，请先核对用途。超出许可允许范围的商业用途需另获相关权利人的书面授权。有关盘序原创部分，可联系 [Liss](https://github.com/heroliss)。

@@ -6,7 +6,6 @@ the project and is never needed to build a reader or verify a public release.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -16,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from panxu import fsops, winapi  # noqa: E402
+from tools.verify_download import check_package  # noqa: E402
 
 
 def signing_key(create=False):
@@ -44,16 +44,7 @@ def sign(release, folder, private):
 
     body = updater.stable_fields(release)
     for asset in body['assets']:
-        name = asset['name']
-        path = folder / name
-        if fsops.has_reparse_ancestor(str(path)) or not path.is_file() or path.stat().st_size != asset['size']:
-            raise ValueError('Package is missing or has the wrong size')
-        with path.open('rb') as src:
-            digest = hashlib.sha256()
-            while chunk := src.read(1024 * 1024):
-                digest.update(chunk)
-        if 'sha256:' + digest.hexdigest() != asset['digest']:
-            raise ValueError('Release does not match local package')
+        check_package(folder / asset['name'], asset)
     body['signature'] = private.sign(updater.stable_bytes(body)).hex()
     return body
 

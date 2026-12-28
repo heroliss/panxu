@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -15,7 +16,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from panxu import downloads, fsops, updater as u
 from panxu.jobs import Job
 from panxu.settings import Settings
-from tools.sign_stable import sign
+from tools.sign_stable import sign, signing_key
+from tools.verify_download import verify_files
 
 
 DATA = b'synthetic, not a program'
@@ -50,6 +52,52 @@ class StableTests(unittest.TestCase):
         self.feed['generated_at'] = int(time.time())
         self.urls = []
         self.job = Job('update_download', 'update')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows DPAPI signing identity')
+    def test_signer_still_checks_its_local_directory_and_never_overwrites_an_identity(self):
+        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.folder)}), \
+                patch('tools.sign_stable.winapi.protect_secret', return_value=(b'fixture', 'dpapi')), \
+                patch('tools.sign_stable.winapi.unprotect_secret', return_value=self.key.private_bytes_raw()):
+            with self.assertRaisesRegex(RuntimeError, 'Missing'):
+                signing_key()
+            self.assertEqual(signing_key(create=True).public_key().public_bytes_raw(),
+                             self.key.public_key().public_bytes_raw())
+            with self.assertRaises(FileExistsError):
+                signing_key(create=True)
+            self.assertEqual((self.folder / 'PanXuRelease' / 'stable-ed25519.dpapi').read_bytes(), b'fixture')
+
+    def test_offline_check_accepts_either_file_or_both_without_the_private_key(self):
+        manifest = self.folder / 'stable.json'
+        manifest.write_text(json.dumps(self.feed), encoding='utf-8-sig')
+        paths = [self.folder / asset['name'] for asset in self.feed['assets']]
+        with patch('tools.sign_stable.signing_key', side_effect=AssertionError), \
+                patch('urllib.request.build_opener', side_effect=AssertionError):
+            for selected in (paths, paths[:1], paths[1:]):
+                verified = verify_files(manifest, '8.6.2', selected)
+                self.assertEqual([a['name'] for a in verified], [p.name for p in selected])
+            for selected in ([], paths * 2, paths[:1] * 2, [manifest]):
+                with self.assertRaises(ValueError):
+                    verify_files(manifest, '8.6.2', selected)
+            with self.assertRaisesRegex(ValueError, 'version'):
+                verify_files(manifest, '8.6.3', paths)
+            paths[1].write_bytes(DATA[:-1] + b'!')
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                verify_files(manifest, 'v8.6.2', paths)
+            paths[1].write_bytes(DATA[:-1])
+            with self.assertRaisesRegex(ValueError, 'size'):
+                verify_files(manifest, '8.6.2', paths)
+
+    def test_offline_check_authenticates_the_manifest_before_opening_any_package(self):
+        manifest = self.folder / 'stable.json'
+        paths = [self.folder / a['name'] for a in self.feed['assets']]
+        with patch('tools.verify_download.check_package', side_effect=AssertionError):
+            for change in ({'body': 'altered'}, {'signature': None}, {'signature': '1' * 128}):
+                manifest.write_text(json.dumps({**self.feed, **change}), encoding='utf-8')
+                with self.assertRaises(u.UpdateError):
+                    verify_files(manifest, '8.6.2', paths)
+            manifest.write_bytes(b' ' * 65537)
+            with self.assertRaisesRegex(ValueError, 'too large'):
+                verify_files(manifest, '8.6.2', paths)
 
     def using(self, responses):
         def fetch(req, timeout):

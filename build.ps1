@@ -14,12 +14,23 @@ param(
     [string]$Python = 'python',
     [string]$MakeNSIS = '',
     [switch]$VerifyRelease,
+    [string]$SigningThumbprint,
+    [string]$TimestampUrl,
+    [string]$SignTool,
     [switch]$SkipTests
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
 Set-Location -LiteralPath $root
+
+$signer = $null
+if ($PSBoundParameters.ContainsKey('SigningThumbprint') -or $PSBoundParameters.ContainsKey('TimestampUrl') -or
+    $PSBoundParameters.ContainsKey('SignTool')) {
+    . (Join-Path $root 'tools\windows_signing.ps1')
+    $signer = New-PanXuSigner -Tool $SignTool -Thumbprint $SigningThumbprint -TimestampUrl $TimestampUrl
+    $VerifyRelease = $true
+}
 
 function Assert-LocalBuildPath([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
@@ -138,15 +149,16 @@ if (-not (Test-Path -LiteralPath $exe)) { throw 'PanXu.exe was not produced.' }
 # Files extracted from a downloaded zip carry the "from the internet" mark; without this file next to the exe
 # .NET refuses to load the bundled DLLs and the window never opens (see assets\PanXu.exe.config).
 Copy-Item -LiteralPath (Join-Path $root 'assets\PanXu.exe.config') -Destination (Join-Path $package 'PanXu.exe.config')
-$inventory = Join-Path $build 'payload.nsh'
-Invoke-Python tools\release_files.py inventory $package $inventory
-if ($LASTEXITCODE -ne 0) { throw 'Cannot verify packaged files.' }
 if ($VerifyRelease) {
     $audit = @('-m', 'tools.release_audit', $package)
     if ($MakeNSIS) { $audit += @('--compiler', $MakeNSIS) }
     Invoke-Python @audit
     if ($LASTEXITCODE -ne 0) { throw 'Third-party release audit failed. Review THIRD_PARTY_NOTICES.md.' }
 }
+if ($signer) { Invoke-PanXuSign -Signer $signer -Path $exe }
+$inventory = Join-Path $build 'payload.nsh'
+Invoke-Python tools\release_files.py inventory $package $inventory
+if ($LASTEXITCODE -ne 0) { throw 'Cannot verify packaged files.' }
 $zip = Join-Path $dist "PanXu-$version-win-x64.zip"
 $setup = Join-Path $dist "PanXu-$version-setup-x64.exe"
 $hashes = Join-Path $dist "PanXu-$version-SHA256SUMS.txt"
@@ -165,11 +177,22 @@ if ($MakeNSIS) {
     $banner = Join-Path $build 'panxu.bmp'
     & (Join-Path $root 'tools\installer_banner.ps1') -Destination $banner
     $nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_VERSION=$version", "/DPX_ICON=$icon", "/DPX_BANNER=$banner",
-        "/DPX_PAYLOAD=$package", "/DPX_INVENTORY=$inventory", "/DPX_OUT=$setup", (Join-Path $root 'installer\PanXu.nsi'))
+        "/DPX_PAYLOAD=$package", "/DPX_INVENTORY=$inventory", "/DPX_OUT=$setup")
+    if ($signer) {
+        $nsargs += @("/DPX_SIGN_TOOL=$($signer.Tool)", "/DPX_SIGN_CERT=$($signer.Thumbprint)", "/DPX_TSA=$($signer.TimestampUrl)")
+    }
+    $nsargs += (Join-Path $root 'installer\PanXu.nsi')
     & $MakeNSIS @nsargs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup)) { throw 'NSIS packaging failed.' }
+    if ($signer) { Invoke-PanXuSign -Signer $signer -Path $setup }
     $artifacts += $setup
     Write-Host "Installer: $setup"
+}
+if ($VerifyRelease) {
+    $check = @{ PortableZip = $zip; StagedExe = $exe }
+    if ($MakeNSIS) { $check.Installer = $setup }
+    if ($signer) { $check.ExpectedSigner = $signer.Thumbprint }
+    & (Join-Path $root 'tools\verify_authenticode.ps1') @check
 }
 $lines = foreach ($file in $artifacts) {
     (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($file)
