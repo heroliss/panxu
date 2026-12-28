@@ -83,14 +83,14 @@
     const dups = PX.state.nav?.dups;
     const ok = await PX.confirm({
       title: '以管理员身份重启',
-      body: h('div', 'Windows 会询问是否允许。已完成的检查结果、AI 结论和勾选会保留。重启后只补查系统垃圾和应用使用记录，新增项目由你勾选。',
+      body: h('div', '盘序将向 Windows 请求管理员权限。系统可能直接允许，也可能显示确认提示。已完成的检查结果、AI 结论和勾选会保留。重启后只补查系统垃圾和应用使用记录，新增项目由你勾选。',
         dups?.can_continue ? h('p', `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null,
         PX.dupReferences?.count() ? h('p', '重启后将清除本次工程引用补查进度和报告。') : null),
       ok: '保留结果并重启',
     });
     if (!ok) return;
     const hold = PX.modal({ title: '正在交接体检结果', locked: true, actions: [],
-      body: h('div', PX.progressBar(null), h('p', '请留意 Windows 权限提示。取消后可以在当前窗口继续操作。')) });
+      body: h('div', PX.progressBar(null), h('p', '正在准备新窗口。如果出现 Windows 权限提示，取消后可以回到当前窗口。')) });
     try {
       await PX.api.call('restart_as_admin', { page: PX.currentPage(), selection: PX.sel.export() });
     } catch (e) { PX.fail(e); }

@@ -90,8 +90,10 @@
       'aria-label': '启动时请求管理员权限', onchange: async () => {
         if (!await save({ admin_on_start: adminStart.checked })) adminStart.checked = !adminStart.checked;
       } });
-    launch.appendChild(field('管理员模式', h('label.check', adminStart, '启动时请求管理员权限'),
-      '下次启动时由 Windows 询问是否允许；取消后仍可普通运行。演练环境不请求提权。'));
+    launch.appendChild(field('管理员模式', h('div.inline', h('label.check', adminStart, '启动时请求管理员权限'),
+      PX.tag(init.sandbox ? '当前为演练环境' : init.admin ? '当前为管理员' : '当前为普通权限', 'info')),
+      init.sandbox ? '演练环境不会向系统请求管理员权限。' :
+        '此开关在下次启动时生效。是否弹窗由 Windows 设置决定。取消授权后仍可普通运行。'));
     const minimize = h('input', { type: 'checkbox', id: 'minimize-to-tray', checked: s.minimize_to_tray,
       disabled: !PX.trayAvailable?.(), onchange: async () => {
         if (!await save({ minimize_to_tray: minimize.checked })) minimize.checked = !minimize.checked;
