@@ -59,7 +59,8 @@ class ReleaseInventoryTest(unittest.TestCase):
             release.inventory(self.package, self.out)
 
     def test_no_data_or_nsis_macros_in_source_names(self):
-        for name in ('chatgpt.dpapi', 'settings.json', 'secrets.json', '$INSTDIR', 'a!b.nsi', 'panxu.log'):
+        for name in ('chatgpt.dpapi', 'settings.json', 'secrets.json', '$INSTDIR', 'a!b.nsi', 'panxu.log',
+                     'Duplicate-Index-v1.bin', 'px-dup-incomplete.part'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
                 source = Path(folder).resolve()
                 (source / name).write_bytes(b'no')
