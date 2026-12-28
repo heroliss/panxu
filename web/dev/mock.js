@@ -319,6 +319,17 @@
         { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
       references_complete: false, reference_completed: 1, reference_locations: 2 } });
 
+  function updateDupCache(stats) {
+    const count = stats.checked_files * 2;
+    Object.assign(dupCache, {
+      entries: count,
+      bytes: dupCache.remember ? 420 + count * 53 : 0,
+      resume: dupCache.remember && stats.deferred_files ? { id: 'demo-' + stats.scan_id,
+        roots: stats.roots, min_size: stats.min_size, pending: stats.deferred_files,
+        cross_drives: stats.cross_drives !== false, saved: now } : null,
+    });
+  }
+
   function exampleDuplicates() {
     const result = basicDuplicates();
     const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 2 : 0;
@@ -347,6 +358,16 @@
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
+    const extraFiles = 2 * (photos + 2 + pairs);
+    result.stats.files += extraFiles;
+    result.stats.checked_files += extraFiles;
+    result.stats.candidates += extraFiles;
+    if (photos > 100) {
+      // Show an incremental pass so the many-photo fixture also fits the first-pass read limit.
+      result.stats.reused_digests = photos * 4;
+      result.stats.saved_reads = result.groups.slice(-photos - 2).reduce((bytes, g) => bytes + 2 * g.size, 0);
+    }
+    updateDupCache(result.stats);
     return result;
   }
 
@@ -535,6 +556,7 @@
       if (opts.duplicates !== false) {
         duplicateResult = exampleDuplicates();
         duplicateResult.stats.cross_drives = opts.cross_drive_duplicates !== false;
+        updateDupCache(duplicateResult.stats);
       }
       plan.coverage = { whole_drives: roots,
         junk: { rules: rules.length, unavailable: 1 }, startup: { count: startup.length, error: '', ai_count: Object.keys(startupAI).length },
@@ -816,8 +838,7 @@
     dup_cache_configure: ({ remember }) => {
       dupCache.remember = remember;
       if (!remember) Object.assign(dupCache, { resume: null, entries: 0, bytes: 0 });
-      else if (duplicateResult) Object.assign(dupCache, { entries: 132, bytes: 11028,
-        resume: { id: 'demo', roots: duplicateResult.stats.roots, min_size: MB, pending: 1238, cross_drives: true, saved: now } });
+      else if (duplicateResult) updateDupCache(duplicateResult.stats);
       return { ...dupCache };
     },
     dup_recover: () => job(12, () => {
@@ -886,15 +907,20 @@
       Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
         added_groups: 1, supplemental_groups: 1, groups: duplicateResult.groups.length, wasted: stats.wasted + 24 * MB });
       delete stats.continuation_id;
+      updateDupCache(stats);
       return duplicateResult;
     }, (f) => ({ phase: 'full', completed_files: Math.round(1238 * f), total_files: 1238,
       confirmed: Math.floor(f * 2), bytes_done: f * 11 * GB })),
-    dup_scan: () => job(12, () => {
+    dup_scan: ({ roots, min_size_mb }) => job(12, () => {
       if (plan?.coverage.duplicates) {
         delete plan.coverage.duplicates.continuation_id;
         plan.coverage.duplicates.superseded = true;
       }
-      return duplicateResult = exampleDuplicates(); }, (f) => f > 0.7
+      duplicateResult = exampleDuplicates();
+      Object.assign(duplicateResult.stats, { roots, min_size: Math.floor(min_size_mb * MB) });
+      updateDupCache(duplicateResult.stats);
+      return duplicateResult;
+    }, (f) => f > 0.7
       ? { phase: 'refs', searched: Math.round(f * 310), done: 1, total: 2 }
       : { phase: f < 0.3 ? 'listing' : f < 0.55 ? 'quick' : 'full', files: Math.round(f * 18233),
         done: Math.round(f * 300), total: 300, bytes_done: f * 4 * GB, bytes_total: 4 * GB }),

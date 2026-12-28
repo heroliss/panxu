@@ -10,7 +10,7 @@
 .dup-index-options > svg, .dup-return > svg { width: 20px; height: 20px; color: var(--cobalt); flex: none; }
 .dup-index-options .grow, .dup-return .grow { flex: 1 1 235px; }
 .dup-index-options .small.muted, .dup-return .small.muted { margin-top: 3px; line-height: 1.6; }
-.dup-media-tools { flex-wrap: wrap; gap: 8px 14px; margin-top: 14px; scroll-margin-top: 18px; }
+.dup-media-tools { flex-wrap: wrap; gap: 8px 14px; margin-top: 14px; scroll-margin-top: 2px; }
 #main:has(.sandbox-banner) :is(.dup-media-tools, .dup-pager) { scroll-margin-top: 76px; }
 .dup-media-tools svg, .dup-view-safe svg { width: 15px; height: 15px; flex: none; color: var(--verdigris); }
 .dup-thumbnail-toggle select, .dup-type-filter { max-width: 100%; min-height: 32px; font-size: 13px; }
