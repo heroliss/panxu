@@ -5,6 +5,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -146,6 +147,32 @@ class StableTests(unittest.TestCase):
         (self.folder / self.feed['assets'][0]['name']).write_bytes(b'?' * len(DATA))
         with self.assertRaises(ValueError):
             sign(self.release, self.folder, self.key)
+
+    def test_startup_confirmation_only_accepts_signed_sources_and_has_a_deadline(self):
+        with self.using({u.STABLE_URL: self.feed}):
+            self.assertEqual(u.verify_stable(u.reconfirm_cached('8.6.1')), u.verify_stable(self.feed))
+        with self.using({u.STABLE_URL: TimeoutError(), u.SITE_FEED_URL: self.feed}):
+            self.assertEqual(u.verify_stable(u.reconfirm_cached('8.6.1')), u.verify_stable(self.feed))
+        with self.using({u.STABLE_URL: dict(self.feed, body='changed'), u.SITE_FEED_URL: b'bad'}):
+            self.assertIsNone(u.reconfirm_cached('8.6.1'))
+        self.assertNotIn(u.LATEST_API_URL, self.urls)
+        started, finish, exited = threading.Event(), threading.Event(), threading.Event()
+
+        def stalled(*args):
+            started.set()
+            finish.wait(3)
+            exited.set()
+            raise TimeoutError
+
+        with patch.object(u, '_mirror_payload', side_effect=stalled):
+            try:
+                begin = time.monotonic()
+                self.assertIsNone(u.reconfirm_cached('8.6.1', budget=0.15))
+                self.assertTrue(started.is_set())
+                self.assertLess(time.monotonic() - begin, 1.5)
+            finally:
+                finish.set()
+                self.assertTrue(exited.wait(1))
 
     def test_transport_fallback_is_bounded_and_verifies_the_same_artifact(self):
         item = dict(u.parse_release_payload(self.release, '1.0')['packages'][0], mirror=True)

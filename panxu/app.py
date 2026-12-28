@@ -215,7 +215,9 @@ def _run_window(args, data_dir, title):
         return 0 if store and store.finish() else 1
     if store and not args.elevated and not args.resume and not args.user_env and not winapi.is_admin():
         from .settings import Settings
-        if os.path.lexists(store.root) and apply_ready(Settings(data_dir), store, reopen=True):
+        from .updater import reconfirm_cached
+        if os.path.lexists(store.root.parent) and apply_ready(Settings(data_dir), store, reopen=True,
+                                                              confirm=reconfirm_cached):
             return 0
 
     if auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
@@ -280,5 +282,5 @@ def _run_window(args, data_dir, title):
         stopped = backend.update_service.stop()
     if (store and stopped and not backend.restart_ui and not backend.jobs.running()
             and not args.resume and not args.elevated):
-        apply_ready(backend.settings, store, reopen=False)
+        apply_ready(backend.settings, store, reopen=False, confirm=lambda _: backend.updater.signed_release())
     return 0
