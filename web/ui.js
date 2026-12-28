@@ -28,6 +28,8 @@
         }
         else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
         else if (k === 'dataset') Object.assign(el.dataset, v);
+        // Unlike an input, a textarea has no HTML value attribute for its displayed text.
+        else if (tag === 'textarea' && k === 'value') el.value = v;
         else if (k in el && typeof v !== 'string') el[k] = v;
         else el.setAttribute(k, v === true ? '' : v);
       }

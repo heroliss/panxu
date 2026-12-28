@@ -992,10 +992,19 @@ svg.file-ic { color: var(--ink-3); padding: 1px; }
 .drawer-body .empty { padding: 30px 0; }
 .drawer-foot { padding: 12px 20px 14px; border-top: 1px solid var(--rule-2); display: grid; gap: 8px; }
 .ask-line { display: flex; gap: 8px; align-items: flex-end; }
-.ask-line textarea { flex: 1; resize: none; }
+.ask-line textarea { flex: 1; min-width: 0; resize: none; }
 .inline-check { display: inline-flex; gap: 8px; align-items: center; }
-.hints { display: flex; flex-wrap: wrap; gap: 6px; }
-.hints .chip { height: auto; min-height: 28px; padding: 4px 12px; text-align: left; }
+.ask-local { display: grid; gap: 6px; padding: 12px 14px; border-radius: var(--r-m); background: var(--tint); line-height: 1.6; overflow-wrap: anywhere; }
+.ask-prompts { display: grid; gap: 8px; margin-top: auto; }
+.ask-prompt-head, .ask-prompts .hints { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.ask-prompt-head { min-height: 28px; }
+.ask-prompt-head .btn { margin-left: auto; }
+.ask-prompts .chip { display: inline-flex; align-items: center; gap: 5px; height: auto; min-height: 36px; padding: 6px 10px; text-align: left; border-radius: var(--r-m); }
+.ask-prompts .chip:hover { border-color: var(--cobalt); color: var(--cobalt); }
+.ask-prompts .chip[aria-pressed=true] { background: var(--cobalt-tint); color: var(--cobalt); border-color: var(--cobalt); }
+.ask-prompts .chip[aria-pressed=false] svg { visibility: hidden; }
+.ask-prompts .chip svg { width: 14px; height: 14px; }
+.ask-privacy { line-height: 1.55; margin-top: 3px; }
 .msg { padding: 10px 12px; border-radius: var(--r-l); white-space: pre-wrap; word-break: break-word; font-size: 13.5px; max-width: 92%; }
 .msg.user { align-self: flex-end; background: var(--cobalt-tint); }
 .msg.assistant { align-self: flex-start; background: var(--tint); }

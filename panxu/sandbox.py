@@ -770,6 +770,15 @@ class DemoModel:
     def chat(self, system, messages):
         self.usage.add({})
         q = (messages[-1].get('content') if messages else '') or ''
+        raw = system.partition('\n<context>\n')[2].partition('\n</context>')[0]
+        if raw:
+            try:
+                about = json.loads(raw).get('about', {})
+            except (ValueError, AttributeError):
+                about = {}
+            if isinstance(about, dict) and about.get('type') == '垃圾清理规则':
+                return '（演练模拟回答）' + '\n'.join(about[k] for k in ('name', 'description', 'note')
+                                               if isinstance(about.get(k), str) and about[k])
         if '卸载' in q:
             return '（演练模拟回答）这是一个示例程序。如果平时不用，可以点击「卸载…」运行它自带的卸载程序。'
         if '禁用' in q or '服务' in q:

@@ -689,9 +689,12 @@
         { path: `C:\\ProgramData\\${folder}`, where: '所有用户的应用数据', size: 662 * MB, files: 2, mtime: now - day, caution: null, blocked: null },
       ];
     }),
-    ai_ask: ({ messages }) => job(4, { answer: messages.length > 1 ? '可以。删除后下次打开相关程序时会慢一些，因为缓存要重新生成。'
-      : '可以删除。\n\n• 这是什么：Unity 编辑器为导入的资源生成的缓存。\n• 能不能删：可以，Unity 会在打开项目时重新生成。\n• 删了会怎样：第一次打开项目会比较慢。\n• 在哪里操作：首页的清理方案里勾选这一项，或在「空间分析」中选中它。',
-    cached: false, usage: { requests: 1 }, model: settings.ai.model }),
+    ai_ask: ({ target, messages }) => {
+      const rule = target?.type === 'rule' && catalogue.find(r => r.id === target.id);
+      const answer = rule ? [rule.name, rule.description, rule.note].filter(Boolean).join('\n')
+        : messages.length > 1 ? '可根据前面的说明继续核对用途和影响，拿不准时先保留。' : '请先确认用途，重要文件应保留备份。';
+      return job(4, { answer: '（预览模拟回答）' + answer, cached: false, usage: { requests: 1 }, model: settings.ai.model });
+    },
     sandbox_recycle_list: () => recycled,
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
