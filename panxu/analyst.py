@@ -895,8 +895,10 @@ class Analyst:
 
     def _dup_key(self, g: dict) -> str:
         # The digest is local evidence only. Neither the digest nor file contents go into the AI prompt.
+        # The inventory tracks two local walks in this process. It is not model evidence.
         rows = [(paths.anonymize(f['path'], self.env), f.get('place'), f.get('mtime'),
-                 f.get('manual_reason'), f.get('refs')) for f in g['files']]
+                 f.get('manual_reason'), {k: v for k, v in f['refs'].items() if k != 'inventory'} if f.get('refs') else None)
+                for f in g['files']]
         facts = json.dumps([g.get('content_id'), g.get('size'), sorted(rows, key=lambda r: r[0])], sort_keys=True)
         return 'dup4:' + hashlib.sha256(facts.encode('utf-8')).hexdigest()
 

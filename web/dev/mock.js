@@ -315,7 +315,8 @@
         const root = `D:\\示例工程\\工作区-${index + 1}`;
         const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large']][index] || ['budget'];
         return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
-          ref_key: 'demo-workspace-' + index, refs: { found: [], count: 0, searched: 12, complete: false, issues } };
+          ref_key: 'demo-workspace-' + index,
+          refs: { found: [], count: 0, searched: 12, complete: false, issues, inventory: 'sample' } };
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
     }
@@ -753,15 +754,18 @@
     dup_result: () => duplicateResult,
     dup_references: (p) => job(6, () => {
       const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
-      const finished = !!(p.resume_id || p.continuous), searched = finished ? 312 : 210;
+      const finished = !!(p.large_only || p.resume_id || p.continuous), searched = p.large_only ? 1 : finished ? 312 : 210;
       for (const file of duplicateResult.groups.flatMap((g) => g.files)) {
         if (!keys.has(file.ref_key)) continue;
-        const issues = finished ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded', 'large'] : []) : ['timeout'];
+        const issues = p.large_only ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded'] : [])
+          : finished ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded', 'large'] : []) : ['timeout'];
         const complete = !issues.length;
-        reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished,
-          copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched, complete, issues } } };
+        const found = p.large_only ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
+        reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished, large_only: !!p.large_only,
+          copies: { [file.path]: { found, count: found.length, searched: p.large_only ? 313 : searched, complete, issues } } };
       }
-      return { reports, skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
+      return { reports, complete: Object.values(reports).every((row) => row.complete),
+        skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
         added_files: (p.resume_id ? 102 : searched) * keys.size, resume_id: finished ? '' : 'resume-example' };
     }, (f) => ({ phase: 'refs', searched: Math.floor(f * 312) })),
     dup_continue: () => job(12, () => {

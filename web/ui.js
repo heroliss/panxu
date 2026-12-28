@@ -422,6 +422,7 @@
       const row = locations.get(id);
       row.files.push(f);
       if (!row.file && PX.canReviewRefs(f)) row.file = f;
+      if (!row.largeFile && PX.canReviewLarge(f)) row.largeFile = f;
       for (const reason of f.refs.issues || []) row.issues.add(reason);
     }
     return [...locations.values()].sort((a, b) => Number(!!b.file) - Number(!!a.file) || b.files.length - a.files.length);
@@ -481,26 +482,36 @@
   };
   const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
     excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
-    offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MB',
+    offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MB，未检查较大文本',
+    oversized: '有文件超过 16 MB，已跳过',
     location_limit: '达到单个位置的读取上限' };
   PX.referenceGaps = (refs) => (refs?.issues || []).map((code) => REF_GAPS[code]).filter(Boolean).join('、');
   PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
     && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'changed', 'unreadable'].includes(code)));
-  const gapLabels = { excluded: '受保护或已排除', large: '超过 2 MB', link: '链接', offline: '云端或特殊文件',
+  PX.canReviewLarge = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
+    && f.refs.inventory && f.refs.issues?.includes('large') && !PX.canReviewRefs(f));
+  const gapLabels = { excluded: '受保护或已排除', large: '超过 2 MB', oversized: '超过 16 MB', link: '链接', offline: '云端或特殊文件',
     unreadable: '读取失败', changed: '文件已变化', unavailable: '位置不可用', unknown: '其他限制' };
   // Count locations, not copies. Use the last report instead of repeating an old time limit.
   PX.referenceReview = (rows, reports = new Map(), unavailable = new Set(), resumeKeys = []) => {
-    const ready = [], resuming = [], skipped = [], causes = new Map(), cursor = new Set(resumeKeys);
+    const ready = [], resuming = [], skipped = [], larger = [], causes = new Map(), cursor = new Set(resumeKeys);
     let complete = 0;
     for (const r of rows) {
       const report = reports.get(r.key);
       if (report?.complete) { complete++; continue; }
-      if (r.file && !unavailable.has(r.key) && !report?.finished) {
-        (cursor.has(r.key) ? resuming : ready).push(r);
+      const allowed = !unavailable.has(r.key) && (r.file || r.largeFile);
+      if (allowed && cursor.has(r.key) && !report?.finished) {
+        resuming.push(r);
+        continue;
+      }
+      if (allowed && r.file && !report?.finished && !report?.large_only) {
+        ready.push(r);
         continue;
       }
       skipped.push(r);
       const issues = report ? Object.values(report.copies).flatMap((c) => c.issues || []) : [...r.issues];
+      if (allowed && (report ? report.large_only ? !report.finished : report.finished && issues.includes('large')
+        : r.largeFile)) larger.push(r);
       if (report?.omitted) issues.push('excluded');
       const codes = new Set(unavailable.has(r.key) ? ['unavailable'] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
       if (!codes.size) codes.add('unknown');
@@ -511,9 +522,10 @@
     }
     const hint = resuming.length ? `${PX.fmt.count(resuming.length)} 个位置可继续`
       : ready.length ? `${PX.fmt.count(ready.length)} 个位置可补查`
-        : skipped.length ? `${PX.fmt.count(skipped.length)} 个位置有跳过项 · 查看原因`
-          : complete ? '已补查限定范围 · 查看报告' : '本次没有可补查的位置';
-    return { ready, resuming, skipped, complete, hint, causes: [...causes.values()].sort((a, b) => b.rows.length - a.rows.length) };
+        : larger.length ? `${PX.fmt.count(larger.length)} 个位置可另查较大文本`
+          : skipped.length ? `${PX.fmt.count(skipped.length)} 个位置有跳过项 · 查看原因`
+            : complete ? '已补查限定范围 · 查看报告' : '本次没有可补查的位置';
+    return { ready, resuming, skipped, larger, complete, hint, causes: [...causes.values()].sort((a, b) => b.rows.length - a.rows.length) };
   };
   PX.referenceBreakdown = (stats, review) => {
     const listed = review.complete + review.ready.length + review.resuming.length + review.skipped.length;

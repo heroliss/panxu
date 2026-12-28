@@ -19,6 +19,7 @@ REF_EXTS = {
 REF_SKIP_DIRS = {'node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', '.cache'} | BUILD_DIRS
 REF_IGNORE_BIG_FILES = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'cargo.lock', 'composer.lock', 'poetry.lock'}
 REF_MAX_FILE = 2 * 1024 * 1024
+REF_LARGE_FILE = 16 * 1024 * 1024  # explicit second pass only, not a larger automatic budget
 REF_MAX_FILES = 20000
 REF_MAX_BYTES = 200 * 1024 * 1024
 REF_SLICE_SECONDS = 0.15
@@ -47,11 +48,32 @@ def _stamp(st):
     return st.st_size, st.st_mtime_ns
 
 
+def combine_large_evidence(original, extra, finished):
+    """Join disjoint size ranges without losing earlier hits or other gaps."""
+    issues = set(original.get('issues', ())) | set(extra.get('issues', ()))
+    if finished:
+        issues.discard('large')
+        if not original.get('inventory') or original['inventory'] != extra.get('inventory'):
+            issues.add('changed')
+    found = list(dict.fromkeys([*original.get('found', ()), *extra.get('found', ())]))
+    count = original.get('count', 0) + extra['count']
+    if 'changed' in issues:
+        # A source could have crossed the size threshold between the two walks.
+        count = max(len(found), original.get('count', 0), extra['count'])
+    result = {'found': found[:5], 'count': count, 'searched': original.get('searched', 0) + extra['searched'],
+              'complete': finished and not issues}
+    if issues:
+        result['issues'] = sorted(issues)
+    return result
+
+
 class _Location:
     """Walk one directory at a time. No generator, open handle or source text survives a pause."""
 
-    def __init__(self, root, files):
+    def __init__(self, root, files, large_only=False):
         self.root = root
+        self.large_only = large_only
+        self.listed = self.inventory = 0
         self.directories = [root]
         self.sources = deque()
         self.issues = set()
@@ -126,11 +148,22 @@ class _Location:
                         continue
                     if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                         self.issues.add('offline')
-                    elif st.st_size > REF_MAX_FILE:
-                        if entry.name.lower() not in REF_IGNORE_BIG_FILES:
-                            self.issues.add('large')
-                    else:
-                        sources.append((path, _stamp(st)))
+                        continue
+                    large = st.st_size > REF_MAX_FILE
+                    if large and entry.name.lower() in REF_IGNORE_BIG_FILES:
+                        continue
+                    if st.st_size > REF_LARGE_FILE:
+                        self.issues.add('oversized')
+                        continue
+                    # One session-local change detector over both size ranges. The shared
+                    # nested walk can visit files in a different order from the first scan.
+                    stamp = _stamp(st)
+                    self.listed += 1
+                    self.inventory ^= hash((path, stamp))
+                    if large == self.large_only:
+                        sources.append((path, stamp))
+                    elif large:
+                        self.issues.add('large')
                 self.directories.pop()
                 self.directories.extend(os.path.join(folder, d.name) for d in dirs)
                 self.sources.extend(sources)
@@ -159,6 +192,7 @@ class _Location:
         if not stable or len(raw) != stamp[0]:
             self.issues.add('changed')
             return
+        fsops.check_cancel(cancel)
         text = decode(raw).lower()
         matched = []
         for suffix, names in self.suffixes.items():
@@ -194,11 +228,14 @@ class _Location:
     def evidence(self, path):
         name, mine = os.path.basename(path).lower(), paths.key(path)
         found, issues, count, searched = [], set(), 0, 0
+        listed = inventory = 0
         for loc in self.scope():
             if len(found) < 5:
                 found.extend(p for p in loc.examples.get(name, ()) if paths.key(p) != mine)
             count += loc.hits[name] - int(mine in loc.self_hits)
             searched += loc.searched
+            listed += loc.listed
+            inventory ^= loc.inventory
             issues.update(loc.issues)
             if not loc.finished:
                 issues.add(loc.pause_reason)
@@ -206,14 +243,16 @@ class _Location:
                   'count': count, 'searched': searched, 'complete': not issues}
         if issues:
             result['issues'] = sorted(issues)
+        if self.large_only or 'large' in issues:
+            result['inventory'] = f'{listed}:{inventory:x}'
         return result
 
 
 class ReferenceScan:
     """Shared by the automatic check and explicit follow-up. Only the latter can retain a cursor."""
 
-    def __init__(self, targets):
-        self.locations = {key: _Location(files[0]['place_root'], files) for key, files in targets.items()}
+    def __init__(self, targets, *, large_only=False):
+        self.locations = {key: _Location(files[0]['place_root'], files, large_only) for key, files in targets.items()}
         self.pending = deque(self.locations)
         self.searched = self.bytes = 0
         self.paused = False

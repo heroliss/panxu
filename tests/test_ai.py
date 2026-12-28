@@ -506,7 +506,7 @@ class AnalystTest(TempDirTest):
         docs = os.path.join(self.env['USERPROFILE'], 'Documents')
         yoga = {'path': os.path.join(docs, 'yoga', 'code', 'lib', 'Noto.woff'), 'mtime': 1.0, 'place': 'project',
                 'place_root': os.path.join(docs, 'yoga', 'code'),
-                'refs': {'found': ['src/style.css'], 'count': 1, 'searched': 30, 'complete': True}}
+                'refs': {'found': ['src/style.css'], 'count': 1, 'searched': 30, 'complete': True, 'inventory': 'local-only-marker'}}
         film = {'path': os.path.join(docs, 'film_v6', 'code', 'lib', 'Noto.woff'), 'mtime': 1.0, 'place': 'project',
                 'place_root': os.path.join(docs, 'film_v6', 'code'),
                 'refs': {'found': [], 'count': 0, 'searched': 12, 'complete': True}}
@@ -522,6 +522,9 @@ class AnalystTest(TempDirTest):
         self.assertNotIn('src/style.css', sent, 'a referencing file is not a reviewed copy')
         self.assertEqual(client.calls[0][0]['copies'][0]['refs'], {'count': 1, 'searched': 30, 'complete': True})
         self.assertNotIn('local-content-id', sent)
+        self.assertNotIn('local-only-marker', sent)
+        yoga['refs']['inventory'] = 'different-process'
+        self.assertTrue(self.analyst().cached_duplicates(group))
         self.assertFalse(self.analyst().cached_duplicates({**group, 'content_id': 'different'}))
         yoga['refs']['found'] = ['src/other.css']
         self.assertFalse(self.analyst().cached_duplicates(group), 'the count is unchanged but the references differ')

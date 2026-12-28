@@ -150,6 +150,91 @@ class CheckupTest(TempDirTest):
         self.backend._forget_dup_backlog()
         self.assertNotIn('ref_key', json.dumps(self.call('dup_result')))
 
+    def test_large_reference_supplement_is_bound_to_finished_review_and_reads_only_large_text(self):
+        from panxu import references
+        root = os.path.join(self.sb.drive_roots[0], 'Artist')
+        os.makedirs(root)
+        for name in ('main.js', 'assets.json', 'levels.asset', 'skip.log'):
+            size = 128 if name == 'main.js' else references.REF_MAX_FILE + 1
+            with open(os.path.join(root, name), 'wb') as out:
+                out.write(b' ' * (size - 35) + b'wall.bin: synthetic secret marker!!')
+        path = os.path.join(root, 'wall.bin')
+        copy = {'ref_key': 'key', 'place': 'project', 'place_root': root, 'path': path,
+                'refs': {'count': 0, 'found': [], 'complete': False, 'issues': ['timeout']}}
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
+        original = json.dumps(self.backend.dups)
+        params = {'ref_key': 'key', 'large_only': True}
+        for bad in (params, {**params, 'large_only': 'yes'}, {**params, 'ref_key': root}):
+            self.assertFalse(self.bridge.call('dup_references', bad)['ok'])
+        small = self.wait(self.call('dup_references', ref_key='key'))
+        self.assertEqual(small['searched'], 1)
+        self.assertEqual(small['copies'][path]['issues'], ['large'])
+        self.assertEqual(small['copies'][path]['found'], ['main.js'])
+        opened = []
+        real_open = open
+        def track(p, *a, **kw):
+            opened.append(os.path.basename(p))
+            return real_open(p, *a, **kw)
+        with patch('panxu.references.open', track), patch('panxu.api.REF_MAX_FILES', 1):
+            partial = self.wait(self.call('dup_references', **params))
+            token = partial['resume_id']
+            self.assertTrue(token)
+            self.assertFalse(self.bridge.call('dup_references', {'ref_key': 'key', 'resume_id': token})['ok'])
+            done = self.wait(self.call('dup_references', **params, resume_id=token))
+        self.assertEqual(sorted(opened), ['assets.json', 'levels.asset'])
+        self.assertEqual(done['added_files'], 1)
+        self.assertTrue(done['complete'])
+        self.assertEqual(done['searched'], 2)
+        self.assertEqual(done['copies'][path]['count'], 3)
+        self.assertEqual(set(done['copies'][path]['found']), {'main.js', 'assets.json', 'levels.asset'})
+        self.assertNotIn('secret marker', json.dumps(done))
+        self.assertEqual(json.dumps(self.backend.dups), original)
+        self.assertFalse(self.model.requests)
+        self.call('exclude_path', path=root)
+        self.assertFalse(self.bridge.call('dup_references', params)['ok'])
+
+    def test_large_reference_review_does_not_claim_coverage_after_change_or_over_limit(self):
+        from panxu import references
+        root = os.path.join(self.sb.drive_roots[0], 'Changed')
+        os.makedirs(root)
+        large = os.path.join(root, 'main.js')
+        with open(large, 'wb') as out:
+            out.write(b' ' * (references.REF_MAX_FILE + 1))
+        with open(os.path.join(root, 'massive.json'), 'wb') as out:
+            out.truncate(16 * 1024 * 1024 + 1)
+        target = os.path.join(root, 'wall.bin')
+        copy = {'ref_key': 'changed', 'place': 'project', 'place_root': root, 'path': target, 'refs': {'complete': False}}
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
+        small = self.wait(self.call('dup_references', ref_key='changed'))
+        self.assertEqual(set(small['copies'][target]['issues']), {'large', 'oversized'})
+        with open(large, 'wb') as out:
+            out.write(b'wall.bin')
+        done = self.wait(self.call('dup_references', ref_key='changed', large_only=True))
+        self.assertEqual(done['searched'], 0)
+        self.assertFalse(done['complete'])
+        self.assertEqual(set(done['copies'][target]['issues']), {'changed', 'oversized'})
+
+    def test_first_scan_large_gap_can_be_checked_directly_without_reading_small_text_again(self):
+        from panxu import duplicates, references
+        root = os.path.join(self.sb.drive_roots[0], 'Public')
+        os.makedirs(root)
+        target = os.path.join(root, 'wall.bin')
+        with open(os.path.join(root, 'code.js'), 'wb') as out:
+            out.write(b'wall.bin')
+        with open(os.path.join(root, 'file.json'), 'wb') as out:
+            out.write(b' ' * references.REF_MAX_FILE + b'wall.bin')
+        copy = {'ref_key': 'first', 'place': 'project', 'place_root': root, 'path': target}
+        groups = [{'files': [copy]}]
+        duplicates.check_references(groups)
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': groups}
+        self.assertEqual(copy['refs']['issues'], ['large'])
+        done = self.wait(self.call('dup_references', ref_keys=['first'], large_only=True))
+        self.assertTrue(done['complete'])
+        self.assertEqual((done['added_files'], done['completed']), (1, 1))
+        self.assertEqual(done['reports']['first']['copies'][target]['count'], 2)
+        self.assertEqual(copy['refs']['count'], 1)
+        self.assertFalse(self.model.requests)
+
     def test_batch_reference_review_resumes_once_and_cannot_expand_scope(self):
         roots = [os.path.join(self.sb.drive_roots[0], 'Work' + n) for n in ('One', 'Two')]
         files = []
