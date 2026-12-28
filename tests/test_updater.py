@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from panxu import sandbox, winapi
 from panxu.api import Backend, Bridge
@@ -137,6 +139,16 @@ class UpdaterUnitTest(unittest.TestCase):
                 self.assertTrue(r1['ok'], r1)
                 self.assertTrue(os.path.isfile(r1['data']['path']))
                 self.assertTrue(r1['data']['path'].startswith(sb.root))
+                original = Path(r1['data']['path'])
+                original.write_bytes(b'pre-existing shortcut or document')
+                same = bridge.call('create_shortcut', {'where': 'desktop'})['data']
+                self.assertEqual(original.read_bytes(), b'pre-existing shortcut or document')
+                self.assertTrue(same['exists'])
+                alt = bridge.call('create_shortcut', {'where': 'desktop', 'alternate': True})['data']
+                self.assertTrue(Path(alt['path']).is_file())
+                self.assertNotEqual(alt['path'], str(original))
+                self.assertFalse(alt['exists'])
+                self.assertTrue(bridge.call('create_shortcut', {'where': 'desktop', 'alternate': True})['data']['exists'])
 
                 r2 = bridge.call('create_shortcut', {'where': 'start_menu'})
                 self.assertTrue(r2['ok'], r2)
@@ -163,6 +175,39 @@ class UpdaterUnitTest(unittest.TestCase):
             winapi.create_shortcut(lnk, target, working_dir=tmp, description='测试快捷方式')
             self.assertTrue(os.path.isfile(lnk))
             self.assertGreater(os.path.getsize(lnk), 0)
+            before = Path(lnk).read_bytes()
+            with self.assertRaises(FileExistsError):
+                winapi.create_shortcut(lnk, os.path.join(tmp, 'new.exe'), arguments='--sandbox')
+            self.assertEqual(Path(lnk).read_bytes(), before)
+            self.assertEqual(os.listdir(os.path.dirname(lnk)), ['盘序测试.lnk'])
+
+    @unittest.skipUnless(winapi.IS_WINDOWS, 'Windows rename semantics')
+    def test_a_second_writer_cannot_be_overwritten_when_publishing_a_shortcut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp, 'same.lnk')
+
+            def write(staged, *args):
+                Path(staged).write_bytes(b'new link')
+                link.write_bytes(b'keep')
+
+            with patch.object(winapi, '_write_shortcut', side_effect=write):
+                with self.assertRaises(FileExistsError):
+                    winapi.create_shortcut(str(link), str(Path(tmp, 'app.exe')))
+            self.assertEqual(link.read_bytes(), b'keep')
+            self.assertEqual(list(Path(tmp).iterdir()), [link])
+
+    def test_shortcut_does_not_touch_an_existing_file_or_redirected_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp, 'same.lnk')
+            link.write_bytes(b'keep the original contents')
+            with patch.object(winapi, 'run_hidden', side_effect=AssertionError):
+                with self.assertRaises(FileExistsError):
+                    winapi.create_shortcut(str(link), str(Path(tmp, 'app.exe')))
+                self.assertEqual(link.read_bytes(), b'keep the original contents')
+                with patch('panxu.fsops.has_reparse_ancestor', return_value=True):
+                    with self.assertRaises(OSError):
+                        winapi.create_shortcut(str(Path(tmp, 'sub', 'new.lnk')), 'unused')
+                self.assertFalse(Path(tmp, 'sub').exists())
 
 
 if __name__ == '__main__':

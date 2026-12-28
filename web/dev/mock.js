@@ -435,6 +435,7 @@
     { id: 'C3D4', original: U + '\\AppData\\Local\\OldGameStudio', name: 'OldGameStudio', size: 1.1 * GB, time: now - 300 },
   ];
 
+  const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
     ? { state: 'available', current_version: '2.6.0', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: true, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.7.0',
@@ -461,7 +462,14 @@
     update_check: () => mockUpdate,
     update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return mockUpdate; },
     open_update_url: ({ kind }) => ({ url: kind === 'download' ? mockUpdate.download_url : mockUpdate.release_url, simulated: true }),
-    create_shortcut: ({ where }) => ({ path: where === 'desktop' ? U + '\\Desktop\\盘序.lnk' : U + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\盘序.lnk', where }),
+    create_shortcut: ({ where, alternate }) => {
+      const key = where + (alternate ? '-alt' : '');
+      const alt = sandbox ? '盘序（演练版）.lnk' : location.hash.includes('setup') ? '盘序（安装版）.lnk' : '盘序（免安装版）.lnk';
+      const base = where === 'desktop' ? U + '\\Desktop\\' : U + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\';
+      const exists = shortcuts.has(key);
+      shortcuts.add(key);
+      return { path: base + (alternate ? alt : '盘序.lnk'), where, exists, alternate: alternate ? '' : alt };
+    },
     ai_health: () => ({ state: readyAI() ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
       message: !settings.ai.model ? '请选择模型' : !readyAI() ? '请先配置连接' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
       help: readyAI() && mockAIState === 'ready' ? '当前为模拟连接，不会请求真实模型。' : '配置并测试模型后，可使用 AI 分析和问 AI。',

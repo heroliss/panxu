@@ -534,15 +534,22 @@ class Backend:
         except UpdateError as exc:
             raise UserError(str(exc)) from None
 
-    def m_create_shortcut(self, where: str = 'desktop'):
+    def m_create_shortcut(self, where: str = 'desktop', alternate: bool = False):
         if where not in ('desktop', 'start_menu'):
             raise UserError('未知的快捷方式位置')
+        if self.sandbox is None and paths.is_foreign_user():
+            raise UserError('请在自己的 Windows 账号下以普通权限创建快捷方式')
         if where == 'desktop':
             folder = winapi.known_folder('desktop')
         else:
             appdata = self.env.get('APPDATA') or os.path.join(self.env.get('USERPROFILE') or os.path.expanduser('~'), 'AppData', 'Roaming')
             folder = os.path.join(appdata, 'Microsoft', 'Windows', 'Start Menu', 'Programs')
-        lnk_path = paths.native(os.path.join(folder, f'{APP_NAME}.lnk'))
+        variant = '演练版' if self.sandbox is not None else '源码版'
+        if self.sandbox is None and getattr(sys, 'frozen', False):
+            kind = distribution(sys.executable, self.env.get('LOCALAPPDATA', ''))['kind']
+            variant = '安装版' if kind == 'setup' else '免安装版'
+        other = f'{APP_NAME}（{variant}）.lnk'
+        lnk_path = paths.native(os.path.join(folder, other if alternate else f'{APP_NAME}.lnk'))
         desc = '盘序 · Windows 磁盘清理助手'
         if self.sandbox is not None:
             target = self.sandbox.native('C/Tools/PanXu/PanXu.exe')
@@ -561,9 +568,11 @@ class Backend:
                 target, workdir, args = os.path.abspath(sys.executable), root, f'"{os.path.join(root, "run.py")}"'
         try:
             winapi.create_shortcut(lnk_path, target, working_dir=workdir, arguments=args, icon=icon, description=desc)
+        except FileExistsError:
+            return {'path': lnk_path, 'where': where, 'exists': True, 'alternate': '' if alternate else other}
         except OSError as exc:
             raise UserError(f'未能创建快捷方式：{exc}') from None
-        return {'path': lnk_path, 'where': where}
+        return {'path': lnk_path, 'where': where, 'exists': False}
 
     def m_window_action(self, action: str):
         return self.window_controls.perform(action)

@@ -718,15 +718,54 @@ def open_uri(uri: str) -> None:
 
 def create_shortcut(lnk_path: str, target: str, working_dir: str = '', arguments: str = '',
                     icon: str = '', description: str = '') -> None:
-    """Create a Windows Shell shortcut (.lnk) on demand; simulated in 演练环境."""
+    """Publish a fresh shortcut. Never load an existing .lnk or reuse its arguments."""
+    from . import fsops
+    import tempfile
+    lnk_path = os.path.abspath(lnk_path)
+    folder = os.path.dirname(lnk_path)
+    if not lnk_path.casefold().endswith('.lnk') or lnk_path.startswith('\\\\'):
+        raise OSError('请选择本机的快捷方式位置')
+    if _sim is not None:
+        from . import paths
+        if not paths.is_within(lnk_path, _sim.root):
+            raise PermissionError('演练环境只能创建演练目录内的快捷方式')
+    ancestor = folder
+    while not os.path.lexists(ancestor):
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            raise OSError('找不到快捷方式位置')
+        ancestor = parent
+    if fsops.has_reparse_ancestor(ancestor) or not os.path.isdir(ancestor):
+        raise OSError('目录包含链接或不可用，请在文件资源管理器中自行创建快捷方式')
+    os.makedirs(folder, exist_ok=True)
+    if fsops.has_reparse_ancestor(folder):
+        raise OSError('快捷方式位置已变化')
+    if os.path.lexists(lnk_path):
+        raise FileExistsError(lnk_path)
     if _sim is not None:
         _sim.create_shortcut(lnk_path, target, working_dir, arguments, icon, description)
         return
-    os.makedirs(os.path.dirname(os.path.abspath(lnk_path)), exist_ok=True)
     if not IS_WINDOWS:
-        with open(lnk_path, 'w', encoding='utf-8') as fh:
+        with open(lnk_path, 'x', encoding='utf-8') as fh:
             fh.write(f'{target}\n')
         return
+    # WScript.Shell loads (and overwrites) a shortcut when the name is taken.
+    # Windows rename fails if another file won the race for the final name.
+    stage = tempfile.mkdtemp(prefix='.panxu-link-', dir=folder)
+    fresh = os.path.join(stage, 'PanXu.lnk')
+    try:
+        _write_shortcut(fresh, target, working_dir, arguments, icon, description)
+        if fsops.has_reparse_ancestor(fresh) or os.lstat(fresh).st_nlink != 1:
+            raise OSError('无法核对新建的快捷方式')
+        os.rename(fresh, lnk_path)
+    finally:
+        if not fsops.has_reparse_ancestor(stage):
+            if os.path.lexists(fresh):
+                fsops.remove_file(fresh, fsops.DeleteStats())
+            fsops.remove_dir(stage)
+
+
+def _write_shortcut(lnk_path, target, working_dir, arguments, icon, description):
     script = (
         '$ErrorActionPreference = "Stop";'
         '$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PX_LNK);'
@@ -739,7 +778,10 @@ def create_shortcut(lnk_path: str, target: str, working_dir: str = '', arguments
     )
     env = {**os.environ, 'PX_LNK': os.path.abspath(lnk_path), 'PX_TARGET': os.path.abspath(target),
            'PX_WORKDIR': working_dir, 'PX_ARGS': arguments, 'PX_ICON': icon, 'PX_DESC': description}
-    proc = run_hidden(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], timeout=15, env=env)
+    try:
+        proc = run_hidden(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], timeout=15, env=env)
+    except subprocess.TimeoutExpired:
+        raise OSError('Windows 创建快捷方式超时，原文件已保留') from None
     if proc.returncode != 0 or not os.path.isfile(lnk_path):
         msg = decode_console(proc.stderr or proc.stdout).strip().splitlines()
         raise OSError(msg[-1] if msg else '无法创建快捷方式')

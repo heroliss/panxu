@@ -98,19 +98,29 @@
       } });
     launch.appendChild(field('系统托盘', h('label.check', minimize, '最小化时收起到系统托盘'),
       '桌面版可从标题栏单次收起。任务会继续，点击托盘图标或再次打开盘序即可返回。任务中关闭窗口会先询问。'));
+    async function shortcut(where, alternate = false) {
+      const r = await PX.api.call('create_shortcut', { where, alternate });
+      if (!r.exists) { PX.toast(`已生成快捷方式：${PX.displayPath(r.path)}`); return; }
+      const actions = [{ label: '关闭' }];
+      if (r.alternate) actions.push({ label: '另存为「' + r.alternate.replace(/\.lnk$/, '') + '」', kind: 'primary',
+        onClick: () => shortcut(where, true) });
+      PX.modal({ title: '已保留同名文件', body: h('div',
+        h('p', '这个位置已有同名文件。请先核对它指向的程序。'),
+        h('div.inline', h('span.small.mono-path', PX.displayPath(r.path)), PX.revealButton(r.path, '查看位置')),
+        h('p.small.muted', r.alternate ? '可以另外创建一个指向当前程序的快捷方式。' :
+          '两个名称都已被使用。需要新入口时，请先在文件夹里给原有文件改名。')), actions });
+    }
     const mkShortcutBtn = (where, label) => h('button.btn', { type: 'button', onclick: async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
-      try {
-        const r = await PX.api.call('create_shortcut', { where });
-        PX.toast(`已生成快捷方式：${PX.displayPath(r.path)}`);
-      } catch (err) { PX.fail(err); }
-      btn.disabled = false;
+      try { await shortcut(where); }
+      catch (err) { PX.fail(err); }
+      finally { btn.disabled = false; }
     } }, label);
     launch.appendChild(field('快捷方式', h('div.inline',
       mkShortcutBtn('desktop', '发送到桌面快捷方式'),
       mkShortcutBtn('start_menu', '添加到开始菜单')),
-    '绿色免安装版默认不写系统快捷方式；按需生成后可直接从桌面或开始菜单启动，移动程序文件夹后再点一次即可更新指向。'));
+    '创建指向当前程序的入口。已有同名文件时会保留原文件，可选择其他名称。'));
 
     // ---- model
     const sec1 = form.appendChild(h('section', { id: 'ai-model-settings' }, h('h2', '模型连接')));

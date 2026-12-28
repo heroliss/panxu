@@ -983,7 +983,7 @@ class Sandbox:
         if not paths.is_within(lnk_path, self.root):
             raise PermissionError('演练环境只能创建演练目录内的快捷方式')
         os.makedirs(os.path.dirname(lnk_path), exist_ok=True)
-        with open(lnk_path, 'w', encoding='utf-8') as fh:
+        with open(lnk_path, 'x', encoding='utf-8') as fh:
             json.dump({'target': target, 'working_dir': working_dir, 'arguments': arguments,
                        'icon': icon, 'description': description}, fh, ensure_ascii=False)
 
