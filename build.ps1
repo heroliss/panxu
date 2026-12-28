@@ -162,7 +162,9 @@ Compress-Archive -LiteralPath $package -DestinationPath $zip
 $artifacts = @($zip)
 if ($MakeNSIS) {
     $icon = Join-Path $root 'assets\panxu.ico'
-    $nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_VERSION=$version", "/DPX_ICON=$icon",
+    $banner = Join-Path $build 'panxu.bmp'
+    & (Join-Path $root 'tools\installer_banner.ps1') -Destination $banner
+    $nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_VERSION=$version", "/DPX_ICON=$icon", "/DPX_BANNER=$banner",
         "/DPX_PAYLOAD=$package", "/DPX_INVENTORY=$inventory", "/DPX_OUT=$setup", (Join-Path $root 'installer\PanXu.nsi'))
     & $MakeNSIS @nsargs
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup)) { throw 'NSIS packaging failed.' }

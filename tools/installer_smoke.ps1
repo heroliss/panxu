@@ -17,8 +17,10 @@ $Package = (Get-Item -LiteralPath $Package).FullName
 $MakeNSIS = (Get-Item -LiteralPath $MakeNSIS).FullName
 $nonce = 'test' + [guid]::NewGuid().ToString('N').Substring(0, 14)
 $temp = [IO.Path]::GetFullPath($env:TEMP)
-$trial = Join-Path $temp "PanXu-Installer-QA-$nonce"
 $work = Join-Path $temp "PanXu-Compiler-QA-$nonce"
+# NSIS starts the uninstaller from a copy named ~nsu1.tmp\Un.exe. Isolate
+# that bootstrap step too, before our installation-specific mutex exists.
+$trial = Join-Path $work "PanXu-Installer-QA-$nonce"
 $reg = "HKCU:\Software\PanXu-Installer-QA-$nonce"
 $payload = Join-Path $work 'payload.nsh'
 $src = Join-Path $root 'installer\PanXu.nsi'
@@ -51,15 +53,40 @@ $failure = @'
   FileClose $7
 '@
 [IO.File]::WriteAllText($payload, $inventory.Replace('!macro PXCheckStage', $failure), [Text.UTF8Encoding]::new($true))
-$nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_ICON=$icon", "/DPX_PAYLOAD=$Package",
+$banner = Join-Path $work 'panxu.bmp'
+& (Join-Path $PSScriptRoot 'installer_banner.ps1') -Destination $banner
+$nsargs = @('/V2', '/INPUTCHARSET', 'UTF8', "/DPX_ICON=$icon", "/DPX_BANNER=$banner", "/DPX_PAYLOAD=$Package",
     "/DPX_INVENTORY=$payload", "/DPX_OUT=$setup", "/DPX_VERSION=$version", "/DPX_TEST=$nonce", $src)
 & $MakeNSIS @nsargs
 if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $setup)) { throw 'Installer compilation failed.' }
 function Invoke-TestSetup([string]$Program, [int]$Expected, [string]$Arguments = '/S') {
     if ($Program -ne $setup -and $Program -ne $uninstall) { throw 'Unexpected test target.' }
-    $p = Start-Process -FilePath $Program -ArgumentList $Arguments -WorkingDirectory $work -WindowStyle Hidden -PassThru -Wait
+    $callerLine = $MyInvocation.ScriptLineNumber
+    if ($Program -eq $uninstall) { $uninstallerHash = (Get-FileHash -LiteralPath $Program).Hash }
+    $oldTmp, $oldTemp = $env:TMP, $env:TEMP
+    try {
+        $env:TMP = $env:TEMP = $work
+        $p = Start-Process -FilePath $Program -ArgumentList $Arguments -WorkingDirectory $work -WindowStyle Hidden -PassThru -Wait
+    } finally {
+        $env:TMP, $env:TEMP = $oldTmp, $oldTemp
+    }
     if ($p.ExitCode -ne $Expected) {
-        throw "Installer returned $($p.ExitCode), expected $Expected. Inspect $trial and $work."
+        throw "$(Split-Path -Leaf $Program) at line $callerLine returned $($p.ExitCode), expected $Expected. Inspect $trial and $work."
+    }
+    if ($Program -eq $uninstall) {
+        $stub = Join-Path $work '~nsu1.tmp'
+        if (Test-Path -LiteralPath $stub) {
+            if ((Get-Item -LiteralPath $stub -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Unexpected redirected NSIS directory.'
+            }
+            $copy = Join-Path $stub 'Un.exe'
+            if (Test-Path -LiteralPath $copy) {
+                Assert-TestFile $copy $stub
+                if ((Get-FileHash -LiteralPath $copy).Hash -ne $uninstallerHash) { throw 'Unexpected uninstaller copy.' }
+                Remove-Item -LiteralPath $copy
+            }
+            Remove-EmptyTestDirectory $stub
+        }
     }
 }
 function Assert-TestFile([string]$Path, [string]$Base) {
@@ -71,7 +98,8 @@ function Assert-TestFile([string]$Path, [string]$Base) {
 }
 function Remove-EmptyTestDirectory([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
-    if (($item.FullName -ne $trial -and $item.FullName -ne $work -and $item.Parent.FullName -ne $trial) -or
+    if (($item.FullName -ne $trial -and $item.FullName -ne $work -and $item.Parent.FullName -ne $trial -and
+            $item.FullName -ne (Join-Path $work '~nsu1.tmp')) -or
             ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
             @(Get-ChildItem -LiteralPath $item.FullName -Force).Count) { throw "Not an empty test directory: $Path" }
     [IO.Directory]::Delete($item.FullName, $false)
@@ -152,8 +180,8 @@ if ([IO.File]::ReadAllText($link) -ne $nonce -or [IO.File]::ReadAllText($alterna
         (Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $reg)) {
     throw 'Install or uninstall touched a pre-existing link.'
 }
-foreach ($known in @($note, $link, $alternate, $setup, $payload)) {
-    Assert-TestFile $known $(if ($known -in @($setup, $payload)) { $work } else { $trial })
+foreach ($known in @($note, $link, $alternate, $setup, $payload, $banner)) {
+    Assert-TestFile $known $(if ($known -in @($setup, $payload, $banner)) { $work } else { $trial })
     Remove-Item -LiteralPath $known
 }
 Remove-EmptyTestDirectory $left[0].FullName

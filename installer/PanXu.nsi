@@ -30,6 +30,7 @@ Name "${TITLE} ${PX_VERSION}"
 OutFile "${PX_OUT}"
 InstallDir "${DEST}"
 BrandingText "盘序  ·  PanXu"
+SetFont "Microsoft YaHei UI" 9
 VIProductVersion "${PX_VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${TITLE}"
 VIAddVersionKey /LANG=2052 "CompanyName" "Liss"
@@ -41,13 +42,21 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${PX_VERSION}"
 !define MUI_UNICON "${PX_ICON}"
 Var MenuNotice
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TITLE "安装${TITLE} ${PX_VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "盘序帮助你检查磁盘空间、识别重复文件和核对清理建议。$\r$\n$\r$\n程序安装到当前用户的应用目录，添加开始菜单入口。可在选择组件时添加桌面快捷方式。$\r$\n$\r$\n升级保留设置、登录与操作记录。安装过程不扫描磁盘，也不启动清理任务。"
+!define MUI_TEXTCOLOR "18243A"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${PX_BANNER}"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${PX_BANNER}"
+!define MUI_WELCOMEPAGE_TITLE "欢迎使用盘序 ${PX_VERSION}"
+!define MUI_WELCOMEPAGE_TEXT "查看磁盘空间、核对重复文件，自己决定清理哪些内容。$\r$\n$\r$\n仅为当前用户安装。可从开始菜单启动，也可在选择组件时添加桌面快捷方式。$\r$\n$\r$\n升级会保留设置、登录和操作记录。$\r$\n安装期间不会扫描或清理磁盘。"
 !insertmacro MUI_PAGE_WELCOME
+!ifdef PX_TEST
+  !define MUI_LICENSEPAGE_BUTTON "模拟继续(&N)"
+  !define MUI_LICENSEPAGE_TEXT_BOTTOM "仅测试安装流程，不会登记为正式应用或提交许可确认。"
+!endif
 !insertmacro MUI_PAGE_LICENSE "${PX_PAYLOAD}\LICENSE"
 !define MUI_COMPONENTSPAGE_TEXT_TOP "安装位置为 $INSTDIR\app。可选择是否额外创建桌面快捷方式。"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "${TITLE} ${PX_VERSION} 已安装"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION StartApp
 !define MUI_FINISHPAGE_RUN_TEXT "打开盘序（可能出现 Windows 管理员权限提示）"
@@ -55,11 +64,13 @@ Var MenuNotice
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\app\QuickStart.html"
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "阅读离线使用指南"
-!define MUI_FINISHPAGE_TEXT "$MenuNotice$\r$\n$\r$\n体检只查看结果。清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若缺少 WebView2 运行时，请参阅离线指南。"
+!define MUI_FINISHPAGE_TEXT "$MenuNotice$\r$\n$\r$\n体检只做检查。清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若缺少 WebView2 运行时，请参阅离线指南。"
 !insertmacro MUI_PAGE_FINISH
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除盘序程序和本次安装的快捷方式。$\r$\n$\r$\n个人设置、登录、密钥、更新包与操作记录保留在 $LOCALAPPDATA\PanXu。需要退出账号时，请先取消卸载并在盘序设置中退出。"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "${TITLE} 已卸载"
+!define MUI_FINISHPAGE_TEXT "你的设置、登录和操作记录仍在这台电脑上。$\r$\n$\r$\n重新安装盘序后可以继续使用这些数据。"
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
