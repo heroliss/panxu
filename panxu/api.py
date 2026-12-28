@@ -120,6 +120,8 @@ class Backend:
                                        source=sandbox.services if sandbox is not None else None,
                                        runner=sandbox.sc if sandbox is not None else None)
         self.apps = AppManager(registry=registry, env=self.env, admin=self.admin, oplog=self.oplog)
+        from .preview import PreviewCache
+        self.preview_cache = PreviewCache()
         self.cache = VerdictCache(os.path.join(data_dir, 'ai_cache.json'))
         self.cache.select(self.settings.get()['ai'])
         self.analyst = Analyst(self.cache, self.env, self.knowledge, app_matcher=self._match_app)
@@ -1345,6 +1347,7 @@ class Backend:
 
     # ------------------------------------------------------------------ duplicates
     def _forget_dup_backlog(self):
+        self.preview_cache.clear()
         self.dup_backlog = None
         self._reference_session = None
         self._reference_bases.clear()
@@ -1527,9 +1530,14 @@ class Backend:
         return (len(drive) == 2 and drive[1] == ':' and
                 winapi.drive_type(drive + '\\') in (winapi.DRIVE_FIXED, winapi.DRIVE_REMOVABLE, winapi.DRIVE_RAMDISK))
 
-    def m_dup_preview(self, scan_id: str, group_id: int, content_id: str, index: int, detail: bool = False):
+    def m_dup_preview(self, scan_id: str, group_id: int, content_id: str, index: int,
+                      detail: bool = False, warm: bool = False):
         from .preview import preview
-        return preview(self, scan_id, group_id, content_id, index, detail)
+        return preview(self, scan_id, group_id, content_id, index, detail, warm=warm)
+
+    def m_dup_preview_clear(self):
+        self.preview_cache.clear()
+        return True
 
     def m_dup_default_roots(self):
         """The same places as 「我的文件」 and the check-up's default: the local fixed disks, the user's folders and
@@ -2347,6 +2355,7 @@ class Backend:
 
     def _refresh_exclusions(self):
         """Sync in-memory plan and residue items when excluded_paths changes so the UI reflects it without rescanning."""
+        self.preview_cache.clear()
         policy = self.policy()
         self._reference_session = None
         self._reference_bases.clear()
@@ -2496,6 +2505,8 @@ class Backend:
                 changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
                 edits['send_file_content'] = False
         s = self.settings.update(changes)
+        if 'duplicates' in changes:
+            self.preview_cache.clear()
         if {'update_mode', 'portable_update_mode', 'update_check_on_start'}.intersection(changes):
             self.update_service.changed()
         if 'ai' in changes:

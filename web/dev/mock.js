@@ -334,7 +334,7 @@
     const photos = location.hash.includes('manyphotos') ? 6000 : 2;
     for (let i = 0; i < photos + 2; i++) {
       const name = i === 1 ? '展览清单.md' : i === 2 ? '图册原稿.zip' : '海边旅行-' + String(i + 1).padStart(4, '0') + '.png';
-      const size = Math.round((2.3 + (i % 5) / 8) * MB);
+      const size = Math.round((i % 11 === 0 ? 12.8 : 2.3 + (i % 5) / 8) * MB);
       result.groups.push({ id: i + 1000, content_id: 'gallery-' + i, size, wasted: size,
         files: [{ path: 'D:\\相册\\旅行\\' + name, mtime: now - 82 * day },
           { path: 'D:\\资料\\整理\\' + name, mtime: now - 3 * day }] });
@@ -808,13 +808,17 @@
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
-    dup_preview: ({ scan_id, group_id, content_id, index, detail }) => {
+    dup_preview_clear: () => ({}),
+    dup_preview: ({ scan_id, group_id, content_id, index, detail, warm }) => {
       const group = duplicateResult?.groups.find(g => g.id === group_id && g.content_id === content_id);
       const path = group?.files[index]?.path;
       if (!path || scan_id !== duplicateResult.stats.scan_id) throw Error('请重新打开本组。');
-      if (detail && path.endsWith('.md')) return { kind: 'text', truncated: true,
+      if (warm) return { prepared: true };
+      if (path.endsWith('.wav')) return { kind: 'wave', seconds: 41, channels: 2, rate: 44100, bits: 16,
+        peaks: Array.from({ length: 96 }, (_, i) => Math.round(15 + 76 * Math.abs(Math.sin(0.19 * i) * Math.cos(i * 0.64)))) };
+      if (path.endsWith('.md')) return { kind: 'text', truncated: true,
         text: '冬季展览 · 拍摄清单\n\n01  岸边的日出\n02  远处的灯塔\n03  潮汐观测站\n\n补充记录\n原图与导出版分开保存。' };
-      if (detail && path.endsWith('.zip')) return { kind: 'zip', count: 3,
+      if (path.endsWith('.zip')) return { kind: 'zip', count: 3,
         entries: ['封面.png', '版式/目录.pdf', '说明.txt'].map((name, i) => ({ name, size: 384000 / (i + 1) })) };
       if (!path.endsWith('.png')) throw Error('没有可用的图片预览。');
       const c = document.createElement('canvas'), a = c.getContext('2d');

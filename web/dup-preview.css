@@ -3,38 +3,73 @@
   display: flex; align-items: center; gap: 7px;
 }
 .dup-thumbnail-toggle { white-space: nowrap; cursor: pointer; }
-.dup-media-tools { flex-wrap: wrap; gap: 8px 16px; margin-top: 14px; }
+.dup-media-tools { flex-wrap: wrap; gap: 8px 14px; margin-top: 14px; scroll-margin-top: 18px; }
 .dup-media-tools svg, .dup-view-safe svg { width: 15px; height: 15px; flex: none; color: var(--verdigris); }
-.dup-type-filter { max-width: 100%; min-height: 32px; font-size: 13px; }
+.dup-thumbnail-toggle select, .dup-type-filter { max-width: 100%; min-height: 32px; font-size: 13px; }
 .dup-media-tools + .dup-filter-row { margin-top: 7px; }
 .dup-group .dup-head { align-items: center; display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 10px 15px; }
 .dup-caption { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px 10px; }
 .dup-caption .size { font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
 .dup-badge {
   display: flex; position: relative; flex-direction: column; align-items: center; justify-content: center;
-  width: 66px; height: 46px; overflow: hidden; flex: none; padding: 0; border: 1px solid transparent;
+  width: 76px; height: 52px; overflow: hidden; flex: none; padding: 0; border: 1px solid transparent;
   border-radius: var(--r-m); background: var(--tint); color: var(--ink-2); cursor: pointer;
   font: 600 11px/1.25 var(--font-ui); gap: 2px; transition: border-color .14s, background .14s;
 }
+.dup-badge.image, .dup-badge.has-excerpt, .dup-badge.auto-excerpt { width: 112px; height: 72px; }
+.dup-badge.has-excerpt { display: grid; grid-template-rows: 16px 1fr; align-items: start;
+  grid-template-columns: minmax(0, 1fr); text-align: left; padding: 6px 8px; gap: 4px; }
+.dup-excerpt-type { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.dup-excerpt { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; font: 400 12px/1.5 var(--font-ui); color: var(--ink); }
 .dup-badge svg { width: 19px; height: 19px; }
 .dup-badge.image, .dup-badge.document, .dup-badge.video { background: var(--cobalt-tint); color: var(--cobalt); }
 .dup-badge.archive { background: var(--amber-tint); color: var(--amber); }
 .dup-badge.text, .dup-badge.audio { background: var(--verdigris-tint); color: var(--verdigris); }
 .dup-badge:hover, .dup-badge:focus-visible { border-color: var(--cobalt); }
 .dup-badge.has-photo { background: var(--tint); border-color: var(--rule); }
-.dup-badge img { display: block; object-fit: cover; width: 100%; height: 100%; transition: transform .15s; }
-.dup-badge.has-photo:is(:hover,:focus-visible) img { transform: scale(1.06); }
+.dup-badge img { display: block; object-fit: contain; width: 100%; height: 100%; min-height: 0; transition: transform .15s; }
+.dup-badge.has-photo:is(:hover,:focus-visible) img { transform: scale(1.035); }
 .dup-badge.has-photo:is(:hover,:focus-visible) { border-color: var(--cobalt); }
+.dup-badge:not(:hover,:focus-visible) .dup-enlarge { opacity: 0; }
 .dup-enlarge { position: absolute; right: 2px; bottom: 2px; border-radius: 5px;
   display: grid; place-items: center; background: #0f1a33bd; color: white; width: 18px; height: 18px; }
 .dup-enlarge svg { width: 13px; height: 13px; }
+.dup-gallery {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(182px, 100%), 1fr));
+  gap: 14px; margin-bottom: 16px;
+}
+.dup-tile {
+  min-width: 0; padding: 7px; display: flex; flex-direction: column; align-items: stretch;
+  background: var(--raise); border: 1px solid var(--rule); border-radius: var(--r-l);
+}
+.dup-tile:focus-within { border-color: var(--cobalt); }
+.dup-gallery .dup-tile .dup-badge { width: 100%; height: auto; aspect-ratio: 3 / 2; }
+.dup-gallery .dup-badge > svg { width: 34px; height: 34px; margin-bottom: 5px; }
+.dup-gallery .dup-badge.has-excerpt { padding: 12px; font-size: 12px; gap: 8px; }
+.dup-gallery .dup-excerpt { -webkit-line-clamp: 3; font-size: 13px; }
+.dup-tile-name { margin: 9px 4px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.dup-tile-info { display: flex; gap: 3px 6px; margin: 0 4px 6px; align-items: baseline; flex-wrap: wrap; }
+.dup-tile-flag { color: var(--amber); }
+.dup-tile button.btn { margin-top: auto; justify-content: space-between; color: var(--cobalt); padding-inline: 5px; }
+.dup-tile button.btn svg { width: 13px; height: 13px; }
+.dup-wave { width: 100%; display: grid; justify-items: center; align-content: center; gap: 10px;
+  color: var(--verdigris); font-variant-numeric: tabular-nums; }
+.dup-peaks { display: flex; gap: 2px; align-items: center; justify-content: center; width: 90%; height: min(22vh, 160px); }
+.dup-peaks i { flex: 1; background: currentColor; border-radius: 4px; }
+.dup-badge.has-excerpt:has(.dup-wave) { padding: 6px; display: flex; justify-content: center; align-items: center; }
+.dup-badge .dup-wave { gap: 3px; }
+.dup-badge .dup-peaks { gap: 1px; height: 34px; width: 100%; }
+.dup-badge .dup-peaks i:nth-child(2n) { display: none; }
+.dup-gallery .dup-badge .dup-peaks { width: 90%; height: 62px; }
 .modal.dup-view-modal { width: min(980px, 100%); }
 .dup-view-modal .foot .grow { text-align: left; }
 .dup-view-top, .dup-view-grid { display: grid; gap: 14px; }
 .dup-view-top { align-items: center; grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 14px; }
 .dup-view-heading { display: grid; min-width: 0; gap: 4px; }
 .dup-view-heading b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dup-view-nav > span { min-width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+.dup-view-nav { white-space: nowrap; }
+.dup-view-nav > span { min-width: 88px; text-align: center; font-variant-numeric: tabular-nums; }
 .dup-view-grid { grid-template-columns: minmax(0, 1fr) minmax(200px, 28%); height: clamp(192px, 49vh, 540px); }
 .dup-view-stage, .dup-view-side { min-width: 0; min-height: 0; overflow: auto; border-radius: var(--r-m); }
 .dup-view-stage { display: grid; place-items: center; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0,1fr);
@@ -65,6 +100,8 @@
   .dup-group .dup-head { padding: 9px 12px; }
 }
 @media (max-width: 710px) {
+  .dup-badge.image, .dup-badge.auto-excerpt { width: 88px; height: 62px; }
+  .dup-badge.has-excerpt { padding: 4px 6px; gap: 1px; }
   .dup-view-top, .dup-view-grid { grid-template-columns: minmax(0, 1fr); }
   .dup-view-grid { height: auto; grid-template-rows: minmax(210px, 40vh) 154px; }
   .dup-view-safe { font-size: 11px; }

@@ -59,6 +59,7 @@
   function resetView() {
     dup.filter = 'all';
     dup.media = '';
+    dup.layout = '';
     dup.page = 0;
     dup.expanded.clear();
     dupSearch.query = '';
@@ -282,14 +283,19 @@
   };
 
   function showDups(filter, keepQuery = false) {
-    const query = dupSearch.query, media = dup.media;
+    const query = dupSearch.query, media = dup.media, layout = dup.layout;
     resetView();
-    if (keepQuery) { dupSearch.query = query; dup.media = media; }
+    if (keepQuery) { dupSearch.query = query; dup.media = media; dup.layout = layout; }
+    if (filter === 'selected') dup.layout = 'list';
     dup.filter = filter;
     drawDups();
     const el = document.getElementById('dups-filter-' + filter);
     el?.focus({ preventScroll: true });
     el?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function gallery() {
+    return dup.layout === 'grid' || (!dup.layout && dup.media === 'image' && thumbnails());
   }
 
   function groupFilters(c, groups, q) {
@@ -300,9 +306,21 @@
       dup.expanded.clear();
       drawDups(true);
       dupRoot.querySelector('.dup-type-filter')?.focus({ preventScroll: true });
+      if (gallery()) dupRoot.querySelector('.dup-media-tools')?.scrollIntoView({ block: 'start' });
     });
-    c.appendChild(h('div.dup-media-tools', select,
-      h('span.small.muted', PX.icon('shield'), '点分组图标查看详情，预览只在本机显示。')));
+    const layout = PX.seg([['list', '列表'], ['grid', '画廊']], gallery() ? 'grid' : 'list', value => {
+      if (gallery() === (value === 'grid')) return;
+      dup.layout = value;
+      drawDups(true);
+      const bar = dupRoot.querySelector('.dup-media-tools');
+      bar.querySelector('.seg button.on')?.focus({ preventScroll: true });
+      bar.scrollIntoView({ block: 'start' });
+    });
+    layout.setAttribute('aria-label', '结果视图');
+    c.appendChild(h('div.dup-media-tools', select, layout,
+      h('span.small.muted', PX.icon('shield'), thumbnails()
+        ? '点开后用 ← → 连续浏览，预览仅在本机显示。'
+        : '手动预览已开启，点图标仅查看这一组。')));
     const buckets = PX.duplicateBuckets(matches, dup.selected);
     const row = c.appendChild(h('div.dup-filter-row', h('div.plan-filters', { role: 'group', 'aria-label': '按位置或比对状态筛选分组' },
       Object.entries(KIND_LABELS).filter(([key]) => buckets[key].length || key === dup.filter || key === 'all' || key === 'selected')
@@ -322,6 +340,7 @@
       const caution = cross ? `其中 ${fmt.count(cross)} 组跨盘，可能是备份。` : '程序和工程可能各自需要一份。';
       advice = `可先核对 ${fmt.count(buckets.loose.length)} 组普通文件，每组留一份后其余副本占 ${fmt.bytes(space)}。${caution}`;
     }
+    if (gallery() && matches.length && dup.filter === 'all') advice = '每张卡片代表一组相同内容。点“核对副本”回到列表，查看各份文件的路径和用途。';
     row.after(h('div.small.muted.dup-direction', PX.icon('bulb'), advice));
     return { filteredGroups: buckets[dup.filter], matches };
   }
@@ -343,31 +362,37 @@
   }
 
   const thumbnails = () => PX.state.init.settings.duplicates?.thumbnails !== false;
+  const excerpts = () => thumbnails() && PX.state.init.settings.duplicates?.list_excerpts === true;
   function thumbnailToggle() {
-    return h('label.small.dup-thumbnail-toggle', { title: '只在本机按需读取附近的图片。关闭后仍可点开单组查看。' },
-      h('input', { type: 'checkbox', checked: thumbnails(), disabled: dup.savingThumbs,
-        onchange: async (event) => {
-          const value = event.currentTarget.checked;
-          const set = v => {
+    const mode = !thumbnails() ? 'manual' : excerpts() ? 'rich' : 'images';
+    return h('label.small.dup-thumbnail-toggle',
+      { title: '可包含文档摘录、ZIP 目录和 WAV 波形。只在内存中缓存。选“仅手动”可停止自动加载并清空缓存。' },
+      '列表预览', h('select', { 'aria-label': '列表预览', disabled: dup.savingThumbs,
+        onchange: async event => {
+          const choice = event.currentTarget.value;
+          const prefs = { thumbnails: choice !== 'manual', list_excerpts: choice === 'rich' };
+          const set = values => {
             const s = PX.state.init.settings;
-            s.duplicates = { ...s.duplicates, thumbnails: v };
+            s.duplicates = { ...s.duplicates, ...values };
           };
           dup.savingThumbs = true;
-          if (!value) { set(false); PX.dupPreviews.reset(true); drawDups(true); }
-          else event.currentTarget.disabled = true;
+          // Never show private excerpts while a change is pending or when saving fails.
+          set({ thumbnails: false, list_excerpts: false });
+          PX.dupPreviews.reset(true);
+          drawDups(true);
           try {
-            await PX.api.call('settings_save', { changes: { duplicates: { thumbnails: value } } });
-            set(value);
+            await PX.api.call('settings_save', { changes: { duplicates: prefs } });
+            set(prefs);
           } catch {
-            // A failed opt-out still hides private photos for the rest of this view.
-            set(false);
-            PX.toast('当前已隐藏缩略图，但未能保存设置。', true);
+            PX.toast('未能保存设置，当前已切换为手动预览。', true);
           } finally {
             dup.savingThumbs = false;
             drawDups(true);
-            dupRoot?.querySelector('.dup-thumbnail-toggle input')?.focus({ preventScroll: true });
+            dupRoot?.querySelector('.dup-thumbnail-toggle select')?.focus({ preventScroll: true });
           }
-        } }), '图片缩略图');
+        } },
+      [['images', '自动显示图片'], ['rich', '图片和其他内容'], ['manual', '仅手动']].map(([value, label]) =>
+        h('option', { value, selected: value === mode }, label))));
   }
 
   function drawDups(soft, focusPath, focusReference = false) {
@@ -384,7 +409,7 @@
       h('div.sub', dup.result ? `已确认 ${fmt.count(dup.result.groups.length)} 组内容相同。副本占用不等于能释放的空间。`
         : '按文件内容比对，文件名不同也可以找到相同副本。')),
     !busy ? h('div.dup-display', thumbnailToggle(), dup.result?.groups.length ? [
-      h('label.small', h('input', { type: 'checkbox', checked: dup.fullPaths, onchange: (e) => {
+      !gallery() && h('label.small', h('input', { type: 'checkbox', checked: dup.fullPaths, onchange: (e) => {
         dup.fullPaths = e.target.checked;
         c.querySelector('.copy-groups')?.classList.toggle('show-paths', dup.fullPaths);
       } }), '显示完整路径'), dupSearch.box()] : null) : null));
@@ -458,8 +483,22 @@
     const { filteredGroups, matches } = groupFilters(c, groups, q);
     dup.page = Math.min(dup.page, Math.max(0, Math.ceil(filteredGroups.length / PAGE_SIZE) - 1));
     const start = dup.page * PAGE_SIZE;
-    const displayed = PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted').slice(start, start + PAGE_SIZE);
-    const previewBadge = PX.dupPreviews.page(stats.scan_id, displayed, thumbnails());
+    const ordered = PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted');
+    const displayed = ordered.slice(start, start + PAGE_SIZE);
+    function locate(index, group) {
+      if (!dupRoot || dup.result?.stats?.scan_id !== stats.scan_id || !PX.isCurrent('dups')) return;
+      const page = Math.floor(index / PAGE_SIZE);
+      if (gallery() || dup.page !== page) {
+        dup.layout = 'list';
+        dup.page = page;
+        dup.expanded.clear();
+        drawDups(true);
+      }
+      const badge = dupRoot.querySelector(`.dup-group[data-group="${group.id}"] .dup-badge`);
+      badge?.focus({ preventScroll: true });
+      badge?.closest('.dup-group')?.scrollIntoView({ block: 'center' });
+    }
+    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, thumbnails(), excerpts(), locate);
     const visible = new Set();
     const limit = (g) => dup.expanded.get(g.id) || PX.duplicatePreviewSize;
     const complete = displayed.filter((g) => g.files.length <= limit(g));
@@ -471,6 +510,30 @@
     let focusBox;
     if (!filteredGroups.length) list.appendChild(PX.empty('没有匹配的重复文件', '清除条件可以恢复所有分组，不会改变勾选。',
       h('button.btn', { type: 'button', onclick: () => showDups('all') }, '清除筛选和搜索')));
+    if (gallery() && displayed.length) {
+      list.classList.add('dup-gallery');
+      displayed.forEach((g, i) => {
+        const name = fileName(PX.dupPreviews.describe(g).file.path);
+        const picked = g.files.filter(f => !f.blocked && dup.selected.has(f.path)).length;
+        const badge = previewBadge(g);
+        const kind = PX.duplicateKind(g);
+        const hint = kind !== 'loose' ? KIND_LABELS[kind][0] : PX.acrossDrives(g) ? '跨盘' : '';
+        list.appendChild(h('div.dup-tile', badge,
+          h('div.dup-tile-name', { title: name }, name),
+          h('div.dup-tile-info.small.muted', h('span', `${fmt.count(g.files.length)} 份 · 每份 ${fmt.bytes(g.size)}`),
+            hint ? h('span.dup-tile-flag', hint) : null),
+          h('button.btn.quiet.small', { type: 'button', 'aria-label': '核对副本 · ' + name, onclick: () => locate(start + i, g) },
+            picked ? `已选 ${picked} 份，核对副本` : '核对副本', PX.icon('chev'))));
+      });
+      if (filteredGroups.length > PAGE_SIZE) c.appendChild(pager(filteredGroups.length, start, start + displayed.length));
+      const count = groups.reduce((n, g) => n + g.files.filter(f => !f.blocked && dup.selected.has(f.path)).length, 0);
+      if (count) c.appendChild(h('div.actionbar.review-bar', h('div.grow', h('b', `已选 ${fmt.count(count)} 个副本`),
+        h('div.small.muted', '画廊只用于浏览，回到列表核对后再处理。')),
+        h('button.btn', { type: 'button', onclick: () => showDups('selected') }, '查看已选')));
+      dupSearch.restoreFocus(focusSel);
+      if (soft) main.scrollTop = top;
+      return;
+    }
     // One checkbox need not rebuild the many other groups, their actions and icons.
     // In the selected view the visible rows and pagination may change, so rebuild it.
     function pick(g, grp, path, checked) {
@@ -494,7 +557,7 @@
       const allPicked = chosen.length === g.files.length;
       const lastLoose = loose.length && loose.every((f) => dup.selected.has(f.path));
       const headline = q ? g.files.find((f) => PX.matchesFilePath(f, q)) : g.files[0];
-      const grp = h('div.dup-group', h('div.dup-head', previewBadge(g), h('div.dup-caption',
+      const grp = h('div.dup-group', { dataset: { group: g.id } }, h('div.dup-head', previewBadge(g), h('div.dup-caption',
         h('b', { title: fileName(headline.path) }, fileName(headline.path)),
         h('span.small.muted', `${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`),
         kind !== 'loose' ? PX.tag(KIND_LABELS[kind][0], 'info') : null,
