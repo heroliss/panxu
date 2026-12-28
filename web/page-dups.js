@@ -180,10 +180,15 @@
 
   function showReadIssues(stats) {
     const rows = PX.readIssues(stats);
+    const counts = PX.readIssueTotals(stats);
     const examples = dup.result.read_examples || [];
     const body = h('div.issue-review',
       h('p', `查重共跳过 ${fmt.count(stats.read_errors)} 处。无法读取一个目录时，目录里的文件数量未知。`),
-      h('p.small.muted', '列目录、读属性和核对文件信息都在正式比对之前。抽样与完整比对中的异常已包含在候选总数中。未核实的内容不会作为重复依据。'),
+      counts ? h('div.issue-summary',
+        h('div', h('b.num', `${fmt.count(counts.before)} 处`), h('b', '列入候选前'), h('span.small.muted', '未计入候选总数')),
+        h('div', h('b.num', `${fmt.count(counts.during)} 个`), h('b', '比对过程中'), h('span.small.muted', '已计入候选总数'))) : null,
+      counts?.changed ? PX.notice(`有 ${fmt.count(counts.changed)} 个候选文件在扫描期间发生变化或已不存在。请等下载、编译或同步结束，按原范围重新查找。继续比对不会重试这些文件。`) : null,
+      h('p.small.muted', '未核实的文件不会作为重复依据。待比对清单只保留尚未完成的批次。'),
       rows.map((r) => h('div.issue-reason', h('b', r.label), h('span.small.muted', r.phase),
         h('b.num', fmt.count(r.n) + ' 处'), h('div.small', r.help))));
     if (examples.length) body.appendChild(h('details.issue-examples', h('summary', PX.icon('chev'), `查看本机位置（${examples.length} 处，最多显示 30 处）`),
@@ -243,12 +248,18 @@
     const groups = dup.result.groups;
     if (groups.length) action('drive', `副本占用 ${fmt.bytes(stats.wasted)}`, '按每组留一份估算 · 看分布', () => distribution(groups));
     if (stats.reference_locations || refMissing) {
-      const total = stats.reference_locations || 0, done = stats.reference_completed || 0;
+      const total = stats.reference_locations || 0;
+      const done = PX.referenceProgress(stats)?.done || 0;
       const reviewed = PX.dupReferences.count();
-      action('folder', total ? `工程引用 ${fmt.count(done)} / ${fmt.count(total)}` : '工程引用待核实',
-        !refMissing ? '已检查限定范围' : PX.dupReferences.pending() ? '上次补查可以继续'
-          : reviewed ? `已另补查 ${fmt.count(reviewed)} 个位置 · 查看报告` : '有位置未查完 · 查看与补查',
-        refMissing ? () => PX.dupReferences.workspace(() => drawDups(true)) : null, refMissing);
+      const reviewButton = action('folder', total ? `工程引用 ${fmt.count(done)} / ${fmt.count(total)}` : '工程引用待核实',
+        !refMissing ? '已检查限定范围' : total && done === total ? '已补查限定范围 · 查看报告' : PX.dupReferences.pending() ? '上次补查可以继续'
+          : reviewed ? '仍有跳过项或待查位置 · 查看报告' : '有位置未查完 · 查看与补查',
+        refMissing ? () => PX.dupReferences.workspace(() => drawDups(true)) : null, refMissing && (!total || done < total));
+      if (refMissing) {
+        const caption = reviewButton.querySelector('.small');
+        caption.dataset.reviewHint = caption.textContent;
+        if (PX.dupReferences.running()) caption.textContent = '正在补查 · 查看进度与暂停';
+      }
     }
     if (stats.read_errors) {
       const rows = PX.readIssues(stats), first = rows[0];
@@ -256,6 +267,9 @@
       action('warn', `查重跳过 ${fmt.count(stats.read_errors)} 处`, cause, () => showReadIssues(stats), true);
     }
     if (tools.childNodes.length) panel.appendChild(tools);
+    const managed = PX.protectedBuildNote(stats);
+    if (managed) panel.appendChild(h('div.dup-managed.small.muted', PX.icon('shield'),
+      h('span', `另行保护 ${managed}。由开发工具管理，不逐个查重。`)));
   }
 
   const KIND_LABELS = {
@@ -545,6 +559,7 @@
               + whole.slice(0, 3).map((g) => g.files[0].path.split('\\').pop()).join('、') + (whole.length > 3 ? ' 等' : '') : '' });
           if (r) {
             const gone = new Set(r.done);
+            if (gone.size) PX.dupReferences.clear();
             for (const g of dup.result.groups) g.files = g.files.filter((f) => !gone.has(f.path));
             dup.result.groups = dup.result.groups.filter((g) => g.files.length > 1);
             for (const g of dup.result.groups) g.wasted = PX.duplicateWaste(g);
@@ -581,7 +596,8 @@
           const found = await PX.api.call('dup_result');
           if (!current() || dup.status === 'scanning') return;
           if (found) {
-            if (dup.result?.stats.continuation_id !== found.stats.continuation_id || dup.result?.groups.length !== found.groups.length) {
+            if (dup.result?.stats.scan_id !== found.stats.scan_id || dup.result?.stats.continuation_id !== found.stats.continuation_id
+                || dup.result?.groups.length !== found.groups.length) {
               PX.dupReferences.clear();
               resetView();
             }
@@ -593,6 +609,7 @@
         } catch (e) {
           if (!current()) return;
           dup.result = null;
+          PX.dupReferences.clear();
           resetView();
           PX.fail(e);
         }

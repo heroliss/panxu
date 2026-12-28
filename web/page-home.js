@@ -66,6 +66,7 @@
   function adopt(plan) {
     // a new check-up resets the ticks to what it suggests; the same plan only refreshes statuses
     if (plan.id !== state.planId) {
+      if (plan.coverage?.duplicates && !plan.coverage.duplicates.superseded) PX.dupReferences?.clear();
       PX.sel.rules.clear(); PX.sel.paths.clear(); PX.sel.items.clear();
       for (const it of plan.items) if (it.selected && selectable(it)) PX.sel.set(it, true);
       if (PX.junk) PX.junk.state.touched = true;
@@ -680,15 +681,17 @@
       const reason = continuing ? '只读检查' : pending ? (dups.paused ? '已暂停' : dups.timed_out ? '已到时间上限'
         : dups.hash_limit ? `首轮最多读取 ${fmt.bytes(dups.hash_limit)}` : '部分内容未读完')
         : dups.file_limit_reached ? '请缩小范围继续检查' : extra ? '新增结果仅在重复文件页展示'
-          : `${fmt.count(inTool)} 组程序或工程相关副本只在工具页展示`;
+          : inTool ? `${fmt.count(inTool)} 组程序或工程相关副本只在工具页展示` : '内容相同的副本可能各有用途';
       const next = continuing ? '可以回到重复文件页查看进度或暂停' : pending && !dups.continuation_id ? '原清单已失效，可重新查找'
         : pending ? (inTool ? `${fmt.count(inTool)} 组涉及程序或工程，已单独列出` : '大小相同，内容待确认')
           : extra ? '原方案和勾选保持不变' : '请先确认用途';
       const checked = Number.isInteger(dups.checked_files) && dups.candidates > 0
         ? `已核对 ${fmt.count(dups.checked_files)} / ${fmt.count(dups.candidates)} 个` : '';
+      const ref = PX.referenceProgress(dups);
       const status = [checked, pending && inTool ? `${fmt.count(inTool)} 组涉及程序或工程` : '',
         dups.read_errors ? `查重跳过 ${fmt.count(dups.read_errors)} 处` : '',
-        dups.references_complete === false ? '工程引用待核实' : ''].filter(Boolean);
+        dups.references_complete === false ? PX.activeJob?.() === 'dup_references' ? '正在补查工程引用' : (ref ? `工程引用 ${fmt.count(ref.done)} / ${fmt.count(ref.total)} 个位置${ref.waiting ? ' · 可继续' : ''}`
+          : '工程引用待核实') : ''].filter(Boolean);
       panel.appendChild(h('div.coverage-follow.has-meter', PX.comparisonDial(dups),
         h('div.grow', h('div.follow-title', h('b', title), h('span.small.muted', reason)),
           h('span.small.muted', status.length ? status.join(' · ') : next)),
@@ -713,7 +716,9 @@
     const impact = PX.planImpact(selected);
     const section = c.appendChild(h('section.impact.result-impact', { 'aria-label': '已选项目的影响' }));
     const roots = state.plan.coverage?.space?.roots || [];
-    const measured = (PX.state.init.drives || []).filter((d) => roots.includes(d.root) && d.total > 0 && Number.isFinite(d.free));
+    const drives = PX.state.init.drives || [];
+    const checked = new Set(PX.checkupDriveRoots(drives, { selected_drives: roots }));
+    const measured = drives.filter((d) => checked.has(d.root) && d.total > 0 && Number.isFinite(d.free));
     section.appendChild(h('div.release-total',
       h('span.small', PX.icon('broom'), '预计直接释放'),
       h('strong.num', PX.directEstimate(impact)),

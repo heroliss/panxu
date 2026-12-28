@@ -11,6 +11,8 @@
     insights_scan: ['整理我的文件', 'mine', '正在整理我的文件…'],
     dup_continue: ['继续比对候选文件', 'dups', '正在继续比对…'],
     dup_references: ['补查工程引用', 'dups', '正在补查工程引用…'],
+    chatgpt_login: ['登录 ChatGPT', 'settings', '等待浏览器授权…'],
+    chatgpt_logout: ['退出 ChatGPT', 'settings', '正在退出…'],
     dup_scan: ['查找重复文件', 'dups', '正在查找重复文件…'],
     app_residues_scan: ['查找软件残留', 'apps', '正在查找软件残留…'],
     ai_analyze: ['AI 分析目录', 'space', 'AI 正在分析目录…'],
@@ -28,10 +30,11 @@
     insights_delete: ['移到回收站', 'mine', '正在移到回收站…'],
     plan_execute: ['执行清理方案', 'home', '正在执行清理方案…'],
   };
-  const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'dup_references', 'insights_delete', 'app_leftovers']);
+  const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers',
+    'chatgpt_login', 'chatgpt_logout']);
   const PAGES = { admin_refresh: ['home', 'junk', 'apps', 'startup'], checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
     junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups', 'home'], dup_continue: ['dups', 'home'],
-    app_residues_scan: ['apps'], ai_analyze: ['space'], ai_review: ['mine', 'large'], ai_review_files: ['mine'], large_ai_review: ['large'],
+    dup_references: ['dups', 'home'], app_residues_scan: ['apps'], ai_analyze: ['space'], ai_review: ['mine', 'large'], ai_review_files: ['mine'], large_ai_review: ['large'],
     dup_ai_review: ['dups'], ai_explain: ['startup', 'apps'], apps_measure: ['apps'], apps_measure_all: ['apps'],
     junk_clean: ['home', 'junk', 'large'], plan_execute: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
     delete: ['home', 'space', 'large', 'mine', 'dups', 'apps'] };
@@ -46,6 +49,7 @@
     return LABELS[j.kind]?.[2] || `正在${label(j)}…`;
   };
   const view = (j) => {
+    if (j.kind === 'dup_references' && PX.dupReferences?.showProgress()) return;
     const target = ownerPage(j) || 'home';
     if (j.kind === 'ai_analyze' && PX.space?.state) PX.space.state.view = 'ai';
     PX.go(target);
@@ -102,8 +106,19 @@
     const owner = ownerPage(job);
     const onOwner = !!owner && page === owner && job.kind !== 'admin_refresh'
       && !(job.kind === 'ai_analyze' && PX.space?.state?.view && PX.space.state.view !== 'ai');
-    el.hidden = !job || MODAL_JOBS.has(job.kind) || onOwner;
+    const reviewing = job?.kind === 'dup_references';
+    el.hidden = !job || MODAL_JOBS.has(job.kind) || (onOwner && !reviewing);
     if (el.hidden) return;
+    if (reviewing) {
+      const p = job.progress || {};
+      const text = p.total ? `已走完 ${p.done || 0} / ${p.total} 个位置 · 已查阅 ${PX.fmt.count(p.searched || 0)} 个文件` : '正在核对所选位置，可继续浏览已有结果。';
+      if (el.dataset.activity !== job.id || !el.querySelector('p')) {
+        el.dataset.activity = job.id;
+        PX.clear(el).append(h('div.grow', h('b', '正在补查工程引用'), h('p', text)),
+          h('button.btn.small', { type: 'button', onclick: () => job?.kind === 'dup_references' && view(job) }, '查看进度与暂停'));
+      } else el.querySelector('p').textContent = text;
+      return;
+    }
     const key = [job.id, job.progress?.stage, (job.progress?.completed || []).join(','), page].join('|');
     if (el.dataset.activity === key) return;
     el.dataset.activity = key;

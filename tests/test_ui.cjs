@@ -193,6 +193,16 @@ assert.strictEqual(PX.comparisonRatio({ candidates: 6, checked_files: 9 }), null
 const diagnostic = { read_errors: 8, candidate_errors: 1, checked_files: 10,
   read_issue_counts: { 'identity:mtime': 6, 'directory:denied': 1, 'sample:missing': 1 } };
 assert.strictEqual(PX.readIssues(diagnostic).length, 3);
+assert.deepStrictEqual(PX.readIssueTotals(diagnostic), { before: 7, during: 1, changed: 1 });
+assert.strictEqual(PX.readIssueTotals({ ...diagnostic, read_errors: 9 }), null);
+assert.strictEqual(PX.readIssueTotals({}), null);
+assert.deepStrictEqual(PX.readIssueTotals({ read_errors: 10,
+  read_issue_counts: { 'directory:denied': 1, 'full:replaced': 4, 'sample:size': 2, 'full:denied': 3 } }),
+{ before: 1, during: 9, changed: 6 });
+assert.strictEqual(PX.protectedBuildNote({}), '');
+assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { unity: 3, cargo: 2, external_cargo: 1, other: 4 } }),
+  '3 个 Unity 工程缓存、3 个 Rust 构建目录');
+assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { unity: 'unknown', cargo: -1 } }), '');
 assert.match(PX.duplicateLimits(diagnostic), /修改时间不一致 6 处.*拒绝访问 1 处/);
 assert.doesNotMatch(PX.duplicateLimits(diagnostic), /已不存在/);
 assert.match(PX.duplicateLimits({ truncated: true, hash_limit: 16 * 1024 ** 3, deferred_files: 1238 }),
@@ -216,6 +226,11 @@ const locationReview = PX.reviewLocations([{ files: [skippedRef, { ...skippedRef
 assert.strictEqual(locationReview.length, 2);
 assert.strictEqual(locationReview[0].files.length, 2);
 assert.strictEqual(locationReview[0].file, skippedRef);
+assert.strictEqual(PX.referenceAction(null, false), 'start');
+assert.strictEqual(PX.referenceAction({ finished: false }, true), 'resume');
+assert.strictEqual(PX.referenceAction({ finished: false }, false), 'restart');
+assert.strictEqual(PX.referenceAction({ finished: true, complete: false }, true), 'report');
+assert.strictEqual(PX.referenceAction({ finished: true, complete: true }, false), 'report');
 assert(!locationReview[1].file);
 assert(!PX.canReviewRefs({ ...skippedRef, account: 'other' }));
 assert(!PX.canReviewRefs({ ...skippedRef, blocked: '已排除' }));

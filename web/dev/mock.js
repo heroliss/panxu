@@ -263,6 +263,7 @@
   const planGroups = [{ id: 'safe', name: '放心清理' }, { id: 'review', name: '建议你看看' }, { id: 'info', name: '仅供了解' }];
   let plan = null;
   let duplicateResult = null;
+  let scanSerial = 0;
   const sampleSize = (path) => {
     const group = duplicateResult?.groups.find((g) => g.files.some((f) => f.path === path));
     if (group) return PX.copySize(group.files.find((f) => f.path === path), group.size);
@@ -292,7 +293,7 @@
       { stage: 'identity', reason: 'mtime', path: 'D:\\演示资料\\编辑中的文件.db' },
       { stage: 'sample', reason: 'missing', path: 'E:\\临时导出\\预览.tmp' },
     ], stats: { files: 18233, groups: 6, wasted: 1.4 * GB + 719 * MB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
-      hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
+      scan_id: String(++scanSerial), hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
       candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
       read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },
       deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
@@ -724,7 +725,7 @@
     dup_result: () => duplicateResult,
     dup_references: (p) => job(6, () => {
       const file = duplicateResult.groups.flatMap((g) => g.files).find((f) => f.ref_key === (p.ref_keys?.[0] || p.ref_key));
-      const done = !!p.resume_id, searched = done ? 312 : 210;
+      const done = !!(p.resume_id || p.continuous), searched = done ? 312 : 210;
       const report = { root: file.place_root, searched, bytes: 4 * MB, complete: done, finished: done,
         copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched, complete: done, issues: done ? [] : ['timeout'] } } };
       return { reports: { [file.ref_key]: report }, skipped: [], remaining: done ? 0 : 1,
@@ -735,6 +736,7 @@
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
         { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
       const stats = duplicateResult.stats;
+      stats.scan_id = String(++scanSerial);
       Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
         added_groups: 1, supplemental_groups: 1, groups: duplicateResult.groups.length, wasted: stats.wasted + 24 * MB });
       delete stats.continuation_id;

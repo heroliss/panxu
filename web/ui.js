@@ -389,6 +389,19 @@
     const [label, help] = ISSUE_CAUSE[code];
     return [{ stage, phase: ISSUE_PHASE[stage], code, label, help, n, inBatch: ['sample', 'full'].includes(stage) }];
   }).sort((a, b) => b.n - a.n);
+  PX.readIssueTotals = (stats) => {
+    const rows = PX.readIssues(stats);
+    if (!rows.length || rows.reduce((sum, r) => sum + r.n, 0) !== stats.read_errors) return null;
+    const count = (condition) => rows.reduce((sum, r) => sum + (condition(r) ? r.n : 0), 0);
+    return { before: count((r) => !r.inBatch), during: count((r) => r.inBatch),
+      changed: count((r) => r.inBatch && ['size', 'replaced', 'mtime', 'missing'].includes(r.code)) };
+  };
+  PX.protectedBuildNote = (stats) => {
+    const builds = stats?.managed_build_counts;
+    const count = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
+    const unity = count(builds?.unity), rust = count(builds?.cargo) + count(builds?.external_cargo);
+    return [unity && `${PX.fmt.count(unity)} 个 Unity 工程缓存`, rust && `${PX.fmt.count(rust)} 个 Rust 构建目录`].filter(Boolean).join('、');
+  };
   PX.reviewLocations = (groups) => {
     const locations = new Map();
     for (const group of groups) for (const f of group.files) {
@@ -402,6 +415,8 @@
     }
     return [...locations.values()].sort((a, b) => Number(!!b.file) - Number(!!a.file) || b.files.length - a.files.length);
   };
+  // An unfinished report can outlive the only resumable cursor when a different batch starts.
+  PX.referenceAction = (report, resumable) => report?.finished ? 'report' : resumable ? 'resume' : report ? 'restart' : 'start';
   PX.duplicateCoverage = (stats, showPending = true) => {
     if (!Number.isFinite(stats?.checked_files)) return '';
     const count = PX.fmt.count;
@@ -438,10 +453,20 @@
     }
     return parts.join(' · ');
   };
+  PX.referenceProgress = (stats) => {
+    const total = stats?.reference_locations, initial = stats?.reference_completed;
+    if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(initial) || initial < 0 || initial > total) return null;
+    const review = stats.superseded ? null : PX.dupReferences?.progress(stats.scan_id);
+    const done = Math.min(total, initial + (review?.complete || 0));
+    return { done, total, reviewed: !!review, partial: review?.partial || 0, waiting: review?.waiting || 0 };
+  };
   PX.referenceNote = (stats) => {
     if (stats?.references_complete !== false) return '';
-    if (!stats.reference_locations || !Number.isInteger(stats.reference_completed)) return '部分工程引用未核对完';
-    return `查重时的工程引用检查完成了 ${PX.fmt.count(stats.reference_completed)} / ${PX.fmt.count(stats.reference_locations)} 个位置`;
+    const current = PX.referenceProgress(stats);
+    if (!current) return '部分工程引用未核对完';
+    const scope = current.reviewed ? '工程引用补查后' : '查重时的工程引用检查';
+    const more = current.waiting ? `，${PX.fmt.count(current.waiting)} 个可继续` : current.partial ? `，${PX.fmt.count(current.partial)} 个有跳过项` : '';
+    return `${scope}完成了 ${PX.fmt.count(current.done)} / ${PX.fmt.count(current.total)} 个位置${more}`;
   };
   const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
     excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
@@ -632,7 +657,8 @@
     const opts = plan.options || {}, cov = plan.coverage || {}, ai = plan.ai?.scopes || [];
     const space = cov.space, dup = cov.duplicates, startup = cov.startup;
     const refNote = PX.referenceNote(dup), limits = PX.duplicateLimits(dup);
-    const missing = dup?.deferred_files || dup?.candidate_errors || limits || refNote;
+    const reference = PX.referenceProgress(dup);
+    const missing = dup?.deferred_files || dup?.candidate_errors || limits || (refNote && (!reference || reference.done < reference.total));
     const personal = plan.personal_scan || {};
     return [
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
@@ -651,7 +677,8 @@
         note: opts.duplicates === false ? '本次未启用查重' : continuing
           ? `本轮开始时有 ${PX.fmt.count(dup.deferred_files)} 个候选文件待比对，完成或暂停后更新统计。` : [
           opts.cross_drive_duplicates === false ? '只比较同一磁盘内的副本' : '包括不同磁盘之间的副本',
-          PX.duplicateCoverage(dup), limits, refNote, dup?.superseded ? '以上是体检时的记录，工具页已重新查找' : ''].filter(Boolean).join(' · '),
+          PX.duplicateCoverage(dup), limits, refNote, PX.protectedBuildNote(dup) && '另行保护 ' + PX.protectedBuildNote(dup),
+          dup?.superseded ? '以上是体检时的记录，工具页已重新查找' : ''].filter(Boolean).join(' · '),
         action: continuing ? '查看进度' : dup?.superseded ? '查看新结果' : '', skipped: opts.duplicates === false },
       startupRow(startup, cov.services, ai),
       appsRow(cov.apps, ai),
@@ -837,6 +864,7 @@
         const wasTicked = PX.sel.paths.has(path);
         try {
           const r = await PX.api.call('exclude_path', { path });
+          PX.dupReferences?.clear();
           if (r && r.settings) PX.state.init.settings = r.settings;
           PX.sel.paths.delete(path);
           if (onChanged) await onChanged(r);
@@ -845,6 +873,7 @@
             onClick: async () => {
               try {
                 const u = await PX.api.call('unexclude_path', { path: (r && r.path) || path });
+                PX.dupReferences?.clear();
                 if (u && u.settings) PX.state.init.settings = u.settings;
                 if (wasTicked) PX.sel.paths.add(path);
                 if (onChanged) await onChanged(u);
