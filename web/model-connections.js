@@ -61,7 +61,8 @@
     async function run(kind, ident) {
       const loggingIn = kind === 'chatgpt_login';
       if (!loggingIn && !await PX.confirm({ title: init.sandbox ? '退出演练账号' : '退出这个 ChatGPT 账号', ok: '退出',
-        body: h('p', init.sandbox ? '只会退出模拟账号。' : '盘序会尝试撤销这次授权，并清除本机凭证。保留账号对应关系，下次可重新登录。') })) return;
+        body: h('div', h('p', init.sandbox ? '只会退出模拟账号。' : '盘序会尝试撤销这次授权，清除本机凭证，保留账号对应关系。'),
+          h('p', '启动检测、体检 AI 复核和读取文档权限将关闭。下次登录后可按需重新开启。')) })) return;
       const line = h('p', init.sandbox ? '只操作演练账号，不会打开浏览器。'
         : loggingIn ? '请在系统浏览器里登录，并确认是否允许盘序使用订阅。' : '正在撤销授权并清除凭证…');
       const cancel = PX.cancelOnStart(line, '正在取消登录，请关闭用于登录的浏览器标签页。');

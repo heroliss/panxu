@@ -453,8 +453,18 @@ class SubscriptionBridgeTest(TempDirTest):
             self.assertTrue(backend.m_open_ai_page('usage')['simulated'])
             with self.assertRaises(UserError):
                 backend.m_open_ai_page('https://evil.invalid')
+            backend.m_settings_save({'ai_check_on_start': True, 'checkup': {'use_ai': True},
+                                     'ai': {'send_file_content': True}})
+            other = job('chatgpt_login')['selected']
+            self.assertTrue(job('chatgpt_logout', {'account': other})['revoked'])
+            self.assertTrue(backend.settings.get()['ai']['send_file_content'])
             self.assertTrue(job('chatgpt_logout', {'account': account})['revoked'])
             self.assertEqual(backend.m_ai_health()['state'], 'unconfigured')
+            after = backend.settings.get()
+            self.assertFalse(after['ai_check_on_start'] or after['checkup']['use_ai'] or after['ai']['send_file_content'])
+            self.assertEqual(job('chatgpt_login', {'account': account})['selected'], account)
+            again = backend.m_settings_save({'ai': {'chatgpt_account': account}})['settings']
+            self.assertFalse(again['ai_check_on_start'] or again['checkup']['use_ai'] or again['ai']['send_file_content'])
             with self.assertRaises(UserError):
                 backend.m_settings_save({'ai': {'preset': 'lmstudio', 'base_url': 'https://remote.invalid'}})
             backend.m_settings_save({'ai': {'preset': 'lmstudio', 'base_url': 'http://localhost:1234/v1', 'model': ''}})

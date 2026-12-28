@@ -897,6 +897,9 @@
     }),
     chatgpt_logout: ({ account }) => job(2, () => {
       Object.assign(previewAccounts.find((a) => a.id === account), { enabled: false, signed_in: false });
+      if (settings.ai.preset === 'chatgpt' && settings.ai.chatgpt_account === account) {
+        settings.ai_check_on_start = settings.checkup.use_ai = settings.ai.send_file_content = false;
+      }
       return { accounts: previewAccounts, revoked: true };
     }),
     ai_models: () => settings.ai.preset === 'chatgpt' ? [{ id: 'demo-1', name: '示例文字模型' }, { id: 'demo-2', name: '示例快速模型' }]

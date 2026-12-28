@@ -2486,7 +2486,8 @@ class Backend:
                 result = self.accounts.logout(str(account))
                 ai = self.settings.get()['ai']
                 if ai['preset'] == 'chatgpt' and account == ai['chatgpt_account']:
-                    self.settings.update({'ai_check_on_start': False, 'checkup': {'use_ai': False}})
+                    self.settings.update({'ai_check_on_start': False, 'checkup': {'use_ai': False},
+                                          'ai': {'send_file_content': False}})
                 return result
             except ai_client.AIError as exc:
                 raise UserError(str(exc)) from None
