@@ -44,6 +44,8 @@ panxu/
   review_budget.py  复核任务请求计数与失败停止条件
   review_sample.py  固定虚构副本与一次结构化复核
   updater.py / downloads.py  正式版查询、校验、移除已核实的本地下载包
+  auto_update.py / refresh.py  运行期间的检查计时、下载记录和切换交接
+  installation.py / update_recovery.py  当前目录核验、恢复可证实的本次更新残余
   checkup.py      一键体检、清理方案、评分、执行
   windowing.py    本程序窗口的统一顶栏控制与 Windows 边框兼容
   window_exit.py  窗口关闭确认和安全停止
@@ -116,7 +118,7 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 - 桌面演练从「设置 → AI 与隐私」依次检查 API、本机模型、ChatGPT，通过虚构副本核对 AI 单次请求、未答项和保护原因。验证退出同一账号再登录时关闭三项外发许可。真实账号只由用户在浏览器确认授权，登录提示页、授权回调和模型请求分别记录验证范围。
 - 在重复文件的浏览器演示页加 `#manyphotos` 可模拟 6,000 组图片。检查滚动时只加载视口附近的缩略图（每页 40 组，一次一个请求）。缓存最多 24 张，编码数据合计最多 2 MiB，离开查重页清空。图片详情不入缓存。
 - 本机预览只接受本次查重的批次、组号、内容摘要和副本序号。读取前检查文件身份、时间、大小和保护规则，读取后比对摘要。WIC 通过内存流读取，缩略图输入上限 8 MiB、长边 144 像素，大图输入上限 24 MiB、长边 1,200 像素，GIF 另限 4 MiB。解码器串行复用至多 8 MiB 的输入缓冲区，用后清零。文本最多显示 3,000 字符，按纯文本插入。ZIP 最多列 12 个文件，不解压。避免把任何预览正文或图片传给 AI、日志或操作记录。
-- 浏览器预览可用 `#retry-init` 模拟第一次连接失败，用 `#update` 和 `#update-setup` 核对免安装版和安装版更新选择，用 `#receipts` 查看无法核实还原状态的操作记录。切换片段后重新加载页面。预览中的账号、更新和下载都是模拟的。
+- 浏览器预览可用 `#retry-init` 模拟第一次连接失败，用 `#update` 和 `#update-setup` 核对免安装版和安装版更新选择，追加 `-preparing`、`-metered` 或 `-blocked` 查看准备、计费网络和暂停状态，用 `#receipts` 查看无法核实还原状态的操作记录。切换片段后重新加载页面。预览中的账号、更新和下载都是模拟的。
 
 ## 打包和发布
 
@@ -142,7 +144,7 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
 
 ```powershell
-$version = '2.6.2'
+$version = '2.7.0'
 python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
 ```
 
@@ -177,6 +179,18 @@ $packages = @{
 可以独立运行 `python -m tools.signing_smoke --compiler $nsis`。测试使用临时假载荷和模拟命令，核对 NSIS 对路径空格、签名失败、验签失败和演练安装程序的处理。不调用签名服务，也不运行生成的安装程序。通过此测试仍需使用正式证书进行实际签名验收。
 
 签名顺序如下。先为 `PanXu.exe` 签名并添加时间戳，再生成安装清单和 ZIP。NSIS 生成的卸载程序要在嵌入前处理，安装程序最后签名。所有文件固定后，再生成 SHA-256、发布到正式渠道和签发 `stable.json`。签名会改变文件字节，已发布版本不可原地补签。
+
+### 直接升级的发布约定
+
+- 以当前用户运行，退出前或下次普通启动时交给同一份正式安装程序的专用更新模式。安装版核验固定位置、注册表和程序标记。免安装版只支持固定磁盘、独立的 `PanXu` 文件夹，不写卸载信息。两种模式都不会重建快捷方式。演练、源码、调试、自定义数据目录和不同账户提权不自动替换。
+- `PanXu.files.json` 在程序签名后生成，记录所有发行文件的名称、长度和 SHA-256。NSIS 使用独立生成的编译期允许列表。变更依赖或移除旧文件名时，应验证旧版清单能被新版完整接管。不能安全接管时保留手动升级路径，不能扩大到按通配符删除目录。
+- 自动更新独立存放在 `%LOCALAPPDATA%\PanXu\refresh\<副本标识>`，包含带签名的版本清单、该副本原有文件信息和本次随机标识。下载前写入 `preparing.json`，校验成功后改名 `ready.json`，在调用 Windows 前改为 `applying.json`。版本切换失败不循环启动。过期、取消、跳过、成功或失败时按清单回收，保留改动和不明文件。手动下载的 `updates` 单独管理。
+- 提供自动更新的正式版必须通过 `tools/installer_smoke.ps1` 的安装版、免安装版、文件占用、截断、回退、快捷方式与卸载测试。发布说明前 4096 字符内独占一行写入下面命令输出的兼容标记。它与发布信息一同签名，签发时再次比对 ZIP 内的清单。没有此标记时只允许手动更新。不能为缺少专用更新模式的安装程序添加标记。
+
+```powershell
+$digest = (Get-FileHash -LiteralPath .\dist\PanXu\PanXu.files.json -Algorithm SHA256).Hash.ToLowerInvariant()
+"<!-- panxu-refresh-v1 sha256=$digest -->"
+```
 
 ### 发布到盘序下载站
 
