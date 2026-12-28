@@ -312,6 +312,9 @@ assert.strictEqual(PX.protectedBuildNote({}), '');
 assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { unity: 3, cargo: 2, external_cargo: 1, other: 4 } }),
   '3 个 Unity 工程缓存、3 个 Rust 构建目录');
 assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { unity: 'unknown', cargo: -1 } }), '');
+assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { venv: 4, node: 13 } }),
+  '4 个 Python 虚拟环境、13 个 Node.js 依赖目录');
+assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { venv: 'all', node: Infinity } }), '');
 assert.match(PX.duplicateLimits(diagnostic), /修改时间不一致 6 处.*拒绝访问 1 处/);
 assert.doesNotMatch(PX.duplicateLimits(diagnostic), /已不存在/);
 assert.match(PX.duplicateLimits({ truncated: true, hash_limit: 16 * 1024 ** 3, deferred_files: 1238 }),

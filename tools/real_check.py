@@ -214,10 +214,15 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                      f'{dups.get("candidate_errors", 0):,} 个已变化或无法读取。')
         lines.append(f'内容比对读取 {dups.get("hashed_bytes", 0) / GB:.2f} GiB，'
                      f'确认 {dups.get("groups", 0):,} 组相同文件。副本占用不计入自动清理。')
+        if dups.get('reused_digests'):
+            lines.append(f'复用 {dups["reused_digests"]:,} 条摘要，少读 {dups.get("saved_reads", 0) / GB:.2f} GiB。')
         managed = dups.get('managed_build_counts', {})
-        if managed:
-            lines.append(f'单独保护 {managed.get("unity", 0):,} 个 Unity 工程缓存、'
-                         f'{managed.get("cargo", 0) + managed.get("external_cargo", 0):,} 个 Rust 构建目录，未逐个查重。')
+        tools = [('Unity 工程缓存', managed.get('unity', 0)),
+                 ('Rust 构建目录', managed.get('cargo', 0) + managed.get('external_cargo', 0)),
+                 ('Python 虚拟环境', managed.get('venv', 0)), ('Node.js 依赖目录', managed.get('node', 0))]
+        protected = [f'{count:,} 个 {name}' for name, count in tools if count]
+        if protected:
+            lines.append('单独保护 ' + '、'.join(protected) + '，未逐个查重。')
         stages = {'directory': '列目录', 'entry': '读属性', 'identity': '核对文件信息', 'sample': '抽样', 'full': '全文比对'}
         reasons = {'denied': '拒绝访问', 'busy': '被占用', 'missing': '已不存在', 'size': '大小变化',
                    'mtime': '修改时间不一致', 'protected': '受保护或离线', 'replaced': '文件已替换', 'unreadable': '读取失败'}

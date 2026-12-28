@@ -311,7 +311,7 @@
       { stage: 'identity', reason: 'mtime', path: 'D:\\演示资料\\编辑中的文件.db' },
       { stage: 'sample', reason: 'missing', path: 'E:\\临时导出\\预览.tmp' },
     ], stats: { files: 18233, groups: 6, wasted: Math.round(1.4 * GB + 719 * MB), seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
-      managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1 },
+      managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1, venv: 4, node: 13 },
       scan_id: String(++scanSerial), hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
       candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
       read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },

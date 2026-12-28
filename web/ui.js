@@ -482,7 +482,10 @@
     const builds = stats?.managed_build_counts;
     const count = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
     const unity = count(builds?.unity), rust = count(builds?.cargo) + count(builds?.external_cargo);
-    return [unity && `${PX.fmt.count(unity)} 个 Unity 工程缓存`, rust && `${PX.fmt.count(rust)} 个 Rust 构建目录`].filter(Boolean).join('、');
+    const python = count(builds?.venv), node = count(builds?.node);
+    return [unity && `${PX.fmt.count(unity)} 个 Unity 工程缓存`, rust && `${PX.fmt.count(rust)} 个 Rust 构建目录`,
+      python && `${PX.fmt.count(python)} 个 Python 虚拟环境`, node && `${PX.fmt.count(node)} 个 Node.js 依赖目录`]
+      .filter(Boolean).join('、');
   };
   PX.reviewLocations = (groups) => {
     const locations = new Map();

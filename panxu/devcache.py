@@ -138,6 +138,8 @@ DESCRIPTIONS = {
     'upm': ('Unity 包管理器缓存', '项目可能依赖本机缓存。请在 Unity 包管理器中检查缓存设置，确认离线依赖后再处理。'),
     'cargo': ('Rust 开发构建', '增量编译、依赖和调试符号会占用空间。停止构建后，在该工程的 Cargo.toml 所在目录运行离线预览，检查清单中有无自存文件。若 Cargo 拒绝清理，请保留目录。'),
     'external_cargo': ('Rust 构建目录（需核对）', '可能属于独立编译或测试，未确认工程或缓存标记。请先核对目标目录，在对应工程中用 Cargo 预览清理范围。'),
+    'venv': ('Python 虚拟环境', '这里有项目独立安装的解释器或依赖。先确认依赖清单和本地安装包齐全，用新环境试运行项目，再考虑移除弃用的环境。不要逐个删除库文件。'),
+    'node': ('Node.js 项目依赖', '多个项目可能各自需要相同版本的包，也可能共用文件。先确认依赖清单、锁文件和私有包来源，在独立目录验证能重新安装后再决定是否移除。'),
     'unity': ('Unity 工程导入缓存', '由编辑器管理，可能含有本地状态和包。关闭编辑器并确认工程、资源和包都能恢复后，再决定是否重新导入。'),
 }
 
@@ -167,14 +169,49 @@ def managed(env: dict):
         yield kind, path
 
 
+_ENV_NAMES = frozenset({'venv', '.venv', 'env', '.env', 'virtualenv', '.virtualenv'})
+_BUILD_NAMES = _ENV_NAMES | {'debug', 'library', 'node_modules'}
+
+
+def build_candidate(name: str) -> bool:
+    """Cheap name filter before any I/O on the duplicate and personal-file walks."""
+    return name in _BUILD_NAMES or name.startswith(('venv-', '.venv-', 'venv_', '.venv_', 'venv3', '.venv3'))
+
+
+def _virtualenv(path: str) -> bool:
+    if not _plain(os.path.join(path, 'pyvenv.cfg')):
+        return False
+    # Test each parent before its children. Environments copied from Unix can contain interpreter symlinks.
+    scripts, lib = os.path.join(path, 'Scripts'), os.path.join(path, 'Lib')
+    if _plain(scripts, directory=True) and _plain(os.path.join(scripts, 'python.exe')):
+        return True
+    if _plain(lib, directory=True) and _plain(os.path.join(lib, 'site-packages'), directory=True):
+        return True
+    bindir = os.path.join(path, 'bin')
+    return (_plain(bindir, directory=True) and _plain(os.path.join(bindir, 'activate'))
+            and _plain(os.path.join(path, 'lib'), directory=True))
+
+
+def _node_modules(path: str, parent: str) -> bool:
+    # Installed tree metadata or lockfile plus manifest. Package contents are never executed or read.
+    return (any(_plain(os.path.join(path, name)) for name in
+                ('.package-lock.json', '.modules.yaml', '.yarn-state.yml', '.yarn-integrity'))
+            or (_plain(os.path.join(parent, 'package.json')) and any(
+                _plain(os.path.join(parent, name)) for name in
+                ('package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'))))
+
+
 def build_kind(path: str) -> str:
     """Identify a build directory by its siblings and metadata, never its name alone."""
+    path = os.path.normpath(path)
     name = os.path.basename(path).lower()
-    if name not in ('debug', 'library'):
+    if not build_candidate(name) or fsops.has_reparse_ancestor(path) or not _plain(path, directory=True):
         return ''
     parent = os.path.dirname(path)
-    if not _plain(path, directory=True):
-        return ''
+    if name == 'node_modules':
+        return 'node' if _node_modules(path, parent) else ''
+    if name not in ('debug', 'library'):
+        return 'venv' if _virtualenv(path) else ''
     if name == 'library':
         # Some Unity projects have Bee/artifacts but no Library/Artifacts.
         # Require both editor DBs in that layout and check each parent before
@@ -203,10 +240,21 @@ def from_scan(scan):
     """Reuse the completed space tree. Probe only plausible nodes instead of walking the drives again."""
     if scan is None or not scan.complete:
         return
+    # The completed space tree has parents before their children. Don't probe nested dependency trees.
+    recognized = set()
     for node in getattr(scan, 'nodes', ()):
-        if not node.size or node.parent is None or node.name.lower() not in ('debug', 'library'):
+        if not node.size:
+            continue
+        name = node.name if node.parent and node.parent.parent else os.path.basename(node.name)
+        if not build_candidate(name.lower()):
+            continue
+        parent = node.parent
+        while parent is not None and parent.id not in recognized:
+            parent = parent.parent
+        if parent is not None:
             continue
         path = scan.path_of(node)
         kind = build_kind(path)
         if kind:
+            recognized.add(node.id)
             yield kind, path, node
