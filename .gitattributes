@@ -9,3 +9,5 @@ licenses/third-party/** -text
 # Keep the manifest's CRLF and the compiler's upstream license verbatim.
 licenses/third-party/manifest.json whitespace=cr-at-eol
 licenses/third-party/nsis/COPYING.txt -whitespace
+# The upstream reStructuredText heading under "Authors" is seven equals signs.
+licenses/third-party/pyjwt/AUTHORS.rst conflict-marker-size=10
