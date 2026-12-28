@@ -156,6 +156,38 @@ DUP_VERDICTS = ('delete', 'careful', 'keep')
 DUP_VERDICT_LABELS = {'delete': '更推荐删除', 'careful': '删前确认', 'keep': '建议保留'}
 DUP_BATCH = 12
 
+
+def _numbered(rows, field, count):
+    """Accept only unique, in-range ids. An ambiguous model answer must never pick a file."""
+    by_number, duplicated = {}, set()
+    if not isinstance(rows, list):
+        return by_number
+    for row in rows:
+        value = row.get(field) if isinstance(row, dict) else None
+        if type(value) is int:
+            index = value
+        elif isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,8}', value):
+            index = int(value)
+        else:
+            continue
+        if not 1 <= index <= count or index in duplicated:
+            continue
+        if index in by_number:
+            duplicated.add(index)
+            del by_number[index]
+        else:
+            by_number[index] = row
+    return by_number
+
+
+def _answers(reply, count, errors, unit):
+    valid = _numbered(reply.get('results'), 'id', count)
+    missing = count - len(valid)
+    if missing:
+        errors.append(f'模型有 {missing} {unit}未给出可对应的结果，已保留为未评估')
+    return valid
+
+
 _TRAILING_VERSION = re.compile(r'^(.*?)[\s_.-]*v?(\d+(?:[._]\d+)*)$', re.I)
 
 
@@ -552,7 +584,7 @@ class Analyst:
                 for node, _ in batch:
                     results[node.id] = self._unanalysed(scan, node, f'模型请求失败：{exc}')
                     cut.append(node)
-                if isinstance(exc, AIError) and getattr(exc, 'status', None) in (401, 402, 403, 404):
+                if isinstance(exc, AIError) and getattr(exc, 'status', None) in (401, 402, 403, 404, 429):
                     # configuration problem: don't burn the remaining budget; what was still queued is listed too
                     for node, _ in queue:
                         if node.id not in results:
@@ -560,10 +592,7 @@ class Analyst:
                             cut.append(node)
                     break
                 continue
-            answers = {}
-            for row in reply.get('results') or []:
-                if isinstance(row, dict) and str(row.get('id', '')).isdigit():
-                    answers[int(row['id'])] = row
+            answers = _answers(reply, len(batch), errors, '个目录')
             for i, (node, depth) in enumerate(batch):
                 raw_row = answers.get(i + 1)
                 verdict = self._clean_answer(raw_row, node)
@@ -572,6 +601,8 @@ class Analyst:
                     self.cache.put(paths.anonymize(npath, self.env),
                                    {**verdict, 'size': node.size, 'model': client.model,
                                     'installed_app': self.installed_app(npath)}, generation=gen)
+                else:
+                    cut.append(node)
                 self._record(scan, node, verdict, results, queue, depth, min_size, source='ai' if raw_row is not None else 'none')
             self.cache.save(generation=gen)  # after every answer: closing PanXu mid-way must not waste what was paid for
         self.cache.save(generation=gen)
@@ -587,10 +618,12 @@ class Analyst:
                     'confidence': 0.0, 'look_into': []}
         verdict = row.get('verdict') if row.get('verdict') in VERDICTS else 'review'
         names = {c.name.lower(): c.name for c in node.children or ()}
-        look = [names[n.lower()] for n in row.get('look_into') or [] if isinstance(n, str) and n.lower() in names][:5]
+        rows = row.get('look_into')
+        look = [names[n.lower()] for n in (rows if isinstance(rows, list) else [])
+                if isinstance(n, str) and n.lower() in names][:5]
         try:
             confidence = max(0.0, min(1.0, float(row.get('confidence', 0.5))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             confidence = 0.5
         return {'verdict': verdict, 'app': str(row.get('app') or '未知')[:40], 'reason': str(row.get('reason') or '')[:120],
                 'effect': str(row.get('effect') or '')[:80], 'confidence': confidence, 'look_into': look}
@@ -663,8 +696,7 @@ class Analyst:
             except (AIError, ValueError) as exc:
                 errors.append(str(exc))
                 break
-            answers = {int(r['id']): r for r in reply.get('results') or []
-                       if isinstance(r, dict) and str(r.get('id', '')).isdigit()}
+            answers = _answers(reply, len(batch), errors, '项')
             for i, item in enumerate(batch):
                 row = answers.get(i + 1)
                 if not row:
@@ -737,11 +769,10 @@ class Analyst:
                 reply = client.complete_json(FILES_SYSTEM_PROMPT, '请判断这些文件：\n' + json.dumps(payload, ensure_ascii=False))
             except (AIError, ValueError) as exc:
                 errors.append(str(exc))
-                if isinstance(exc, AIError) and getattr(exc, 'status', None) in (401, 402, 403, 404):
+                if isinstance(exc, AIError) and getattr(exc, 'status', None) in (401, 402, 403, 404, 429):
                     break
                 continue
-            answers = {int(r['id']): r for r in reply.get('results') or []
-                       if isinstance(r, dict) and str(r.get('id', '')).isdigit()}
+            answers = _answers(reply, len(batch), errors, '个文件')
             for i, f in enumerate(batch):
                 row = answers.get(i + 1)
                 if not row:
@@ -807,47 +838,60 @@ class Analyst:
                 reply = client.complete_json(DUPS_SYSTEM_PROMPT, '请判断这些重复文件：\n' + json.dumps(payload, ensure_ascii=False))
             except (AIError, ValueError) as exc:
                 errors.append(str(exc))
-                if isinstance(exc, AIError) and getattr(exc, 'status', None) in (401, 402, 403, 404):
+                if isinstance(exc, AIError) and getattr(exc, 'status', None) in (401, 402, 403, 404, 429):
                     break
                 continue
-            answers = {int(r['id']): r for r in reply.get('results') or []
-                       if isinstance(r, dict) and str(r.get('id', '')).isdigit()}
+            answers = _numbered(reply.get('results'), 'id', len(batch))
+            missing = 0
             for i, g in enumerate(batch):
-                by_n = {int(c['n']): c for c in (answers.get(i + 1) or {}).get('copies') or []
-                        if isinstance(c, dict) and str(c.get('n', '')).isdigit()}
+                by_n = _numbered(answers.get(i + 1, {}).get('copies'), 'n', len(g['files']))
+                by_n = {n: c for n, c in by_n.items() if c.get('verdict') in DUP_VERDICTS}
+                incomplete = len(g['files']) - len(by_n)
+                missing += incomplete
                 kept = {}
                 for n, f in enumerate(g['files'], 1):
                     c = by_n.get(n)
                     if not c:
                         continue
-                    verdict = c.get('verdict') if c.get('verdict') in DUP_VERDICTS else 'careful'
+                    verdict = c['verdict']
                     refs = f.get('refs') or {}
                     reason = str(c.get('reason') or '')[:80]
                     if verdict == 'delete' and (f.get('place') == 'program' or refs.get('count')
                                                 or f.get('manual_reason') or refs.get('complete') is False):
                         verdict = 'careful'
                         reason = f.get('manual_reason') or '盘序检测到使用风险或未能完整核对引用，请保留并逐项确认。'
+                    elif verdict == 'delete' and incomplete:
+                        verdict, reason = 'careful', '这一组副本未全部评估，请先保留并确认每份用途。'
                     value = {'verdict': verdict, 'verdict_label': DUP_VERDICT_LABELS[verdict],
                              'reason': reason}
                     kept[paths.anonymize(f['path'], self.env)] = value
                     out[f['path']] = {**value, 'source': 'ai'}
-                if kept:
+                if kept and all(v['verdict'] == 'delete' for v in kept.values()):
+                    errors.append('模型建议删除同组全部副本，已撤回这组建议，请逐份核对')
+                    for f in g['files']:
+                        out.pop(f['path'], None)
+                elif kept and not incomplete and len(kept) == len(g['files']):
                     self.cache.put(self._dup_key(g), {'copies': kept}, generation=gen)
+            if missing:
+                errors.append(f'模型漏答或无法对应 {missing} 份副本，已保留为未评估。本组不采纳删除建议。')
             self.cache.save(generation=gen)
-        return {'copies': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': requests}
+        return {'copies': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': requests,
+                'unreviewed': sum(f['path'] not in out for g in groups for f in g['files'])}
 
     def cached_duplicates(self, g: dict) -> dict:
         """Recover advice only if the entire group's evidence still matches. No network request."""
         cached = self.cache.get(self._dup_key(g))
-        if not cached:
+        if not isinstance(cached, dict):
             return {}
         advice = cached.get('copies', {})
+        if not isinstance(advice, dict) or len(advice) != len(g['files']):
+            return {}
         out = {}
         for f in g['files']:
             value = advice.get(paths.anonymize(f['path'], self.env))
-            if value:
+            if isinstance(value, dict) and value.get('verdict') in DUP_VERDICTS:
                 out[f['path']] = {**value, 'source': 'cache'}
-        return out
+        return out if len(out) == len(g['files']) and any(v['verdict'] != 'delete' for v in out.values()) else {}
 
     def _dup_key(self, g: dict) -> str:
         # The digest is local evidence only. Neither the digest nor file contents go into the AI prompt.

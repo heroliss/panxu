@@ -170,6 +170,19 @@ class ClientTest(unittest.TestCase):
             Client(self.base, 'm', 'k').complete('s', 'u')
         self.assertIn('深度思考', str(ctx.exception))
 
+    def test_truncation_or_refusal_overrides_even_plausible_structured_text(self):
+        example = '{"results":[{"id":1,"verdict":"delete"}]}'
+        for choice in ({'message': {'content': example}, 'finish_reason': 'length'},
+                       {'message': {'content': example, 'refusal': 'unavailable'}},
+                       {'message': {'content': example}, 'finish_reason': 'content_filter'},
+                       {'message': {'content': ['invalid']}}, {'message': None}):
+            FakeHandler.replies = [(200, {'choices': [choice]})]
+            with self.assertRaises(AIError):
+                Client(self.base, 'm', 'k').complete_json('sys', 'ask')
+        FakeHandler.replies = [(200, {'content': [{'type': 'text', 'text': example}], 'stop_reason': 'max_tokens'})]
+        with self.assertRaises(AIError):
+            Client(self.base, 'm', 'k', protocol='anthropic').complete_json('sys', 'ask')
+
     def test_chat_keeps_the_conversation(self):
         FakeHandler.replies = [chat('第二个回答')]
         msgs = [{'role': 'user', 'content': '一'}, {'role': 'assistant', 'content': '回答'}, {'role': 'user', 'content': '二'},
@@ -444,6 +457,50 @@ class AnalystTest(TempDirTest):
             self.assertEqual(result['reason'], file['manual_reason'])
         self.assertEqual(len(client.calls), 1)
         self.assertNotIn('manual_reason', client.calls[0][0])
+
+    def test_partial_duplicate_verdict_cannot_be_cached_or_suggest_removal(self):
+        group = {'id': 0, 'size': 42, 'files': [{'path': os.path.join(self.tmp, name)} for name in ('a', 'b', 'c')]}
+        client = ScriptedClient(lambda g: {'id': g['id'], 'copies': [{'n': 1, 'verdict': 'delete'}]})
+        a = self.analyst()
+        report = a.review_duplicates([group], client)
+        self.assertEqual(report['unreviewed'], 2)
+        self.assertIn('2 份副本', report['errors'][0])
+        self.assertEqual(report['copies'][group['files'][0]['path']]['verdict'], 'careful')
+        self.assertFalse(a.cached_duplicates(group))
+        self.cache.put(a._dup_key(group), {'copies': {group['files'][0]['path']: {'verdict': 'delete'}}})
+        self.assertFalse(a.cached_duplicates(group))
+        a.review_duplicates([group], client)
+        self.assertEqual(len(client.calls), 2)
+
+    def test_ambiguous_duplicate_answers_and_empty_keepers_fail_closed(self):
+        group = {'size': 42, 'files': [{'path': 'a.png'}, {'path': 'b.png'}]}
+        a = self.analyst()
+        for rows in ([{'n': n, 'verdict': 'delete'} for n in (1, 2)], 42, None,
+                     [{'n': 1, 'verdict': 'keep'}, {'n': '1', 'verdict': 'delete'}],
+                     [{'n': True, 'verdict': 'delete'}, {'n': '3' * 5000, 'verdict': 'delete'}]):
+            reply = a.review_duplicates([group], ScriptedClient(lambda g: {'id': 1, 'copies': rows}))
+            self.assertTrue(reply['errors'])
+            self.assertFalse(reply['copies'])
+            self.assertFalse(a.cached_duplicates(group))
+
+    def test_no_response_or_rate_limit_does_not_spend_the_rest_of_a_batch(self):
+        class Limited:
+            usage = ai_client.Usage()
+            requests = 0
+
+            def complete_json(self, *_):
+                self.requests += 1
+                exc = AIError('limited')
+                exc.status = 429
+                raise exc
+        a = self.analyst()
+        c = Limited()
+        r = a.review_duplicates([{'files': [{'path': str(i)}]} for i in range(25)], c)
+        self.assertEqual((c.requests, r['unreviewed']), (1, 25))
+        self.assertEqual(r['errors'], ['limited'])
+        result = a.analyze_space(self.scan, ScriptedClient(lambda row: {}), self.settings)
+        self.assertTrue(result['errors'])
+        self.assertGreater(result['remaining']['count'], 0)
 
     def test_review_duplicates(self):
         docs = os.path.join(self.env['USERPROFILE'], 'Documents')

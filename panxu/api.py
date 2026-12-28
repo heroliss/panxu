@@ -1432,7 +1432,8 @@ class Backend:
         policy = self.policy()
         answers = self.dup_ai
         groups = [g for g in self.dups['groups'] if g['id'] in wanted and all(
-            (allowed is None or f['path'] in allowed) and not policy.reason(f['path']) for f in g['files'])]
+            (allowed is None or f['path'] in allowed) and not f.get('account') and not self._other_account_file(f['path'])
+            and not policy.reason(f['path']) for f in g['files'])]
         if not groups:
             raise UserError('没有可以发送的重复文件')
         s = self.settings.get()['ai']
@@ -1449,7 +1450,8 @@ class Backend:
             if result['requests']:
                 self.oplog.add('ai', f'AI 查看 {len(groups)} 组重复文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
-            return {'copies': result['copies'], 'usage': result['usage'], 'errors': result['errors']}
+            return {'copies': result['copies'], 'usage': result['usage'], 'errors': result['errors'],
+                    'unreviewed': result['unreviewed']}
         return self.jobs.start('dup_ai_review', run, group='ai')
 
     def m_dup_delete(self, paths_to_delete: list):

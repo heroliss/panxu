@@ -60,9 +60,15 @@ class Usage:
 
     def add(self, usage: dict | None):
         self.requests += 1
-        if usage:
-            self.input_tokens += int(usage.get('prompt_tokens') or usage.get('input_tokens') or 0)
-            self.output_tokens += int(usage.get('completion_tokens') or usage.get('output_tokens') or 0)
+        if isinstance(usage, dict):
+            def tokens(key, alternate):
+                try:
+                    value = int(usage.get(key) or usage.get(alternate) or 0)
+                    return value if 0 <= value <= 2 ** 53 - 1 else 0
+                except (TypeError, ValueError, OverflowError):
+                    return 0
+            self.input_tokens += tokens('prompt_tokens', 'input_tokens')
+            self.output_tokens += tokens('completion_tokens', 'output_tokens')
 
     def as_dict(self):
         return {'requests': self.requests, 'input_tokens': self.input_tokens, 'output_tokens': self.output_tokens}
@@ -217,6 +223,8 @@ class Client:
     def list_models(self) -> list[str]:
         data = self._request('GET', self.base_url + '/models')
         rows = data.get('data') or data.get('models') or []
+        if not isinstance(rows, list):
+            raise AIError('未能读取模型列表，请确认此接口兼容模型查询')
         ids = [r.get('id') or r.get('name') for r in rows if isinstance(r, dict)]
         return sorted({i for i in ids if isinstance(i, str) and 0 < len(i) <= 256 and i.isprintable()})
 
@@ -263,11 +271,16 @@ class Client:
                 body['temperature'] = self.temperature
             data = self._request('POST', self.base_url + '/messages', body)
             self.usage.add(data.get('usage'))
-            parts = [c.get('text', '') for c in data.get('content', []) if c.get('type') == 'text']
-            content = ''.join(parts)
-            if not content.strip() and data.get('stop_reason') == 'max_tokens':
-                raise AIError('模型的回答被截断（思考内容过长）。可以在设置中关闭「深度思考」后重试')
-            return content
+            parts = data.get('content')
+            if data.get('stop_reason') == 'max_tokens':
+                raise AIError('模型的回答被截断，已丢弃不完整的结果。请减少一次提问的内容')
+            if (data.get('stop_reason') in ('refusal', 'tool_use', 'pause_turn') or not isinstance(parts, list)
+                    or not all(isinstance(c, dict) for c in parts)):
+                raise AIError('模型没有提供完整的文字回答')
+            texts = [c.get('text') for c in parts if c.get('type') == 'text']
+            if not texts or not all(isinstance(t, str) for t in texts):
+                raise AIError('模型没有提供完整的文字回答')
+            return ''.join(texts)
         body = self._openai_body(system, messages, want_json)
         try:
             data = self._request('POST', self.base_url + '/chat/completions', body)
@@ -292,12 +305,16 @@ class Client:
                 raise
         self.usage.add(data.get('usage'))
         try:
-            message = data['choices'][0]['message']
+            choice = data['choices'][0]
+            message = choice['message']
             content = message.get('content') or ''
-        except (KeyError, IndexError, TypeError):
+        except (AttributeError, KeyError, IndexError, TypeError):
             raise AIError('模型服务返回的格式不正确') from None
-        if not content.strip() and data['choices'][0].get('finish_reason') == 'length':
-            raise AIError('模型的回答被截断（思考内容过长）。可以在设置中关闭「深度思考」后重试')
+        if choice.get('finish_reason') == 'length':
+            raise AIError('模型的回答被截断，已丢弃不完整的结果。请减少提问内容或关闭「深度思考」')
+        if (not isinstance(content, str) or message.get('refusal') or message.get('tool_calls')
+                or choice.get('finish_reason') in ('content_filter', 'tool_calls', 'function_call', 'error')):
+            raise AIError('模型没有提供完整的文字回答')
         return content
 
     def complete(self, system: str, user: str, want_json: bool = False) -> str:
