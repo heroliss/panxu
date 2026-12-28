@@ -59,6 +59,8 @@
       'ChatGPT 通过系统浏览器授权，是否可用以你的账号和工作区为准。Claude 网页订阅可用“手动咨询”生成数字摘要，检查后再复制到网页。', 'ChatGPT Pro Plus Claude 授权 登录 订阅 管理用量 手动咨询', 'ai'],
     ['settings', 'spark', 'AI 与隐私', '用示例试复核',
       '选好模型后，预览三组虚构副本再发送。最多请求一次，不读取你的文件，不改动勾选。可在此调整体检请求上限或清空 AI 缓存。', '试用 AI 模型测试 请求上限 复核明细 试复核 额度 缓存', 'ai'],
+    ['history', 'info', '操作记录', '还原状态待核实是什么意思',
+      'Windows 暂时没有提供可确认的回收站记录。先不要清空回收站，在操作记录中核对原路径、处理时间和大小，再到回收站按原位置查看。', '还原待核实 回收站记录 恢复文件 确认状态'],
   ].map(([page, icon, tool, title, tip, keywords, section]) => ({ page, icon, tool, title, tip, keywords, section }));
 
   const normal = (value) => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s:：?？、]+/g, '');

@@ -1238,6 +1238,24 @@ class CheckupTest(TempDirTest):
         self.assertFalse(os.path.exists(mentioned))
         self.assertTrue(all(os.path.exists(p) for p in copies if p != mentioned))
 
+    def test_unknown_recycle_receipts_do_not_inflate_confirmed_counts_or_release_bytes(self):
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i['action'] == 'recycle' and not i['blocked'] and i['size']
+                    and len(i['paths']) == 1)
+        with patch.object(fsops, '_arrived_in_bin', return_value=set()), \
+                patch.object(fsops.winapi, 'simulation', return_value=None):
+            report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['unconfirmed']['count'], 1)
+        self.assertGreater(report['unconfirmed']['bytes'], 0)
+        self.assertEqual(report['unconfirmed']['paths'], item['paths'])
+        for key in ('permanent', 'recycled'):
+            self.assertEqual((report[key]['bytes'], report[key]['count']), (0, 0))
+        entry = next(h for h in self.call('history') if h['kind'] == 'recycle')
+        self.assertEqual(entry['details']['unconfirmed_count'], 1)
+        self.assertEqual(entry['details']['permanent_bytes'], 0)
+        self.assertIn('待核实', entry['title'])
+        self.assertIn('待核实', report['items'][item['id']]['note'])
+
     def test_what_windows_deleted_instead_of_recycling_is_said_and_recorded(self):
         plan = self.checkup(use_ai=False)
         going = [i for i in plan['items'] if i['action'] == 'recycle' and not i['blocked'] and i['size']]

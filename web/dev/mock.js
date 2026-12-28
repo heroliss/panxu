@@ -840,7 +840,11 @@
       'hkcu_run:OneDrive': { what: 'OneDrive 同步', suggestion: 'keep', reason: '禁用后文件不会自动同步' },
       'hklm_run:SecurityHealth': { what: 'Windows 安全中心托盘图标', suggestion: 'keep', reason: '系统安全提醒入口' },
     } : { AdobeARMservice: { what: 'Adobe 自动更新服务', suggestion: 'disable', reason: '设为手动后仍可在应用内更新' } }, usage: {}, errors: [] }; if (kind === 'startup') startupAI = result.items; return result; }),
-    history: () => history,
+    history: () => !location.hash.includes('receipts') ? history : [{
+      id: 'demo-receipt', time: now, kind: 'recycle', title: '移到回收站 1 项，1 项还原状态待核实',
+      items: ['D:\\Example\\draft.zip', 'D:\\Example\\template.zip'], item_count: 2, freed: 80 * MB,
+      details: { unconfirmed: ['D:\\Example\\template.zip'], unconfirmed_count: 1, unconfirmed_bytes: 60 * MB },
+    }, ...history],
     revert: () => true,
     settings_save: ({ changes }) => {
       if (changes.ai?.preset && changes.ai.preset !== settings.ai.preset) {

@@ -139,6 +139,27 @@ class FsOpsTest(TempDirTest):
         self.assertTrue(os.path.exists(f))
 
 
+@unittest.skipUnless(winapi.IS_WINDOWS, 'Windows file attributes')
+class RecycleReceiptTest(TempDirTest):
+    def test_current_account_and_matching_payload_are_both_required(self):
+        # The entire bin, including both account folders, is an isolated fixture.
+        from pathlib import Path
+        owner = 'S-1-5-1234'
+        for sid, name, exists in ((owner, 'kept', True), (owner, 'gone', False), ('S-1-5-9876', 'other', True)):
+            folder = Path(self.tmp) / '$Recycle.Bin' / sid
+            folder.mkdir(parents=True, exist_ok=True)
+            raw = ('X:\\demo\\' + name + '\0').encode('utf-16-le')
+            header = (2).to_bytes(8, 'little') + bytes(8) + (116444737000000000).to_bytes(8, 'little')
+            (folder / ('$I' + name)).write_bytes(header + (len(raw) // 2).to_bytes(4, 'little') + raw)
+            if exists:
+                (folder / ('$R' + name)).write_bytes(b'fixture')
+        with patch.object(winapi, '_recycle_owner', return_value=owner):
+            self.assertEqual(winapi.recycled_since(self.tmp, 98.0), {r'X:\demo\kept'})
+            self.assertEqual(winapi.recycled_since(self.tmp, 101.0), set())
+        with patch.object(winapi, '_recycle_owner', return_value=None):
+            self.assertIsNone(winapi.recycled_since(self.tmp, 98.0))
+
+
 class RecycleInUseTest(TempDirTest):
     """fsops.recycle with stand-ins that behave as Windows does (measured on a real PC).
 
@@ -154,6 +175,7 @@ class RecycleInUseTest(TempDirTest):
         self.shared = {}     # file -> program: open, but Windows would move it
         self.calls = []
         self.manager = True  # the Restart Manager answers
+        received = set()
 
         def shell(items, hwnd=None):
             self.calls.append(list(items))
@@ -161,6 +183,7 @@ class RecycleInUseTest(TempDirTest):
                 if any(paths.is_within(f, path) for f in self.locked):
                     return 124, False
                 os.rename(path, os.path.join(self.bin, f'{len(self.calls)}-{n}-{os.path.basename(path)}'))
+                received.add(path)
             return 0, False
 
         def using(files):
@@ -168,7 +191,7 @@ class RecycleInUseTest(TempDirTest):
                 return None
             held = {**self.locked, **self.shared}
             return sorted({held[f] for f in files if f in held})
-        for name, value in (('recycle_paths', shell), ('recycled_since', lambda root, since: None),
+        for name, value in (('recycle_paths', shell), ('recycled_since', lambda root, since: received),
                             ('programs_using', using)):
             patcher = patch.object(winapi, name, value)
             patcher.start()
@@ -229,6 +252,58 @@ class RecycleInUseTest(TempDirTest):
         self.assertEqual(stats.held, {b: []})    # in use, by whom cannot be told
         self.assertEqual(stats.failures[0]['reason'], '正在被其他程序使用，已整个跳过')
         self.assertEqual(len(self.files_in(b)), 4)
+
+    def test_delayed_receipts_retry_only_metadata_and_share_one_wait_budget(self):
+        items = [self.make(f'late/{n}.tmp', 70) for n in range(4)]
+        with patch.object(winapi, 'volume_root', return_value='X:/'), \
+                patch.object(winapi, 'recycled_since', side_effect=[set(), {items[0]}, set(items[1:])]) as read, \
+                patch.object(fsops.time, 'sleep') as sleep, patch.object(winapi, 'IS_WINDOWS', True):
+            stats, done = fsops.recycle(items, batch=1)
+        self.assertEqual(self.calls, [[p] for p in items])
+        self.assertEqual(done, items)
+        self.assertEqual((stats.permanent, stats.unconfirmed), ([], []))
+        self.assertEqual((read.call_count, sleep.call_count), (3, 2))
+
+    def test_absent_or_unreadable_receipts_never_imply_permanent_deletion(self):
+        for evidence in (None, set()):
+            with self.subTest(available=evidence is not None):
+                p = self.make(f'missing/{len(self.calls)}.tmp', 90)
+                with patch.object(winapi, 'recycled_since', return_value=evidence) as read, \
+                        patch.object(fsops.time, 'sleep'):
+                    stats, done = fsops.recycle([p])
+                self.assertEqual(done, [p])
+                self.assertEqual((stats.permanent, stats.permanent_bytes), ([], 0))
+                self.assertEqual((stats.unconfirmed, stats.unconfirmed_bytes), ([p], 90))
+                self.assertNotIn('直接删除', stats.recycle_title(done))
+                self.assertIn('待核实', stats.recycle_title(done))
+                self.assertLessEqual(read.call_count, 4)
+
+    def test_mixed_receipts_and_cancelled_recheck_do_not_repeat_moves(self):
+        a, b = (self.make(f'volume/{x}.tmp', 120) for x in 'ab')
+        import threading
+        cancel = threading.Event()
+
+        def delayed(volume, since):
+            cancel.set()
+            return {a} if volume == 'one' else None
+
+        with patch.object(winapi, 'volume_root', side_effect=lambda p: 'one' if p == a else 'two'), \
+                patch.object(winapi, 'recycled_since', side_effect=delayed):
+            stats, done = fsops.recycle([a, b], cancel=cancel)
+        self.assertEqual((done, self.calls), ([a, b], [[a, b]]))
+        self.assertEqual(stats.unconfirmed, [b])
+        self.assertEqual(stats.unconfirmed_bytes, 120)
+        self.assertEqual(stats.permanent, [])
+
+    def test_partial_folder_without_receipts_preserves_locked_items_and_reports_uncertainty(self):
+        p = self.folder('mixed')
+        self.shared[os.path.join(p, 'one.bin')] = 'Viewer'
+        with patch.object(winapi, 'recycled_since', return_value=None):
+            stats, done = fsops.recycle([p], piecewise={p})
+        self.assertEqual(done, [])
+        self.assertEqual(self.files_in(p), ['one.bin'])
+        self.assertEqual((stats.unconfirmed, stats.unconfirmed_bytes), ([p], 2000))
+        self.assertIn('待核实', stats.skipped()[0]['reason'])
 
     def test_a_mixed_bag_folder_gives_up_what_nobody_uses(self):
         # a Temp folder at the top of a drive: many programs' leftovers side by side

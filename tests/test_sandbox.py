@@ -212,6 +212,15 @@ class RecycleTest(SandboxTestCase):
             with open(p, 'wb') as fh:
                 fh.write(data)
             self.assertEqual(winapi._dollar_i_original(p), original)
+            self.assertIsNone(winapi._dollar_i_original(p, since=1.0))
+        stamp = (116444736000000000 + 10_000_000 * 100).to_bytes(8, 'little')
+        with open(p, 'wb') as fh:
+            fh.write(v2[:16] + stamp + v2[24:])
+        self.assertEqual(winapi._dollar_i_original(p, since=99.5), original)
+        self.assertIsNone(winapi._dollar_i_original(p, since=100.5))
+        with open(p, 'wb') as fh:
+            fh.write(v2[:-2])
+        self.assertIsNone(winapi._dollar_i_original(p))
         with open(p, 'wb') as fh:
             fh.write(b'short')
         self.assertIsNone(winapi._dollar_i_original(p))

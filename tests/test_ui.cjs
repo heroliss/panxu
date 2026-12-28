@@ -163,6 +163,13 @@ assert.strictEqual(PX.directEstimate(PX.planImpact([{ action: 'delete', rule: 'c
 assert.match(PX.completedImpact({ deleted: { bytes: 800 }, permanent: { bytes: 50 }, recycled: { bytes: 200 } }),
   /直接释放 850 B.*回收站 200 B.*尚未释放/);
 assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释放'));
+const uncertainReceipt = PX.completedImpact({ unconfirmed: { count: 2, bytes: 300 } });
+assert.match(uncertainReceipt, /2 项还原状态待核实/);
+assert.doesNotMatch(uncertainReceipt, /直接释放|移入回收站/);
+const mixedBin = { kind: 'recycle', freed: 800, details: { permanent_bytes: 50, unconfirmed_bytes: 300 } };
+assert.strictEqual(PX.historyReleased(mixedBin), 50);
+assert.strictEqual(PX.historyBinned(mixedBin), 450);
+assert.strictEqual(PX.historyBinned({ ...mixedBin, state: 'interrupted' }), 0);
 const history = [{ kind: 'recycle', freed: 100 }, { kind: 'junk', freed: 95 },
   { kind: 'recycle', freed: 80, details: { permanent_bytes: 20 } }];
 assert.strictEqual(history.reduce((n, row) => n + PX.historyReleased(row), 0), 115);

@@ -92,6 +92,7 @@ class FileSizeTest(TempDirTest):
                 arrived = {os.path.normcase(os.path.abspath(path))} if binned else set()
                 with patch.object(fsops, 'file_size', return_value=128), \
                         patch.object(winapi, 'recycle_paths', side_effect=move), \
+                        patch.object(winapi, 'simulation', return_value=object()), \
                         patch.object(fsops, '_arrived_in_bin', return_value=arrived):
                     result, done = fsops.recycle([path])
                 self.assertEqual((result.bytes, result.files, done), (128, 1, [path]))

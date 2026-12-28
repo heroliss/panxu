@@ -553,6 +553,8 @@
       PX.recycleSummary(r.bin_result) || '直接删除的文件和缓存']);
     if (r.recycled.count) figures.push(['', fmt.bytes(r.recycled.bytes), '在回收站', `${r.recycled.count} 项，需要时可以还原；清空回收站后才真正释放`]);
     const nuked = r.permanent || {};
+    const uncertain = r.unconfirmed || {};
+    if (uncertain.count) figures.push(['warn', fmt.bytes(uncertain.bytes), '还原状态待核实', `${uncertain.count} 项，不计入释放量`]);
     if (nuked.count) figures.push(['warn', fmt.bytes(nuked.bytes), '已直接删除', `${nuked.count} 项回收站放不下，你在 Windows 的提示里选了直接删除，不能还原`]);
     if (r.disabled.length) figures.push(['', String(r.disabled.length), '个开机启动项已禁用', '随时可以在「开机与服务」里重新启用']);
     if ((r.services || []).length) figures.push(['', String(r.services.length), '个服务改为手动启动', '可以在「开机与服务」或「操作记录」里改回']);
@@ -562,16 +564,22 @@
     const users = [...new Set(skipped.flatMap((s) => s.by || []))];
     const whole = skipped.filter((s) => s.path && !/其余/.test(s.reason || '')).length;   // left exactly as they were
     const ok = Object.values(r.items || {}).filter((x) => x.status === 'done' || x.status === 'partial').length;
-    const card = c.appendChild(h('section.result-card' + (problems.length ? '.has-problems' : ''),
-      h('div.rc-head', PX.icon(problems.length ? 'warn' : 'check'),
-        h('b', problems.length ? `清理完成，${problems.length} 项没有完成` : '清理完成'),
+    const attention = problems.length || uncertain.count;
+    const card = c.appendChild(h('section.result-card' + (attention ? '.has-problems' : ''),
+      h('div.rc-head', PX.icon(attention ? 'warn' : 'check'),
+        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : '清理完成'),
         h('span.muted', ok ? `处理了 ${ok} 项` : ''), h('span.grow'),
-        r.recycled && r.recycled.count ? h('button.btn.small', { type: 'button',
+        r.recycled?.count || uncertain.count ? h('button.btn.small', { type: 'button',
           onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站') : null,
         h('button.btn.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录')),
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))
         : h('div.muted', '没有需要处理的内容')));
+    if (uncertain.count) {
+      card.appendChild(h('div.rc-problems', h('div.dp-label', PX.binCaution),
+        (uncertain.paths || []).slice(0, 3).map((p) => h('div.mono-path.small', PX.displayPath(p))),
+        uncertain.count > 3 ? h('div.small.muted', '其余待核实项可在操作记录中查看。') : null));
+    }
     if (problems.length) {
       card.appendChild(h('div.rc-problems', h('div.dp-label', '没有完成的'),
         problems.slice(0, 5).map((f) => h('div.rc-problem', h('b', f.title || PX.displayPath(f.path || '')), h('span', f.reason))),
@@ -595,6 +603,7 @@
   // how a handled item went, in words, with the size it gave back
   function outcome(it) {
     const size = fmt.bytes(it.freed !== undefined && it.freed !== null ? it.freed : it.size || 0);
+    if (it.unconfirmed) return [it.result || '还原状态待核实，请先检查回收站', 'warn'];
     if (it.permanent) return [`回收站放不下，按你在 Windows 提示里的选择直接删除了（${size}），不能还原`, 'warn'];
     if (it.status === 'done') {
       if (it.result && /^已在|^已处理/.test(it.result)) return [it.result, 'good'];  // handled on a tool page
@@ -871,7 +880,8 @@
     const flags = h('span.inline-tags');
     if (it.account) flags.appendChild(PX.accountTag(it.account));
     if (src) flags.appendChild(h('span.tag' + (src[1] ? '.' + src[1] : ''), { title: src[2] }, src[0]));
-    if (it.status === 'done') flags.appendChild(PX.tag(it.result && it.result !== '已移到回收站' ? it.result : '已完成', 'good', 'check'));
+    if (it.unconfirmed) flags.appendChild(PX.tag('还原状态待核实', 'warn', 'warn'));
+    else if (it.status === 'done') flags.appendChild(PX.tag(it.result && it.result !== '已移到回收站' ? it.result : '已完成', 'good', 'check'));
     else if (it.status !== 'pending') flags.appendChild(PX.tag(it.result || '未完成', 'warn'));
     else if (it.blocked) {
       flags.appendChild(PX.tag(it.blocked, 'warn', 'lock'));

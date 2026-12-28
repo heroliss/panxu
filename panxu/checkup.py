@@ -1618,6 +1618,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
     policy = backend.policy()
     report = {'deleted': {'count': 0, 'bytes': 0}, 'recycled': {'count': 0, 'bytes': 0}, 'disabled': [], 'services': [],
               'permanent': {'count': 0, 'bytes': 0, 'paths': []},
+              'unconfirmed': {'count': 0, 'bytes': 0, 'paths': []},
               # failures: what went wrong. skipped: left alone because a program has it open -- expected, not an
               # error (close the program and clean again)
               'failures': [], 'skipped': [], 'items': {}}
@@ -1749,11 +1750,14 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             raise
         cancelled = job.cancel.is_set()
         gone = {paths.key(p) for p in recycled}
-        nuked = [p for p in stats.permanent]  # too large for the bin: Windows deleted them on the user's yes
+        nuked = stats.permanent
         nuked_keys = {paths.key(p) for p in nuked}
-        report['recycled']['count'] += len(recycled) - len(nuked) + len(stats.partial)
-        report['recycled']['bytes'] += stats.bytes - stats.permanent_bytes
+        uncertain_keys = {paths.key(p) for p in stats.unconfirmed}
+        report['recycled']['count'] += len(recycled) + len(stats.partial) - len(nuked) - len(stats.unconfirmed)
+        report['recycled']['bytes'] += stats.bytes - stats.permanent_bytes - stats.unconfirmed_bytes
         report['permanent'] = {'count': len(nuked), 'bytes': stats.permanent_bytes, 'paths': nuked[:50]}
+        report['unconfirmed'] = {'count': len(stats.unconfirmed), 'bytes': stats.unconfirmed_bytes,
+                                 'paths': stats.unconfirmed[:50]}
         for f in stats.problems():
             if f.get('reason') != '已取消':
                 report['failures'].append({'path': f.get('path'), 'reason': f.get('reason')})
@@ -1771,7 +1775,11 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             share += sum(stats.partial[p]['bytes'] for p in part)
             busy = sum(in_use[paths.key(p)]['left'] for p in item['paths'] if paths.key(p) in in_use)
             # In the Recycle Bin: the space comes back when it is emptied.
-            if ok and any(paths.within_any(p, nuked_keys) for p in ok):
+            if any(paths.within_any(p, uncertain_keys) for p in ok + part):
+                item['unconfirmed'] = True
+                done(item, 'done' if len(ok) == len(item['paths']) else 'partial',
+                     '还原状态待核实，请先检查回收站' + (f'，{busy} 个文件正在使用' if busy else ''), freed=share)
+            elif ok and any(paths.within_any(p, nuked_keys) for p in ok):
                 item['permanent'] = True
                 done(item, 'done' if len(ok) == len(item['paths']) else 'partial', '回收站放不下，按你在 Windows 提示里的选择直接删除了',
                      freed=share)
@@ -1795,12 +1803,11 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                 done(item, 'failed', '没有移到回收站')
         real_problems = [f for f in stats.problems() if f.get('reason') != '已取消']
         if recycled or real_problems or stats.partial or stats.held:
-            title = f'清理方案：移到回收站 {len(recycled) - len(nuked) + len(stats.partial)} 项' + (
-                f'，{len(nuked)} 项回收站放不下、已直接删除' if nuked else '') + ('（已停止）' if cancelled else '')
+            title = '清理方案 · ' + stats.recycle_title(recycled) + ('（已停止）' if cancelled else '')
             backend.oplog.add('recycle', title, freed=stats.bytes, items=recycled + list(stats.partial),
                               failures=real_problems + stats.skipped(),
                               details={'source': 'plan', 'mode': 'recycle', 'cancelled': cancelled,
-                                       'permanent': nuked[:200], 'permanent_bytes': stats.permanent_bytes}, replaces=pending)
+                                       **stats.recycle_details(200)}, replaces=pending)
         else:
             backend.oplog.drop(pending)
         backend.forget_paths(recycled, stats.measured)

@@ -151,6 +151,9 @@
   // or a later recorded empty operation, never both a move and its empty.
   PX.historyReleased = (entry) => entry.kind === 'recycle'
     ? Math.max(0, entry.details?.permanent_bytes || 0) : Math.max(0, entry.freed || 0);
+  PX.historyBinned = (entry) => entry.kind !== 'recycle' || entry.state ? 0
+    : Math.max(0, (entry.freed || 0) - PX.historyReleased(entry) - (entry.details?.unconfirmed_bytes || 0));
+  PX.binCaution = '文件已离开原位置，尚未确认是否进入回收站。请先打开回收站核对，暂勿清空。这部分不计入释放量。';
   PX.recycleSummary = function (bin) {
     if (!bin) return '';
     const head = `回收站原估算 ${PX.fmt.bytes(bin.estimate)}`;
@@ -290,6 +293,7 @@
     const parts = [issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
     if (freed) parts.push('直接释放 ' + PX.fmt.bytes(freed));
     if (bin || result.recycled?.count) parts.push(`移入回收站 ${PX.fmt.bytes(bin)}（尚未释放）`);
+    if (result.unconfirmed?.count) parts.push(`${result.unconfirmed.count} 项还原状态待核实`);
     return parts.join(' · ');
   };
   // Keep classification separate from deletion eligibility. A mixed group can still have two loose copies.

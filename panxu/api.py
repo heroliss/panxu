@@ -1212,13 +1212,12 @@ class Backend:
                 cancelled = job.cancel.is_set()
                 if done or stats.failed or stats.partial or stats.held:
                     title = f'{verb} {len(done) + len(stats.partial)} 项' + ('（已停止）' if cancelled else '')
-                    if stats.permanent:  # too large for the bin: Windows deleted them, on the user's yes
-                        title = (f'移到回收站 {len(done) - len(stats.permanent)} 项，{len(stats.permanent)} 项回收站放不下、已直接删除'
-                                 + ('（已停止）' if cancelled else ''))
+                    if mode == 'recycle':
+                        title = stats.recycle_title(done) + ('（已停止）' if cancelled else '')
                     self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial),
                                    failures=stats.problems() + stats.skipped(),
                                    details={'source': source, 'mode': mode, 'cancelled': cancelled,
-                                            'permanent': stats.permanent[:200], 'permanent_bytes': stats.permanent_bytes},
+                                            **stats.recycle_details(200)},
                                    replaces=pending)
                 else:
                     self.oplog.drop(pending)
@@ -1229,7 +1228,7 @@ class Backend:
             problems = stats.problems()
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
-                    'mode': mode, 'permanent': stats.permanent, 'permanent_bytes': stats.permanent_bytes}
+                    'mode': mode, **stats.recycle_details()}
         return self.jobs.start('delete', run, group='modify')
 
     # ------------------------------------------------------------------ AI on space

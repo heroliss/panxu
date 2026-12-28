@@ -98,24 +98,28 @@
     return result;
   };
 
-  // what a deletion did, honestly: what is in the Recycle Bin, and what Windows deleted for good because it did not
-  // fit there (the user said yes to Windows' own prompt)
+  // A path leaving its original folder does not prove a permanent deletion.
   PX.deleteResult = function (result) {
     const failures = result.failures || [];
     const skipped = result.skipped || [];
     const nuked = result.permanent || [];
-    const binned = result.done.length - nuked.length + (result.partial || []).length;
+    const uncertain = result.unconfirmed || [];
+    const binned = result.done.length - nuked.length - uncertain.length + (result.partial || []).length;
     const lines = h('div.confirm-list');
     if (result.mode === 'recycle') {
       if (binned) lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${binned} 项`), h('div.small.muted', '需要时可以从回收站还原')),
-        h('span.num', fmt.bytes(result.freed - (result.permanent_bytes || 0)))));
+        h('span.num', fmt.bytes(Math.max(0, result.freed - (result.permanent_bytes || 0) - (result.unconfirmed_bytes || 0))))));
+      if (uncertain.length) lines.appendChild(h('div.row', h('div', h('b', `还原状态待核实 ${uncertain.length} 项`),
+        h('div.small.muted', uncertain.slice(0, 3).map(PX.displayPath).join('、') + (uncertain.length > 3 ? ' 等，详见操作记录' : ''))),
+        h('span.num', fmt.bytes(result.unconfirmed_bytes || 0))));
       if (nuked.length) lines.appendChild(h('div.row', h('div', h('b', `直接删除 ${nuked.length} 项`), h('div.small.muted', nuked.slice(0, 3).map(PX.displayPath).join('、'))),
         h('span.num', fmt.bytes(result.permanent_bytes || 0))));
     } else {
       lines.appendChild(h('div.row', h('div', h('b', `永久删除 ${result.done.length} 项`)), h('span.num', fmt.bytes(result.freed))));
     }
     const body = h('div',
-      h('div.summary', fmt.bytes(result.freed)),
+      h('div.summary', (result.mode === 'recycle' ? '已处理 ' : '已释放 ') + fmt.bytes(result.freed)),
+      uncertain.length ? PX.notice(PX.binCaution, 'warn') : null,
       nuked.length ? PX.notice(`${nuked.length} 项太大，回收站放不下，你在 Windows 的提示里选了直接删除：已经彻底删除，不能从回收站还原。`, 'warn') : null,
       lines,
       skipped.length ? h('div', { style: { marginTop: '10px' } }, h('b', '正在被程序使用，已跳过：'),
@@ -123,8 +127,8 @@
         h('div.confirm-list', skipped.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null,
       failures.length ? h('div', { style: { marginTop: '10px' } }, h('b', `${result.failed} 项没有完成：`),
         h('div.confirm-list', failures.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null);
-    PX.modal({ title: nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
-      ...(result.mode === 'recycle' && binned > 0 ? [{ label: '打开回收站', onClick: () => {
+    PX.modal({ title: uncertain.length ? '请核对回收站' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
+      ...(result.mode === 'recycle' && (binned > 0 || uncertain.length) ? [{ label: '打开回收站', onClick: () => {
         PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail);
         return false;
       } }] : []),

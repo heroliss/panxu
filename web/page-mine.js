@@ -132,7 +132,8 @@
         h('span.num.small', fmt.bytes(x.size))))) });
     if (!ok) return;
     // one result for all the groups (each is its own job), with a locked progress dialog
-    const all = { mode: 'recycle', done: [], permanent: [], freed: 0, permanent_bytes: 0, failures: [], failed: 0, skipped: [], partial: [] };
+    const all = { mode: 'recycle', done: [], permanent: [], freed: 0, permanent_bytes: 0, unconfirmed: [],
+      unconfirmed_bytes: 0, failures: [], failed: 0, skipped: [], partial: [] };
     let activeJob = null, stopped = false;
     const slot = h('div', PX.progressBar(null, 'mine-recycle'));
     const cur = h('div.del-current');
@@ -149,6 +150,8 @@
           all.permanent.push(...(r.permanent || []));
           all.freed += r.freed || 0;
           all.permanent_bytes += r.permanent_bytes || 0;
+          all.unconfirmed.push(...(r.unconfirmed || []));
+          all.unconfirmed_bytes += r.unconfirmed_bytes || 0;
           all.failures.push(...(r.failures || []));
           all.failed += r.failed || 0;
           all.skipped.push(...(r.skipped || []));
@@ -163,7 +166,7 @@
       dlg.close();
     }
     // too large for the Recycle Bin, deleted by Windows on the user's yes: that needs more than a toast
-    if (all.permanent.length || all.skipped.length) PX.deleteResult(all);
+    if (all.permanent.length || all.unconfirmed.length || all.skipped.length) PX.deleteResult(all);
     else PX.toast(`已移到回收站 ${all.done.length} 项` + (all.failed ? `，${all.failed} 项失败` : ''), all.failed > 0);
     if (PX.sandbox) PX.sandbox.refresh();
     await reload();
