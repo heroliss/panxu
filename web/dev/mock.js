@@ -451,17 +451,17 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.7.0', latest_version: '2.7.1', tag_name: 'v2.7.1', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.7.1',
-      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.7.1/PanXu-2.7.1-win-x64.zip',
-      asset_name: 'PanXu-2.7.1-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
-      packages: [{ kind: 'setup', name: 'PanXu-2.7.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.7.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['演示更新内容，改进磁盘体检界面', '补充常见缓存的使用说明'], message: '发现新版本 v2.7.1（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.7.0', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.7.1', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.8.0',
+      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.8.0/PanXu-2.8.0-win-x64.zip',
+      asset_name: 'PanXu-2.8.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-12-29',
+      packages: [{ kind: 'setup', name: 'PanXu-2.8.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.8.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['重复图片自动预览，用方向键连续翻看', '可选加密保存查重进度'], message: '发现新版本 v2.8.0（15.5 MB）' }
+    : { state: 'up_to_date', current_version: '2.8.0', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
-      message: '当前已是最新版本 v2.7.0' };
+      message: '当前已是最新版本 v2.8.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   function demoUpdate() {
@@ -726,7 +726,7 @@
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
     drives: () => handlers.init().drives,
-    init: () => ({ version: '2.7.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
+    init: () => ({ version: mockUpdate.current_version, admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
       package: sandbox ? null : { kind: location.hash.includes('setup') ? 'setup' : 'portable',
         guide: 'C:\\PanXu\\QuickStart.html' },
