@@ -446,6 +446,20 @@ class CheckupTest(TempDirTest):
         self.assertIn(paths.key(d), {paths.key(r) for r in self.call('insights_roots')})
         self.assertIsNone(self.backend.settings.get()['checkup']['selected_drives'])
 
+    def test_one_shared_ai_limit_and_cache_costs_no_requests(self):
+        self.backend.settings.update({'ai': {'max_requests': 2}})
+        for _ in range(2):
+            before = len(self.model.requests)
+            plan = self.checkup()
+            ai = plan['ai']
+            self.assertEqual(ai['limit'], 2)
+            self.assertEqual(ai['attempts'], len(self.model.requests) - before)
+            self.assertLessEqual(ai['attempts'], 2)
+            self.assertEqual(ai['attempts'], sum(x['requests'] for x in ai['breakdown']))
+            self.assertEqual([x['scope'] for x in ai['breakdown']], ai['scopes'])
+            self.assertTrue(any(x['remaining'] for x in ai['breakdown']))
+        self.assertTrue(any(x['cached'] for x in ai['breakdown']))
+
     def test_ai_subscopes_only_call_the_chosen_analysis(self):
         # startup items, programs and services all go through explain_items: told apart by what is sent
         methods = {'space': 'analyze_space', 'files': 'review_files', 'duplicates': 'review_duplicates', 'startup': 'explain_items',
@@ -935,6 +949,8 @@ class CheckupTest(TempDirTest):
         said = lambda verdict: {'verdict': verdict, 'verdict_label': verdict, 'reason': '测试'}  # noqa: E731
         # the model may hold a copy back...
         held = plan({film['path']: said('keep')})['Noto.woff']
+        self.assertIn('建议先保留', held['why'])
+        self.assertFalse(held['selected'] or held['eligible'])
         self.assertEqual((held['keep'], held['score']), (yoga['path'], 20), 'both stay: offered, but at 2 points')
         self.assertEqual(plan({archive['path']: said('careful')})['song.mp3']['score'], 40)
         # ...and choose which loose copy goes, but never remove what the project mentions

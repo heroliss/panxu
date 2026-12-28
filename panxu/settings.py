@@ -21,6 +21,7 @@ DEFAULTS = {
     'ai_check_on_start': True,
     'ai_status_notice': {'signature': '', 'state': '', 'message': '', 'time': 0},
     'update_check_on_start': True,
+    'model_profiles': [],  # last non-secret connection options per provider, never login credentials
     'update_state': {
         'checked_at': 0, 'latest_version': '', 'tag_name': '', 'release_url': '', 'download_url': '',
         'asset_name': '', 'asset_size': 0, 'size_label': '', 'published_at': '', 'notes': [], 'ignored_version': '',

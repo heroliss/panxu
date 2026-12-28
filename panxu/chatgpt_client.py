@@ -130,6 +130,8 @@ class ChatGPTClient(Client):
     def chat(self, system, messages, want_json=False):
         body = {'model': self.model, 'instructions': system, 'input': self._messages(messages),
                 'store': False, 'stream': True}
+        if self.before_inference:
+            self.before_inference()
         content, usage = self._call(body)
         self.usage.add(usage)
         return content

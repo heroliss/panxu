@@ -52,6 +52,10 @@ class AIError(Exception):
     pass
 
 
+class RequestLimit(AIError):
+    """Local request budget, not a failure of the provider or credentials."""
+
+
 class Usage:
     def __init__(self):
         self.requests = 0
@@ -203,6 +207,7 @@ class Client:
         self._dropped: set[str] = set()
         self._use_completion_tokens = False
         self.usage = Usage()
+        self.before_inference = None
 
     # -- transport ---------------------------------------------------------------
     def _request(self, method: str, url: str, body: dict | None = None) -> dict:
@@ -269,7 +274,7 @@ class Client:
             body = {'model': self.model, 'max_tokens': self.max_tokens, 'system': system, 'messages': messages}
             if self.temperature is not None:
                 body['temperature'] = self.temperature
-            data = self._request('POST', self.base_url + '/messages', body)
+            data = self._post('/messages', body)
             self.usage.add(data.get('usage'))
             parts = data.get('content')
             if data.get('stop_reason') == 'max_tokens':
@@ -283,7 +288,7 @@ class Client:
             return ''.join(texts)
         body = self._openai_body(system, messages, want_json)
         try:
-            data = self._request('POST', self.base_url + '/chat/completions', body)
+            data = self._post('/chat/completions', body)
         except AIError as exc:
             optional = [k for k in self.OPTIONAL_FIELDS if k in body]
             msg_low = str(exc).lower()
@@ -299,8 +304,7 @@ class Client:
                         self.json_mode = False
                     retried = True
             if retried:
-                data = self._request('POST', self.base_url + '/chat/completions',
-                                     self._openai_body(system, messages, want_json))
+                data = self._post('/chat/completions', self._openai_body(system, messages, want_json))
             else:
                 raise
         self.usage.add(data.get('usage'))
@@ -316,6 +320,11 @@ class Client:
                 or choice.get('finish_reason') in ('content_filter', 'tool_calls', 'function_call', 'error')):
             raise AIError('模型没有提供完整的文字回答')
         return content
+
+    def _post(self, path, body):
+        if self.before_inference:
+            self.before_inference()
+        return self._request('POST', self.base_url + path, body)
 
     def complete(self, system: str, user: str, want_json: bool = False) -> str:
         return self.chat(system, [{'role': 'user', 'content': user}], want_json=want_json)

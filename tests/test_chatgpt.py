@@ -419,6 +419,16 @@ class SubscriptionBridgeTest(TempDirTest):
             backend.m_settings_save({'ai': {'model': model}})
             self.assertTrue(backend.m_ai_test()['reply']['ok'])
             self.assertEqual(backend.m_ai_health()['state'], 'ready')
+            sample = backend.m_ai_sample_preview()
+            self.assertTrue(sample['simulated'])
+            self.assertEqual(len(sample['groups']), 3)
+            advice = job('ai_sample_review', {'signature': sample['signature']})
+            self.assertEqual((advice['answered'], advice['requests'], advice['errors']), (6, 1, []))
+            self.assertIsNone(backend.dups)
+            self.assertEqual(backend.m_ai_cache_info()['entries'], 0)
+            backend.m_settings_save({'ai': {'model': 'demo-fast'}})
+            with self.assertRaises(UserError):
+                backend.m_ai_sample_review(sample['signature'])
             self.assertTrue(backend.m_open_ai_page('usage')['simulated'])
             with self.assertRaises(UserError):
                 backend.m_open_ai_page('https://evil.invalid')

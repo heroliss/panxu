@@ -6,7 +6,7 @@ import json
 import threading
 import time
 
-from .ai_client import AIError, PRESET_BY_ID
+from .ai_client import AIError, PRESET_BY_ID, RequestLimit
 
 NOTICE_SECONDS = 24 * 3600
 
@@ -189,6 +189,8 @@ class AIHealth:
                 def call(*args, **kwargs):
                     try:
                         result = attr(*args, **kwargs)
+                    except RequestLimit:
+                        raise
                     except AIError as exc:
                         if '没有要发送的问题' not in str(exc):
                             health.record(signature, exc)

@@ -13,6 +13,7 @@
     dup_references: ['补查工程引用', 'dups', '正在补查工程引用…'],
     chatgpt_login: ['登录 ChatGPT', 'settings', '等待浏览器授权…'],
     chatgpt_logout: ['退出 ChatGPT', 'settings', '正在退出…'],
+    ai_sample_review: ['试用示例复核', 'settings', '正在复核虚构示例…'],
     dup_scan: ['查找重复文件', 'dups', '正在查找重复文件…'],
     app_residues_scan: ['查找软件残留', 'apps', '正在查找软件残留…'],
     ai_analyze: ['AI 分析目录', 'space', 'AI 正在分析目录…'],
@@ -31,7 +32,7 @@
     plan_execute: ['执行清理方案', 'home', '正在执行清理方案…'],
   };
   const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers',
-    'chatgpt_login', 'chatgpt_logout']);
+    'chatgpt_login', 'chatgpt_logout', 'ai_sample_review']);
   const PAGES = { admin_refresh: ['home', 'junk', 'apps', 'startup'], checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
     junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups', 'home'], dup_continue: ['dups', 'home'],
     dup_references: ['dups', 'home'], app_residues_scan: ['apps'], ai_analyze: ['space'], ai_review: ['mine', 'large'], ai_review_files: ['mine'], large_ai_review: ['large'],

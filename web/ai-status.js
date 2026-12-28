@@ -73,7 +73,13 @@
       chip = bar.appendChild(h('button.ai-health-chip', { type: 'button', onclick: () => {
         const s = state;
         if (!s) return openSettings();
+        const config = PX.state.init.settings.ai;
+        const name = PX.state.init.presets?.find((p) => p.id === config.preset)?.name;
         PX.modal({ title: 'AI 连接状态', body: h('div', h('p', s.message), h('p', s.help),
+          name ? h('div.sample-to', h('b', name), config.model ? h('div.small.muted', config.model) : null,
+            h('div.small.muted', PX.state.init.settings.checkup?.use_ai === false ? '已关闭体检 AI 复核' :
+              !PX.checkupAIReady(PX.state.init) ? '配置完成后才能复核' :
+              PX.checkupAIEnabled(PX.state.init.settings.checkup) ? `体检复核最多 ${config.max_requests} 次请求` : '未选择复核类别')) : null,
           s.checked_at ? h('p.small.muted', '最近检测：' + new Date(s.checked_at * 1000).toLocaleTimeString()) : null,
           h('p.small.muted', PX.state.init.sandbox ? '演练只模拟检测结果，不会发送真实请求或使用额度。'
             : '连接检测只发送固定测试消息，不含文件名或内容，可能消耗少量模型额度。')),

@@ -122,6 +122,15 @@
   const readyAI = () => settings.ai.model && (settings.ai.preset === 'chatgpt' ? hasLogin()
     : ['ollama', 'lmstudio', 'local'].includes(settings.ai.preset) || hasKey());
   let mockAIState = 'untested';
+  const profiles = new Map();
+  let cacheSize = 32856;
+  const sampleFiles = () => [
+    ['下载的副本', 10, '%USERPROFILE%\\Documents\\示例教程.pdf', '%USERPROFILE%\\Downloads\\示例教程 (1).pdf'],
+    ['工程素材', 3, 'X:\\SampleProject\\src\\logo.png', 'X:\\SampleProject\\out\\logo.png'],
+    ['程序组件', 5, 'X:\\SampleApp\\helper.dll', 'X:\\Temp\\helper.dll'],
+  ].map(([name, mb, a, b], i) => ({ name, size: mb * MB, files: [
+    { path: a, place: i === 2 ? 'program' : '', refs: i === 1 ? { complete: true, count: 4 } : null },
+    { path: b, refs: i === 1 ? { complete: false, count: 0 } : null }] }));
 
   const startup = [
     ['hkcu_run:OneDrive', 'Microsoft OneDrive', 'Microsoft Corporation', '注册表（当前用户）', '"C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe" /background', true],
@@ -468,6 +477,11 @@
         groups: planGroups, ai: { used: !!readyAI() && PX.checkupAIEnabled(opts), enabled: PX.checkupAIEnabled(opts), errors: [], usage: { requests: 3 } } };
       plan.ai.scopes = readyAI() && PX.checkupAIEnabled(opts) ? PX.checkupAIScopes.filter(([key]) => opts.ai_scopes?.[key] !== false
         && (key !== 'space' || opts.space_scan !== false) && (key !== 'duplicates' || opts.duplicates !== false)).map(([key]) => key === 'duplicates' ? 'dups' : key) : [];
+      plan.ai.limit = settings.ai.max_requests;
+      plan.ai.attempts = Math.min(plan.ai.limit, plan.ai.scopes.length);
+      plan.ai.model = settings.ai.model;
+      plan.ai.breakdown = plan.ai.scopes.map((scope, i) => ({ scope, requests: i < plan.ai.attempts ? 1 : 0,
+        answered: i < plan.ai.attempts ? 6 : 0, cached: 2, remaining: i < plan.ai.attempts ? 0 : 6 }));
       startupAI = plan.ai.scopes.includes('startup') ? Object.fromEntries(startup.filter((item) => item.enabled).map((item) => [item.id,
         { what: item.display_name, suggestion: 'keep', reason: '需要时可以在这里单独复核' }])) : {};
       plan.summary = summarize();
@@ -669,6 +683,8 @@
       plan_groups: planGroups, checkup_stages: stages,
       presets: [{ id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com', protocol: 'openai', models: ['deepseek-flash', 'deepseek-v4-pro'], json_mode: true, thinking_toggle: true, key_url: 'x' },
         { id: 'kimi', name: 'Kimi（月之暗面）', base_url: 'https://api.moonshot.cn/v1', protocol: 'openai', models: [], json_mode: true },
+        { id: 'openai', name: 'OpenAI', base_url: 'https://api.openai.com/v1', protocol: 'openai', models: [], json_mode: true },
+        { id: 'anthropic', name: 'Anthropic Claude', base_url: 'https://api.anthropic.com/v1', protocol: 'anthropic', models: [], json_mode: false },
         { id: 'ollama', name: 'Ollama', base_url: 'http://127.0.0.1:11434/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
         { id: 'lmstudio', name: 'LM Studio', base_url: 'http://127.0.0.1:1234/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
         { id: 'local', name: '本机兼容服务', base_url: 'http://127.0.0.1:8080/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
@@ -823,6 +839,13 @@
     history: () => history,
     revert: () => true,
     settings_save: ({ changes }) => {
+      if (changes.ai?.preset && changes.ai.preset !== settings.ai.preset) {
+        const { preset, base_url, protocol, model, json_mode } = settings.ai;
+        profiles.set(preset, { base_url, protocol, model, json_mode });
+        const next = handlers.init().presets.find((p) => p.id === changes.ai.preset);
+        changes.ai = { base_url: next.base_url, model: next.models[0] || '', json_mode: next.json_mode, protocol: next.protocol,
+          ...profiles.get(next.id), ...changes.ai };
+      }
       const changed = changes.ai && ['preset', 'base_url', 'chatgpt_account'].some((k) => k in changes.ai && changes.ai[k] !== settings.ai[k]);
       if (changed) {
         settings.ai_check_on_start = false;
@@ -850,6 +873,10 @@
       return hasKey();
     },
     has_api_key: hasKey,
+    save_model_key: ({ key }) => {
+      settings.ai_check_on_start = settings.checkup.use_ai = settings.ai.send_file_content = false;
+      return { settings, has_key: handlers.set_api_key({ key }), has_login: false };
+    },
     open_ai_page: () => ({ simulated: true }),
     chatgpt_status: () => ({ accounts: previewAccounts }),
     chatgpt_login: ({ account }) => job(2, () => {
@@ -865,7 +892,18 @@
     ai_models: () => settings.ai.preset === 'chatgpt' ? [{ id: 'demo-1', name: '示例文字模型' }, { id: 'demo-2', name: '示例快速模型' }]
       : ['ollama', 'lmstudio'].includes(settings.ai.preset) ? ['demo-local', 'demo-small'] : ['deepseek-flash', 'deepseek-v4-pro'],
     ai_test: () => ({ reply: { ok: true }, model: settings.ai.model }),
-    ai_clear_cache: () => true,
+    ai_cache_info: () => ({ entries: cacheSize ? 56 : 0, bytes: cacheSize, days: 30, limit: 8 * MB }),
+    ai_clear_cache: () => { cacheSize = 0; return true; },
+    ai_sample_preview: () => ({ signature: 'mock', model: settings.ai.model, simulated: true, groups: sampleFiles() }),
+    ai_sample_review: () => job(4, () => {
+      const groups = sampleFiles();
+      for (const g of groups) {
+        g.files[0].advice = { verdict: 'keep', verdict_label: '建议保留', reason: '请保留原位置的副本' };
+        g.files[1].advice = g.files[1].refs ? { verdict: 'careful', verdict_label: '删前确认', reason: '引用未查完，先确认用途' }
+          : { verdict: 'delete', verdict_label: '更推荐删除', reason: '另一处已有相同副本' };
+      }
+      return { groups, answered: 6, total: 6, errors: [], model: settings.ai.model, requests: 1 };
+    }),
     pick_folder: () => 'D:\\Projects',
     resolve_folder: ({ path }) => ({ path: String(path || '').trim().replace(/^%APPDATA%/i, 'C:\\Users\\demo\\AppData\\Roaming').replace(/^%LOCALAPPDATA%/i, 'C:\\Users\\demo\\AppData\\Local') }),
     reveal: ({ path }) => ({ shown: path, missing: false }),

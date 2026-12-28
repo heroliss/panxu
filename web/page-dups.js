@@ -40,7 +40,7 @@
     const copies = groups.flatMap((g) => g.files);
     const ok = await PX.confirm({ title: '让 AI 看看这些副本', ok: '发送', wide: true, body: h('div',
       h('div', `仅复核当前列表中的 ${groups.length} 组，共 ${copies.length} 个副本。每组都会包含所有副本，方便比较保留哪一份。`),
-      h('div.small.muted', `模型可收到路径${init.settings.ai.anonymize_paths !== false ? '（发送时隐藏用户名）' : ''}、大小、修改日期、工程位置和引用统计。不发送引用它的源码文件名或文件内容，达到请求上限后停止。`),
+      h('div.small.muted', `模型可收到路径${init.settings.ai.anonymize_paths !== false ? '（发送时隐藏用户名）' : ''}、大小、修改日期、工程位置和引用统计。不发送引用它的源码文件名或文件内容。最多请求 ${init.settings.ai.max_requests} 次，超过 48 份或路径过长的组只在本机保留。`),
       PX.reviewList(copies, (f) => h('div.row', h('div.confirm-item.mono-path', PX.displayPath(f.path))))) });
     if (!ok) return;
     if (reviewed !== dup.result) { PX.toast('查重结果已更新，请重新确认复核范围。'); return; }

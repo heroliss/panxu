@@ -149,6 +149,27 @@ class HealthTest(TempDirTest):
 
 
 class HealthApiTest(TempDirTest):
+    def test_remember_model_per_service_but_never_copy_permissions_or_key(self):
+        base = os.path.join(self.tmp, 'data')
+        backend = Backend(base, env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        old = backend.settings.get()['ai']
+        model = 'custom-disk-model'
+        backend.m_settings_save({'ai': {'model': model, 'send_file_content': True}})
+        settings = backend.m_save_model_key('deepseek', 'fixture-only-private', old['base_url'])['settings']
+        self.assertFalse(settings['ai_check_on_start'] or settings['ai']['send_file_content'] or settings['checkup']['use_ai'])
+        backend.m_settings_save({'ai': {'preset': 'ollama', 'model': 'local-demo'}})
+        restarted = Backend(base, env=self.posix_env())
+        self.addCleanup(restarted.jobs.stop)
+        restored = restarted.m_settings_save({'ai': {'preset': 'deepseek'}})
+        self.assertTrue(restored['has_key'])
+        self.assertNotIn('fixture-only-private', str(restored))
+        self.assertEqual(restored['settings']['ai']['model'], model)
+        self.assertFalse(restored['settings']['checkup']['use_ai'])
+        local = restarted.m_settings_save({'ai': {'preset': 'ollama'}})
+        self.assertEqual(local['settings']['ai']['model'], 'local-demo')
+        self.assertFalse(local['has_key'])
+
     def test_api_key_never_follows_a_change_of_origin_port_or_api_path(self):
         from panxu.api import UserError
         backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())

@@ -134,14 +134,32 @@
     if (!floors.some(([v]) => v === ai.min_dir_mb)) floors.push([ai.min_dir_mb, ai.min_dir_mb >= 1024 ? ai.min_dir_mb / 1024 + ' GB' : ai.min_dir_mb + ' MB']);
     sec2.appendChild(field('最小文件夹', PX.seg(floors, ai.min_dir_mb,
       async (v) => { await save({ ai: { min_dir_mb: v } }); draw(); }), '空间分析发给 AI 的文件夹，从大到小一批批看。「不限」时小文件夹也看；设一个大小可以只看大的。'));
-    sec2.appendChild(field('请求上限', PX.seg([[4, '4 次'], [8, '8 次'], [16, '16 次']], ai.max_requests,
-      async (v) => { await save({ ai: { max_requests: v } }); draw(); }), '体检按类别分别计算次数。每次请求最多复核 12 个文件夹、30 个文件或 12 组副本。体检时重复文件最多请求 3 次。'));
+    sec2.appendChild(field('请求上限', PX.seg([[1, '1 次'], [4, '4 次'], [8, '8 次'], [16, '16 次']], ai.max_requests,
+      async (v) => { await save({ ai: { max_requests: v } }); draw(); }),
+    '一次体检的所有类别共用，包含兼容重试。查重最多占 3 次。各工具单独发起的复核重新计数，连接检测和问答另计。'));
     sec2.appendChild(field('隐藏用户名', h('label.inline', PX.switchEl(ai.anonymize_paths, (e) => save({ ai: { anonymize_paths: e.target.checked } })),
       h('span.small.muted', '把 C:\\Users\\你的名字 替换成 %USERPROFILE% 后再发送'))));
-    sec2.appendChild(field('分析缓存', h('button.btn', { type: 'button', onclick: async () => {
-      try { await PX.api.call('ai_clear_cache'); PX.toast('已清除 AI 分析缓存'); } catch (e) { PX.fail(e); }
-    } }, '清除缓存'), init.sandbox ? '只清除演练环境中的分析缓存。'
-      : '30 天内分析过且大小变化不大的文件夹会直接复用结果，不再消耗额度。'));
+    const cacheInfo = h('span.small', { role: 'status' }, '正在读取用量…');
+    const updateCache = async () => {
+      try {
+        const info = await PX.api.call('ai_cache_info');
+        cacheInfo.textContent = `${info.entries} 条记录 · ${fmtBytes(info.bytes)} / ${fmtBytes(info.limit)}`;
+        clearCache.disabled = !info.entries && info.bytes <= 2;
+      } catch { cacheInfo.textContent = '暂时无法读取用量'; }
+    };
+    const fmtBytes = (n) => PX.fmt.bytes(n);
+    const clearCache = h('button.btn.small', { type: 'button', onclick: async () => {
+      if (!await PX.confirm({ title: '清除分析缓存？', ok: '清除分析缓存',
+        body: h('p', init.sandbox ? '只清除演练缓存。' : '将清除所有模型缓存的判断和问答。已打开的结果、操作记录、登录和密钥会保留。下次复核可能重新消耗额度。') })) return;
+      try {
+        await PX.api.call('ai_clear_cache');
+        await updateCache();
+        PX.toast('已清除 AI 分析缓存');
+      } catch (e) { PX.fail(e); }
+    } }, '清除缓存');
+    sec2.appendChild(field('分析缓存', h('div.inline', cacheInfo, clearCache),
+      '按服务和模型分别复用，最长 30 天。文件夹统计发生变化会重新评估。所有模型合计最多 6,000 条，按时间保留较新的结果。'));
+    updateCache();
 
     // ---- one-click check-up
     const ck = s.checkup || {};

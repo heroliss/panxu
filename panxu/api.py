@@ -28,6 +28,8 @@ from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_lar
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
 from .ai_health import AIHealth
+from .review_budget import request_limit
+from . import review_sample
 from .chatgpt_accounts import Accounts, Vault
 from .chatgpt_client import ChatGPTClient
 from .updater import LATEST_RELEASE_URL, UpdateChecker, safe_github_url
@@ -50,7 +52,7 @@ SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_sca
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
-    chatgpt_login chatgpt_logout'''.split())
+    chatgpt_login chatgpt_logout ai_sample_review'''.split())
 
 SETTINGS_URIS = {
     'storage': 'ms-settings:storagesense',
@@ -106,6 +108,7 @@ class Backend:
                                        runner=sandbox.sc if sandbox is not None else None)
         self.apps = AppManager(registry=registry, env=self.env, admin=self.admin, oplog=self.oplog)
         self.cache = VerdictCache(os.path.join(data_dir, 'ai_cache.json'))
+        self.cache.select(self.settings.get()['ai'])
         self.analyst = Analyst(self.cache, self.env, self.knowledge, app_matcher=self._match_app)
         # shared state: whatever one page (or the check-up) finds, the others see
         self.scan: SpaceScan | None = None
@@ -1052,7 +1055,7 @@ class Backend:
     def m_large_ai_review(self, files: list):
         """「让 AI 看看这些大文件」: names, folders, sizes and dates, as many as the request budget holds."""
         s = self.settings.get()
-        budget = max(1, int(s['ai'].get('max_requests', 8)))
+        budget = request_limit(s['ai'].get('max_requests'))
         answers = self.large_ai  # a later scan replaces the dictionary, including while a request is in flight
         rows = self.large_files_for_ai(files)
         # answered files cost nothing; the budget bounds the ones the model has not seen yet
@@ -1068,9 +1071,9 @@ class Backend:
                                                cancel=job.cancel, progress=lambda p: job.update(**p))
             answers.update(result['files'])
             if result['requests']:
-                self.oplog.add('ai', f'AI 查看 {len(rows)} 个大文件', details={
+                self.oplog.add('ai', f'AI 复核 {len(result["sent"])} 个大文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
-            return {'files': result['files'], 'usage': result['usage'], 'errors': result['errors'], 'sent': len(rows)}
+            return {'files': result['files'], 'usage': result['usage'], 'errors': result['errors'], 'sent': len(result['sent'])}
         return self.jobs.start('ai_review', run, group='ai')
 
     # ------------------------------------------------------------------ deletion of selected paths
@@ -1492,14 +1495,14 @@ class Backend:
 
         def run(job):
             result = self.analyst.review_duplicates(groups, client, s.get('anonymize_paths', True),
-                                                    max_requests=int(s.get('max_requests', 8)), cancel=job.cancel,
+                                                    max_requests=request_limit(s.get('max_requests')), cancel=job.cancel,
                                                     progress=lambda p: job.update(**p))
             answers.update(result['copies'])
             for g in groups:
                 for f in g['files']:
                     f['ai'] = answers.get(f['path'])
             if result['requests']:
-                self.oplog.add('ai', f'AI 查看 {len(groups)} 组重复文件', details={
+                self.oplog.add('ai', f'AI 查看 {result["submitted"]} 组重复文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
             return {'copies': result['copies'], 'usage': result['usage'], 'errors': result['errors'],
                     'unreviewed': result['unreviewed']}
@@ -1585,7 +1588,8 @@ class Backend:
 
         def run(job):
             job.update(count=len(items))
-            result = self.analyst.explain_items(items, client, s['ai'].get('anonymize_paths', True), use_cache)
+            result = self.analyst.explain_items(items, client, s['ai'].get('anonymize_paths', True), use_cache,
+                                                 cancel=job.cancel, max_requests=request_limit(s['ai'].get('max_requests')))
             by_id = {i['id']: result['items'].get(i['key']) for i in items}
             # kept like the check-up's answers, so the page shows them again after switching away
             shared = {'startup': self.startup_ai, 'apps': self.app_ai, 'services': self.service_ai}[kind]
@@ -1848,14 +1852,15 @@ class Backend:
                     if excerpt:
                         f['excerpt'] = excerpt
             result = self.analyst.review_files(files, client, s['ai'].get('anonymize_paths', True),
-                                               max_requests=int(s['ai'].get('max_requests', 8)), cancel=job.cancel,
+                                               max_requests=request_limit(s['ai'].get('max_requests')), cancel=job.cancel,
                                                progress=lambda p: job.update(**p))
             answers.update(result['files'])
             if result['requests']:
-                sent = sum(1 for f in files if f.get('excerpt'))
-                self.oplog.add('ai', f'AI 查看 {len(files)} 个文件' + (f'（含 {sent} 个文档的开头内容）' if sent else ''),
+                submitted = set(result['sent'])
+                content = [f['path'] for f in files if f.get('excerpt') and f['path'] in submitted]
+                self.oplog.add('ai', f'AI 复核 {len(submitted)} 个文件' + (f'（含 {len(content)} 个文档的开头内容）' if content else ''),
                                details={'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5],
-                                        'content_files': [f['path'] for f in files if f.get('excerpt')]})
+                                        'content_files': content})
             return {'files': result['files'], 'usage': result['usage'], 'errors': result['errors']}
         return self.jobs.start('ai_review', run, group='ai')
 
@@ -2351,14 +2356,27 @@ class Backend:
     def m_settings_save(self, changes: dict):
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
+        changes = {k: v for k, v in changes.items() if k != 'model_profiles'}
         if isinstance(changes.get('ai'), dict):
-            prior = self.settings.get()['ai']
+            settings = self.settings.get()
+            prior = settings['ai']
             edits = dict(changes['ai'])
+            if 'max_requests' in edits:
+                edits['max_requests'] = request_limit(edits['max_requests'])
             service = edits.get('preset', prior['preset'])
             if not isinstance(service, str) or service not in ai_client.PRESET_BY_ID:
                 raise UserError('未知的模型服务')
             preset = ai_client.PRESET_BY_ID[service]
             if service != prior['preset']:
+                fields = ('base_url', 'model', 'json_mode')
+                profiles = {row['preset']: {key: row[key] for key in fields if key in row}
+                            for row in settings['model_profiles'] if isinstance(row, dict)
+                            and isinstance(row.get('preset'), str) and row['preset'] in ai_client.PRESET_BY_ID}
+                profiles[prior['preset']] = {key: prior[key] for key in fields}
+                for key, value in profiles.pop(service, {}).items():
+                    if isinstance(value, type(prior[key])):
+                        edits.setdefault(key, value)
+                changes['model_profiles'] = [dict(preset=name, **entry) for name, entry in profiles.items()]
                 edits.setdefault('base_url', preset['base_url'])
                 edits.setdefault('model', (preset.get('models') or [''])[0])
                 edits.setdefault('protocol', preset['protocol'])
@@ -2384,6 +2402,8 @@ class Backend:
                 changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
                 edits['send_file_content'] = False
         s = self.settings.update(changes)
+        if 'ai' in changes:
+            self.cache.select(s['ai'])
         if 'excluded_paths' in changes:
             self._refresh_exclusions()
         return self._public_settings(s)
@@ -2398,8 +2418,17 @@ class Backend:
             raise UserError('服务地址已经变化，请再次核对后保存密钥')
         if key and not ai['base_url']:
             raise UserError('请先填写完整的接口地址，再保存密钥')
-        self.settings.set_secret('ai_key:' + preset, (key or '').strip(), ai=ai)
+        value = (key or '').strip()
+        if value != self.settings.get_secret('ai_key:' + preset, ai=ai):
+            # Do not carry a previous account's consent over to a replacement key.
+            self.settings.update({'ai_check_on_start': False, 'checkup': {'use_ai': False},
+                                  'ai': {'send_file_content': False}})
+        self.settings.set_secret('ai_key:' + preset, value, ai=ai)
         return bool(self.settings.get_secret('ai_key:' + preset, ai=ai))
+
+    def m_save_model_key(self, preset: str, key: str, base_url: str):
+        self.m_set_api_key(preset, key, base_url)
+        return self._public_settings(self.settings.get())
 
     def m_has_api_key(self, preset: str):
         return self.settings.has_secret('ai_key:' + str(preset))
@@ -2453,6 +2482,31 @@ class Backend:
             return self.ai_health.test()
         except ai_client.AIError as exc:
             raise UserError(f'测试失败：{exc}') from None
+
+    def m_ai_sample_preview(self):
+        # The bridge never accepts sample paths, custom prompts or user-supplied model credentials.
+        client = self._client()
+        return {'groups': review_sample.examples(), 'model': client.model, 'signature': client.cache_scope,
+                'simulated': self.sandbox is not None}
+
+    def m_ai_sample_review(self, signature: str):
+        client = self._client()
+        if not signature or signature != client.cache_scope:
+            raise UserError('模型连接已更改，请重新核对示例和接收方')
+
+        def run(job):
+            job.update(message='正在复核 3 组虚构副本，不读取磁盘文件')
+            result = review_sample.review(self.analyst, client, job.cancel)
+            if result['requests']:
+                self.oplog.add('ai', '用虚构文件试用 AI 复核', details={
+                    'model': client.model, 'usage': result['usage'], 'answered': result['answered'],
+                    'total': result['total'], 'errors': result['errors'][:2]})
+            fsops.check_cancel(job.cancel)
+            return result
+        return self.jobs.start('ai_sample_review', run, group='ai')
+
+    def m_ai_cache_info(self):
+        return self.cache.summary()
 
     def m_ai_clear_cache(self):
         self.cache.clear()

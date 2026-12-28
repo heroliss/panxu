@@ -406,6 +406,8 @@
     }
     if (!aiReady) ai.appendChild(h('button.text-link', { type: 'button', disabled: busy, onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, '配置模型'));
     const aiDetails = ai.appendChild(disclosure('ai', '选择发送内容'));
+    if (aiReady) aiDetails.appendChild(h('p', `本次体检所有类别共用 ${init.settings.ai.max_requests} 次请求。命中缓存不占次数。`,
+      h('button.text-link', { type: 'button', onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, '调整上限')));
     const aiGrid = aiDetails.appendChild(h('div.checkup-ai-scopes'));
     for (const [key, title] of PX.checkupAIScopes) {
       const parent = PX.checkupScopeParent[key];
@@ -1051,7 +1053,9 @@
     if (state.plan && state.status === 'done') {
       const p = state.plan;
       if (p.resumed) c.appendChild(PX.notice('已保留提权前的检查结果，新增或范围变化的项目需要重新勾选。空间统计仍可能有访问受限的位置。', 'info'));
-      if (p.ai?.errors?.length) c.appendChild(PX.notice('部分 AI 复核未完成。' + p.ai.errors[0], 'info'));
+      const receipt = PX.reviewReceipt(p.ai);
+      if (receipt) c.appendChild(receipt);
+      else if (p.ai?.errors?.length) c.appendChild(PX.notice('部分 AI 复核未完成。' + p.ai.errors[0], 'info'));
       if (!state.report || selectedItems().length) overview(c);
       toolCoverage(c);
       reviewPlan(c);

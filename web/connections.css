@@ -1,5 +1,37 @@
 /* Connection picker. Reuse the same surface/ink pairs as checkup results and dialogs. */
 #ai-model-settings { container-type: inline-size; }
+#ai-model-settings h2 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.connection-catalog + .connection-catalog { border-top: 1px solid var(--rule-2); margin-top: 15px; padding-top: 15px; }
+.connection-catalog p { margin: 4px 0 9px; }
+.connection-catalog .btn > svg { width: 15px; height: 15px; }
+.sample-groups { margin: 14px 0; border-block: 1px solid var(--rule); font-size: 13px; }
+.sample-groups section { padding: 13px 0 10px; }
+.sample-groups section + section { border-top: 1px solid var(--rule-2); }
+.sample-name, .sample-copy { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }
+.sample-name { margin-bottom: 5px; }
+.sample-name b { font-size: 14.5px; }
+.sample-copy { padding: 4px 0; }
+.sample-copy > span { flex: none; text-align: right; }
+.sample-copy .grow { min-width: 0; overflow-wrap: anywhere; line-height: 1.55; }
+.sample-path { font-family: Consolas, 'Microsoft YaHei UI', monospace; color: var(--ink-2); }
+.sample-judgment { font-weight: 600; color: var(--amber); }
+.sample-judgment[data-verdict=keep] { color: var(--verdigris); }
+.sample-judgment[data-verdict=delete] { color: var(--ink-2); }
+.sample-to { padding: 12px 14px; margin: 10px 0; border-radius: var(--r-m); background: var(--tint); overflow-wrap: anywhere; }
+.sample-to > * + * { margin-top: 3px; }
+.review-receipt { font-size: 13.5px; border-block: 1px solid var(--rule); margin: 0 0 16px; }
+.review-receipt summary, .review-receipt summary > span { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.review-receipt summary { cursor: pointer; color: var(--ink-2); padding: 11px 2px; list-style: none; }
+.review-receipt summary > span:first-child { flex: 1; }
+.review-receipt b { color: var(--ink); }
+.review-receipt svg { width: 17px; height: 17px; color: var(--cobalt); }
+.review-receipt[open] summary > svg { transform: rotate(90deg); }
+.receipt-body { padding: 4px 0 14px; }
+.receipt-body table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; margin: 10px 0; }
+.receipt-body :is(td, th) { text-align: right; padding: 6px 9px; border-bottom: 1px solid var(--rule-2); }
+.receipt-body th:first-child { text-align: left; }
+.receipt-body thead { color: var(--ink-2); background: var(--tint); }
+.receipt-body ul { margin: 9px 0; padding-left: 19px; line-height: 1.7; color: var(--ink-2); }
 .connection-choices { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
 .connection-choice { display: flex; align-items: center; text-align: left; min-width: 0; gap: 11px;
   padding: 13px 14px; border: 1px solid var(--rule); border-radius: var(--r-m); background: var(--sheet);

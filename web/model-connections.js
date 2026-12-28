@@ -3,15 +3,16 @@
   'use strict';
   const { h } = PX;
   const channels = [
-    ['api', 'gear', 'API 服务', '按服务商计费'],
-    ['local', 'drive', '本机模型', '连接这台电脑'],
-    ['chatgpt', 'spark', 'ChatGPT 订阅', '浏览器授权'],
+    ['api', 'gear', 'API 服务', 'DeepSeek、Claude 等'],
+    ['local', 'drive', '本机模型', 'Ollama、LM Studio 等'],
+    ['chatgpt', 'spark', 'ChatGPT 订阅', '在浏览器中授权'],
   ];
   const channel = (p) => p?.local ? 'local' : p?.requires_login ? 'chatgpt' : 'api';
-  const byPreset = new Map(), byChannel = new Map();
+  const byChannel = new Map();
   let subscription = null;
   let refreshAccounts = null;
   let catalog = null;
+  let readAfterLogin = '';
   const btn = (label, onclick, cls = '', attrs = {}) => h('button.btn' + cls, { type: 'button', onclick, ...attrs }, label);
   const openPage = async (page) => {
     try {
@@ -50,7 +51,7 @@
     }
     PX.modal({ title: '已连接 ChatGPT 订阅', body: h('div',
       h('p', '在盘序中测试模型或使用 AI 时，符合条件的请求会计入你的 ChatGPT 套餐或点数。'),
-      h('p', '请先选择模型。普通体检可以完全在本机进行，启用 AI 复核才会向模型发送对应摘要。'),
+      h('p', '盘序会读取你可用的模型。选好模型后，可用虚构文件试复核。普通体检可以完全在本机进行。'),
       usage()), actions: [{ label: '知道了', kind: 'primary' }] });
   }
 
@@ -88,8 +89,12 @@
       if (current.preset === 'chatgpt') {
         const account = loggingIn ? result.selected : current.chatgpt_account;
         const changed = loggingIn || account === ident;
-        if (changed) await save({ ai: { chatgpt_account: account, model: '' },
-          ai_check_on_start: false, checkup: { use_ai: false } });
+        const same = loggingIn && account === current.chatgpt_account &&
+          subscription.some((a) => a.id === account && a.enabled);
+        if (changed && !same && !await save({ ai: { chatgpt_account: account, model: '' },
+          ai_check_on_start: false, checkup: { use_ai: false } })) return;
+        if (same && !await save({ ai: { chatgpt_account: account } })) return;
+        if (loggingIn && subscription.some((a) => a.id === account && a.enabled)) readAfterLogin = account;
       }
       if (active()) redraw();
       if (result.welcome) welcome();
@@ -112,6 +117,7 @@
           }
         });
         holder.appendChild(field('ChatGPT 账号', h('div.inline', account,
+          selected?.enabled && !selected.paused ? btn(init.sandbox ? '模拟重新授权' : '重新授权', () => run('chatgpt_login', selected.id), '.quiet') : null,
           selected?.signed_in ? btn('退出', () => run('chatgpt_logout', selected.id), '.quiet') : null)));
       }
       const login = (id, label) => btn(label, () => run('chatgpt_login', id), '.siwc',
@@ -163,24 +169,36 @@
     };
     const switchTo = async (next) => {
       if (!next || next.id === ai.preset) return;
-      const current = init.settings.ai;
-      byPreset.set(current.preset, { base_url: current.base_url, model: current.model, json_mode: current.json_mode });
-      byChannel.set(mode, current.preset);
-      const row = { preset: next.id, protocol: next.protocol, model: next.models?.[0] || '',
-        base_url: next.base_url, json_mode: next.json_mode, ...byPreset.get(next.id) };
-      if (!await save({ ai: row })) return;
+      byChannel.set(mode, init.settings.ai.preset);
+      if (!await save({ ai: { preset: next.id } })) return;
       catalog = null;
       redraw();
       PX.toast('已切换服务。启动检测、体检 AI 复核和读取文档权限已关闭');
     };
+    const directory = () => {
+      const row = (p) => btn([p.name, p.id === ai.preset ? PX.icon('check') : null], async () => {
+        dialog.close();
+        await switchTo(p);
+      }, '.small', { 'aria-pressed': String(p.id === ai.preset) });
+      const section = (id, title, help) => h('section.connection-catalog', h('b', title), h('p.small.muted', help),
+        h('div.connection-picks', available(id).map(row)));
+      const dialog = PX.modal({ title: '选择适合你的连接方式', body: h('div',
+        section('api', '有 API Key', '按服务商的 API 规则计费。Claude 的月订阅不能直接在第三方应用登录。'),
+        section('local', '电脑上已运行模型服务', '只连接本机地址。使用本地权重并关闭服务的云端转发，才可离线推理。'),
+        section('chatgpt', '有 ChatGPT 账号', '通过 OpenAI 的授权页选择账号和工作区。是否可用和额度以账号授权为准。'),
+        h('p.small.muted', '选择另一项会切换服务，并关闭启动检测、体检 AI 复核和读取文档权限。切换回来时可沿用上次的模型和地址。')),
+      actions: [{ label: '返回' }, { label: '用网页手动咨询', onClick: () => { dialog.close(); manual(); } }] });
+    };
+    pane.querySelector('h2')?.appendChild(btn('查看全部服务', directory, '.small.quiet'));
     pane.appendChild(h('div.connection-choices', { role: 'group', 'aria-label': '切换模型连接方式' },
       channels.filter(([kind]) => available(kind).length).map(([kind, icon, title, sub]) =>
         h('button.connection-choice', { type: 'button', 'aria-pressed': String(kind === mode),
           'aria-label': title, onclick: () => switchTo(available(kind).find((p) => p.id === byChannel.get(kind)) || available(kind)[0]) },
         PX.icon(icon), h('span', h('b', title), h('small', sub)), kind === mode ? PX.icon('check') : null))));
-    const hint = plan ? '由 OpenAI 提供云端推理，符合条件的调用计入 ChatGPT 套餐或点数。盘序不会读取聊天记录。'
+    const hint = plan ? '由 OpenAI 提供云端推理，计入可用的 ChatGPT 套餐或点数。盘序不会读取聊天记录。'
       : local ? '只连接本机回环地址。请先启动服务并加载模型，如要离线使用，请确认模型未转发到云端。'
-        : '使用服务商提供的 API Key。ChatGPT 和 Claude 网页订阅与 API 额度分开。';
+        : preset.id === 'anthropic' ? 'Claude API 需要单独的 API Key。仅有 Claude 月订阅时，可用下方的“手动咨询”。'
+          : '使用服务商提供的 API Key。ChatGPT 和 Claude 网页订阅与 API 额度分开。';
     pane.appendChild(h('div.connection-intro', init.sandbox ? '演练使用模拟账号和回答。请勿输入真实密钥。' : hint));
     if (plan) {
       accountPicker({ pane, ai, init, save, redraw, field, message });
@@ -205,11 +223,18 @@
       keyBtn.textContent = key.value.trim() || !init.has_key ? '保存密钥' : '清除密钥';
     };
     let typedFor = '';
+    const saveKey = async (value) => {
+      const saved = await PX.api.call('save_model_key', { preset: ai.preset, key: value, base_url: init.settings.ai.base_url });
+      if (!current()) return;
+      Object.assign(init, saved);
+      syncSwitches();
+      message('更换密钥后，启动检测、体检 AI 复核和读取文档权限默认关闭。');
+    };
     const persistKey = async () => {
       const value = key.value.trim();
       if (plan || !value) return true;
       if (!current() || !typedFor || typedFor !== url.value.trim()) throw new Error('地址有变化，请核对接口后重新填写密钥');
-      init.has_key = await PX.api.call('set_api_key', { preset: ai.preset, key: value, base_url: init.settings.ai.base_url });
+      await saveKey(value);
       key.value = '';
       refreshKey();
       await PX.aiStatus?.refresh();
@@ -223,7 +248,7 @@
           PX.toast(init.sandbox ? '演练输入仅在本次会话有效' : '已为此接口加密保存密钥');
         } else if (init.has_key && await PX.confirm({ title: '清除已保存的密钥', ok: '清除',
           body: h('div', '将从本机移除此地址的密钥，不会注销服务商账号。', h('p.mono-path', init.settings.ai.base_url)) })) {
-          init.has_key = await PX.api.call('set_api_key', { preset: ai.preset, key: '', base_url: init.settings.ai.base_url });
+          await saveKey('');
           await PX.aiStatus?.refresh();
           redraw();
         } else if (!init.has_key) key.focus();
@@ -264,7 +289,7 @@
         pane.appendChild(endpoint);
         pane.appendChild(h('details.connection-extra', { open: init.has_key }, h('summary', '服务要求密钥时填写'), secret));
       } else {
-        if (ai.preset === 'custom') pane.appendChild(endpoint);
+        if (ai.preset === 'custom' || ai.base_url !== preset.base_url) pane.appendChild(endpoint);
         else advancedEndpoint = endpoint;
         pane.appendChild(secret);
       }
@@ -320,7 +345,7 @@
           }
           catalog = { signature: snapshot, rows: found };
           redraw();
-          document.querySelector('#ai-model-settings [aria-label="模型"]')?.focus({ preventScroll: true });
+          if (!document.querySelector('.modal')) document.querySelector('#ai-model-settings [aria-label="模型"]')?.focus({ preventScroll: true });
         } catch (err) {
           if (plan) refreshAccounts?.();
           message(local ? `${err.message}。请确认服务已开启，端口与服务设置一致。` : err.message, true);
@@ -330,6 +355,10 @@
         init.sandbox ? '可读取演练模型列表，不会连接真实服务。'
           : local ? '只查询模型清单，无需先填写模型名。' : plan ? '从当前订阅可用的模型中选择，读取列表不会发送文件信息。' : '';
       pane.appendChild(field('模型', h('div.inline', model, fetch, list), h('span.model-select-help', modelTip)));
+      if (plan && readAfterLogin && readAfterLogin === ai.chatgpt_account) {
+        readAfterLogin = '';
+        queueMicrotask(() => { if (fetch.isConnected && current()) fetch.click(); });
+      }
       if (local && rows.length) {
         const picks = h('div.connection-picks', { role: 'group', 'aria-label': '快速选择本机模型' });
         const indicate = () => {
@@ -355,18 +384,23 @@
           PX.seg([['off', '关闭'], ['low', '低'], ['high', '高']], ai.thinking || 'low',
             async (v) => { await save({ ai: { thinking: v } }); redraw(); }), '仅用于「问 AI」。思考越多，等待越久，消耗的额度也可能越多。'));
       }
-      const test = btn('测试连接', async () => {
+      const runTest = async (example) => {
         try {
           if (!await persistUrl()) return;
           if (!model.value.trim()) { message('请先选择或填写模型名称', true); model.focus(); return; }
           if (!await selectModel(model.value.trim())) { message('模型名称未能保存，请检查设置。', true); return; }
           await persistKey();
           message('');
-          await PX.aiStatus.check();
+          if (example) await PX.tryReview();
+          else await PX.aiStatus.check();
         } catch (err) { PX.fail(err); }
-      }, plan && subscription?.find((a) => a.id === ai.chatgpt_account)?.pause_code === 429 ? '' : '.primary',
+      };
+      const limited = plan && subscription?.find((a) => a.id === ai.chatgpt_account)?.pause_code === 429;
+      const test = btn('测试连接', () => runTest(false), limited ? '' : '.primary',
       { 'data-ai-health-check': '' });
-      pane.appendChild(h('div.connection-test', PX.aiStatus?.panel(true), test));
+      pane.appendChild(h('div.connection-test', PX.aiStatus?.panel(true), test,
+        btn('用示例试复核', () => runTest(true), '', { disabled: !!limited,
+          title: limited ? '请先管理用量并测试连接' : '只用虚构副本测试模型，发送前可预览' })));
     }
     pane.appendChild(output);
     pane.appendChild(h('div.connection-manual', PX.icon('copy'),

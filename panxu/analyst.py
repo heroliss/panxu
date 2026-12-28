@@ -20,20 +20,25 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import tempfile
 import threading
 import time
 
 from . import fsops, paths
 from .ai_client import AIError, strip_thinking
 from .knowledge import Knowledge
+from .review_budget import ReviewBudget, request_limit
 
 VERDICTS = ('clean', 'keep', 'review', 'descend')
 VERDICT_LABELS = {'clean': '可清理', 'keep': '建议保留', 'review': '需要你确认', 'descend': '内容混合'}
 BATCH_SIZE = 12
 MAX_ROUNDS = 4
 CACHE_DAYS = 30
+CACHE_BYTES = 8 * 1024 * 1024
+CACHE_ROWS = 6000
 SUMMARY_FILE_CAP = 20000
 
 SPACE_SYSTEM_PROMPT = """你是 Windows 磁盘清理专家。你会收到若干目录的摘要：路径（用户名已替换为 %USERPROFILE% 等变量）、总大小、文件数、最近修改时间、最大的子目录、文件类型分布和最大的几个文件。请逐个判断能否清理。
@@ -155,6 +160,8 @@ DUPS_SYSTEM_PROMPT = """你在帮一位普通用户处理重复文件。每一�
 DUP_VERDICTS = ('delete', 'careful', 'keep')
 DUP_VERDICT_LABELS = {'delete': '更推荐删除', 'careful': '删前确认', 'keep': '建议保留'}
 DUP_BATCH = 12
+DUP_COPIES = 48
+DUP_PATH_CHARS = 12_288
 
 
 def _numbered(rows, field, count):
@@ -281,11 +288,63 @@ class VerdictCache:
         self.path = path
         self._lock = threading.RLock()  # clear() saves while holding it
         self._generation = 0
+        self._scope = ''
+        self._dirty = False
+        self.data = {}
         try:
-            with open(path, encoding='utf-8') as fh:
-                self.data = json.load(fh)
-        except (FileNotFoundError, ValueError, OSError):
-            self.data = {}
+            with open(path, 'rb') as fh:
+                raw = fh.read(CACHE_BYTES + 1)
+            parsed = json.loads(raw) if len(raw) <= CACHE_BYTES else None
+            if isinstance(parsed, dict):
+                self.data = parsed
+                self._prune()
+            else:
+                self._dirty = True
+        except (FileNotFoundError, OSError):
+            pass
+        except (ValueError, RecursionError):
+            self._dirty = True
+
+    def select(self, ai):
+        """Partition by model and local account. Do not put credentials or raw paths in lookup keys."""
+        settings = [ai.get(k) for k in ('preset', 'base_url', 'model', 'protocol')]
+        if ai.get('preset') == 'chatgpt':
+            settings.append(ai.get('chatgpt_account'))
+        scope = hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+        with self._lock:
+            if scope != self._scope:
+                self._generation += 1
+                self._scope = scope
+
+    def _key(self, key):
+        if not self._scope:
+            return key.lower()
+        return 'v2:' + hashlib.sha256((self._scope + key.lower()).encode('utf-8', 'surrogatepass')).hexdigest()
+
+    @staticmethod
+    def _valid(row, now):
+        if not isinstance(row, dict):
+            return False
+        stamp = row.get('time')
+        return isinstance(stamp, (int, float)) and now - CACHE_DAYS * 86400 <= stamp <= now + 300
+
+    def _prune(self):
+        now = time.time()
+        rows = [(key, row) for key, row in self.data.items() if self._valid(row, now)]
+        if len(rows) > CACHE_ROWS:
+            rows = sorted(rows, key=lambda x: x[1]['time'])[-CACHE_ROWS:]
+        if len(rows) != len(self.data):
+            self.data = dict(rows)
+            self._dirty = True
+
+    def summary(self):
+        with self._lock:
+            self._prune()
+            try:
+                size = os.path.getsize(self.path)
+            except OSError:
+                size = 0
+            return {'entries': len(self.data), 'bytes': size, 'days': CACHE_DAYS, 'limit': CACHE_BYTES}
 
     def generation(self) -> int:
         with self._lock:
@@ -293,10 +352,12 @@ class VerdictCache:
 
     def get(self, key: str, size: int | None = None) -> dict | None:
         with self._lock:
-            row = self.data.get(key.lower())
-        if not row or time.time() - row.get('time', 0) > CACHE_DAYS * 86400:
+            row = self.data.get(self._key(key))
+        if not self._valid(row, time.time()):
             return None
         if size is not None and row.get('size'):
+            if type(row['size']) is not int or row['size'] < 0:
+                return None
             ratio = size / max(1, row['size'])
             if ratio < 0.5 or ratio > 2:
                 return None  # changed a lot since the model looked at it
@@ -306,23 +367,46 @@ class VerdictCache:
         with self._lock:
             if generation is not None and generation != self._generation:
                 return
-            self.data[key.lower()] = {**value, 'time': time.time()}
+            self.data[self._key(key)] = {**value, 'time': time.time()}
+            self._dirty = True
 
     def clear(self):
         with self._lock:
             self._generation += 1
             self.data = {}
+            self._dirty = True
             self.save(strict=True)
 
     def save(self, strict=False, generation: int | None = None):
         with self._lock:
             if generation is not None and generation != self._generation:
                 return False
-            tmp = self.path + '.tmp'
+            self._prune()
+            if not self._dirty:
+                return True
+            tmp = None
             try:
-                with open(tmp, 'w', encoding='utf-8') as fh:
-                    json.dump(self.data, fh, ensure_ascii=False)
+                # Keep newest whole verdicts. Never truncate a duplicate group to make it fit.
+                pieces, remaining = [], CACHE_BYTES - 2
+                for key, value in sorted(self.data.items(), key=lambda x: x[1]['time'], reverse=True):
+                    try:
+                        piece = json.dumps({key: value}, ensure_ascii=False, allow_nan=False,
+                                           separators=(',', ':'))[1:-1].encode('utf-8')
+                    except (ValueError, TypeError, RecursionError):
+                        self.data.pop(key)
+                        continue
+                    if len(piece) + 1 > remaining:
+                        self.data.pop(key)
+                        continue
+                    pieces.append(piece)
+                    remaining -= len(piece) + 1
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(self.path) or '.', prefix='.panxu-cache-',
+                                                  suffix='.tmp', delete=False) as fh:
+                    tmp = fh.name
+                    fh.write(b'{' + b','.join(pieces) + b'}')
                 os.replace(tmp, self.path)
+                tmp = None
+                self._dirty = False
             except OSError as exc:
                 if strict:
                     raise
@@ -330,6 +414,9 @@ class VerdictCache:
                 # optional: keep the result in memory and retry at the next save.
                 logging.getLogger(__name__).warning('AI cache could not be saved; keeping results in memory: %s', exc)
                 return False
+            finally:
+                if tmp:
+                    fsops.remove_file(tmp, fsops.DeleteStats())
             return True
 
 
@@ -407,18 +494,25 @@ class Analyst:
     def _space_cached(self, scan, node) -> dict | None:
         path = scan.path_of(node)
         cached = self.cache.get(paths.anonymize(path, self.env), node.size)
-        if not cached:
+        if not cached or cached.get('verdict') not in VERDICTS:
+            return None
+        if cached.get('evidence') != self._space_evidence(node):
             return None
         if 'installed_app' in cached and cached.get('installed_app') != self.installed_app(path):
             return None
-        return cached
+        return self._clean_answer(cached, node)
+
+    @staticmethod
+    def _space_evidence(node):
+        # A workspace may replace a cache with documents of the very same size.
+        return [node.files, node.dirs, node.size, node.logical_size, node.mtime, node.changed, node.flags]
 
     def plan_run(self, scan, settings: dict, use_cache: bool = True) -> tuple[list, list]:
         """(this run's frontier folders, the ones left for the next run). Folders with a cached answer are
         always in this run (they cost nothing); the rest fill the run's capacity biggest first."""
         ai = settings['ai']
         min_size = int(ai.get('min_dir_mb', 0)) * 1024 * 1024
-        cap = self.capacity(max(1, int(ai.get('max_requests', 8))))
+        cap = self.capacity(request_limit(ai.get('max_requests')))
         now, later, fresh = [], [], 0
         for node in self.frontier(scan, min_size):
             if use_cache and self._space_cached(scan, node):
@@ -539,7 +633,9 @@ class Analyst:
         ai = settings['ai']
         anonymize = bool(ai.get('anonymize_paths', True))
         min_size = int(ai.get('min_dir_mb', 0)) * 1024 * 1024
-        budget = max(1, int(ai.get('max_requests', 8)))
+        budget = request_limit(ai.get('max_requests'))
+        client = ReviewBudget.for_job(client, budget, cancel)
+        initial = client.attempts
         now, later = self.plan_run(scan, settings, use_cache)
         queue = [(n, 1) for n, _ in now]
         results: dict[int, dict] = {}
@@ -565,9 +661,9 @@ class Analyst:
             queue = next_queue
             if not fresh:
                 continue
-            if requests >= budget:
+            if requests >= budget or client.exhausted:
                 for node, depth in fresh:
-                    results[node.id] = self._unanalysed(scan, node, '这次分析的请求用完了，「继续分析」时再看')
+                    results[node.id] = self._unanalysed(scan, node, client.stopped or '这次分析的请求用完了，「继续分析」时再看')
                     cut.append(node)
                 continue
             batch, rest = fresh[:BATCH_SIZE], fresh[BATCH_SIZE:]
@@ -599,7 +695,7 @@ class Analyst:
                 if raw_row is not None:
                     npath = scan.path_of(node)
                     self.cache.put(paths.anonymize(npath, self.env),
-                                   {**verdict, 'size': node.size, 'model': client.model,
+                                   {**verdict, 'size': node.size, 'model': client.model, 'evidence': self._space_evidence(node),
                                     'installed_app': self.installed_app(npath)}, generation=gen)
                 else:
                     cut.append(node)
@@ -609,7 +705,7 @@ class Analyst:
         suggestions = sorted(results.values(), key=lambda r: r['size'], reverse=True)
         left = later + cut
         return {'suggestions': suggestions, 'usage': client.usage.as_dict(), 'errors': errors,
-                'requests': requests, 'budget': budget,
+                'requests': client.attempts - initial, 'budget': budget,
                 'remaining': {'count': len(left), 'size': sum(n.size for n in left)}}
 
     def _clean_answer(self, row: dict | None, node) -> dict:
@@ -622,7 +718,8 @@ class Analyst:
         look = [names[n.lower()] for n in (rows if isinstance(rows, list) else [])
                 if isinstance(n, str) and n.lower() in names][:5]
         try:
-            confidence = max(0.0, min(1.0, float(row.get('confidence', 0.5))))
+            confidence = float(row.get('confidence', 0.5))
+            confidence = max(0.0, min(1.0, confidence)) if math.isfinite(confidence) else 0.0
         except (TypeError, ValueError, OverflowError):
             confidence = 0.5
         return {'verdict': verdict, 'app': str(row.get('app') or '未知')[:40], 'reason': str(row.get('reason') or '')[:120],
@@ -664,18 +761,20 @@ class Analyst:
         kind_names = {'startup': '开机启动项', 'service': '系统服务', 'app': '已安装的程序'}
         # item2: startup items and services are asked again since they come with facts (ITEMS_SYSTEM_PROMPT 4-6)
         prefix = 'item:' if is_apps else 'item2:'
+        client = ReviewBudget.for_job(client, max_requests, cancel)
+        gen = self.cache.generation()
         out, pending = {}, []
         for item in items:
             cached = self.cache.get(prefix + item['key']) if use_cache else None
-            if cached:
+            if cached and cached.get('suggestion') in allowed:
                 out[item['key']] = {**cached, 'source': 'cache'}
             else:
                 pending.append(item)
         errors = []
         for n, start in enumerate(range(0, len(pending), 25)):
             fsops.check_cancel(cancel)
-            if max_requests is not None and n >= max_requests:
-                errors.append(f'请求次数到了上限，还有 {len(pending) - start} 项这次没有解释，可以在对应的页面里点「AI 解释」继续')
+            if client.exhausted or (max_requests is not None and n >= max_requests):
+                errors.append(client.stopped or f'请求次数到了上限，还有 {len(pending) - start} 项这次没有解释，可以在对应的页面里点「AI 解释」继续')
                 break
             batch = pending[start:start + 25]
             payload = []
@@ -707,10 +806,9 @@ class Analyst:
                 if not is_apps and suggestion != 'keep' and says_it_breaks(reason):
                     # 「可以禁用」 means nothing stops working; a reason saying the program then stops working is a keep
                     value.update(suggestion='keep', note='AI 自己说禁用会影响使用，按「建议保留」')
-                self.cache.put(prefix + item['key'], value)
+                self.cache.put(prefix + item['key'], value, generation=gen)
                 out[item['key']] = {**value, 'source': 'ai'}
-            self.cache.save()
-        self.cache.save()
+            self.cache.save(generation=gen)
         # a program open right now is in use, whatever an earlier (cached) answer said when it was closed
         for item in items:
             got = out.get(item['key'])
@@ -730,19 +828,21 @@ class Analyst:
         ``excerpt`` is present only when the user agreed to send document content this time.
         Returns {'files': {path: verdict}, 'usage', 'errors', 'requests'}.
         """
-        out, pending = {}, []
+        client = ReviewBudget.for_job(client, max_requests, cancel)
+        gen, initial = self.cache.generation(), client.attempts
+        out, pending, sent = {}, [], []
         for f in files:
             key = self._file_key(f)
             cached = self.cache.get(key) if use_cache else None
-            if cached:
+            if cached and cached.get('verdict') in FILE_VERDICTS:
                 out[f['path']] = {**cached, 'source': 'cache'}
             else:
                 pending.append(f)
         errors, requests = [], 0
         for start in range(0, len(pending), FILE_BATCH):
             fsops.check_cancel(cancel)
-            if requests >= max_requests:
-                errors.append('已达到本次分析的请求上限，剩下的文件没有发送')
+            if client.exhausted or requests >= max_requests:
+                errors.append(client.stopped or '已达到本次分析的请求上限，剩下的文件没有发送')
                 break
             batch = pending[start:start + FILE_BATCH]
             if progress:
@@ -765,6 +865,7 @@ class Analyst:
                     row['excerpt'] = f['excerpt']
                 payload.append(row)
             requests += 1
+            sent.extend(f['path'] for f in batch)
             try:
                 reply = client.complete_json(FILES_SYSTEM_PROMPT, '请判断这些文件：\n' + json.dumps(payload, ensure_ascii=False))
             except (AIError, ValueError) as exc:
@@ -781,10 +882,9 @@ class Analyst:
                 value = {'verdict': verdict, 'verdict_label': FILE_VERDICT_LABELS[verdict],
                          'what': str(row.get('what') or '')[:60], 'reason': str(row.get('reason') or '')[:120],
                          'with_content': bool(f.get('excerpt'))}
-                self.cache.put(self._file_key(f), value)
+                self.cache.put(self._file_key(f), value, generation=gen)
                 out[f['path']] = {**value, 'source': 'ai'}
-            self.cache.save()
-        self.cache.save()
+            self.cache.save(generation=gen)
         # Match the local guard even if the model or an older cache recommended removal.
         # Do not add internal metadata or any additional filenames to the request.
         for f in files:
@@ -792,10 +892,11 @@ class Analyst:
             if f.get('manual_reason') and got and got.get('verdict') == 'delete':
                 out[f['path']] = {**got, 'verdict': 'review', 'verdict_label': FILE_VERDICT_LABELS['review'],
                                   'reason': f['manual_reason']}
-        return {'files': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': requests}
+        return {'files': out, 'usage': client.usage.as_dict(), 'errors': errors,
+                'requests': client.attempts - initial, 'sent': sent}
 
     def review_duplicates(self, groups: list[dict], client, anonymize: bool = True, use_cache: bool = True,
-                          max_requests: int = 8, cancel=None, progress=None) -> dict:
+                          max_requests: int = 8, cancel=None, progress=None, *, save_cache=True) -> dict:
         """Which copy of each group is safer to delete (duplicates.find_duplicates groups, with ``place`` and
         ``refs``). Only paths, dates and 盘序's own findings are sent, never the files. A copy 盘序 found in use
         (a program's, or one its project mentions) is never 「更推荐删除」, whatever the model says.
@@ -804,23 +905,40 @@ class Analyst:
         """
         def shown(path):
             return paths.anonymize(path, self.env) if anonymize else path
+        client = ReviewBudget.for_job(client, max_requests, cancel)
+        initial = client.attempts
         gen = self.cache.generation()
         out, pending = {}, []
+        oversized = 0
         for g in groups:
+            fsops.check_cancel(cancel)
+            length = sum(len(f['path']) for f in g['files'])
+            if len(g['files']) > DUP_COPIES or length > DUP_PATH_CHARS:
+                oversized += 1
+                continue
             cached = self.cached_duplicates(g) if use_cache else None
             if cached:
                 out.update(cached)
             else:
-                pending.append(g)
-        errors, requests = [], 0
-        for start in range(0, len(pending), DUP_BATCH):
+                pending.append((g, length))
+        errors, requests, start = [], 0, 0
+        if oversized:
+            errors.append(f'{oversized} 组副本过多或路径过长，未拆开发送，请在本机逐份核对。')
+        while start < len(pending):
             fsops.check_cancel(cancel)
-            if requests >= max_requests:
-                errors.append('已达到本次分析的请求上限，剩下的重复文件没有发送')
+            if client.exhausted or requests >= max_requests:
+                errors.append(client.stopped or '已达到本次分析的请求上限，剩下的重复文件没有发送')
                 break
-            batch = pending[start:start + DUP_BATCH]
             if progress:
                 progress({'stage': 'ask', 'done': start, 'total': len(pending), 'requests': requests})
+            batch, count, chars = [], 0, 0
+            for g, length in pending[start:start + DUP_BATCH]:
+                count += len(g['files'])
+                chars += length
+                if count > DUP_COPIES or chars > DUP_PATH_CHARS:
+                    break
+                batch.append(g)
+            start += len(batch)
             payload = []
             for i, g in enumerate(batch):
                 copies = []
@@ -870,12 +988,14 @@ class Analyst:
                     errors.append('模型建议删除同组全部副本，已撤回这组建议，请逐份核对')
                     for f in g['files']:
                         out.pop(f['path'], None)
-                elif kept and not incomplete and len(kept) == len(g['files']):
+                elif save_cache and kept and not incomplete and len(kept) == len(g['files']):
                     self.cache.put(self._dup_key(g), {'copies': kept}, generation=gen)
             if missing:
                 errors.append(f'模型漏答或无法对应 {missing} 份副本，已保留为未评估。本组不采纳删除建议。')
-            self.cache.save(generation=gen)
-        return {'copies': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': requests,
+            if save_cache:
+                self.cache.save(generation=gen)
+        return {'copies': out, 'usage': client.usage.as_dict(), 'errors': errors, 'requests': client.attempts - initial,
+                'submitted': start,
                 'unreviewed': sum(f['path'] not in out for g in groups for f in g['files'])}
 
     def cached_duplicates(self, g: dict) -> dict:
@@ -890,7 +1010,12 @@ class Analyst:
         for f in g['files']:
             value = advice.get(paths.anonymize(f['path'], self.env))
             if isinstance(value, dict) and value.get('verdict') in DUP_VERDICTS:
-                out[f['path']] = {**value, 'source': 'cache'}
+                refs = f.get('refs') or {}
+                if value['verdict'] == 'delete' and (f.get('place') == 'program' or refs.get('count')
+                                                      or f.get('manual_reason') or refs.get('complete') is False):
+                    return {}
+                out[f['path']] = {'verdict': value['verdict'], 'verdict_label': DUP_VERDICT_LABELS[value['verdict']],
+                                  'reason': str(value.get('reason') or '')[:80], 'source': 'cache'}
         return out if len(out) == len(g['files']) and any(v['verdict'] != 'delete' for v in out.values()) else {}
 
     def _dup_key(self, g: dict) -> str:

@@ -17,6 +17,7 @@ is allowed (every path still goes through ``ProtectionPolicy``).
 """
 from __future__ import annotations
 
+import collections
 import glob
 import hashlib
 import json
@@ -27,11 +28,12 @@ import time
 import uuid
 
 from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
-from .analyst import DUP_BATCH, FILE_BATCH, newer_sibling
+from .analyst import DUP_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
+from .review_budget import ReviewBudget, request_limit
 from .scanner import (FLAG_CLOUD, FLAG_CONTENT_DAT, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_OTHER_DATA,
                       FLAG_PROGRAM, SpaceScan)
 
@@ -70,7 +72,7 @@ INFO_MIN = 1024 ** 3
 PERSONAL_PER_KIND = 80
 # your files smaller than this stay on 我的文件: in a cleanup plan they free nothing and only add a risk
 PLAN_MIN_FILE = 1024 * 1024
-DUPS_FOR_AI = 36   # groups of duplicates the check-up asks about (three requests)
+DUPS_FOR_AI = 36   # at most three requests for new groups, cache hits do not count
 # 「需要你确认」: the model cannot tell, so its confidence in saying so is no reason to clean (5 points, held)
 AI_REVIEW_SCORE = 50
 # every copy of a duplicates group chosen: that is deleting the file itself, not a spare copy (2 points)
@@ -376,6 +378,17 @@ def valuable_inside(node, depth: int = 4) -> str | None:
         if d < depth:
             stack.extend((c, d + 1) for c in n.children or ())
     return None
+
+
+def _managed_count(groups):
+    return sum(all(f.get('place') for f in g['files']) for g in groups)
+
+
+def _tool_only(group, managed):
+    """Only local evidence decides which sets need the dedicated comparison tool."""
+    files = group['files']
+    return ((managed > 40 and all(f.get('place') for f in files))
+            or all(f.get('place') == 'program' or (f.get('refs') or {}).get('count') for f in files))
 
 
 def cache_like(name: str) -> bool:
@@ -878,22 +891,15 @@ class PlanBuilder:
             return (dup_ai or {}).get(f['path'])
         groups = (dups or {}).get('groups', [])
 
-        def all_managed(group):
-            return all(f.get('place') for f in group['files'])
-
         # Large collections of matched components belong in the dedicated comparison
         # tool. Never propose hundreds of individual changes to a working installation.
-        managed = sum(all_managed(g) for g in groups)
-        def in_tool(group):
-            # A pair of required assets is still in use even if it is the only match on the drive.
-            return (managed > 40 and all_managed(group)) or all(f.get('place') == 'program' for f in group['files'])
-
-        tool_only = sum(in_tool(g) for g in groups)
+        managed = _managed_count(groups)
+        tool_only = sum(_tool_only(g, managed) for g in groups)
         if dups and 'stats' in dups:
             dups['stats']['review_in_tool'] = tool_only
         for g in groups:
             files = g['files']
-            if in_tool(g):
+            if _tool_only(g, managed):
                 self._claim(f['path'] for f in files)
                 continue
             if any(self._taken(f['path']) for f in files):
@@ -1129,7 +1135,8 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
     return {
         'title': f'{os.path.basename(first)} 等 {len(copies)} 份', 'size': removed_size,
         'logical_size': logical_size, 'count': len(remove),
-        'why': f'保留「{folder}」里的那份' + (f'等 {len(keepers)} 份' if len(keepers) > 1 else '') + f'，其余 {len(remove)} 份移到回收站',
+        'why': ('建议先保留所有副本，请逐份核对用途' if all(must_stay(f, f.get('ai')) for f in copies) else
+                f'保留「{folder}」里的那份' + (f'等 {len(keepers)} 份' if len(keepers) > 1 else '') + f'，其余 {len(remove)} 份移到回收站'),
         'effect': '内容还在保留的那份里，但用到被删那份的程序或工程可能会找不到它。' if score < 85 else '',
         'confidence': 0.9 if score >= 85 else 0.4, 'paths': [f['path'] for f in remove], 'keep': first,
         'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis,
@@ -1349,13 +1356,17 @@ def run(backend, job, options: dict | None = None) -> dict:
     if client is not None:
         stage('ai')
         anonymize = settings['ai'].get('anonymize_paths', True)
-        # as many file names as the request budget holds (it was a fixed 120: half of the default budget)
-        budget = max(1, int(settings['ai'].get('max_requests', 8)))
-        files = backend.files_for_ai([f['id'] for f in findings], include_content=False)[:budget * FILE_BATCH] if scopes['files'] else []
+        # Apply limits after looking up cached answers, so later runs can reach the next batch.
+        budget = request_limit(settings['ai'].get('max_requests'))
+        client = ReviewBudget(client, budget, job.cancel)
+        files = backend.files_for_ai([f['id'] for f in findings], include_content=False) if scopes['files'] else []
         # duplicates that need judging: a copy in a program, a project or next to one (loose copies are clear)
-        unclear = [g for g in (backend.dups or {}).get('groups', []) if any(f.get('place') for f in g['files'])
-                   and not any(f.get('blocked') for f in g['files'])] \
-            if opts.get('duplicates', True) and scopes['duplicates'] else []
+        groups = (backend.dups or {}).get('groups', []) if opts.get('duplicates', True) and scopes['duplicates'] else []
+        managed = _managed_count(groups)
+        foreign_roots = other_account_roots(env) if groups else []
+        unclear = [g for g in groups if not _tool_only(g, managed) and any(f.get('place') for f in g['files'])
+                   and not any(f.get('blocked') or f.get('account') or
+                               any(paths.is_within(f['path'], root) for root in foreign_roots) for f in g['files'])]
         enabled = [i for i in startup_items if i['enabled']] if scopes['startup'] else []
         # programs (not runtimes or drivers: those stay) and third-party services, with what 盘序 checked about them
         app_items = []
@@ -1368,6 +1379,18 @@ def run(backend, job, options: dict | None = None) -> dict:
                                  ('dups', bool(unclear)), ('startup', bool(enabled)), ('apps', bool(app_items)),
                                  ('services', bool(service_items))) if on]
         ai_info['used'], ai_info['scopes'] = bool(steps), steps
+        ai_info.update(limit=budget, breakdown=[])
+
+        def allocate(name, cap=None):
+            return client.allocate(len(steps) - steps.index(name) - 1, cap)
+
+        def record(name, result, rows, remaining=0):
+            before = sum(row['requests'] for row in ai_info['breakdown'])
+            counts = collections.Counter(row.get('source') for row in rows)
+            ai_info['breakdown'].append({'scope': name, 'requests': client.attempts - before,
+                                         'answered': counts['ai'], 'cached': counts['cache'],
+                                         'remaining': max(0, remaining), 'errors': len(result['errors'])})
+            ai_info['errors'].extend(result['errors'])
 
         def ai_part(name, label, fraction=0.0, **extra):
             i = steps.index(name)
@@ -1377,54 +1400,57 @@ def run(backend, job, options: dict | None = None) -> dict:
             return f'已问 {p.get("requests", 0)} 次'
         if 'space' in steps:
             ai_part('space', '空间分析')
+            part_settings = {**settings, 'ai': {**settings['ai'], 'max_requests': allocate('space')}}
             result = backend.analyst.analyze_space(
-                scan, client, settings, cancel=job.cancel,
+                scan, client, part_settings, cancel=job.cancel,
                 progress=lambda p: ai_part('space', '空间分析', p.get('requests', 0) / max(1, p.get('budget', 1)), count=asked(p)))
             backend.ai_results = {s['node_id']: s for s in result['suggestions']}
             for s in result['suggestions']:
                 s['blocked'] = policy.reason(s['path'])
                 s['caution'] = policy.caution(s['path'])
-            ai_info['errors'] += result['errors']
+            record('space', result, result['suggestions'], result['remaining']['count'])
         if files:
             files_label = '我的文件（名称、位置、大小、日期、类别和判断依据）'
             ai_part('files', files_label)
             result = backend.analyst.review_files(
-                files, client, anonymize, max_requests=int(settings['ai'].get('max_requests', 8)), cancel=job.cancel,
+                files, client, anonymize, max_requests=allocate('files'), cancel=job.cancel,
                 progress=lambda p: ai_part('files', files_label, p.get('done', 0) / max(1, p.get('total', 1)),
                                            count=f'{p.get("done", 0)} / {p.get("total", 0)} 个文件'))
             file_ai = result['files']
             file_answers.update(file_ai)
-            ai_info['errors'] += result['errors']
+            record('files', result, file_ai.values(), len(files) - len(file_ai))
         if unclear:
             dups_label = '重复文件（路径、大小、日期、工程位置和引用统计）'
             ai_part('dups', dups_label)
-            dup_budget = min(budget, (DUPS_FOR_AI + DUP_BATCH - 1) // DUP_BATCH)
+            dup_budget = allocate('dups', (DUPS_FOR_AI + DUP_BATCH - 1) // DUP_BATCH)
             result = backend.analyst.review_duplicates(
-                unclear[:min(DUPS_FOR_AI, dup_budget * DUP_BATCH)], client, anonymize,
+                unclear, client, anonymize,
                 max_requests=dup_budget, cancel=job.cancel,
                 progress=lambda p: ai_part('dups', dups_label, p.get('done', 0) / max(1, p.get('total', 1))))
             backend.dup_ai.update(result['copies'])
-            ai_info['errors'] += result['errors']
+            record('dups', result, result['copies'].values(), sum(len(g['files']) for g in unclear) - len(result['copies']))
         if enabled:
             ai_part('startup', '开机启动项')
             items = backend.startup_items_for_ai(enabled)
-            result = backend.analyst.explain_items(items, client, anonymize, cancel=job.cancel, max_requests=budget)
+            result = backend.analyst.explain_items(items, client, anonymize, cancel=job.cancel, max_requests=allocate('startup'))
             startup_ai = {i['id']: result['items'].get(i['key']) for i in items if result['items'].get(i['key'])}
-            ai_info['errors'] += result['errors']
+            record('startup', result, result['items'].values(), len(items) - len(result['items']))
         if app_items:
             ai_part('apps', '已安装的应用（名称、发布者和使用情况）')
-            result = backend.analyst.explain_items(app_items, client, anonymize, cancel=job.cancel, max_requests=budget)
+            result = backend.analyst.explain_items(app_items, client, anonymize, cancel=job.cancel, max_requests=allocate('apps'))
             app_ai = {i['id']: result['items'][i['key']] for i in app_items if result['items'].get(i['key'])}
-            ai_info['errors'] += result['errors']
+            record('apps', result, result['items'].values(), len(app_items) - len(result['items']))
         if service_items:
             ai_part('services', '第三方服务（名称、程序和盘序查到的情况）')
-            result = backend.analyst.explain_items(service_items, client, anonymize, cancel=job.cancel, max_requests=budget)
+            result = backend.analyst.explain_items(service_items, client, anonymize, cancel=job.cancel, max_requests=allocate('services'))
             service_ai = {i['id']: result['items'][i['key']] for i in service_items if result['items'].get(i['key'])}
-            ai_info['errors'] += result['errors']
+            record('services', result, result['items'].values(), len(service_items) - len(result['items']))
+        ai_info['attempts'] = client.attempts
+        ai_info['errors'] = list(dict.fromkeys(ai_info['errors']))
         ai_info['usage'] = client.usage.as_dict()
         ai_info['model'] = client.model
-        if client.usage.requests:
-            backend.oplog.add('ai', f'一键体检：AI 复核（{client.usage.requests} 次请求）',
+        if client.attempts:
+            backend.oplog.add('ai', f'一键体检 · AI 复核（{client.attempts} 次请求）',
                               details={'usage': ai_info['usage'], 'model': client.model, 'errors': ai_info['errors'][:5]})
 
     fsops.check_cancel(job.cancel)  # the AI steps above may have been the last thing running

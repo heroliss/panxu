@@ -383,6 +383,16 @@ class AnalystTest(TempDirTest):
         saved = VerdictCache(os.path.join(self.tmp, 'cache.json'))  # what the next run finds on disk
         self.assertTrue(any(k.endswith('bigcache') for k in saved.data), 'the paid-for answer was kept')
 
+    def test_cache_rejects_equal_size_but_changed_evidence_and_invalid_confidence(self):
+        a = self.analyst()
+        a.analyze_space(self.scan, ScriptedClient(self.answer), self.settings)
+        folder = next(n for n in a.frontier(self.scan) if n.name == 'BigCache')
+        self.assertEqual(a._space_cached(self.scan, folder)['verdict'], 'clean')
+        folder.files += 1
+        self.assertIsNone(a._space_cached(self.scan, folder))
+        for confidence in ('nan', 'inf', float('-inf')):
+            self.assertEqual(a._clean_answer({'verdict': 'clean', 'confidence': confidence}, folder)['confidence'], 0)
+
     def test_budget_and_config_errors(self):
         a = self.analyst()
         a.frontier = lambda scan, min_size, limit=60: Analyst.frontier(a, scan, 1000, limit)
