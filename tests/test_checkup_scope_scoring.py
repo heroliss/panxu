@@ -672,6 +672,23 @@ class DuplicateScopeTest(TempDirTest):
 
 
 class ScoringTest(TempDirTest):
+    def test_content_dat_exception_is_for_a_confirmed_old_idea_cache_only(self):
+        env = self.posix_env()
+        policy = paths.ProtectionPolicy(env, allowed_roots=[self.tmp])
+        cases = ['JetBrains/IntelliJIdea2021.1/caches', 'JetBrains/IntelliJIdea2021.1/LocalHistory',
+                 'JetBrains/IntelliJIdea2020.3/caches', 'Unrelated/IntelliJIdea2021.1/caches']
+        for case in cases:
+            self.make(f'Users/alice/AppData/Local/{case}/content.dat', age_days=700)
+        self.make(f'Users/alice/AppData/Local/{cases[2]}/prefs.json', age_days=700)
+        tree = SpaceScan(env['LOCALAPPDATA']).run()
+        builder = checkup.PlanBuilder(policy, threshold=0)
+        for i, case in enumerate(cases):
+            path = os.path.normpath(os.path.join(env['LOCALAPPDATA'], case))
+            node = tree.find(path)
+            self.assertTrue(builder._folder_guards(path, node, None, []))
+            reason = builder._folder_guards(path, node, None, [], old_version=True)
+            self.assertEqual(reason is None, i == 0, case)
+
     def test_ai_folder_auto_selection_needs_cache_layout_and_only_known_files(self):
         env = self.posix_env()
         root = env['LOCALAPPDATA']
@@ -687,6 +704,7 @@ class ScoringTest(TempDirTest):
             'ArchiveCache': ['backup.tgz'],
             'AppCache': ['user.sqlite', 'log.log'],
             'LicenseCache': ['config.json', 'license.dat'],
+            'IndexCache': ['content.dat'],
             'DraftCache': ['unrecognised'],
         }
         for base, names in cases.items():

@@ -23,8 +23,9 @@ FLAG_CLOUD = 4      # contains cloud-only (online) files
 FLAG_PROGRAM = 8    # contains program files (.exe / .dll) somewhere below
 FLAG_EXCLUDED = 16  # part of this subtree was intentionally omitted
 FLAG_OTHER_DATA = 32  # at least one file is not recognisable as cache, log or temporary data
+FLAG_CONTENT_DAT = 64  # ambiguous unless confirmed as a specific old IDE cache
 PROGRAM_EXTS = ('.exe', '.dll')
-ROLLUP = FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_PROGRAM | FLAG_EXCLUDED | FLAG_OTHER_DATA
+ROLLUP = FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_PROGRAM | FLAG_EXCLUDED | FLAG_OTHER_DATA | FLAG_CONTENT_DAT
 _TEMP_EXTS = frozenset(('.cache', '.tmp', '.temp', '.log', '.dmp', '.etl'))
 
 
@@ -185,7 +186,9 @@ class SpaceScan:
                 ext = os.path.splitext(entry.name)[1].lower()
                 if ext in PROGRAM_EXTS:
                     node.flags |= FLAG_PROGRAM
-                if not node.flags & FLAG_OTHER_DATA and not _cache_candidate(file_path, ext):
+                if ext == '.dat' and entry.name.lower() == 'content.dat':
+                    node.flags |= FLAG_CONTENT_DAT
+                elif not node.flags & FLAG_OTHER_DATA and not _cache_candidate(file_path, ext):
                     node.flags |= FLAG_OTHER_DATA
                 slot = state.exts.get(ext)
                 if slot is None:

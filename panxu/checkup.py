@@ -32,7 +32,8 @@ from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_dup
                          verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
-from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_OTHER_DATA, FLAG_PROGRAM, SpaceScan
+from .scanner import (FLAG_CLOUD, FLAG_CONTENT_DAT, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_OTHER_DATA,
+                      FLAG_PROGRAM, SpaceScan)
 
 GROUPS = {'safe': '放心清理', 'review': '建议你看看', 'info': '仅供了解'}
 ACTIONS = {'delete': '永久删除', 'recycle': '移到回收站', 'disable': '禁用开机启动', 'service': '改为手动启动',
@@ -400,6 +401,16 @@ def _cache_review(node) -> list:
     return [node.files, node.dirs, node.size, node.logical_size, node.mtime, node.changed, node.flags]
 
 
+def _idea_index(path, node, env) -> bool:
+    """Only the exact index under the local versioned caches folder, never the IDE system directory."""
+    base = env.get('LOCALAPPDATA')
+    version, leaf = ntpath.split(path)
+    vendor, product = ntpath.split(version)
+    return bool(base and node.files == 1 and not node.dirs and leaf.lower() == 'caches'
+                and paths.key(vendor) == paths.key(ntpath.join(base, 'JetBrains'))
+                and re.fullmatch(r'intellijidea20[0-9]{2}\.[1-3]', product.lower()))
+
+
 def cache_changes(backend, reviews: dict, cancel) -> dict:
     """Check selected, previously eligible directories again, without reading file contents."""
     if not reviews:
@@ -412,7 +423,8 @@ def cache_changes(backend, reviews: dict, cancel) -> dict:
     scan = SpaceScan(targets, threads=2, skip=space_skip(backend.env, policy, backend.app_dirs)).run(cancel)
     for p in targets:
         node = scan.find(p)
-        if (not node or _cache_review(node) != reviews[p] or node.flags or not _cache_layout(p, node)
+        if (not node or _cache_review(node) != reviews[p] or node.flags & ~FLAG_CONTENT_DAT
+                or node.flags & FLAG_CONTENT_DAT and not _idea_index(p, node, backend.env) or not _cache_layout(p, node)
                 or valuable_inside(node) or policy.reason(p)):
             blocked[p] = '目录已变化或无法完整核对，已保留整个目录。请重新扫描后确认'
     return blocked
@@ -614,7 +626,7 @@ class PlanBuilder:
                 self._reserved_finders.add(rule.id)
                 self._claim(root for _, root, _ in rule_entries(rule, self.policy.env))
 
-    def _folder_guards(self, path: str, node, owner: str | None, basis: list[str]) -> str | None:
+    def _folder_guards(self, path: str, node, owner: str | None, basis: list[str], *, old_version=False) -> str | None:
         """Reasons a folder must not be pre-ticked whatever the score (also added to the basis)."""
         if getattr(node, 'flags', 0) & (FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_EXCLUDED):
             basis.append('目录没有完整检查：包含无权访问、排除、链接或云端内容，不能凭部分结果清理整个目录')
@@ -633,6 +645,11 @@ class PlanBuilder:
         if getattr(node, 'flags', 0) & FLAG_OTHER_DATA:
             basis.append('有文件无法从类型和位置确认是缓存、日志或临时数据，可能包含设置或个人资料')
             return '目录中可能混有需要保留的文件'
+        if getattr(node, 'flags', 0) & FLAG_CONTENT_DAT:
+            if not old_version or not _idea_index(path, node, self.policy.env):
+                basis.append('数据文件的用途无法确认，可能包含设置或个人资料')
+                return '数据文件需单独核对'
+            basis.append('仅包含旧版 IntelliJ IDEA 的缓存数据，未包含本地历史或配置')
         if owner and not cache_like(os.path.basename(path.rstrip('\\/'))):
             # the whole folder of an installed program also holds its settings, licence or templates;
             # only its cache-named sub-folders may be ticked
@@ -740,7 +757,7 @@ class PlanBuilder:
                         if self.policy.reason(location):
                             continue
                         basis = [f'旧版本「{n.name}」旁边有更新的版本「{newer}」', f'{_ago(n_changed, self.now)}没有修改过']
-                        hold = self._folder_guards(location, candidate, None, basis)
+                        hold = self._folder_guards(location, candidate, None, basis, old_version=True)
                         if not cache_like(candidate.name):
                             hold = hold or '旧版本数据可能包含设置或本地历史，需要你确认'
                         self.add({'id': _ident('dir', location), 'kind': 'paths', 'category': '旧版本数据', 'title': candidate.name,
