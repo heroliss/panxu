@@ -902,6 +902,16 @@ class CheckupTest(TempDirTest):
         self.assertTrue(os.path.exists(item['paths'][0]))
         self.assertEqual(report['failures'][0]['reason'], '位于你设置的排除目录中')
 
+    def test_ask_includes_only_the_selected_copys_flags(self):
+        path = os.path.join(self.sb.drive_roots[0], 'project', 'file.png')
+        self.backend.dups = {'groups': [{'files': [
+            {'path': path, 'place': 'project', 'place_root': 'private-root',
+             'refs': {'found': ['private-name.js'], 'count': 1, 'searched': 9, 'complete': False}},
+            {'path': 'private-sibling'}]}]}
+        ctx = self.backend._file_context(path, False)
+        self.assertEqual(ctx['duplicate']['references'], {'count': 1, 'searched': 9, 'complete': False})
+        self.assertNotIn('private-', json.dumps(ctx))
+
     def test_ask_builds_context_without_user_names(self):
         plan = self.checkup()
         item = next(i for i in plan['items'] if i['source'] == 'heuristic' or i['source'] == 'ai')
@@ -927,6 +937,34 @@ class CheckupTest(TempDirTest):
                                       target={'type': 'startup', 'id': 'hkcu_run:QuickViewHelper'}))
         self.assertTrue(startup['answer'])
         self.assertNotIn(leaked, self.model.requests[-1]['system'])
+
+    def test_advisor_document_scoped_to_current_permission_and_connection(self):
+        folder = os.path.join(self.backend.env['USERPROFILE'], 'Documents', 'sample-qa')
+        os.makedirs(folder)
+        path = os.path.join(folder, 'document.txt')
+        with open(path, 'w', encoding='utf-8') as out:
+            out.write('甲' * 800 + '尾部不得发送')
+        query = {'messages': [{'role': 'user', 'content': '简介'}], 'target': {'type': 'file', 'path': path},
+                 'include_content': True}
+        self.assertFalse(self.bridge.call('ai_ask', query)['ok'])
+        self.model.cache_scope = 'current'
+        self.backend.settings.update({'ai': {'send_file_content': True}})
+        with patch('panxu.insights.content_excerpt', side_effect=AssertionError('read too early')):
+            self.assertFalse(self.bridge.call('ai_ask', {**query, 'connection_signature': 'previous'})['ok'])
+        for _ in range(2):
+            result = self.wait(self.call('ai_ask', **query, connection_signature='current'))
+            self.assertFalse(result['cached'])
+            self.assertIn('甲' * 800, self.model.requests[-1]['system'])
+            self.assertNotIn('尾部不得发送', self.model.requests[-1]['system'])
+        self.backend.settings.update({'excluded_paths': [folder]})
+        with patch('panxu.insights.content_excerpt', side_effect=AssertionError('excluded')):
+            for kind in ('file', 'path'):
+                for content in (True, False):
+                    response = self.bridge.call('ai_ask', {**query, 'target': {'type': kind, 'path': path},
+                                                          'include_content': content})
+                    self.assertFalse(response['ok'])
+                    self.assertIn('排除', response['error'])
+        self.assertEqual(len(self.model.requests), 2)
 
     def test_file_content_needs_the_setting(self):
         self.checkup(use_ai=False)

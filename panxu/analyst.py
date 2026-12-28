@@ -924,11 +924,12 @@ class Analyst:
             raise ValueError('没有要发送的问题')
         model_id = str(getattr(client, 'model', '') or '')
         key = None
-        if len(turns) == 1:
-            digest = hashlib.sha1((model_id + '\n' + json.dumps(context, ensure_ascii=False, sort_keys=True) + '\n' +
+        if len(turns) == 1 and use_cache:
+            scope = str(getattr(client, 'cache_scope', '') or '')
+            digest = hashlib.sha1((scope + '\n' + model_id + '\n' + json.dumps(context, ensure_ascii=False, sort_keys=True) + '\n' +
                                    turns[0]['content']).encode('utf-8')).hexdigest()
             key = 'ask:' + digest
-            cached = self.cache.get(key) if use_cache else None
+            cached = self.cache.get(key)
             if cached and cached.get('answer'):
                 return {'answer': cached['answer'], 'cached': True, 'model': cached.get('model') or model_id,
                         'usage': {'requests': 0, 'input_tokens': 0, 'output_tokens': 0}}

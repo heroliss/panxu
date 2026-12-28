@@ -157,7 +157,9 @@ class Backend:
     def _client(self, purpose: str = 'classify'):
         signature, ai, key, _ = self.ai_health.configuration()
         try:
-            return self.ai_health.observe(self._model_client(ai, key, purpose), signature)
+            client = self._model_client(ai, key, purpose)
+            client.cache_scope = signature
+            return self.ai_health.observe(client, signature)
         except ai_client.AIError as exc:
             raise UserError(str(exc)) from None
 
@@ -1902,16 +1904,19 @@ class Backend:
         return self.plan
 
     # ------------------------------------------------------------------ 问 AI
-    def m_ai_ask(self, messages: list, target: dict | None = None, page: str = '', include_content: bool = False):
+    def m_ai_ask(self, messages: list, target: dict | None = None, page: str = '', include_content: bool = False,
+                 connection_signature: str = ''):
         if not isinstance(messages, list) or not messages:
             raise UserError('请输入问题')
-        context = self._ask_context(target if isinstance(target, dict) else {'type': 'global'}, str(page or ''),
-                                    bool(include_content))
         client = self._client('advise')
+        if connection_signature and connection_signature != getattr(client, 'cache_scope', ''):
+            raise UserError('模型连接已更改，请重新确认提问对象和内容。')
+        context = self._ask_context(target if isinstance(target, dict) else {'type': 'global'}, str(page or ''),
+                                    include_content is True)
 
         def run(job):
             try:
-                res = self.analyst.ask(client, context, messages)
+                res = self.analyst.ask(client, context, messages, use_cache='excerpt' not in context.get('about', {}))
                 return {**res, 'model': res.get('model') or client.model}
             except (ai_client.AIError, ValueError) as exc:
                 raise UserError(str(exc)) from None
@@ -1926,12 +1931,15 @@ class Backend:
         if self.sandbox is not None and not paths.is_within(path, self.sandbox.root):
             raise UserError('演练环境不会读取电脑上的真实文件')
         policy = self.policy()
+        if policy.is_excluded(path):
+            raise UserError('这个位置已排除，不会将它发给 AI')
         ctx = {'path': self._anon(path)}
         node = self.scan.find(path) if self.scan is not None and self.scan.complete else None
         if node is not None:
             ctx.update(type='文件夹', size=fmt_size(node.size), logical_size=fmt_size(node.logical_size),
                        size_basis='本机磁盘占用', files=node.files, modified=fmt_date(node.mtime),
-                       largest_subfolders=[[c.name, fmt_size(c.size)] for c in (node.children or ())[:8]])
+                       largest_subfolders=[[c.name, fmt_size(c.size)] for c in (node.children or ())[:8]
+                                           if not policy.is_excluded(self.scan.path_of(c))])
             hints = self.analyst.hints(node)
             if hints:
                 ctx['hints'] = hints
@@ -2005,6 +2013,9 @@ class Backend:
                 raise UserError('清理方案已更新，请重新打开')
             if item.get('account'):
                 raise UserError('这是其他账户的文件，盘序不会把它的名字或内容发给 AI')
+            policy = self.policy()
+            if any(policy.is_excluded(p) for p in item['paths']):
+                raise UserError('这个项目包含已排除的位置，不会将它发给 AI')
             ctx['about'] = {'type': '清理方案中的一项', 'title': item['title'], 'group': checkup.GROUPS[item['group']],
                             'action': checkup.ACTIONS[item['action']], 'source': checkup.SOURCES[item['source']],
                             'size': fmt_size(item['size'] or 0), 'what': item['what'], 'why': self._anon_text(item['why']),
@@ -2045,7 +2056,17 @@ class Backend:
             raise UserError('这是其他账户的文件，盘序不会把它的名字或内容发给 AI')
         if self.sandbox is not None and not paths.is_within(path, self.sandbox.root):
             raise UserError('演练环境不会读取电脑上的真实文件')
+        policy = self.policy()
+        if policy.is_excluded(path):
+            raise UserError('这个文件已排除，不会将它发给 AI')
         ctx = {'path': self._anon(path), 'type': paths.category_label(paths.category_of(path))}
+        # Only the selected copy's local flags. Never disclose its siblings or the sources mentioning it.
+        copy = next((f for group in (self.dups or {}).get('groups', []) for f in group['files']
+                     if f['path'] == path), None)
+        if copy:
+            refs = copy.get('refs') or {}
+            ctx['duplicate'] = {'place': copy.get('place'), 'requires_review': bool(copy.get('manual_reason')),
+                                'references': {k: refs[k] for k in ('complete', 'count', 'searched') if k in refs}}
         try:
             st = os.lstat(fsops.long_path(path))
             ctx.update(size=fmt_size(fsops.file_size(path, st)), logical_size=fmt_size(st.st_size),
@@ -2064,12 +2085,15 @@ class Backend:
         if include_content:
             if not self.settings.get()['ai'].get('send_file_content'):
                 raise UserError('设置中没有允许读取文档内容')
-            excerpt = insights.content_excerpt(path, 1200)
+            if policy.reason(path) or insights.file_caution(path):
+                raise UserError('这个文件受保护或需要特别留意，请取消读取文档内容后再提问')
+            excerpt = insights.content_excerpt(path, 800)
             if excerpt:
                 ctx['excerpt'] = excerpt
         return ctx
 
     def _global_context(self) -> dict:
+        policy = self.policy()
         out: dict = {'drives': [{'drive': d.get('letter') or d['root'], 'label': d['label'], 'total': fmt_size(d['total']),
                                  'free': fmt_size(d['free']), 'system': d['system']} for d in self.m_drives()]}
         if self.junk_rows:
@@ -2081,10 +2105,12 @@ class Backend:
                 nodes.append(child)
                 nodes.extend((child.children or ())[:5])
             nodes.sort(key=lambda n: -n.size)
-            out['largest_folders'] = [[self._anon(self.scan.path_of(n)), fmt_size(n.size)] for n in nodes[:10]]
+            out['largest_folders'] = [[self._anon(self.scan.path_of(n)), fmt_size(n.size)] for n in nodes[:10]
+                                      if not policy.is_excluded(self.scan.path_of(n))]
         if self.plan:
             out['cleanup_plan'] = [[self._anon_text(i['title']), checkup.GROUPS[i['group']], fmt_size(i['size'] or 0)]
-                                   for i in self.plan['items'] if not i.get('account')][:15]
+                                   for i in self.plan['items'][:15]
+                                   if not i.get('account') and not any(policy.is_excluded(p) for p in i['paths'])]
         return out
 
     # ------------------------------------------------------------------ 演练环境
