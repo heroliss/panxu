@@ -76,6 +76,20 @@ module.exports = (async () => {
   assert.strictEqual(b.banner.hidden, true);
   assert.strictEqual(b.banner.nodes.length, 0, 'ready state clears stale banner children');
 
+  const stop = fixture({ status: 'error', withBanner: true });
+  const links = [];
+  stop.PX.connections = { usage: (primary) => ({ primary }), openPage: (page) => links.push(page) };
+  Object.assign(stop.state, { preset: 'chatgpt', plan_limit: true });
+  await stop.PX.aiStatus.start();
+  assert.ok(stop.banner.nodes.some((n) => n.primary));
+  const limitAction = stop.prompts[0].actions.find((a) => a.kind === 'primary');
+  assert.strictEqual(limitAction.label, '管理用量');
+  assert.deepStrictEqual(links, []);
+  limitAction.onClick();
+  assert.deepStrictEqual(links, ['usage']);
+  stop.PX.aiStatus.update({ ...stop.state, plan_limit: false, state: 'ready' });
+  assert.strictEqual(stop.banner.nodes.length, 0);
+
   // Release updater: startup opt-out, chip visibility, manual check modal & ignore
   const upChip = { hidden: true, textContent: '', title: '' };
   b.PX.updater.mount({ appendChild: () => upChip });

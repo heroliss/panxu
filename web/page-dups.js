@@ -35,11 +35,7 @@
   async function askAI(groups) {
     if (!groups.length || PX.workBlocked()) return;
     const init = PX.state.init;
-    const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
-    if (!init.has_key && preset.needs_key !== false) {
-      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
-      return;
-    }
+    if (!PX.checkupAIReady(init)) return PX.configureModel();
     const reviewed = dup.result;
     const copies = groups.flatMap((g) => g.files);
     const ok = await PX.confirm({ title: '让 AI 看看这些副本', ok: '发送', wide: true, body: h('div',
@@ -485,7 +481,8 @@
             f.place || f.manual_reason || f.ai || PX.sizeDifference(f)
               ? h('div.dup-facts', PX.dupReferences.render(f, () => drawDups(true, f.path, true))) : null)),
           h('div.size.muted.small', '修改于 ' + fmt.date(f.mtime)),
-          PX.rowActions({ path: f.path, ask: () => PX.ask({ type: 'file', path: f.path }, fileName(f.path)) })));
+          PX.rowActions({ path: f.path, ask: f.account ? null
+            : () => PX.ask({ type: 'file', path: f.path }, fileName(f.path), f) })));
       }
       if (copies.length > limit(g)) {
         grp.appendChild(h('button.fold', { type: 'button', onclick: () => { dup.expanded.set(g.id, limit(g) + 40); drawDups(true); } },

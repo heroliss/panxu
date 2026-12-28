@@ -279,6 +279,7 @@
       const r = await PX.api.call('settings_save', { changes: { checkup: { [key]: value } } });
       PX.state.init.settings = r.settings;
       PX.state.init.has_key = r.has_key;
+      PX.state.init.has_login = !!r.has_login;
     } catch (e) { PX.fail(e); }
     state.savingOption = null;
     draw(true);
@@ -395,7 +396,8 @@
     const hideUser = init.settings.ai.anonymize_paths !== false;
     const ai = toggle('use_ai', 'spark', 'AI 复核', aiReady
       ? (ck.use_ai === false || !PX.checkupAIEnabled(ck) ? '本轮不用模型，只做本地检查。'
-        : init.settings.ai.preset === 'ollama' ? '使用已配置的 Ollama 模型复核摘要。' : '仅向模型发送选中类别的摘要，会消耗额度。')
+        : init.settings.ai.preset === 'chatgpt' ? '发送摘要至 OpenAI，使用 ChatGPT 订阅或点数。'
+          : init.presets?.find((p) => p.id === init.settings.ai.preset)?.local ? '向本机模型服务发送所选类别的摘要。' : '仅向模型发送选中类别的摘要，会消耗额度。')
       : '尚未配置模型，本地检查可正常使用。', !aiReady);
     if (aiReady && !hideUser && PX.checkupAIEnabled(ck)) {
       ai.appendChild(h('button.text-link.path-warning', { type: 'button', disabled: busy,
@@ -1070,7 +1072,8 @@
   }
   const waitingForPrograms = () => items().some((it) => it.status === 'pending' && it.blocked && it.blocked.startsWith('请先关闭'));
 
-  PX.home = { state, checkup, adopt, applyRunning, waitingForPrograms, reload };
+  PX.home = { state, checkup, adopt, applyRunning, waitingForPrograms, reload,
+    selectedImpact: () => state.plan ? PX.planImpact(selectedItems()) : null };
   // the tool pages may have cleaned something since: always take the plan's current statuses
   PX.pages.home = { render(container) { root = container; draw(); loadExisting(); } };
 })();

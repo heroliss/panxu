@@ -639,12 +639,7 @@
         actions: [{ label: '好的', kind: 'primary' }] });
       return;
     }
-    const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
-    if (preview.fresh && !init.has_key && preset.needs_key !== false) {
-      const go = await PX.confirm({ title: '先配置模型', body: h('div', 'AI 分析需要一个模型服务的 API Key。默认使用 DeepSeek，在设置中填写后即可使用。'), ok: '去设置' });
-      if (go) PX.go('settings', { top: true, section: 'ai' });
-      return;
-    }
+    if (preview.fresh && !PX.checkupAIReady(init)) return PX.configureModel();
     const list = h('div.confirm-list');
     for (const c of preview.candidates) list.appendChild(h('div.row', h('div.name.mono-path', c.shown_as), h('div.size', c.cached ? '有缓存' : fmt.bytes(c.size))));
     const reused = preview.candidates.length - preview.fresh;

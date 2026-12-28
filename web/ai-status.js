@@ -9,6 +9,7 @@
   const dismiss = () => { dismissed = bannerKey(); render(); };
   const problem = () => ['unconfigured', 'error'].includes(state?.state);
   const openSettings = () => PX.go('settings', { top: true, section: 'ai' });
+  const manageUsage = () => ({ label: '管理用量', kind: 'primary', onClick: () => PX.connections.openPage('usage') });
   const checkButton = () => h('button.btn.small', { type: 'button', 'data-ai-health-check': '',
     disabled: state?.state === 'checking', onclick: () => PX.aiStatus.check() }, '重新检测');
 
@@ -20,7 +21,11 @@
       chip.title = `${state.message}。点击查看模型连接状态`;
     }
     for (const el of document.querySelectorAll('[data-ai-health-panel]')) {
-      PX.clear(el).append(h('b', state.message), h('p', PX.state.init.sandbox ? '演练环境使用模拟连接结果，不验证真实模型服务。' : state.help), checkButton());
+      PX.clear(el).append(h('b', state.message), h('p', PX.state.init.sandbox
+        ? '演练环境使用模拟连接结果，不验证真实模型服务。' : state.state === 'untested'
+          ? '仅发送固定测试消息，可能消耗少量额度。' : state.help));
+      el.dataset.state = state.state;
+      if (!el.dataset.inline) el.appendChild(checkButton());
     }
     const banner = document.getElementById('ai-health-banner');
     if (banner) {
@@ -34,6 +39,7 @@
         banner.append(h('div.grow', h('b', heading),
           h('p', state.state === 'unconfigured' ? '可在本机完成体检和清理。配置模型后可选 AI 复核。'
             : state.state === 'checking' || state.help.includes('基础扫描') ? state.help : state.help + ' 当前仍可进行基础扫描。')),
+        ...(state.plan_limit ? [PX.connections.usage(true)] : []),
         h('button.btn.small', { type: 'button', onclick: openSettings }, '去设置'),
         ...(state.state !== 'unconfigured' ? [checkButton()] : []),
         h('button.btn.quiet.small', { type: 'button', onclick: dismiss, title: '本次收起，顶栏仍可查看连接状态' }, '收起'));
@@ -57,11 +63,12 @@
           : '暂时无法使用 AI 复核和问答。仍可在首页点击“仅本地检查”。'),
         h('p.small.muted', '同一问题确认后 24 小时内不重复弹窗。顶栏会继续显示连接状态。')),
       actions: [{ label: local ? '先用本地功能' : '暂时收起', kind: local ? 'primary' : '', onClick: dismiss },
-        { label: '去配置模型', kind: local ? '' : 'primary', onClick: openSettings }],
+        state.plan_limit ? manageUsage() : { label: '去配置模型', kind: local ? '' : 'primary', onClick: openSettings }],
       onClose: () => { PX.api.call('ai_health_ack', { signature }).catch(() => {}); } });
   }
 
   PX.aiStatus = {
+    signature: () => state?.signature || '',
     mount(bar) {
       chip = bar.appendChild(h('button.ai-health-chip', { type: 'button', onclick: () => {
         const s = state;
@@ -71,18 +78,23 @@
           h('p.small.muted', '连接检测只发送固定测试消息，不含文件名或内容，可能消耗少量模型额度。')),
         actions: [{ label: '关闭' },
           ...(s.state !== 'unconfigured' ? [{ label: '重新检测', disabled: s.state === 'checking', onClick: () => PX.aiStatus.check() }] : []),
-          { label: 'AI 与隐私设置', kind: 'primary', onClick: openSettings }] });
+          { label: 'AI 与隐私设置', kind: s.plan_limit ? '' : 'primary', onClick: openSettings },
+          ...(s.plan_limit ? [manageUsage()] : [])] });
       } }, 'AI 待验证'));
       render();
     },
     banner() { return h('div.ai-health-banner', { id: 'ai-health-banner', hidden: true, role: 'status' }); },
-    panel() { const el = h('div.ai-health-panel', { 'data-ai-health-panel': '' }); setTimeout(render); return el; },
+    panel(inline) { const el = h('div.ai-health-panel', { 'data-ai-health-panel': '', role: 'status',
+      dataset: { inline: inline ? '1' : '' } }); setTimeout(render); return el; },
     update(next) {
       if (!next) return;
       const changed = JSON.stringify(state) !== JSON.stringify(next);
       const previous = state;
       state = next;
-      if (changed) render();
+      if (changed) {
+        render();
+        if (state.preset === 'chatgpt' && state.state !== 'checking') PX.connections?.syncPlan?.();
+      }
       if (manual && previous?.state === 'checking' && ['ready', 'error', 'unconfigured'].includes(state.state)) {
         manual = false;
         PX.toast(state.message, state.state !== 'ready');
@@ -95,7 +107,7 @@
       dismissed = '';
       manual = true;
       try {
-        this.update(await PX.api.call('ai_health_check'));
+        this.update(await PX.api.call('ai_health_check', { manual: true }));
         if (manual && ['ready', 'error', 'unconfigured'].includes(state.state)) {
           manual = false; PX.toast(state.message, state.state !== 'ready');
         }

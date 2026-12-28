@@ -3,7 +3,6 @@
   'use strict';
   const { h } = PX;
   let root = null;
-  let models = [];
   let selected = 'general';
   const groups = [
     ['general', 'gear', '常规与外观', '管理启动权限、快捷方式和显示主题。'],
@@ -25,6 +24,8 @@
       const r = await PX.api.call('settings_save', { changes });
       PX.state.init.settings = r.settings;
       PX.state.init.has_key = r.has_key;
+      PX.state.init.has_login = !!r.has_login;
+      if (changes.excluded_paths) PX.dupReferences?.clear();
       announce('更改已保存');
       await PX.aiStatus?.refresh();
       return true;
@@ -76,7 +77,6 @@
     const init = PX.state.init;
     const s = init.settings;
     const ai = s.ai;
-    const preset = init.presets.find((p) => p.id === ai.preset) || init.presets[0];
     const lastStatus = root.querySelector('#settings-status')?.textContent;
     const c = PX.clear(root);
     const description = h('div.sub');
@@ -107,81 +107,24 @@
     '绿色免安装版默认不写系统快捷方式；按需生成后可直接从桌面或开始菜单启动，移动程序文件夹后再点一次即可更新指向。'));
 
     // ---- model
-    const sec1 = form.appendChild(h('section', { id: 'ai-model-settings' }, h('h2', 'AI 模型')));
-    if (PX.aiStatus) sec1.appendChild(PX.aiStatus.panel());
-    sec1.appendChild(field('启动检测', h('label.inline', PX.switchEl(s.ai_check_on_start !== false,
-      (e) => save({ ai_check_on_start: e.target.checked }), false, '启动时检测模型连接并提示问题'), h('span', '启动时检测模型连接并提示问题')),
-    '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量模型额度。'));
-    const presetSel = h('select', { 'aria-label': '模型服务' }, init.presets.map((p) => h('option', { value: p.id }, p.name)));
-    presetSel.value = ai.preset;
-    presetSel.addEventListener('change', async () => {
-      const p = init.presets.find((x) => x.id === presetSel.value);
-      models = [];
-      await save({ ai: { preset: p.id, base_url: p.base_url, protocol: p.protocol, json_mode: p.json_mode, model: (p.models || [])[0] || '' } });
-      try { init.has_key = await PX.api.call('has_api_key', { preset: p.id }); } catch (e) { /* ignore */ }
-      draw();
+    const sec1 = form.appendChild(h('section', { id: 'ai-model-settings' }, h('h2', '模型连接')));
+    const autoProbe = PX.switchEl(s.ai_check_on_start !== false, (e) => save({ ai_check_on_start: e.target.checked }),
+      false, '启动时检测模型连接并提示问题');
+    let autoReview;
+    const contentPermission = PX.switchEl(ai.send_file_content, (e) => save({ ai: { send_file_content: e.target.checked } }),
+      false, '读取文档内容');
+    PX.connections.render(sec1, save, draw, field, () => {
+      const updated = PX.state.init.settings;
+      autoProbe.querySelector('input').checked = updated.ai_check_on_start !== false;
+      contentPermission.querySelector('input').checked = !!updated.ai.send_file_content;
+      if (autoReview) autoReview.checked = updated.checkup.use_ai !== false;
     });
-    sec1.appendChild(field('服务', presetSel, preset.key_url ? h('span', '在服务商的控制台创建 API Key：', h('button.btn.quiet.small', { type: 'button',
-      onclick: () => PX.api.call('open_key_page', { preset: preset.id }).catch(PX.fail) }, '打开网页')) : null));
-    const url = h('input', { type: 'text', value: ai.base_url, 'aria-label': '接口地址', placeholder: 'https://…', spellcheck: 'false' });
-    url.addEventListener('change', async () => { if (await save({ ai: { base_url: url.value.trim() } })) PX.toast('接口地址已保存'); });
-    sec1.appendChild(field('接口地址', url));
-    const model = h('input', { type: 'text', value: ai.model, list: 'model-list', 'aria-label': '模型', spellcheck: 'false' });
-    model.addEventListener('change', async () => { if (await save({ ai: { model: model.value.trim() } })) PX.toast('模型名称已保存'); });
-    const listEl = h('datalist', { id: 'model-list' }, [...new Set([...(preset.models || []), ...models])].map((m) => h('option', { value: m })));
-    const fetchBtn = h('button.btn', { type: 'button', onclick: async () => {
-      fetchBtn.disabled = true;
-      try { models = await PX.api.call('ai_models'); PX.toast(`获取到 ${models.length} 个模型`); draw(); } catch (e) { PX.fail(e); }
-      fetchBtn.disabled = false;
-    } }, '获取模型列表');
-    sec1.appendChild(field('模型', h('div.inline', model, fetchBtn, listEl), models.length ? '可用：' + models.slice(0, 12).join('、') + (models.length > 12 ? ' 等' : '') : null));
-    const key = h('input', { type: 'password', 'aria-label': 'API Key', autocomplete: 'off',
-      placeholder: init.has_key ? '已保存（不显示）。输入新的 Key 可替换' : preset.needs_key === false ? '本地服务通常不需要' : '粘贴 API Key',
-      oninput: () => {
-        const hasInput = !!key.value.trim();
-        keyBtn.textContent = hasInput ? '保存' : init.has_key ? '清除已保存的 Key' : '保存';
-        keyBtn.classList.toggle('primary', hasInput);
-      } });
-    const keyBtn = h('button.btn', { type: 'button', onclick: async () => {
-      const val = key.value.trim();
-      if (!val && !init.has_key) { PX.toast('请先粘贴 API Key'); return; }
-      if (!val && init.has_key) {
-        const ok = await PX.confirm({ title: '清除 API Key', body: h('div', '确定要清除已保存的 API Key 吗？'), ok: '清除' });
-        if (!ok) return;
-      }
-      try {
-        init.has_key = await PX.api.call('set_api_key', { preset: ai.preset, key: val });
-        await PX.aiStatus?.refresh();
-        PX.toast(init.has_key ? 'API Key 已保存' : 'API Key 已清除');
-        draw();
-      } catch (e) { PX.fail(e); }
-    } }, init.has_key ? '清除已保存的 Key' : '保存');
-    sec1.appendChild(field('API Key', h('div.inline', key, keyBtn), '只保存在这台电脑上，用 Windows 账户加密。'));
-    const json = h('input', { type: 'checkbox', checked: !!ai.json_mode, onchange: (e) => save({ ai: { json_mode: e.target.checked } }) });
-    sec1.appendChild(field('JSON 模式', h('label.inline', json, h('span.small.muted', '让模型只输出 JSON。服务不支持时会自动关闭'))));
-    if (preset.thinking_toggle) {
-      sec1.appendChild(field('深度思考', PX.seg([['off', '关闭'], ['low', '低'], ['high', '高']], ai.thinking || 'low',
-        async (v) => { await save({ ai: { thinking: v } }); draw(); }),
-      '用于「问 AI」：「低」想得更周全，只慢一两秒；「高」更慢也更费额度。判断文件夹和文件时总是不思考：那是简短的结构化判断，思考会让一次体检慢很多，还可能被截断。'));
-    }
-    sec1.appendChild(field('读取文档内容', h('label.inline', PX.switchEl(ai.send_file_content, (e) => save({ ai: { send_file_content: e.target.checked } }), false, '读取文档内容'),
+    const privacy = form.appendChild(h('section', h('h2', '连接检测与文档权限')));
+    privacy.appendChild(field('启动检测', h('label.inline', autoProbe, h('span', '启动时检测模型连接并提示问题')),
+    '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量额度。更换服务、地址或订阅账号后默认关闭。'));
+    privacy.appendChild(field('读取文档内容', h('label.inline', contentPermission,
       h('span.small.muted', '允许把文档开头约 800 字发给模型，帮你判断文件是什么')),
-    '打开后每次发送前仍会单独询问，并列出会读取的文档。一键体检从不发送文件内容。'));
-    const testBtn = h('button.btn', { type: 'button', 'data-ai-health-check': '',
-      onclick: async () => {
-        if (!await save({ ai: { base_url: url.value.trim(), model: model.value.trim() } })) return;
-        if (key.value.trim()) {
-          try {
-            init.has_key = await PX.api.call('set_api_key', { preset: ai.preset, key: key.value.trim() });
-            key.value = '';
-            key.placeholder = '已保存（不显示）。输入新的 Key 可替换';
-            keyBtn.textContent = '清除已保存的 Key';
-            keyBtn.classList.remove('primary');
-          } catch (e) { PX.fail(e); return; }
-        }
-        await PX.aiStatus.check();
-      } }, '测试连接');
-    sec1.appendChild(field('', testBtn));
+    '每次读取前会单独询问。更换服务、地址或订阅账号后默认关闭。一键体检从不发送文件内容。'));
 
     // ---- analysis
     const sec2 = form.appendChild(h('section', h('h2', 'AI 分析')));
@@ -208,8 +151,9 @@
       } }, '去首页选择')));
     for (const [key, label, help] of [['space_scan', '分析磁盘空间', '统计体检范围内的磁盘占用，文件越多耗时越长；可随时停止'],
       ['duplicates', '查找重复文件', '比较所选位置中的文件内容，整盘扫描设有读取上限'], ['use_ai', '使用 AI 复核', '配置模型后，按首页选定的类别复核摘要，不发送文件内容']]) {
-      secCk.appendChild(field(label, h('label.inline', PX.switchEl(ck[key] !== false, (e) => save({ checkup: { [key]: e.target.checked } })),
-        h('span.small.muted', help))));
+      const toggle = PX.switchEl(ck[key] !== false, (e) => save({ checkup: { [key]: e.target.checked } }), false, label);
+      if (key === 'use_ai') autoReview = toggle.querySelector('input');
+      secCk.appendChild(field(label, h('label.inline', toggle, h('span.small.muted', help))));
     }
     const t = ck.auto_threshold === undefined ? 7 : ck.auto_threshold;
     secCk.appendChild(field('勾选门槛', PX.seg([[8, '稳妥 ≥ 8 分'], [7, '适中 ≥ 7 分'], [5, '积极 ≥ 5 分']], t,
@@ -274,7 +218,7 @@
       PX.revealButton(init.data_dir, '打开')),
     '设置、操作记录和 AI 缓存保存在这里。'));
     sec5.appendChild(field('许可', h('span.small', 'PolyForm Noncommercial 1.0.0，© 2026 Liss')));
-    const sections = { general: [launch, sec4], scope: [secCk, secMine], exclude: [sec3], ai: [sec1, sec2], about: [sec5] };
+    const sections = { general: [launch, sec4], scope: [secCk, secMine], exclude: [sec3], ai: [sec1, privacy, sec2], about: [sec5] };
     function pick(key) {
       selected = key;
       description.textContent = groups.find(([id]) => id === key)[3];

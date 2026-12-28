@@ -42,11 +42,7 @@
   async function askLarge(todo) {
     if (large.loading) return;
     const init = PX.state.init;
-    const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
-    if (!init.has_key && preset.needs_key !== false) {
-      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
-      return;
-    }
+    if (!PX.checkupAIReady(init)) return PX.configureModel();
     // the ones AI has not seen yet, biggest first, as many as the request budget holds
     const files = todo.slice(0, Math.max(1, init.settings.ai.max_requests) * 30);
     if (!files.length) { PX.toast('列表里的文件 AI 都看过了'); return; }
@@ -147,7 +143,7 @@
           PX.sizeDifference(f) ? h('div.small.muted', PX.sizeDifference(f)) : null,
           f.ai ? h('div.ai-note', h('span', f.ai.what), h('span.muted', f.ai.reason)) : null)),
         h('div.sub', f.category_label), h('div.size.muted.small', fmt.date(f.mtime)), h('div.size', fmt.bytes(f.size), PX.meter(f.size / largest)),
-        PX.rowActions({ path: f.path, ask: () => PX.ask({ type: 'file', path: f.path }, f.name) })));
+        PX.rowActions({ path: f.path, ask: f.account ? null : () => PX.ask({ type: 'file', path: f.path }, f.name, f) })));
     }
     const barEl = c.appendChild(h('div.actionbar'));
     function bar() {

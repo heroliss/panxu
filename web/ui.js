@@ -166,6 +166,17 @@
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
   PX.manualFile = (f) => !!(f.blocked || f.manual_only || f.manual_reason || f.account || f.disk_image
     || f.place || f.refs?.count || f.refs?.complete === false || (f.dup_files && PX.acrossDrives({ files: f.dup_files })));
+  PX.fileRiskNote = (file) => {
+    if (!file) return '';
+    if (file.blocked) return '此项受保护，请勿自行删除。';
+    if (file.place === 'program') return '程序可能从此路径加载这份文件。内容一样也要保留，建议通过所属程序管理。';
+    if (file.refs?.count) return '已找到同名引用。请保留并在原工程中确认实际依赖。';
+    if (file.refs?.complete === false) return '工程引用未完整核实。请先保留，未发现同名引用也不能排除动态加载。';
+    if (file.manual_reason) return file.manual_reason;
+    if (file.place) return '工程或构建过程可能依赖这份文件，建议先在原工程中确认。';
+    if (file.disk_image || file.account || file.manual_only) return '请单独核对用途和备份，暂时保留。';
+    return '';
+  };
   // Software updates and project rebuilds can remove managed copies. Keep an independent original.
   PX.bulkCopies = (copies, keepMode, byAI = false) => {
     const loose = copies.filter((f) => !PX.manualFile(f) && !['keep', 'careful'].includes(f.ai?.verdict));
@@ -743,7 +754,64 @@
     if (id === 'large') return [true, '已有结果 · 来自空间扫描', ''];
     return [null, '', ''];
   };
-  PX.checkupAIReady = (init) => !!(init.has_key || init.settings.ai.preset === 'ollama') && !!(init.settings.ai.model || '').trim();
+  PX.checkupAIReady = (init) => {
+    const ai = init.settings.ai;
+    const preset = init.presets?.find((p) => p.id === ai.preset);
+    if (!(ai.model || '').trim()) return false;
+    if (preset?.requires_login || ai.preset === 'chatgpt') return !!init.has_login;
+    return !!init.has_key || preset?.needs_key === false || ai.preset === 'ollama';
+  };
+  PX.configureModel = async () => {
+    const ai = PX.state.init.settings.ai;
+    const preset = PX.state.init.presets.find((p) => p.id === ai.preset);
+    const message = preset?.requires_login ? '请先授权使用 ChatGPT 订阅，并选择可用的模型。'
+      : preset?.local ? '请先启动本机模型服务，在设置中读取模型列表并选择模型。'
+        : '可以连接本机模型、授权使用 ChatGPT 订阅，或配置服务商的 API Key。';
+    if (await PX.confirm({ title: '先配置模型', body: h('div', message), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
+  };
+  // A strict allowlist of numeric counters. No paths, user-entered text, provider data or filenames.
+  PX.inquirySummary = (plan, dups, impact) => {
+    const space = plan?.coverage?.space;
+    const original = plan?.coverage?.duplicates;
+    const fresh = dups?.stats && (!plan || original?.superseded || (original?.scan_id && dups.stats.scan_id === original.scan_id));
+    const stats = fresh ? dups.stats : original?.superseded ? null : original;
+    const coverage = PX.referenceProgress(stats);
+    const lines = ['我在 Windows 上用盘序检查磁盘。请帮我判断下一步先核对什么，并解释风险。'];
+    const count = (name, value) => {
+      if (Number.isSafeInteger(value) && value >= 0) lines.push(`${name} ${value}${name.endsWith('组数') ? ' 组' : ''}`);
+    };
+    const bytes = (name, value) => {
+      if (Number.isSafeInteger(value) && value > 0) lines.push(`${name}约 ${PX.fmt.bytes(value)}`);
+    };
+    count('已统计文件数', space?.files);
+    count('空间检查无法读取的位置', space?.denied);
+    if (plan && impact) {
+      count('方案中已选的永久清理项数', impact.directCount);
+      bytes('其中可估算的直接释放量', impact.direct);
+      if (impact.unmeasured) count('另有无法估算的项目数', impact.unmeasured);
+      if (impact.binCount) count('已选移入回收站的项目数（不会立即释放空间）', impact.binCount);
+      bytes('移入回收站的文件合计', impact.bin);
+      if (impact.changes) count('已选的系统设置变更数', impact.changes);
+    }
+    count('已确认内容相同的组数', fresh ? dups.groups?.length ?? stats.groups : stats?.groups);
+    count('同大小候选数', stats?.candidates);
+    count('已核对的候选数', stats?.checked_files);
+    count('待比对候选文件数', stats?.deferred_files);
+    count('查重读取异常数', stats?.read_errors);
+    const issues = PX.readIssueTotals(stats);
+    if (issues?.before) count('其中列入候选前跳过的位置数', issues.before);
+    if (issues?.changed) count('其中已变化或消失的候选数', issues.changed);
+    count('工程引用在限定范围内查完的位置数', coverage?.done ?? stats?.reference_completed);
+    count('工程引用涉及位置数', stats?.reference_locations);
+    if (coverage?.partial) count('补查后仍有跳过项的位置数', coverage.partial);
+    if (coverage?.waiting) count('可继续补查的位置数', coverage.waiting);
+    if (Number.isSafeInteger(stats?.wasted) && stats.wasted > 0) {
+      lines.push(`每组留一份后其他副本合计约 ${PX.fmt.bytes(stats.wasted)}，其中可能包括需要保留的程序和工程文件。`);
+    }
+    if (lines.length === 1) lines.push('暂时没有可用的扫描统计，请先给出检查步骤。');
+    lines.push('请优先给出可撤销的做法。不要假设重复副本可以删除，缺少依据时说明还需核对什么。');
+    return lines.join('\n');
+  };
   PX.checkupAIEnabled = (options = {}) => options.use_ai !== false && PX.checkupAIScopes.some(([key]) =>
     options.ai_scopes?.[key] !== false && (!PX.checkupScopeParent[key] || options[PX.checkupScopeParent[key][0]] !== false));
 

@@ -114,7 +114,13 @@
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
   duplicates: { min_size_mb: 1 }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
-  let hasKey = true;
+  const previewKeys = new Set(['deepseek\nhttps://api.deepseek.com']);
+  const currentKey = () => [settings.ai.preset, settings.ai.base_url].join('\n');
+  const hasKey = () => previewKeys.has(currentKey());
+  const previewAccounts = [];
+  const hasLogin = () => settings.ai.preset === 'chatgpt' && previewAccounts.some((a) => a.id === settings.ai.chatgpt_account && a.enabled);
+  const readyAI = () => settings.ai.model && (settings.ai.preset === 'chatgpt' ? hasLogin()
+    : ['ollama', 'lmstudio', 'local'].includes(settings.ai.preset) || hasKey());
   let mockAIState = 'untested';
 
   const startup = [
@@ -292,7 +298,8 @@
       { stage: 'directory', reason: 'denied', path: 'C:\\示例软件\\受保护目录' },
       { stage: 'identity', reason: 'mtime', path: 'D:\\演示资料\\编辑中的文件.db' },
       { stage: 'sample', reason: 'missing', path: 'E:\\临时导出\\预览.tmp' },
-    ], stats: { files: 18233, groups: 6, wasted: 1.4 * GB + 719 * MB, seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
+    ], stats: { files: 18233, groups: 6, wasted: Math.round(1.4 * GB + 719 * MB), seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
+      managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1 },
       scan_id: String(++scanSerial), hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
       candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
       read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },
@@ -419,9 +426,9 @@
     update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return mockUpdate; },
     open_update_url: ({ kind }) => ({ url: kind === 'download' ? mockUpdate.download_url : mockUpdate.release_url, simulated: true }),
     create_shortcut: ({ where }) => ({ path: where === 'desktop' ? U + '\\Desktop\\盘序.lnk' : U + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\盘序.lnk', where }),
-    ai_health: () => ({ state: hasKey ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
-      message: !hasKey ? '请填写 API Key' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
-      help: hasKey && mockAIState === 'ready' ? '当前为模拟连接，不会请求真实模型。' : '配置并测试模型后，可使用 AI 分析和问 AI。',
+    ai_health: () => ({ state: readyAI() ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
+      message: !settings.ai.model ? '请选择模型' : !readyAI() ? '请先配置连接' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
+      help: readyAI() && mockAIState === 'ready' ? '当前为模拟连接，不会请求真实模型。' : '配置并测试模型后，可使用 AI 分析和问 AI。',
       notice_due: false }),
     ai_health_check: () => { mockAIState = 'ready'; return handlers.ai_health(); },
     ai_health_ack: () => handlers.ai_health(),
@@ -430,17 +437,17 @@
       const roots = PX.checkupDriveRoots(handlers.drives(), opts);
       const activeStages = stages.filter((s) => (s.id !== 'space' || opts.space_scan !== false)
         && (s.id !== 'dups' || opts.duplicates !== false) && (s.id !== 'apps' || opts.apps_services !== false)
-        && (s.id !== 'ai' || (PX.checkupAIEnabled(opts) && hasKey)));
+        && (s.id !== 'ai' || (PX.checkupAIEnabled(opts) && readyAI())));
       return job(40, () => {
       const t = settings.checkup.auto_threshold ?? 7;
       const scopeOf = (it) => ({ startup: 'startup', app: 'apps', service: 'services' }[it.kind] || 'space');
       const chosen = planItems.filter((it) => (opts.duplicates !== false || it.kind !== 'dup') && (!it.account || opts.other_accounts)
         && (opts.apps_services !== false || (it.kind !== 'app' && it.kind !== 'service'))
-        && (it.source !== 'ai' || (hasKey && PX.checkupAIEnabled(opts) && opts.ai_scopes?.[scopeOf(it)] !== false))
+        && (it.source !== 'ai' || (readyAI() && PX.checkupAIEnabled(opts) && opts.ai_scopes?.[scopeOf(it)] !== false))
         && !(it.paths || []).some((p) => !it.account && !p.startsWith(U) && !roots.some((r) => p.startsWith(r))));
       plan = { id: 'p' + Date.now(), created: now, threshold: t, options: opts, items: decide(JSON.parse(JSON.stringify(chosen)), t),
-        groups: planGroups, ai: { used: hasKey && PX.checkupAIEnabled(opts), enabled: PX.checkupAIEnabled(opts), errors: [], usage: { requests: 3 } } };
-      plan.ai.scopes = hasKey && PX.checkupAIEnabled(opts) ? PX.checkupAIScopes.filter(([key]) => opts.ai_scopes?.[key] !== false
+        groups: planGroups, ai: { used: !!readyAI() && PX.checkupAIEnabled(opts), enabled: PX.checkupAIEnabled(opts), errors: [], usage: { requests: 3 } } };
+      plan.ai.scopes = readyAI() && PX.checkupAIEnabled(opts) ? PX.checkupAIScopes.filter(([key]) => opts.ai_scopes?.[key] !== false
         && (key !== 'space' || opts.space_scan !== false) && (key !== 'duplicates' || opts.duplicates !== false)).map(([key]) => key === 'duplicates' ? 'dups' : key) : [];
       startupAI = plan.ai.scopes.includes('startup') ? Object.fromEntries(startup.filter((item) => item.enabled).map((item) => [item.id,
         { what: item.display_name, suggestion: 'keep', reason: '需要时可以在这里单独复核' }])) : {};
@@ -639,11 +646,14 @@
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
     drives: () => handlers.init().drives,
-    init: () => ({ version: '2.5.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey, sandbox,
+    init: () => ({ version: '2.5.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
       presets: [{ id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com', protocol: 'openai', models: ['deepseek-flash', 'deepseek-v4-pro'], json_mode: true, thinking_toggle: true, key_url: 'x' },
         { id: 'kimi', name: 'Kimi（月之暗面）', base_url: 'https://api.moonshot.cn/v1', protocol: 'openai', models: [], json_mode: true },
-        { id: 'ollama', name: '本地 Ollama', base_url: 'http://127.0.0.1:11434/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false }],
+        { id: 'ollama', name: 'Ollama', base_url: 'http://127.0.0.1:11434/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
+        { id: 'lmstudio', name: 'LM Studio', base_url: 'http://127.0.0.1:1234/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
+        { id: 'local', name: '本机兼容服务', base_url: 'http://127.0.0.1:8080/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false, local: true },
+        { id: 'chatgpt', name: 'ChatGPT 订阅', base_url: 'https://api.openai.com/v1', protocol: 'responses', models: [], json_mode: false, needs_key: false, requires_login: true }],
       drives: [{ root: 'C:\\', label: '', fstype: 'NTFS', total: 476 * GB, used: 389 * GB - freedNow, free: 87 * GB + freedNow, system: true, removable: false, fixed: true },
         { root: 'D:\\', label: '数据', fstype: 'NTFS', total: 931 * GB, used: 512 * GB, free: 419 * GB, system: false, removable: false, fixed: true },
         { root: 'E:\\', label: '工作', fstype: 'NTFS', total: 954 * GB, used: 702 * GB, free: 252 * GB, system: false, removable: false, fixed: true }],
@@ -779,9 +789,15 @@
     history: () => history,
     revert: () => true,
     settings_save: ({ changes }) => {
+      const changed = changes.ai && ['preset', 'base_url', 'chatgpt_account'].some((k) => k in changes.ai && changes.ai[k] !== settings.ai[k]);
+      if (changed) {
+        settings.ai_check_on_start = false;
+        settings.checkup.use_ai = false;
+        settings.ai.send_file_content = false;
+      }
       if (changes.ai && ['preset', 'model', 'base_url', 'protocol', 'json_mode'].some((k) => k in changes.ai)) mockAIState = 'untested';
       for (const [k, v] of Object.entries(changes)) settings[k] = v && typeof v === 'object' && !Array.isArray(v) ? Object.assign(settings[k] || {}, v) : v;
-      return { settings, has_key: hasKey };
+      return { settings, has_key: hasKey(), has_login: hasLogin() };
     },
     exclude_path: ({ path }) => {
       settings.excluded_paths = [...new Set([...(settings.excluded_paths || []), path])];
@@ -793,9 +809,27 @@
       if (plan) for (const it of plan.items) if ((it.paths || []).includes(path)) it.blocked = null;
       return { settings, path };
     },
-    set_api_key: ({ key }) => { hasKey = !!key; mockAIState = 'untested'; return hasKey; },
-    has_api_key: () => hasKey,
-    ai_models: () => ['deepseek-chat', 'deepseek-reasoner'],
+    set_api_key: ({ key }) => {
+      if (key) previewKeys.add(currentKey());
+      else previewKeys.delete(currentKey());
+      mockAIState = 'untested';
+      return hasKey();
+    },
+    has_api_key: hasKey,
+    open_ai_page: () => ({ simulated: true }),
+    chatgpt_status: () => ({ accounts: previewAccounts }),
+    chatgpt_login: ({ account }) => job(2, () => {
+      const selected = account || `demo-${previewAccounts.length + 1}`;
+      if (!account) previewAccounts.push({ id: selected, label: '演练账号 ' + (previewAccounts.length + 1) });
+      Object.assign(previewAccounts.find((a) => a.id === selected), { enabled: true, signed_in: true });
+      return { accounts: previewAccounts, selected, welcome: !account && previewAccounts.length === 1 };
+    }),
+    chatgpt_logout: ({ account }) => job(2, () => {
+      Object.assign(previewAccounts.find((a) => a.id === account), { enabled: false, signed_in: false });
+      return { accounts: previewAccounts, revoked: true };
+    }),
+    ai_models: () => settings.ai.preset === 'chatgpt' ? [{ id: 'demo-1', name: '示例文字模型' }, { id: 'demo-2', name: '示例快速模型' }]
+      : ['ollama', 'lmstudio'].includes(settings.ai.preset) ? ['demo-local', 'demo-small'] : ['deepseek-flash', 'deepseek-v4-pro'],
     ai_test: () => ({ reply: { ok: true }, model: settings.ai.model }),
     ai_clear_cache: () => true,
     pick_folder: () => 'D:\\Projects',

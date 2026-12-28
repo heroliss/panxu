@@ -69,11 +69,7 @@
   async function askAI(findings) {
     if (!findings.length) return;
     const init = PX.state.init;
-    const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
-    if (!init.has_key && preset.needs_key !== false) {
-      if (await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
-      return;
-    }
+    if (!PX.checkupAIReady(init)) return PX.configureModel();
     let preview;
     const ids = findings.map((f) => f.id);
     try { preview = await PX.api.call('ai_review_preview', {
@@ -198,7 +194,7 @@
       h('div.size', x.size || x.logical_size > 0 ? fmt.bytes(x.size) : ''),
       h('div.small.muted.date', x.mtime ? fmt.date(x.mtime) : ''),
       // another account's file: its name is not ours to send to a model, so there is no 「问 AI」
-      PX.rowActions({ path: x.path, isDir, ask: x.account ? null : () => PX.ask({ type: 'file', path: x.path }, x.name) })));
+      PX.rowActions({ path: x.path, isDir, ask: x.account ? null : () => PX.ask({ type: 'file', path: x.path }, x.name, x) })));
   }
 
   // what was found, by kind, split by 建议清理度 (the same colours as the score pips)

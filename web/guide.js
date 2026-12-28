@@ -49,6 +49,10 @@
       '在这里核对当前版本、更新选项，以及设置、缓存和记录的保存位置。', '版本 升级 更新 本地数据 许可', 'about'],
     ['settings', 'lock', '设置', '本地检查和 AI 复核有什么区别',
       '首页可单次跳过 AI 复核。启用后可逐项控制要分析的摘要。启动连接检测是独立选项，只发固定测试消息，可在设置中关闭。', '隐私 数据 上传 联网 模型 离线 本地 ai 配置 额度 密钥', 'ai'],
+    ['settings', 'drive', 'AI 与隐私', '如何连接本机模型',
+      '启动本机推理服务并加载模型。选“本机模型”，核对地址后点“读取本机模型”，再选模型、测试连接。离线使用前请确认没有云端转发。', 'Ollama LM Studio 本地模型 llama.cpp 端口 推理服务', 'ai'],
+    ['settings', 'spark', 'AI 与隐私', '如何使用 ChatGPT 或 Claude 订阅',
+      'ChatGPT 通过系统浏览器授权，是否可用以你的账号和工作区为准。Claude 网页订阅可用“手动咨询”生成数字摘要，检查后再复制到网页。', 'ChatGPT Pro Plus Claude 授权 登录 订阅 管理用量 手动咨询', 'ai'],
   ].map(([page, icon, tool, title, tip, keywords, section]) => ({ page, icon, tool, title, tip, keywords, section }));
 
   const normal = (value) => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s:：?？、]+/g, '');

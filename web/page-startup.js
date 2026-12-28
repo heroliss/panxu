@@ -74,12 +74,7 @@
 
   async function explain() {
     const init = PX.state.init;
-    const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
-    if (!init.has_key && preset.needs_key !== false) {
-      const go = await PX.confirm({ title: '先配置模型', body: h('div', '需要先在设置中填写模型服务的 API Key。'), ok: '去设置' });
-      if (go) PX.go('settings', { top: true, section: 'ai' });
-      return;
-    }
+    if (!PX.checkupAIReady(init)) return PX.configureModel();
     const kind = state.tab;
     state.aiBusy = kind;
     draw();
