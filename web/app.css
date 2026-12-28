@@ -403,6 +403,49 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
 .result .big { font-family: var(--font-num); font-size: 30px; color: var(--verdigris); line-height: 1; white-space: nowrap; }
 .result .grow { min-width: 0; overflow-wrap: anywhere; }
 
+/* The active control remains mounted during job polling, including long DISM runs. */
+.junk-progress { display: flex; gap: 16px; align-items: center; padding: 14px 16px; margin: 8px 0 18px;
+  border-radius: var(--r-l); border: 1px solid var(--rule); background: var(--raise); }
+.actionbar.junk-progress { animation: none; margin: 18px 0 0; border-color: color-mix(in srgb, var(--cobalt) 48%, var(--rule)); }
+.junk-progress .grow { min-width: 0; flex: 1 1 180px; }
+.junk-status, .junk-result-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.junk-status svg, .junk-result-head > svg { width: 19px; height: 19px; flex: none; }
+.junk-status b, .junk-status svg { color: var(--cobalt); }
+.junk-current { min-width: 0; overflow-wrap: anywhere; }
+.junk-time { font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; margin-left: auto; }
+.junk-progress .progress { margin-top: 9px; height: 5px; }
+.junk-wait { margin-top: 7px; font-size: 13px; color: var(--ink-2); }
+.junk-result { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 16px;
+  color: var(--ink); border: 1px solid transparent; }
+.junk-result.good .junk-result-head { color: var(--verdigris); }
+.junk-result.warn, .junk-result.bad { background: var(--raise); border-color: var(--rule); }
+.junk-result-head b { font-size: 16px; }
+.junk-result-head > .btn, .junk-update { margin-left: auto; }
+.junk-issue .junk-update { color: var(--ink); }
+.junk-sources { overflow-wrap: anywhere; }
+.junk-issue > .grow { min-width: 0; flex: 1; }
+.junk-result-head .btn svg { width: 14px; height: 14px; }
+.junk-freed { font-size: 14px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.junk-freed strong { color: var(--verdigris); font-family: var(--font-num); font-size: 21px; }
+.junk-issue { display: flex; align-items: flex-start; gap: 10px; padding: 11px 14px; border-radius: var(--r-m);
+  font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; text-align: left; }
+.junk-issue > svg { width: 17px; height: 17px; flex: none; margin-top: 2px; }
+.junk-issue-title { display: flex; gap: 4px 12px; align-items: center; flex-wrap: wrap; }
+.junk-issue-title code { font: 600 13px Consolas, monospace; user-select: text; }
+.junk-issue.bad { background: var(--danger-tint); color: var(--danger); }
+.junk-issue.warn { background: var(--amber-tint); color: var(--amber); }
+.junk-reason { margin-top: 2px; font-weight: 550; user-select: text; }
+.junk-advice { margin-top: 4px; text-wrap: pretty; color: var(--ink); font-size: 13px; user-select: text; }
+.hist-detail .junk-issue { margin-block: 6px; }
+.hist-detail .junk-issue div { word-break: normal; }
+.junk-result.warn .junk-result-head, .hist-row .junk-history-status.warn, .gc-toggle.has-issues > svg:first-child { color: var(--amber); }
+.junk-result.bad .junk-result-head, .hist-row .junk-history-status.bad, .done-row .ic.bad, .done-row .why.bad { color: var(--danger); }
+@media (max-width: 850px) {
+  .junk-time { margin-left: 0; flex-basis: 100%; }
+  .junk-result { padding: 10px; }
+  .junk-issue { padding: 10px; gap: 6px; }
+}
+
 .tool-intro { display: grid; grid-template-columns: 1.2fr 1fr; align-items: center; gap: 38px;
   background: var(--raise); padding: clamp(22px, 3vw, 46px); margin-top: 22px; border: 1px solid var(--rule);
   border-radius: var(--r-l); box-shadow: var(--panel-shadow); }

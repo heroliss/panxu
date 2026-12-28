@@ -61,6 +61,7 @@ SETTINGS_URIS = {
     'apps': 'ms-settings:appsfeatures',
     'startup': 'ms-settings:startupapps',
     'recovery': 'ms-settings:recovery',
+    'windows_update': 'ms-settings:windowsupdate',
     'recyclebin': 'shell:RecycleBinFolder',
 }
 # classic dialogs that have no ms-settings: page (System32 programs)
@@ -915,6 +916,10 @@ class Backend:
         by_id = {r['id']: r for r in rule_results}
         for row in self.junk_rows:
             r = by_id.get(row['id'])
+            if r and r.get('error'):
+                row.update(selected=False, available=False, scope_blocked=True, review={},
+                           cleanup_failed=True, error='上次清理出错，请重新扫描')
+                continue
             if r and r.get('rescan'):
                 row.update(selected=False, available=False, scope_blocked=True, review={}, error=r['skipped'])
             if not r or r.get('skipped'):
@@ -947,13 +952,18 @@ class Backend:
             self._update_junk_rows_after_clean(result['rules'])
             if self.scan is not None and self.scan.complete:
                 self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
-            # the same rules in the plan on 首页 are done now
+            # Mirror tool-page failures on 首页 without calling them completed.
             cleaned = {r['id']: r for r in result['rules'] if not r['skipped']}
             for item in (self.plan or {}).get('items', []):
                 if item.get('kind') == 'rule' and item['rule'] in cleaned and item['status'] == 'pending':
-                    partial = cleaned[item['rule']].get('partial_reason')
-                    item.update(status='partial' if partial else 'done', result=partial or '已在「垃圾清理」清理',
-                                freed=cleaned[item['rule']].get('freed', 0), selected=False)
+                    row = cleaned[item['rule']]
+                    problem = row.get('error')
+                    if problem and row.get('error_code'):
+                        problem += f"（{row['error_code']}）"
+                    partial = row.get('partial_reason')
+                    note = '清理完成，需重启 Windows' if row.get('restart_required') else '已在「垃圾清理」清理'
+                    item.update(status='failed' if problem else 'partial' if partial else 'done',
+                                result=problem or partial or note, freed=row.get('freed', 0), selected=False)
             if self.plan:
                 self.plan['summary'] = checkup.summarize(self.plan)
             return result

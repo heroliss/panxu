@@ -4,7 +4,7 @@
   const { h, fmt } = PX;
 
   const state = { status: 'idle', results: {}, selected: PX.sel.rules, progress: {}, expanded: new Set(),
-    openGroups: new Set(), lastClean: null, jobId: null, touched: false, filter: 'all', chartOpen: false, sort: { key: 'size', dir: 'desc' } };
+    elapsed: 0, stopping: false, openGroups: new Set(), lastClean: null, jobId: null, touched: false, filter: 'all', chartOpen: false, sort: { key: 'size', dir: 'desc' } };
   const search = PX.makeSearch('搜索规则或程序', () => rerender(true));
   function edited() { state.touched = true; }
 
@@ -76,7 +76,7 @@
     if (state.status === 'scanning' || state.status === 'cleaning') return;
     try {
       const rows = await PX.api.call('junk_result');
-      if (rows !== null) { adopt(rows); rerender(true); }
+      if (rows !== null && state.status !== 'scanning' && state.status !== 'cleaning') { adopt(rows); rerender(true); }
     } catch (e) { PX.fail(e); }
   }
 
@@ -85,10 +85,11 @@
     if (PX.workBlocked()) return;
     state.status = 'scanning';
     state.progress = {};
+    state.elapsed = 0;
+    state.stopping = false;
     rerender();
     try {
-      const rows = await PX.api.run('junk_scan', {}, (p) => { state.progress = p; rerender(true); },
-        (jobId) => { state.jobId = jobId; });
+      const rows = await PX.api.run('junk_scan', {}, trackProgress, started);
       state.filter = 'all';
       state.lastClean = null;
       PX.sel.reconcileRules(rows);
@@ -118,7 +119,7 @@
       list.appendChild(h('div.row', h('div.name', h('div', r.name),
         PX.sizeDifference(res) ? h('div.small.muted', PX.sizeDifference(res)) : null,
         res.size_note ? h('div.small.muted', res.size_note) : null),
-      h('div.size', res.size === null ? '无法预估' : fmt.bytes(res.size))));
+      h('div.size', status(r).unknown ? '无法估算' : fmt.bytes(res.size))));
       if (r.note && id !== 'recycle_bin') warnings.push(r.name + '：' + r.note);
     }
     const body = h('div',
@@ -132,11 +133,12 @@
     if (!ok) return;
     state.status = 'cleaning';
     state.progress = {};
+    state.elapsed = 0;
+    state.stopping = false;
     state.lastClean = null;
     rerender();
     try {
-      const result = await PX.api.run('junk_clean', { rule_ids: ids }, (p) => { state.progress = p; rerender(true); },
-        (jobId) => { state.jobId = jobId; });
+      const result = await PX.api.run('junk_clean', { rule_ids: ids }, trackProgress, started);
       state.lastClean = result;
       state.selected.clear();
       edited();
@@ -192,7 +194,8 @@
     const { reason: blocked, bulk } = status(rule);
     const checked = state.selected.has(rule.id);
     const flags = h('div.flags');
-    if (blocked) flags.appendChild(PX.tag(blocked, blocked.startsWith('需要') ? 'info' : 'warn', blocked.startsWith('需要') ? 'lock' : 'warn'));
+    if (blocked) flags.appendChild(PX.tag(blocked, res.cleanup_failed ? 'bad' : blocked.startsWith('需要') ? 'info' : 'warn',
+      blocked.startsWith('需要') ? 'lock' : 'warn'));
     if (res.running?.length && res.available) flags.appendChild(PX.closedButton());
     if (!blocked) {
       if (res.needs_admin) flags.appendChild(PX.tag('部分需要管理员', 'info', 'lock'));
@@ -204,7 +207,7 @@
     const box = h('input', { type: 'checkbox', checked, disabled: !!blocked || !!busy, 'aria-label': '选择 ' + rule.name,
       onclick: (e) => e.stopPropagation(),
       onchange: (e) => { edited(); e.target.checked ? state.selected.add(rule.id) : state.selected.delete(rule.id); syncRail(); rerender(true); } });
-    const sizeText = blocked && !res.size ? '—' : res.size == null ? '无法估算' : fmt.bytes(res.size);
+    const sizeText = blocked && !res.size ? '—' : status(rule).unknown || res.size == null ? '无法估算' : fmt.bytes(res.size);
     const isOpen = state.expanded.has(rule.id);
     const toggle = () => {
       isOpen ? state.expanded.delete(rule.id) : state.expanded.add(rule.id);
@@ -257,7 +260,100 @@
     if (soft) main.scrollTop = top;
   }
 
+  let progressView = null;
+
+  function updateProgress(p, snapshot) {
+    if (snapshot) {
+      state.progress = p;
+      state.elapsed = Math.floor(snapshot.elapsed || 0);
+    }
+    const view = progressView;
+    if (!view || !PX.isCurrent('junk') || !view.box.isConnected) return;
+    const cleaning = state.status === 'cleaning';
+    const system = cleaning && PX.componentMaintenance(p.current);
+    const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+    text(view.title, cleaning ? '正在清理' : '正在扫描');
+    text(view.current, p.current || '准备中…');
+    const step = p.total ? `第 ${Math.min((p.index || 0) + 1, p.total)} / ${p.total} 项` : '';
+    const meta = [step, cleaning ? '已释放 ' + fmt.bytes(p.freed || 0) : '', '用时 ' + fmt.clock(state.elapsed || 0)];
+    text(view.meta, meta.filter(Boolean).join(' · '));
+    const waiting = state.stopping ? '已请求停止，正在等待当前操作结束'
+      : system ? PX.componentWait : '';
+    text(view.note, waiting);
+    view.note.hidden = !waiting;
+    view.stop.disabled = !state.jobId || state.stopping;
+    text(view.stop, state.stopping ? '正在停止…' : system ? '请求停止' : '停止');
+    // DISM has no measurable byte total. Never present the index as its percentage.
+    const percent = p.total && !system && (!cleaning || p.total > 1)
+      ? Math.min(100, Math.round((p.index || 0) / p.total * 1000) / 10) : null;
+    if (percent !== view.percent) {
+      view.percent = percent;
+      view.bar.classList.toggle('indeterminate', percent === null);
+      if (percent === null) view.bar.removeAttribute('aria-valuenow');
+      else view.bar.setAttribute('aria-valuenow', String(percent));
+      view.bar.firstChild.style.width = percent === null ? '' : percent + '%';
+    }
+  }
+
+  function trackProgress(p, snapshot) {
+    updateProgress(p, snapshot || {});
+  }
+
+  function started(id) {
+    state.jobId = id;
+    updateProgress(state.progress);
+  }
+
+  function showProgress(container, cleaning) {
+    const current = h('span.junk-current');
+    const title = h('b');
+    const meta = h('span.junk-time');
+    const note = h('div.junk-wait');
+    const bar = PX.progressBar(null);
+    const stop = h('button.btn.small', { type: 'button', onclick: async () => {
+      const id = state.jobId;
+      if (!id || state.stopping) return;
+      state.stopping = true;
+      updateProgress(state.progress);
+      try { await PX.api.cancel(id); }
+      catch (err) {
+        if (state.jobId !== id) return;
+        state.stopping = false;
+        updateProgress(state.progress);
+        PX.fail(err);
+      }
+    } }, '停止');
+    const box = container.appendChild(h(cleaning ? 'div.actionbar.review-bar.junk-progress' : 'div.junk-progress',
+      h('div.grow', h('div.junk-status', PX.icon(cleaning ? 'broom' : 'scan'), title, current, meta), bar, note), stop));
+    progressView = { box, title, current, bar, note, stop, meta, percent: null };
+    updateProgress(state.progress);
+  }
+
+  function showResult(container, result) {
+    const summary = PX.junkOutcome(result.rules, result.freed);
+    const { issues } = summary;
+    const sources = result.rules.filter(r => r.freed > 0 && r.name).map(r => r.name);
+    const from = summary.errors && sources.length ? '来自' + sources.slice(0, 2).join('、')
+      + (sources.length > 2 ? `等 ${sources.length} 项` : '') : '';
+    const onlyProblems = !result.freed && summary.tone !== 'good';
+    const card = container.appendChild(h('section.result.junk-result.' + summary.tone, { role: 'status' },
+      h('div.junk-result-head', PX.icon(summary.tone === 'good' ? 'check' : 'warn'),
+        h('b', summary.title),
+        onlyProblems ? null : h('span.junk-freed', '已释放 ', h('strong', fmt.bytes(result.freed))),
+        from ? h('span.small.muted.junk-sources', from) : null,
+        h('button.btn.quiet.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录', PX.icon('chev')))));
+    for (const { row, issue } of issues) {
+      const check = !PX.state.init.sandbox && row.id === 'component_store' && row.error
+        && ['5', '0x80070005'].includes(row.error_code);
+      const action = check ? h('button.btn.small.junk-update', { type: 'button',
+        onclick: () => PX.api.call('open_system_page', { page: 'windows_update' }).catch(PX.fail) }, '打开 Windows 更新') : null;
+      card.appendChild(PX.junkIssueLine(row, issue, action));
+    }
+    for (const r of result.rules) if (r.recycle) card.appendChild(h('div.small', PX.recycleSummary(r.recycle)));
+  }
+
   function draw(container) {
+    progressView = null;
     const init = PX.state.init;
     const busy = state.status === 'scanning' || state.status === 'cleaning';
     const hasResults = Object.keys(state.results).length > 0;
@@ -278,38 +374,8 @@
       container.appendChild(PX.notice('普通权限可以检查大部分应用缓存。查看受限的系统临时文件需以管理员身份重启。', 'info',
         h('button.btn.small', { type: 'button', disabled: busy, onclick: PX.restartAsAdmin }, '以管理员身份重启')));
     }
-    if (state.lastClean) {
-      const lc = state.lastClean;
-      const skipped = lc.rules.filter((r) => r.skipped);
-      const inUse = lc.rules.reduce((s, r) => s + (r.in_use || 0), 0);
-      const failed = lc.rules.reduce((s, r) => s + (r.failed || 0), 0);
-      const notes = [];
-      if (inUse) notes.push(`${fmt.count(inUse)} 个文件正在被使用，已跳过`);
-      if (failed - inUse > 0) notes.push(`${fmt.count(failed - inUse)} 个文件未能清理，详见操作记录`);
-      for (const r of lc.rules) {
-        if (r.recycle) notes.push(PX.recycleSummary(r.recycle));
-        if (r.partial_admin) notes.push(`${r.name} 中的系统目录需要管理员权限`);
-      }
-      for (const r of skipped) notes.push(`${r.name}：${r.skipped}`);
-      // caches found by structure: a running app keeps all of its caches
-      for (const r of lc.rules.filter((x) => (x.held || []).length)) {
-        notes.push(`${r.held.length} 个程序正在运行或无法确认占用，已保留其缓存（${r.held.slice(0, 5).map((x) => x.app.split('\\').pop()).join('、')}${r.held.length > 5 ? ' 等' : ''}）。关闭后可重新扫描`);
-      }
-      const noneRan = lc.rules.length && skipped.length === lc.rules.length;
-      container.appendChild(h('div.result', h('div.big', fmt.bytes(lc.freed)),
-        h('div.grow', { role: 'status' }, h('b', noneRan ? '本次未清理' : '已释放'),
-          notes.length ? notes.map((note) => h('div.small.muted', note)) : h('div.small.muted', '全部完成')),
-        h('button.btn.quiet', { type: 'button', onclick: () => PX.go('history') }, '查看记录')));
-    }
-    if (busy) {
-      const p = state.progress;
-      const frac = p.total ? (p.index || 0) / p.total : null;
-      container.appendChild(h('div.working',
-        h('div.line', state.status === 'cleaning' ? h('span.big', fmt.bytes(p.freed || 0)) : null,
-          h('span.muted', state.status === 'cleaning' ? '已释放' : '正在检查'),
-          state.jobId ? h('button.btn.small', { type: 'button', onclick: () => PX.api.cancel(state.jobId) }, '停止') : null),
-        PX.progressBar(frac, 'junk'), h('div.cur', p.current || '')));
-    }
+    if (state.lastClean) showResult(container, state.lastClean);
+    if (state.status === 'scanning') showProgress(container, false);
     if (state.status === 'idle' && !Object.keys(state.results).length) {
       container.appendChild(PX.toolIntro('broom', '先扫描，再决定清理哪些内容',
         '扫描只读取本机信息。你可以查看每项的路径、评分依据和清理影响。',
@@ -373,19 +439,21 @@
       h('button.btn', { type: 'button', onclick: () => showFilter('all') }, '查看全部')));
     const n = chosen.length;
     const outside = chosen.filter((r) => !fitsFilter(r) || !matchRule(r, q)).length;
-    if (n || state.status === 'cleaning') {
+    if (state.status === 'cleaning') showProgress(container, true);
+    else if (n) {
       container.appendChild(h('div.actionbar.review-bar',
         h('div.grow', h('b', `已选 ${n} 项`),
           PX.hiddenPicks(outside, () => showFilter('selected')),
           h('div.small.muted', '预计直接释放 ' + PX.directEstimate(estimate(chosen)) + ' · 不经过回收站')),
         !busy && n ? h('button.btn', { type: 'button', onclick: () => { edited(); state.selected.clear(); syncRail(); rerender(true); } }, '全部取消') : null,
         h('button.btn.primary', { type: 'button', disabled: !n || busy, onclick: clean }, PX.icon('broom'),
-          state.status === 'cleaning' ? '正在清理…' : `核对并清理 ${n} 项`)));
+          `核对并清理 ${n} 项`)));
     }
   }
 
   // fresh 「请先关闭」 state from the backend (no rescan): unlock rows whose program was closed
   function applyRunning(running) {
+    if (state.status === 'cleaning' || state.status === 'scanning') return 0;
     let changed = false, released = 0;
     for (const [id, procs] of Object.entries(running || {})) {
       const res = state.results[id];
@@ -416,6 +484,7 @@
     if (state.status === 'scanning' || state.status === 'cleaning') return;
     try {
       const rows = await PX.api.call('junk_result');
+      if (state.status === 'scanning' || state.status === 'cleaning') return;
       if (elevated) PX.sel.reconcileRules(rows || []);
       if (rows !== null) { adopt(rows); rerender(true); return; }
     } catch (e) { if (elevated) PX.sel.rules.clear(); }

@@ -21,7 +21,7 @@
     return e.kind === filter;
   };
   const itemText = (it) => (typeof it === 'string' ? PX.displayPath(it)
-    : [it.name, it.display_name, it.path ? PX.displayPath(it.path) : '', it.command ? PX.displayText(it.command) : '', it.note]
+    : [it.name, it.display_name, it.path ? PX.displayPath(it.path) : '', it.command ? PX.displayText(it.command) : '', it.note, it.error, it.error_code, it.skipped, it.partial_reason]
       .filter(Boolean).join(' '));
   const entryInnerHit = (e, q) => {
     if (!q) return false;
@@ -61,8 +61,9 @@
   function itemLine(it) {
     if (typeof it === 'string') return isPath(it) ? pathLine(it) : h('div', it);
     if (it.freed !== undefined) {
-      return h('div', it.recycle ? PX.recycleSummary(it.recycle) : `${it.name}，释放 ${fmt.bytes(it.freed)}`,
-        it.failed ? `，${it.failed} 个文件未能删除` : '', it.skipped || it.partial_reason ? `（${it.skipped || it.partial_reason}）` : '');
+      const issue = PX.junkIssue(it);
+      if (issue) return PX.junkIssueLine(it, issue);
+      return h('div', it.recycle ? PX.recycleSummary(it.recycle) : `${it.name}，释放 ${fmt.bytes(it.freed)}`);
     }
     if (it.command) return h('div', `${it.name}：${PX.displayText(it.command)}`);
     if (it.from) {
@@ -155,13 +156,16 @@
       const cut = e.state === 'interrupted' ? '没有完成：盘序在进行中被关闭。' +
         (e.done_count ? `被打断前已处理约 ${e.done_count} 项` + (e.freed ? `、${fmt.bytes(e.freed)}` : '') : '被打断前处理了一部分') +
         '；已经删除的不会恢复，移到回收站的可以在回收站里找回。' : '';
+      const cleanup = e.kind === 'junk' && !e.state ? PX.junkOutcome(e.items, e.freed) : null;
+      const issue = cleanup?.issues.length ? cleanup : null;
       const autoOpen = !!q && entryInnerHit(e, q);
       const isOpen = open.has(e.id) || autoOpen;
       list.appendChild(h('div.row.hist-row' + (isOpen ? '.open' : ''), { onclick: () => { open.has(e.id) ? open.delete(e.id) : open.add(e.id); draw(true); } },
         h('div.small.muted', fmt.datetime(e.time)),
-        h('div.cell-main', h('div.name', PX.tag(label, kind), ' ', e.title,
+        h('div.cell-main', h('div.name', PX.tag(label, issue?.tone || kind), e.title === label ? null : ' ' + e.title,
           e.state === 'interrupted' ? PX.tag('没有完成', 'warn', 'warn') : e.state === 'running' ? PX.tag('进行中', 'info') : null),
-        cut ? h('div.sub', { title: cut }, cut) : e.failure_count ? h('div.sub', `${e.failure_count} 项没有完成`) : usage ? h('div.sub', usage) : null),
+        cut ? h('div.sub', { title: cut }, cut) : issue ? h('div.sub.junk-history-status.' + issue.tone, issue.title,
+          ' · ', issue.issues[0].row.name, issue.issues[0].issue.code ? ' ' + issue.issues[0].issue.code : '') : e.failure_count ? h('div.sub', `${e.failure_count} 项没有完成`) : usage ? h('div.sub', usage) : null),
         h('div.size', e.freed ? fmt.bytes(e.freed) : ''),
         action,
         PX.icon('chev', 'row-chev')));
@@ -180,9 +184,10 @@
         if (listed.size && rest.length) d.appendChild(h('b', '同次处理的其他项目'));
         for (const it of rest) d.appendChild(itemLine(it));
         if (e.item_count > 200) d.appendChild(h('div', `另有 ${e.item_count - 200} 项`));
-        if ((e.failures || []).length) {
+        const unlisted = (e.failures || []).filter(f => !f.rule || !rest.some(it => it.id === f.rule && it.error));
+        if (unlisted.length) {
           d.appendChild(h('div', { style: { marginTop: '8px', fontWeight: 600, color: 'var(--ink)' } }, '没有完成的项目'));
-          for (const f of e.failures.slice(0, 100)) {
+          for (const f of unlisted.slice(0, 100)) {
             d.appendChild(f.path && isPath(f.path) ? pathLine(f.path, f.reason) : h('div', `${f.title || (f.path ? PX.displayPath(f.path) : '项目')}：${f.reason}`));
           }
         }

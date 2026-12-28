@@ -293,11 +293,64 @@
   PX.directEstimate = (totals) => totals.unmeasured
     ? totals.direct ? PX.fmt.bytes(totals.direct) + ' + 未知' : '无法估算'
     : PX.fmt.bytes(totals.direct);
+  // Older versions recorded command errors as skips. Preserve the original log and
+  // classify those entries when displaying them, even when failure_count was zero.
+  PX.junkIssue = (row) => {
+    if (!row || typeof row !== 'object') return null;
+    const legacy = typeof row.skipped === 'string' && /^清理出错[:：]|^回收站未能清空/.test(row.skipped);
+    const problem = row.error || (legacy && row.skipped.replace(/^清理出错[:：]\s*/, ''));
+    if (problem) {
+      const advice = row.advice || (row.id === 'component_store' && /拒绝访问|access.*denied/i.test(problem)
+        ? '请先完成 Windows 更新并重启，再重新扫描。若仍失败，请查看 DISM.log 和 CBS.log。不要手动删除 WinSxS 文件。' : '');
+      return { tone: 'bad', text: problem, code: row.error_code || '', advice };
+    }
+    const notes = [];
+    if (row.skipped) notes.push(row.skipped);
+    if (row.restart_required) notes.push('清理完成，需重启 Windows');
+    if (row.partial_admin) notes.push('系统目录需管理员权限');
+    const busy = row.in_use || 0;
+    const errors = Math.max(0, (row.failed || 0) - busy);
+    if (errors) notes.push(`${PX.fmt.count(errors)} 个文件未能清理`);
+    if (busy) notes.push(`${PX.fmt.count(busy)} 个文件正在使用，已保留`);
+    if (row.held?.length) {
+      const held = row.held.slice(0, 5).map(x => String(x.app || x).split('\\').pop()).join('、');
+      notes.push(`${row.held.length} 个程序正在运行或无法确认占用，已保留缓存（${held}${row.held.length > 5 ? ' 等' : ''}）`);
+    }
+    if (row.partial_reason && !notes.length) notes.push(row.partial_reason);
+    return notes.length ? { tone: errors ? 'bad' : 'warn', text: notes.join('。') } : null;
+  };
+  PX.junkIssueLine = (row, issue, action) => h('div.junk-issue.' + issue.tone,
+    PX.icon('warn'), h('div.grow', h('div.junk-issue-title',
+      h('strong', row.name), issue.code ? h('code', '错误码 ' + issue.code) : null, action || null),
+    h('div.junk-reason', issue.text), issue.advice ? h('div.junk-advice', issue.advice) : null,
+    row.freed > 0 ? h('div.small', '本项已释放 ' + PX.fmt.bytes(row.freed)) : null));
+
+  PX.componentMaintenance = (name) => !!name && PX.state.init.rules?.some(r => r.id === 'component_store' && r.name === name);
+  PX.componentWait = 'Windows 正在维护组件，可能需要几分钟。请保持供电，当前系统操作无法立即停止。';
+  PX.junkOutcome = (rules = [], freed = 0) => {
+    const rows = (Array.isArray(rules) ? rules : []).filter(r => r && typeof r === 'object');
+    const issues = rows.map(row => ({ row, issue: PX.junkIssue(row) })).filter(x => x.issue)
+      .sort((a, b) => Number(b.issue.tone === 'bad') - Number(a.issue.tone === 'bad'));
+    const errors = issues.filter(x => x.issue.tone === 'bad').length;
+    const none = rows.length && rows.every(row => row.skipped || row.error) && !freed;
+    let title = '清理完成', tone = 'good';
+    if (errors) {
+      const noSuccess = !freed && rows.every(row => row.skipped || row.error || (row.failed && !row.files));
+      title = noSuccess ? '清理未完成' : `部分完成 · ${errors} 项出错`;
+      tone = noSuccess ? 'bad' : 'warn';
+    } else if (issues.length) {
+      tone = 'warn';
+      title = none ? '本次未清理' : issues.every(x => x.row.restart_required)
+        ? '清理完成，需重启 Windows' : `清理结束 · ${issues.length} 项需留意`;
+    }
+    return { title, tone, issues, errors };
+  };
   PX.completedImpact = (result) => {
     const freed = (result.deleted?.bytes || 0) + (result.permanent?.bytes || 0);
     const bin = result.recycled?.bytes || 0;
     const issues = (result.failures?.length || 0) + (result.skipped?.length || 0);
     const parts = [issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
+    if (result.restart_required) parts.push('需重启 Windows');
     if (freed) parts.push('直接释放 ' + PX.fmt.bytes(freed));
     if (bin || result.recycled?.count) parts.push(`移入回收站 ${PX.fmt.bytes(bin)}（尚未释放）`);
     if (result.unconfirmed?.count) parts.push(`${result.unconfirmed.count} 项还原状态待核实`);
