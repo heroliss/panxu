@@ -79,6 +79,7 @@ python tools/sandbox_e2e.py                                         # 模拟模�
 python tools/sandbox_e2e.py --live                                  # 仅在获准时，用实际 API 或本机模型处理演练数据
 python tools/real_check.py --continue-duplicates                     # 可选，在同一进程继续比对剩余候选，可能大量读盘
 python tools/real_check.py --continue-duplicates --continue-references --reference-passes 160  # 可选，进一步按批补查工程引用
+python tools/real_check.py --continue-duplicates --continue-references --large-references --reference-passes 200  # 可选，共用轮次上限
 python tools/real_check.py                                          # 在真实电脑上只读地跑一遍体检，列出方案和可疑之处，不删除也不修改任何东西
 ```
 
@@ -99,6 +100,7 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 - 用 `--ref-budget-mb 0` 运行演练后端，先暂停一批，再改查另一个位置。检查上一批未完成的位置可从「待补查」重查。重新比对或更改排除时清除旧进度，同一轮结果应在首页、工具页与手动咨询中一致。
 - 真实机器只读验证默认停在首轮。显式加 `--continue-duplicates` 会继续完成已列出且能读取的同大小候选，校验候选守恒和原方案未变。目录扫描遗漏、文件变化和工程引用上限单独统计。私有的路径、待查队列、报告与截图不能入库。
 - `--continue-references` 只核对有机会继续的工程，默认总上限 40 轮。可显式传 `--reference-passes 1..240`，每轮不超过 2 万个支持的文件、200 MiB、约 45 秒。没有新进展会停。分别核对完成、仍有跳过、不可访问和剩余数量。嵌套位置的文件计数不能相加。
+- `--large-references` 需要 `--continue-references`，普通文本完成后在剩余轮次内继续核对 2 MiB 以上、16 MiB 以内的受支持文本。只使用同次查重中可补查的位置。两个阶段的记录可能重叠，累计查完位置只加第二阶段新增完成的部分。每轮仍受相同限制。
 - `real_check.py --ai` 会向配置的模型发送实机摘要。只读验收无需这个开关。它和 `sandbox_e2e.py --live` 都不读取 ChatGPT 订阅凭证，不向本机服务转交云端环境密钥。没有真实授权时用离线演练和单元测试。
 
 ## 打包和发布

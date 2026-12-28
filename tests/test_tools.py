@@ -120,6 +120,49 @@ class CheckPlanTest(unittest.TestCase):
 
 
 class SandboxRunTest(TempDirTest):
+    def test_large_text_followup_uses_original_and_reviewed_locations_and_shares_the_round_limit(self):
+        from panxu import references, sandbox
+        from panxu.api import Backend, Bridge
+        sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        sandbox.activate(sb)
+        try:
+            backend = Backend(os.path.join(self.tmp, 'data'), sandbox=sb)
+            rows, roots = [], []
+            for key in ('initial', 'resumed'):
+                root = os.path.join(sb.drive_roots[0], 'PrivateRoot-' + key)
+                os.makedirs(root)
+                roots.append(root)
+                for name, text in (('index.js', b'other'), ('levels.json', b'font.bin' + b' ' * references.REF_MAX_FILE)):
+                    with open(os.path.join(root, name), 'wb') as fh:
+                        fh.write(text)
+                row = {'path': os.path.join(root, 'font.bin'), 'ref_key': key, 'place': 'project',
+                       'place_root': root, 'refs': {'complete': False, 'issues': ['timeout']}}
+                if key == 'initial':
+                    scan = references.ReferenceScan({key: [row]})
+                    scan.advance()
+                    row['refs'] = scan.evidence(key, row['path'])
+                rows.append(row)
+            groups = [{'files': rows}]
+            backend.dups = {'groups': groups, 'stats': {'roots': roots}}
+            baseline = json.dumps(groups, sort_keys=True)
+            bridge = Bridge(backend)
+            log = io.StringIO()
+            with redirect_stderr(log):
+                standard = real_check.follow_references(bridge, groups)
+                short = real_check.follow_references(bridge, groups, 1, include_large=True)
+                both = real_check.follow_references(bridge, groups, 2, include_large=True)
+            self.assertNotIn('larger', standard)
+            self.assertEqual((short['passes'], short['larger']['passes'], short['larger']['pending']), (1, 0, 2))
+            self.assertEqual((both['requested'], both['partial'], both['complete']), (1, 1, 0))
+            larger = both['larger']
+            self.assertEqual((larger['passes'], larger['files'], larger['complete'], larger['pending']), (1, 2, 2, 0))
+            self.assertEqual(larger['added_hits'], 2)
+            self.assertEqual(json.dumps(groups, sort_keys=True), baseline)
+            self.assertNotIn('PrivateRoot', repr(both) + log.getvalue())
+            self.assertNotIn('font.bin', repr(both) + log.getvalue())
+        finally:
+            sandbox.deactivate()
+
     def test_reference_review_counts_only_final_snapshots_and_keeps_private_paths_out(self):
         from panxu import sandbox
         from panxu.api import Backend, Bridge
@@ -158,12 +201,13 @@ class SandboxRunTest(TempDirTest):
         save = os.path.join(self.tmp, 'deep.json')
         with redirect_stdout(out), redirect_stderr(err), patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
             code = real_check.main(['--sandbox', os.path.join(self.tmp, 'deep'), '--save', save,
-                                    '--continue-duplicates', '--continue-references'])
+                                    '--continue-duplicates', '--continue-references', '--large-references'])
         self.assertIn(code, (0, 1), err.getvalue())
         with open(save, encoding='utf-8') as fh:
             stats = json.load(fh)['duplicates']
         self.assertEqual(stats['deferred_files'], 0)
         self.assertIn('reference_review', stats)
+        self.assertIn('larger', stats['reference_review'])
         self.assertEqual(stats['initial_pending'], stats['candidates'])
         self.assertGreater(stats['supplemental_groups'], 0)
         self.assertIn('保持原方案勾选', out.getvalue())
