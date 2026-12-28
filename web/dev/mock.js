@@ -330,6 +330,17 @@
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
     }
+    // Optional stress fixture exercises paging, repeated extensions and lazy decodes.
+    const photos = location.hash.includes('manyphotos') ? 6000 : 2;
+    for (let i = 0; i < photos + 2; i++) {
+      const name = i === 1 ? '展览清单.md' : i === 2 ? '图册原稿.zip' : '海边旅行-' + String(i + 1).padStart(4, '0') + '.png';
+      const size = Math.round((2.3 + (i % 5) / 8) * MB);
+      result.groups.push({ id: i + 1000, content_id: 'gallery-' + i, size, wasted: size,
+        files: [{ path: 'D:\\相册\\旅行\\' + name, mtime: now - 82 * day },
+          { path: 'D:\\资料\\整理\\' + name, mtime: now - 3 * day }] });
+      result.stats.groups++;
+      result.stats.wasted += size;
+    }
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
@@ -784,6 +795,30 @@
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
+    dup_preview: ({ scan_id, group_id, content_id, index, detail }) => {
+      const group = duplicateResult?.groups.find(g => g.id === group_id && g.content_id === content_id);
+      const path = group?.files[index]?.path;
+      if (!path || scan_id !== duplicateResult.stats.scan_id) throw Error('请重新打开本组。');
+      if (detail && path.endsWith('.md')) return { kind: 'text', truncated: true,
+        text: '冬季展览 · 拍摄清单\n\n01  岸边的日出\n02  远处的灯塔\n03  潮汐观测站\n\n补充记录\n原图与导出版分开保存。' };
+      if (detail && path.endsWith('.zip')) return { kind: 'zip', count: 3,
+        entries: ['封面.png', '版式/目录.pdf', '说明.txt'].map((name, i) => ({ name, size: 384000 / (i + 1) })) };
+      if (!path.endsWith('.png')) throw Error('没有可用的图片预览。');
+      const c = document.createElement('canvas'), a = c.getContext('2d');
+      c.width = detail ? 960 : 144;
+      c.height = detail ? 600 : 90;
+      a.scale(c.width / 960, c.height / 600);
+      const tone = [['#83c3ea', '#fff2cd', '#43969c', '#195672'], ['#a0aadf', '#ffccc0', '#927596', '#35386e'],
+        ['#f6ad82', '#fff3bf', '#d37355', '#653844'], ['#c1dbf8', '#faf3fc', '#748dbd', '#365075']][group_id % 4];
+      const sky = a.createLinearGradient(0, 0, 0, 380);
+      sky.addColorStop(0, tone[0]); sky.addColorStop(1, tone[1]); a.fillStyle = sky; a.fillRect(0, 0, 960, 405);
+      a.fillStyle = '#fff5ce'; a.beginPath(); a.arc(240 + group_id % 6 * 95, 196, 73, 0, Math.PI * 2); a.fill();
+      a.fillStyle = tone[2]; a.beginPath(); a.moveTo(0, 280); a.lineTo(255, 365); a.lineTo(625, 231);
+      a.lineTo(960, 310); a.lineTo(960, 600); a.lineTo(0, 600); a.fill();
+      a.fillStyle = tone[3]; a.beginPath(); a.moveTo(0, 373); a.lineTo(290, 305); a.lineTo(732, 440);
+      a.lineTo(960, 334); a.lineTo(960, 600); a.lineTo(0, 600); a.fill();
+      return { kind: 'image', width: 3840, height: 2400, data: c.toDataURL('image/png') };
+    },
     dup_references: (p) => job(6, () => {
       const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
       const finished = !!(p.large_only || p.resume_id || p.continuous), searched = p.large_only ? 1 : finished ? 312 : 210;

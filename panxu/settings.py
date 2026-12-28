@@ -60,7 +60,7 @@ DEFAULTS = {
         'download_days': 180,    # downloads older than this are worth a look
         'other_accounts': False, # 「我的文件」 page: include other accounts' folders (administrator only)
     },
-    'duplicates': {'min_size_mb': 1},
+    'duplicates': {'min_size_mb': 1, 'thumbnails': True},
     'large_files': {'min_size_mb': 100},
     'excluded_paths': [],
     'extra_personal_paths': [],  # more folders for 「我的文件」 (e.g. D:\\资料)

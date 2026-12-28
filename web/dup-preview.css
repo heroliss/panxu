@@ -1,0 +1,75 @@
+/* A single preview per identical set. Reserve space before the first pixels arrive. */
+.dup-thumbnail-toggle, .dup-media-tools, .dup-media-tools span, .dup-view-nav, .dup-view-safe {
+  display: flex; align-items: center; gap: 7px;
+}
+.dup-thumbnail-toggle { white-space: nowrap; cursor: pointer; }
+.dup-media-tools { flex-wrap: wrap; gap: 8px 16px; margin-top: 14px; }
+.dup-media-tools svg, .dup-view-safe svg { width: 15px; height: 15px; flex: none; color: var(--verdigris); }
+.dup-type-filter { max-width: 100%; min-height: 32px; font-size: 13px; }
+.dup-media-tools + .dup-filter-row { margin-top: 7px; }
+.dup-group .dup-head { align-items: center; display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 10px 15px; }
+.dup-caption { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px 10px; }
+.dup-caption .size { font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
+.dup-badge {
+  display: flex; position: relative; flex-direction: column; align-items: center; justify-content: center;
+  width: 66px; height: 46px; overflow: hidden; flex: none; padding: 0; border: 1px solid transparent;
+  border-radius: var(--r-m); background: var(--tint); color: var(--ink-2); cursor: pointer;
+  font: 600 11px/1.25 var(--font-ui); gap: 2px; transition: border-color .14s, background .14s;
+}
+.dup-badge svg { width: 19px; height: 19px; }
+.dup-badge.image, .dup-badge.document, .dup-badge.video { background: var(--cobalt-tint); color: var(--cobalt); }
+.dup-badge.archive { background: var(--amber-tint); color: var(--amber); }
+.dup-badge.text, .dup-badge.audio { background: var(--verdigris-tint); color: var(--verdigris); }
+.dup-badge:hover, .dup-badge:focus-visible { border-color: var(--cobalt); }
+.dup-badge.has-photo { background: var(--tint); border-color: var(--rule); }
+.dup-badge img { display: block; object-fit: cover; width: 100%; height: 100%; transition: transform .15s; }
+.dup-badge.has-photo:is(:hover,:focus-visible) img { transform: scale(1.06); }
+.dup-badge.has-photo:is(:hover,:focus-visible) { border-color: var(--cobalt); }
+.dup-enlarge { position: absolute; right: 2px; bottom: 2px; border-radius: 5px;
+  display: grid; place-items: center; background: #0f1a33bd; color: white; width: 18px; height: 18px; }
+.dup-enlarge svg { width: 13px; height: 13px; }
+.modal.dup-view-modal { width: min(980px, 100%); }
+.dup-view-modal .foot .grow { text-align: left; }
+.dup-view-top, .dup-view-grid { display: grid; gap: 14px; }
+.dup-view-top { align-items: center; grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 14px; }
+.dup-view-heading { display: grid; min-width: 0; gap: 4px; }
+.dup-view-heading b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dup-view-nav > span { min-width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+.dup-view-grid { grid-template-columns: minmax(0, 1fr) minmax(200px, 28%); height: clamp(192px, 49vh, 540px); }
+.dup-view-stage, .dup-view-side { min-width: 0; min-height: 0; overflow: auto; border-radius: var(--r-m); }
+.dup-view-stage { display: grid; place-items: center; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0,1fr);
+  background: var(--tint); border: 1px solid var(--rule); }
+.dup-view-stage:has(img) { background-color: var(--tint);
+  background-image: repeating-conic-gradient(var(--rule-2) 0% 25%, transparent 0% 50%); background-size: 24px 24px; }
+.dup-view-stage img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.dup-view-stage pre, .dup-zip-rows { width: 100%; height: 100%; overflow: auto; margin: 0; padding: 16px;
+  font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.dup-view-stage pre { font-family: Consolas, "Microsoft YaHei UI", monospace; }
+.dup-zip-rows > div { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: start;
+  gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
+.dup-zip-rows svg { width: 16px; margin-top: 2px; color: var(--ink-2); }
+.dup-view-note { display: grid; justify-items: center; align-content: center; gap: 10px; text-align: center;
+  max-width: 360px; padding: 18px; color: var(--ink-2); font-size: 13px; line-height: 1.7; }
+.dup-view-note > svg { width: 40px; height: 40px; color: var(--ink-3); }
+.dup-view-side { padding: 4px 8px 4px 2px; font-size: 13px; }
+.dup-view-side p { margin: 6px 0; line-height: 1.6; }
+.dup-view-copy { min-width: 0; padding: 12px 0; border-top: 1px solid var(--rule-2); }
+.dup-copy-head { display: flex; align-items: center; gap: 3px; }
+.dup-copy-head .btn { padding: 3px; min-height: 26px; }
+.dup-copy-path { overflow-wrap: anywhere; margin: 3px 0; user-select: text; line-height: 1.5; }
+.dup-copy-head > span:first-child { color: var(--cobalt); font-weight: 600; }
+.dup-view-status { margin-top: 9px; min-height: 18px; }
+@media (max-width: 1030px) {
+  .dup-title .dup-display { gap: 8px 14px; }
+  .dup-caption > b { max-width: 100%; }
+  .dup-group .dup-head { padding: 9px 12px; }
+}
+@media (max-width: 710px) {
+  .dup-view-top, .dup-view-grid { grid-template-columns: minmax(0, 1fr); }
+  .dup-view-grid { height: auto; grid-template-rows: minmax(210px, 40vh) 154px; }
+  .dup-view-safe { font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dup-badge, .dup-badge img { transition: none; }
+  .dup-badge.has-photo:is(:hover,:focus-visible) img { transform: none; }
+}

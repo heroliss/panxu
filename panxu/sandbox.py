@@ -49,6 +49,52 @@ DRIVES = {'C': ('演练系统盘', 256 * GB, 168 * GB), 'D': ('演练数据盘',
 # small document builders (real content, so content previews can be tested)
 # ---------------------------------------------------------------------------
 
+def _sample_screen(size, *, landscape=False):
+    """A small, real PNG so the duplicate preview exercises the platform codec even offline."""
+    import struct
+    import zlib
+    from .icons import encode_png
+    w, h = 720, 420
+    bg, paper = b'\xee\xf3\xfb\xff', b'\xff\xff\xff\xff'
+    cobalt, teal, rail = b'\x42\x77\xea\xff', b'\x22\xb3\x9d\xff', b'\x20\x35\x66\xff'
+    image = bytearray(bg * w * h)
+
+    def box(x, y, width, height, color):
+        for row in range(y, y + height):
+            pos = (row * w + x) * 4
+            image[pos:pos + width * 4] = color * width
+
+    box(0, 0, 115, h, rail)
+    box(18, 28, 49, 15, paper)
+    for n in range(5):
+        box(18, 91 + n * 39, 73, 8, cobalt if n == 0 else bg)
+    box(152, 31, 136, 17, rail)
+    for i, color in enumerate((cobalt, teal, rail)):
+        box(152 + i * 183, 80, 166, 73, color)
+        box(170 + i * 183, 113, 67 + i * 15, 10, paper)
+    box(152, 178, 532, 207, paper)
+    for i, height in enumerate((50, 75, 55, 88, 114, 80, 100, 132, 96, 120, 152, 142)):
+        box(181 + i * 40, 357 - height, 24, height, cobalt if i < 8 else teal)
+    if landscape:
+        # Horizontal runs keep this offline camera-roll fixture deterministic and compact.
+        for y in range(h):
+            box(0, y, w, 1, bytes((95 + y // 3, 162 + y // 5, 233, 255)))
+            if abs(y - 128) <= 47:
+                d = int((47 ** 2 - (y - 128) ** 2) ** 0.5)
+                box(491 - d, y, 2 * d, 1, b'\xff\xed\xb7\xff')
+            for peak, center, slope, color in ((154, 210, .44, b'\x66\xa8\xb3\xff'),
+                                               (237, 575, .24, b'\x28\x6c\x84\xff'),
+                                               (285, 0, .15, b'\x1b\x43\x68\xff')):
+                if y >= peak:
+                    radius = int((y - peak) / slope)
+                    left = max(0, center - radius)
+                    box(left, y, min(w, center + radius) - left, 1, color)
+    png = encode_png(w, h, image)
+    # Keep the existing simulated size with a private ancillary chunk before IEND.
+    padding = b'paDd' + bytes(size - len(png) - 12)
+    return png[:-12] + struct.pack('>I', len(padding) - 4) + padding + struct.pack('>I', zlib.crc32(padding)) + png[-12:]
+
+
 def _xml_escape(text: str) -> str:
     return text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
@@ -399,7 +445,7 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F(f'{u}/Documents/WeChat Files/wxid_demo/FileStorage/File/2025-05/合同扫描件.pdf', 15 * MB, age=180))
     add(F(f'{u}/Desktop/项目汇报.pptx', data=pptx(['2026 年第三季度项目汇报', '进度：已完成 80%', '下一步计划'],
                                                    pad=900 * KB, seed=21), age=40))
-    shot = _blob(31, 3 * MB + 123, PNG)
+    shot = _sample_screen(3 * MB + 123)
     add(F(f'{u}/Desktop/截图 2026-03-01 101530.png', data=shot, age=245))
     add(F(f'{u}/Pictures/截图 2026-03-01 101530.png', data=shot, age=245))
     add(F(f'{u}/Desktop/待办.txt', data='1. 交报销单\n2. 备份照片\n'.encode('utf-8'), age=10))
@@ -430,7 +476,9 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     invoice = _blob(41, 2 * MB + 555, b'%PDF-1.7\n')
     add(F(f'{u}/Downloads/发票.pdf', data=invoice, age=100))
     add(F(f'{u}/Downloads/发票(1).pdf', data=invoice, age=99))
-    for i in range(1, 6):
+    camera_shot = _sample_screen(2 * MB + 333, landscape=True)
+    add(F(f'{u}/Pictures/Camera Roll/IMG_20230101.png', data=camera_shot, age=1000))
+    for i in range(2, 6):
         add(F(f'{u}/Pictures/Camera Roll/IMG_2023010{i}.jpg', data=_blob(200 + i, 2 * MB + i * 333, JPEG), age=1000))
     add(F(f'{u}/Pictures/2024 旅行/IMG_0001.jpg', data=photos['IMG_0001.jpg'], age=150))
     add(F(f'{u}/Videos/2019 家庭聚会.mp4', 2460 * MB, age=2400, atime_age=2400))
@@ -457,7 +505,7 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F('C/Temp/build-20260301/obj.zip', 120 * MB, age=200))
     add(F('D/Temp/render-cache/frames.bin', 300 * MB, age=90))
     add(F('D/资料/旧电脑备份/backup_2020.zip', 3500 * MB, age=2000))
-    add(F('D/资料/照片备份/IMG_20230101.jpg', data=_blob(201, 2 * MB + 333, JPEG), age=1000))
+    add(F('D/资料/照片备份/IMG_20230101.png', data=camera_shot, age=1000))
     add(F('D/Games/Genshin Impact/GenshinImpact_Data/blocks.pak', 64000 * MB, age=60))
     add(F('D/下载/navicat_x64.exe', 120 * MB, age=500))
 
@@ -1112,6 +1160,9 @@ class Sandbox:
                 used = min(total, base + _tree_size(drive))
                 return usage(total, used, total - used)
         raise OSError('磁盘不存在')
+
+    def local_preview_drive(self, path: str) -> bool:
+        return any(paths.is_within(path, root) for root in self.drive_roots)
 
     def drives(self) -> list[dict]:
         out = []

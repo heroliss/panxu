@@ -1491,6 +1491,17 @@ class Backend:
                     f['ai'] = self.dup_ai.get(f['path'])
         return self.dups
 
+    def local_preview_drive(self, path):
+        if self.sandbox is not None:
+            return self.sandbox.local_preview_drive(path)
+        drive = ntpath.splitdrive(path)[0]
+        return (len(drive) == 2 and drive[1] == ':' and
+                winapi.drive_type(drive + '\\') in (winapi.DRIVE_FIXED, winapi.DRIVE_REMOVABLE, winapi.DRIVE_RAMDISK))
+
+    def m_dup_preview(self, scan_id: str, group_id: int, content_id: str, index: int, detail: bool = False):
+        from .preview import preview
+        return preview(self, scan_id, group_id, content_id, index, detail)
+
     def m_dup_default_roots(self):
         """The same places as 「我的文件」 and the check-up's default: the local fixed disks, the user's folders and
         the added locations -- shown without the ones another one already covers. System, program and app-data

@@ -4,7 +4,7 @@
   const { h, fmt } = PX;
 
   const dup = { roots: null, defaults: null, min: 1, status: 'idle', progress: {}, result: null, selected: PX.sel.paths, keep: 'oldest',
-    jobId: null, page: 0, filter: 'all', fullPaths: false, expanded: new Map(), sort: { key: 'priority', dir: 'asc' } };
+    jobId: null, page: 0, filter: 'all', media: '', fullPaths: false, expanded: new Map(), sort: { key: 'priority', dir: 'asc' } };
   let dupRoot = null;
   PX.dupsResult = () => dup.result;
   const dupSearch = PX.makeSearch('搜索文件名或路径', () => { dup.page = 0; dup.expanded.clear(); drawDups(true); });
@@ -58,6 +58,7 @@
   const PAGE_SIZE = 40;
   function resetView() {
     dup.filter = 'all';
+    dup.media = '';
     dup.page = 0;
     dup.expanded.clear();
     dupSearch.query = '';
@@ -168,7 +169,7 @@
             dup.scopeOpen = true;
             dup.hintsOpen = false;
             drawDups();
-            dupRoot.querySelector('.dup-scope-box summary')?.focus();
+            dupRoot?.querySelector('.dup-scope-box summary')?.focus();
             document.getElementById('main').scrollTop = 0;
           } }, active ? '已填入' : '填入范围')));
     }
@@ -281,9 +282,9 @@
   };
 
   function showDups(filter, keepQuery = false) {
-    const query = dupSearch.query;
+    const query = dupSearch.query, media = dup.media;
     resetView();
-    if (keepQuery) dupSearch.query = query;
+    if (keepQuery) { dupSearch.query = query; dup.media = media; }
     dup.filter = filter;
     drawDups();
     const el = document.getElementById('dups-filter-' + filter);
@@ -292,7 +293,16 @@
   }
 
   function groupFilters(c, groups, q) {
-    const matches = q ? groups.filter((g) => matchDupGroup(g, q)) : groups;
+    const searched = q ? groups.filter((g) => matchDupGroup(g, q)) : groups;
+    const { select, filtered: matches } = PX.dupPreviews.filter(searched, dup.media, type => {
+      dup.media = type;
+      dup.page = 0;
+      dup.expanded.clear();
+      drawDups(true);
+      dupRoot.querySelector('.dup-type-filter')?.focus({ preventScroll: true });
+    });
+    c.appendChild(h('div.dup-media-tools', select,
+      h('span.small.muted', PX.icon('shield'), '点分组图标查看详情，预览只在本机显示。')));
     const buckets = PX.duplicateBuckets(matches, dup.selected);
     const row = c.appendChild(h('div.dup-filter-row', h('div.plan-filters', { role: 'group', 'aria-label': '按位置或比对状态筛选分组' },
       Object.entries(KIND_LABELS).filter(([key]) => buckets[key].length || key === dup.filter || key === 'all' || key === 'selected')
@@ -300,7 +310,9 @@
           hidden: key === 'selected' && key !== dup.filter && !buckets.selected.length,
           onclick: () => showDups(key, true) }, label, h('span', fmt.count(buckets[key].length) + ' 组'))))));
     let advice = KIND_LABELS[dup.filter][1];
-    if (q && !matches.length) {
+    if (dup.media && !matches.length) {
+      advice = '当前条件下没有这种文件。可切换到全部类型或清除搜索。';
+    } else if (q && !matches.length) {
       advice = '没有匹配项，试试更短的文件名或文件夹名。';
     } else if (dup.filter === 'all' && !buckets.loose.length) {
       advice = '没有单独的普通文件组。请核对位置和用途，建议保留程序或工程正在使用的副本。';
@@ -330,9 +342,38 @@
       total > PAGE_SIZE ? h('button.btn.quiet.small', { type: 'button', disabled: end >= total, onclick: () => changePage(dup.page + 1) }, '下一页') : null);
   }
 
+  const thumbnails = () => PX.state.init.settings.duplicates?.thumbnails !== false;
+  function thumbnailToggle() {
+    return h('label.small.dup-thumbnail-toggle', { title: '只在本机按需读取附近的图片。关闭后仍可点开单组查看。' },
+      h('input', { type: 'checkbox', checked: thumbnails(), disabled: dup.savingThumbs,
+        onchange: async (event) => {
+          const value = event.currentTarget.checked;
+          const set = v => {
+            const s = PX.state.init.settings;
+            s.duplicates = { ...s.duplicates, thumbnails: v };
+          };
+          dup.savingThumbs = true;
+          if (!value) { set(false); PX.dupPreviews.reset(true); drawDups(true); }
+          else event.currentTarget.disabled = true;
+          try {
+            await PX.api.call('settings_save', { changes: { duplicates: { thumbnails: value } } });
+            set(value);
+          } catch {
+            // A failed opt-out still hides private photos for the rest of this view.
+            set(false);
+            PX.toast('当前已隐藏缩略图，但未能保存设置。', true);
+          } finally {
+            dup.savingThumbs = false;
+            drawDups(true);
+            dupRoot?.querySelector('.dup-thumbnail-toggle input')?.focus({ preventScroll: true });
+          }
+        } }), '图片缩略图');
+  }
+
   function drawDups(soft, focusPath, focusReference = false) {
     if (!dupRoot || !PX.isCurrent('dups')) return;
     if (dupSearch.composing) return;
+    PX.dupPreviews.reset(dup.status === 'scanning');
     const focusSel = dupSearch.captureFocus();
     const main = document.getElementById('main');
     const top = main.scrollTop;
@@ -342,11 +383,11 @@
     c.appendChild(h('div.page-head.dup-title', h('div.grow', h('h1', '重复文件'),
       h('div.sub', dup.result ? `已确认 ${fmt.count(dup.result.groups.length)} 组内容相同。副本占用不等于能释放的空间。`
         : '按文件内容比对，文件名不同也可以找到相同副本。')),
-    !busy && dup.result?.groups.length ? h('div.dup-display',
+    !busy ? h('div.dup-display', thumbnailToggle(), dup.result?.groups.length ? [
       h('label.small', h('input', { type: 'checkbox', checked: dup.fullPaths, onchange: (e) => {
         dup.fullPaths = e.target.checked;
         c.querySelector('.copy-groups')?.classList.toggle('show-paths', dup.fullPaths);
-      } }), '显示完整路径'), dupSearch.box()) : null));
+      } }), '显示完整路径'), dupSearch.box()] : null) : null));
     if (busy) {
       c.appendChild(h('section.working.dup-working',
         h('div.running-head', h('h2', refs ? '内容比对已结束，正在核对工程引用' : dup.resuming ? '继续比对候选文件' : '查找重复文件'),
@@ -418,6 +459,7 @@
     dup.page = Math.min(dup.page, Math.max(0, Math.ceil(filteredGroups.length / PAGE_SIZE) - 1));
     const start = dup.page * PAGE_SIZE;
     const displayed = PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted').slice(start, start + PAGE_SIZE);
+    const previewBadge = PX.dupPreviews.page(stats.scan_id, displayed, thumbnails());
     const visible = new Set();
     const limit = (g) => dup.expanded.get(g.id) || PX.duplicatePreviewSize;
     const complete = displayed.filter((g) => g.files.length <= limit(g));
@@ -439,6 +481,7 @@
       chip.hidden = !count;
       chip.querySelector('span').textContent = fmt.count(count) + ' 组';
       focusBox = null;
+      PX.dupPreviews.release(grp);
       grp.replaceWith(renderGroup(g, path));
       updateChoices(c, visible, complete, anyAI);
       focusBox?.focus({ preventScroll: true });
@@ -451,14 +494,14 @@
       const allPicked = chosen.length === g.files.length;
       const lastLoose = loose.length && loose.every((f) => dup.selected.has(f.path));
       const headline = q ? g.files.find((f) => PX.matchesFilePath(f, q)) : g.files[0];
-      const grp = h('div.dup-group', h('div.dup-head',
+      const grp = h('div.dup-group', h('div.dup-head', previewBadge(g), h('div.dup-caption',
         h('b', { title: fileName(headline.path) }, fileName(headline.path)),
         h('span.small.muted', `${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`),
         kind !== 'loose' ? PX.tag(KIND_LABELS[kind][0], 'info') : null,
         PX.acrossDrives(g) ? h('span.tag.info', { title: '可能是有意保留的备份，需单独勾选' }, '跨盘') : null,
         g.continued && dup.filter !== 'continued' ? PX.tag('续查新增') : null,
         h('span.size', chosen.length ? `已选 ${chosen.length} 份，保留 ${g.files.length - chosen.length} 份`
-          : '其余副本占 ' + fmt.bytes(g.wasted))));
+          : '其余副本占 ' + fmt.bytes(g.wasted)))));
       if (allPicked) {
         grp.appendChild(PX.notice(`这 ${g.files.length} 份全部勾选了。原位置不会保留任何副本。`, 'warn'));
       } else if (lastLoose) {
@@ -571,6 +614,7 @@
   const sameRoots = (a, b) => a.length === b.length && a.every((p) => b.some((q) => rootKey(p) === rootKey(q)));
 
   PX.pages.dups = {
+    leave() { PX.dupPreviews.reset(true); dupRoot = null; },
     async render(container) {
       dupRoot = container;
       if (dup.status === 'scanning') { drawDups(); return; }
