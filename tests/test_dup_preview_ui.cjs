@@ -71,7 +71,11 @@ module.exports = (async () => {
       assert.equal(method, 'dup_preview');
       calls.push({ ...args });
       max = Math.max(max, ++inflight);
-      return new Promise(resolve => pending.push(result => { --inflight; resolve(result); }));
+      return new Promise((resolve, reject) => pending.push(result => {
+        --inflight;
+        if (result instanceof Error) reject(result);
+        else resolve(result);
+      }));
     } },
   };
   const env = {
@@ -153,6 +157,8 @@ module.exports = (async () => {
   assert.equal(max, 1);
   assert.equal(calls.at(-1).group_id, 28);
   assert.ok(!pic(fresh[28]), 'no remote image sources');
+  assert.equal(fresh[28].children[1].children[0], '未能预览');
+  assert.equal(fresh[28].attrs['aria-busy'], 'false');
   io.see(false, fresh[0], fresh[26]);
   io.see(true, fresh[0], fresh[26]);
   assert.ok(!pic(fresh[26]));
@@ -236,6 +242,19 @@ module.exports = (async () => {
   assert.equal(pending.length, 0, 'manual mode reads nothing when navigating');
   assert.equal(stage().children[0].tag, 'div.dup-view-note');
   modal.close();
+  view.reset(true);
+  const blocked = view.page('F', rows, true)(rows[0]);
+  io.see(true, blocked);
+  await tick(100);
+  assert.equal(blocked.attrs['aria-busy'], 'true');
+  await finish(new Error('文件或查重结果已变化，请重新扫描后查看。privatedata'));
+  assert.equal(blocked.children[1].children[0], '文件已变化');
+  assert.equal(blocked.attrs['aria-busy'], 'false');
+  assert.ok(!blocked.title.includes('privatedata'));
+  io.see(false, blocked);
+  io.see(true, blocked);
+  await tick(500);
+  assert.equal(pending.length, 0, 'a failed thumbnail must not create a retry loop');
   view.reset(true);
   assert.ok(cleared >= 3);
   assert.equal(max, 1);

@@ -221,14 +221,35 @@ def _text(data, *, has_more=False):
     raise UserError('没有识别出可读的纯文本。')
 
 
-def _read(path, group, item, kind, cache, generation, detail):
-    size = group['size']
-    filename = fsops.long_path(path)
+def _snapshot(filename):
     before = os.lstat(filename)
     attrs = getattr(before, 'st_file_attributes', 0)
     if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or fsops.st_is_link(before)
             or attrs & (winapi.CLOUD_ATTRIBUTES | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM)):
         raise UserError(_UNAVAILABLE)
+    return before
+
+
+def _verify_snapshot(filename, previous, revision=None):
+    """Check the actual file again after slow decoding, without holding the source open meanwhile."""
+    try:
+        after = _snapshot(filename)
+        if (not os.path.samestat(previous, after) or after.st_mtime_ns != previous.st_mtime_ns
+                or after.st_size != previous.st_size):
+            raise UserError(_CHANGED)
+        if revision:
+            with open(filename, 'rb') as fh:
+                last = os.fstat(fh.fileno())
+                if not os.path.samestat(previous, last) or winapi.file_revision(fh, last) != revision:
+                    raise UserError(_CHANGED)
+    except OSError:
+        raise UserError(_CHANGED) from None
+
+
+def _read(path, group, item, kind, cache, generation, detail):
+    size = group['size']
+    filename = fsops.long_path(path)
+    before = _snapshot(filename)
     if before.st_size != size or before.st_mtime != item.get('mtime'):
         raise UserError(_CHANGED)
     digest = hashlib.blake2b(digest_size=16 if size <= 2 * EDGE else 20)
@@ -236,9 +257,9 @@ def _read(path, group, item, kind, cache, generation, detail):
         opened = os.fstat(fh.fileno())
         if not os.path.samestat(before, opened) or opened.st_size != size or opened.st_mtime_ns != before.st_mtime_ns:
             raise UserError(_CHANGED)
-        revision = winapi.file_revision(fh, opened) if cache else None
+        revision = winapi.file_revision(fh, opened)
         key = (group['id'], group['content_id'], path, before.st_dev, before.st_ino, size, before.st_mtime_ns,
-               revision, kind, detail and kind == 'image') if revision else None
+               revision, kind, detail and kind == 'image') if cache and revision else None
         cached = cache.lookup(generation, key) if key else None
         if cached is not None:
             chunk = None
@@ -255,10 +276,7 @@ def _read(path, group, item, kind, cache, generation, detail):
         if (cached is None and (fh.tell() != size or digest.hexdigest() != group.get('content_id'))
                 or revision and revision != winapi.file_revision(fh, os.fstat(fh.fileno()))):
             raise UserError(_CHANGED)
-    after = os.lstat(filename)
-    if not os.path.samestat(before, after) or after.st_mtime_ns != before.st_mtime_ns or after.st_size != size:
-        raise UserError(_CHANGED)
-    return chunk, cached, key
+    return chunk, cached, key, before, revision
 
 
 def preview(backend, scan_id, group_id, content_id, index, detail=False, *, decode=None, warm=False):
@@ -287,6 +305,8 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
         raise UserError('自动预览已关闭。')
     if warm and (not detail or group['size'] > PREFETCH_LIMIT):
         raise UserError('不预取这份文件。')
+    if ext == 'gif' and group['size'] > 4 * MB:
+        raise UserError('GIF 超过 4 MiB，仅显示文件信息。')
     if not 0 < group['size'] <= (DETAIL_LIMIT if detail else THUMB_LIMIT):
         raise UserError('文件超过预览上限，可在资源管理器中查看。' if detail else '较大文件可点开核对详细信息。')
     if (item.get('account') or item.get('blocked') or path.startswith(('\\\\', '//')) or _PRIVATE_NAME.search(name)
@@ -299,7 +319,7 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
     try:
         cache = getattr(backend, 'preview_cache', None)
         generation = cache.begin(scan_id) if cache else None
-        data, cached, key = _read(path, group, item, kind, cache, generation, detail)
+        data, cached, key, before, revision = _read(path, group, item, kind, cache, generation, detail)
         if cached is not None:
             result_row = cached
         elif kind == 'text':
@@ -318,6 +338,7 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
                 or len(group['files']) < 2 or item.get('blocked') or item.get('account')
                 or backend.policy().reason(path) or fsops.has_reparse_ancestor(path)):
             raise UserError(_CHANGED)
+        _verify_snapshot(fsops.long_path(path), before, revision if cached is None else None)
         if cache:
             cache.store(generation, key if cached is None else None, result_row)
         if warm:

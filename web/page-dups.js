@@ -409,6 +409,9 @@
       advice = `可先核对 ${fmt.count(buckets.loose.length)} 组普通文件，每组留一份后其余副本占 ${fmt.bytes(space)}。${caution}`;
     }
     if (gallery() && matches.length && dup.filter === 'all') advice = '每张卡片代表一组相同内容。点“核对副本”回到列表，查看各份文件的路径和用途。';
+    if (dup.media === 'image' && dup.filter === 'all' && dup.result?.stats.min_size >= 1048576) {
+      advice += ' 想找小图，可单选照片文件夹，选择 100 KB 后再查。';
+    }
     row.after(h('div.small.muted.dup-direction', PX.icon('bulb'), advice));
     return { filteredGroups: buckets[dup.filter], matches };
   }

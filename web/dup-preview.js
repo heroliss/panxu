@@ -112,7 +112,23 @@
       button.classList.add('has-excerpt');
       button.replaceChildren(h('span.dup-excerpt-type', zip ? 'ZIP · ' + fmt.count(result.count) + ' 个文件' : result.label || '文本摘录'),
         h('span.dup-excerpt', { dir: 'auto' }, excerpt.trim().replace(/\s+/g, ' ') || '内容为空'));
+    } else {
+      throw new Error('无可用预览');
     }
+  }
+
+  function failedPreview(button, task, error) {
+    // Only use known client labels. A native codec's message can include a private path.
+    const message = String(error?.message || '');
+    const reason = /已变化|重新扫描/.test(message) ? '文件已变化'
+      : /受保护|已排除|不在本地/.test(message) ? '受保护或离线'
+        : /像素过多|超过|过大/.test(message) ? '超过预览上限'
+          : /加密/.test(message) ? '文件已加密'
+            : /解码器/.test(message) ? '无法解码' : '未能预览';
+    button.classList.add('preview-failed');
+    button.replaceChildren(PX.icon(task.icon), h('span', reason));
+    button.title = reason + ' · 点开查看说明';
+    button.setAttribute('aria-label', reason + ' · ' + task.label);
   }
 
   async function drain() {
@@ -126,13 +142,15 @@
         waiting.delete(button);
         if (!button.isConnected || task.epoch !== epoch || !task.visible) continue;
         task.loading = true;
+        button.setAttribute('aria-busy', 'true');
         try {
           const r = await PX.api.call('dup_preview', task.params);
           if (task.epoch === epoch && button.isConnected && task.visible) showThumb(button, r);
-        } catch {
+        } catch (error) {
           task.failed = true;
-          if (button.isConnected) button.title = '暂时无法预览，点开查看原因';
+          if (task.epoch === epoch && button.isConnected) failedPreview(button, task, error);
         } finally {
+          button.setAttribute('aria-busy', 'false');
           task.loading = false;
         }
         break;
@@ -208,13 +226,14 @@
     currentScan = scan;
     return function badge(g) {
       const info = describe(g);
-      const label = info.action + ' · ' + nameOf(info.file.path);
+      const note = info.tooLarge ? '超过 ' + info.limit + ' MiB' : info.protected ? '受保护' : '';
+      const label = (note || info.action) + ' · ' + nameOf(info.file.path);
       const button = h('button.dup-badge.' + info.kind, { type: 'button', title: label + ' · 仅在本机显示',
         'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, enabled, excerpts, locate) },
-      PX.icon(info.icon), h('span', info.readable ? info.action : info.ext.slice(0, 6).toUpperCase() || '详情'));
+      PX.icon(info.icon), h('span', note || (info.readable ? info.action : info.ext.slice(0, 6).toUpperCase() || '详情')));
       if (enabled && scan && g.content_id && info.readable && (info.kind === 'image' || excerpts)) {
         if (info.kind !== 'image') button.classList.add('auto-excerpt');
-        observe(button, { epoch, icon: info.icon, action: info.action, params: params(scan, g, info, false) });
+        observe(button, { epoch, label, icon: info.icon, action: info.action, params: params(scan, g, info, false) });
       }
       return button;
     };

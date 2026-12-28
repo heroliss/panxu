@@ -6,6 +6,7 @@ import io
 import os
 import struct
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -105,6 +106,27 @@ class PreviewTests(unittest.TestCase):
         self.codec.side_effect = change
         with self.assertRaisesRegex(UserError, '变化'):
             self.read()
+
+    def test_edit_or_replace_during_decode_never_reaches_viewer_or_cache(self):
+        self.server.preview_cache = p.PreviewCache()
+        for action in ('edit', 'replace', 'remove'):
+            with self.subTest(action=action):
+                self.pair()
+                before = self.path.stat()
+                def change(data, _detail):
+                    time.sleep(.02)  # allow even coarse file change clocks to advance
+                    if action == 'remove':
+                        self.path.unlink()
+                    else:
+                        if action == 'replace':
+                            self.path.rename(self.root / 'old.png')
+                        self.path.write_bytes(data[:-1] + b'!')
+                        os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    return {'kind': 'image', 'data': 'stale'}
+                self.codec.side_effect = change
+                with self.assertRaisesRegex(UserError, '变化'):
+                    self.read(detail=True)
+                self.assertFalse(self.server.preview_cache.entries)
 
     def test_verified_memory_cache_prefetch_is_bounded_and_validates_on_every_hit(self):
         self.pair()
