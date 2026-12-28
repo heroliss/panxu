@@ -486,6 +486,51 @@
   PX.referenceGaps = (refs) => (refs?.issues || []).map((code) => REF_GAPS[code]).filter(Boolean).join('、');
   PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
     && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'changed', 'unreadable'].includes(code)));
+  const gapLabels = { excluded: '受保护或已排除', large: '超过 2 MB', link: '链接', offline: '云端或特殊文件',
+    unreadable: '读取失败', changed: '文件已变化', unavailable: '位置不可用', unknown: '其他限制' };
+  // Count locations, not copies. Use the last report instead of repeating an old time limit.
+  PX.referenceReview = (rows, reports = new Map(), unavailable = new Set(), resumeKeys = []) => {
+    const ready = [], resuming = [], skipped = [], causes = new Map(), cursor = new Set(resumeKeys);
+    let complete = 0;
+    for (const r of rows) {
+      const report = reports.get(r.key);
+      if (report?.complete) { complete++; continue; }
+      if (r.file && !unavailable.has(r.key) && !report?.finished) {
+        (cursor.has(r.key) ? resuming : ready).push(r);
+        continue;
+      }
+      skipped.push(r);
+      const issues = report ? Object.values(report.copies).flatMap((c) => c.issues || []) : [...r.issues];
+      if (report?.omitted) issues.push('excluded');
+      const codes = new Set(unavailable.has(r.key) ? ['unavailable'] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
+      if (!codes.size) codes.add('unknown');
+      for (const code of codes) {
+        if (!causes.has(code)) causes.set(code, { code, label: gapLabels[code], rows: [] });
+        causes.get(code).rows.push(r);
+      }
+    }
+    const hint = resuming.length ? `${PX.fmt.count(resuming.length)} 个位置可继续`
+      : ready.length ? `${PX.fmt.count(ready.length)} 个位置可补查`
+        : skipped.length ? `${PX.fmt.count(skipped.length)} 个位置有跳过项 · 查看原因`
+          : complete ? '已补查限定范围 · 查看报告' : '本次没有可补查的位置';
+    return { ready, resuming, skipped, complete, hint, causes: [...causes.values()].sort((a, b) => b.rows.length - a.rows.length) };
+  };
+  PX.referenceBreakdown = (stats, review) => {
+    const listed = review.complete + review.ready.length + review.resuming.length + review.skipped.length;
+    const initial = stats?.reference_completed;
+    const full = Number.isSafeInteger(initial) && initial >= 0 && listed + initial === stats.reference_locations;
+    const counts = [
+      ['checked', '查完', review.complete + (full ? initial : 0)], ['waiting', '可继续', review.resuming.length],
+      ['ready', '待补查', review.ready.length], ['skipped', '有跳过项', review.skipped.length],
+    ].filter(([, , n]) => n);
+    return { counts, total: full ? stats.reference_locations : listed, full };
+  };
+  PX.filterReferenceRows = (rows, ready, query) => {
+    const key = String(query || '').trim().toLowerCase().replaceAll('/', '\\');
+    const shown = key ? rows.filter((r) => r.root.toLowerCase().replaceAll('/', '\\').includes(key)) : rows;
+    const allowed = new Set(ready);
+    return { shown, actionable: shown.filter((row) => allowed.has(row)) };
+  };
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
   PX.duplicateProgress = (p, previous = 0, resuming = false) => {
     const count = PX.fmt.count, part = p.total ? Math.min(1, (p.done || 0) / p.total) : 0;

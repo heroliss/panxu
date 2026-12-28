@@ -283,6 +283,42 @@ assert(!PX.canReviewRefs({ ...skippedRef, blocked: '已排除' }));
 assert(!PX.canReviewRefs({ ...skippedRef, ref_key: undefined }));
 assert(!PX.canReviewRefs({ ...skippedRef, refs: { complete: false, issues: ['excluded', 'large'] } }));
 assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MB/);
+{
+  const loc = (key, issues) => ({ ref_key: key, place_root: 'D:\\' + key, refs: { complete: false, issues } });
+  const limited = loc('assets', ['large', 'excluded']);
+  const rows = PX.reviewLocations([{ files: [limited, { ...limited }, loc('locked', ['link'])] }]);
+  const fixed = PX.referenceReview(rows);
+  assert.deepStrictEqual(fixed.ready, []);
+  assert.strictEqual(fixed.skipped.length, 2);
+  assert.match(fixed.hint, /跳过.*查看原因/);
+  assert.doesNotMatch(fixed.hint, /补查|可以继续/);
+  assert.deepStrictEqual(Object.fromEntries(fixed.causes.map((c) => [c.code, c.rows.length])),
+    { large: 1, excluded: 1, link: 1 }, 'one location may have several gaps, never count copies twice');
+  const more = PX.reviewLocations([{ files: [skippedRef, loc('full', ['timeout']), loc('ended', ['budget']),
+    loc('stale', ['timeout']), loc('unavailable', ['unreadable']), loc('other', ['budget'])] }]);
+  const reports = new Map([['full', { complete: true, finished: true, copies: {} }],
+    ['ended', { complete: false, finished: true, copies: { a: { issues: ['large'] }, b: { issues: ['large'] } } }],
+    ['stale', { complete: false, finished: false, copies: {} }]]);
+  const batch = PX.referenceReview(more, reports, new Set(['unavailable']), ['session']);
+  assert.deepStrictEqual(batch.ready.map((r) => r.key).sort(), ['other', 'stale']);
+  assert.strictEqual(batch.resuming.length, 1);
+  assert.strictEqual(batch.complete, 1);
+  assert.strictEqual(batch.skipped.length, 2);
+  assert.match(batch.hint, /继续/);
+  assert.deepStrictEqual(batch.causes.map((c) => c.code).sort(), ['large', 'unavailable']);
+  assert.match(PX.referenceReview(more).hint, /6 个位置可补查/);
+  assert.match(PX.referenceReview(more.filter((r) => r.key === 'full'), reports).hint, /已补查.*查看报告/);
+  const tally = PX.referenceBreakdown({ reference_completed: 7, reference_locations: 13 }, batch);
+  assert.strictEqual(tally.total, 13);
+  assert.strictEqual(tally.full, true);
+  assert.deepStrictEqual(tally.counts.map(([, , n]) => n), [8, 1, 2, 2]);
+  assert.strictEqual(PX.referenceBreakdown({ reference_completed: 7, reference_locations: 14 }, batch).total, 6);
+  const filtered = PX.filterReferenceRows(more, batch.ready, ' d:/STALE ');
+  assert.deepStrictEqual(filtered.shown.map((r) => r.key), ['stale']);
+  assert.deepStrictEqual(filtered.actionable, filtered.shown);
+  assert.strictEqual(PX.filterReferenceRows(more, batch.ready, 'ended').actionable.length, 0);
+  assert.strictEqual(PX.filterReferenceRows(more, batch.ready, 'missing').shown.length, 0);
+}
 assert.strictEqual(PX.duplicateBuckets([{ files: [skippedRef] }], new Set()).refs.length, 1);
 const partialDups = { candidates: 9002, checked_files: 2560, deferred_files: 6440, candidate_errors: 2, paused: true,
   hash_limit: 16 * 1024 ** 3, read_upper_bytes: 160 * 1024 ** 3, continuation_id: 'one' };

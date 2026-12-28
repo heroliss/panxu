@@ -246,10 +246,8 @@
     if (stats.reference_locations || refMissing) {
       const total = stats.reference_locations || 0;
       const done = PX.referenceProgress(stats)?.done || 0;
-      const reviewed = PX.dupReferences.count();
       const reviewButton = action('folder', total ? `工程引用 ${fmt.count(done)} / ${fmt.count(total)}` : '工程引用待核实',
-        !refMissing ? '已检查限定范围' : total && done === total ? '已补查限定范围 · 查看报告' : PX.dupReferences.pending() ? '上次补查可以继续'
-          : reviewed ? '仍有跳过项或待查位置 · 查看报告' : '有位置未查完 · 查看与补查',
+        refMissing ? PX.dupReferences.hint(groups) : '已检查限定范围',
         refMissing ? () => PX.dupReferences.workspace(() => drawDups(true)) : null, refMissing && (!total || done < total));
       if (refMissing) {
         const caption = reviewButton.querySelector('.small');
@@ -277,7 +275,7 @@
     program: ['程序目录', '不同程序可能需要自己的组件。建议保留，卸载程序时由卸载器处理。'],
     caution: ['特别留意', '先看每份文件的用途。数据库、恢复备份和素材即使内容相同，也可能需要分别保留。'],
     cross: ['跨盘', '这些文件分布在不同磁盘，可能是刻意保存的备份。'],
-    refs: ['引用补查', '这些组在查重时未查完工程引用。可按位置补查，查看引用文件名。无法补查或仍有疑问的副本建议保留。'],
+    refs: ['引用记录', '这些组在查重时未查完工程引用。点上方的“工程引用”查看检查报告、跳过原因和可补查位置。仍有疑问的副本建议保留。'],
     continued: ['续查新增', '这里汇总各轮续查新增、目前仍在列表中的分组。没有把新分组加入原体检方案。'],
     selected: ['已选', '同时列出每组中未勾选的文件，便于核对保留的副本。'],
   };

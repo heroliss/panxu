@@ -276,7 +276,7 @@
     return nodes.find((n) => n.path === path)?.size ?? largeFiles.find((f) => f.path === path)?.size ?? 1.5 * GB;
   };
   const sampleTotal = (paths) => paths.reduce((sum, path) => sum + sampleSize(path), 0);
-  const exampleDuplicates = () => ({ groups: [
+  const basicDuplicates = () => ({ groups: [
       { id: 0, content_id: 'sample-0', size: 1.4 * GB, wasted: 1.4 * GB, files: [{ path: 'C:\\Users\\demo\\Downloads\\项目资料-final.zip', mtime: now - 200 * day }, { path: 'C:\\Users\\demo\\Documents\\归档\\项目资料-final (1).zip', mtime: now - 20 * day }] },
       { id: 1, content_id: 'sample-1', size: 320 * MB, wasted: 640 * MB, files: [{ path: 'C:\\Users\\demo\\Videos\\旅行\\IMG_2041.MOV', mtime: now - 400 * day }, { path: 'C:\\Users\\demo\\Pictures\\手机备份\\IMG_2041.MOV', mtime: now - 300 * day }, { path: 'C:\\Users\\demo\\Desktop\\IMG_2041.MOV', mtime: now - 3 * day }] },
       { id: 2, content_id: 'sample-2', size: 46 * MB, wasted: 46 * MB, files: [{ path: 'C:\\Users\\demo\\Downloads\\WeChatSetup.exe', mtime: now - 90 * day }, { path: 'C:\\Users\\demo\\Downloads\\WeChatSetup (2).exe', mtime: now - 30 * day }] },
@@ -306,6 +306,24 @@
       deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
         { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
       references_complete: false, reference_completed: 1, reference_locations: 2 } });
+
+  function exampleDuplicates() {
+    const result = basicDuplicates();
+    const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 2 : 0;
+    for (let n = 0; n < pairs; n++) {
+      const files = [2 * n, 2 * n + 1].map((index) => {
+        const root = `D:\\示例工程\\工作区-${index + 1}`;
+        const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large']][index] || ['budget'];
+        return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
+          ref_key: 'demo-workspace-' + index, refs: { found: [], count: 0, searched: 12, complete: false, issues } };
+      });
+      result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
+    }
+    result.stats.groups += pairs;
+    result.stats.wasted += 2 * MB * pairs;
+    result.stats.reference_locations += 2 * pairs;
+    return result;
+  }
 
   let startupAI = {};
   const summarize = () => Object.fromEntries(planGroups.map(({ id }) => {
@@ -734,12 +752,17 @@
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
     dup_result: () => duplicateResult,
     dup_references: (p) => job(6, () => {
-      const file = duplicateResult.groups.flatMap((g) => g.files).find((f) => f.ref_key === (p.ref_keys?.[0] || p.ref_key));
-      const done = !!(p.resume_id || p.continuous), searched = done ? 312 : 210;
-      const report = { root: file.place_root, searched, bytes: 4 * MB, complete: done, finished: done,
-        copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched, complete: done, issues: done ? [] : ['timeout'] } } };
-      return { reports: { [file.ref_key]: report }, skipped: [], remaining: done ? 0 : 1,
-        added_files: done ? 102 : 210, resume_id: done ? '' : 'resume-example' };
+      const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
+      const finished = !!(p.resume_id || p.continuous), searched = finished ? 312 : 210;
+      for (const file of duplicateResult.groups.flatMap((g) => g.files)) {
+        if (!keys.has(file.ref_key)) continue;
+        const issues = finished ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded', 'large'] : []) : ['timeout'];
+        const complete = !issues.length;
+        reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished,
+          copies: { [file.path]: { found: ['src\\style.css'], count: 1, searched, complete, issues } } };
+      }
+      return { reports, skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
+        added_files: (p.resume_id ? 102 : searched) * keys.size, resume_id: finished ? '' : 'resume-example' };
     }, (f) => ({ phase: 'refs', searched: Math.floor(f * 312) })),
     dup_continue: () => job(12, () => {
       duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
