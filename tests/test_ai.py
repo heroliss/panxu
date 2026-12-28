@@ -3,6 +3,7 @@ import os
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
 
 from helpers import TempDirTest
 
@@ -68,6 +69,57 @@ class ClientTest(unittest.TestCase):
         FakeHandler.replies = []
         FakeHandler.seen = []
 
+    def test_local_model_discovery_before_selection_and_no_proxy(self):
+        with patch('urllib.request.getproxies', side_effect=AssertionError('never use a proxy')):
+            for preset in ('ollama', 'lmstudio', 'local'):
+                ai = {'preset': preset, 'base_url': self.base.replace('127.0.0.1', 'localhost'), 'model': ''}
+                client = ai_client.client_from_settings(ai, '', purpose='models')
+                self.assertEqual(client.base_url, self.base)
+                self.assertEqual(client.list_models(), ['m1', 'm2'])
+                with self.assertRaisesRegex(AIError, '选择模型'):
+                    client.complete('sys', 'user')
+                FakeHandler.replies = [chat('{"ok":true}')]
+                client = ai_client.client_from_settings({**ai, 'model': 'm1'}, '')
+                self.assertTrue(client.complete_json('sys', 'user')['ok'])
+                self.assertIsNone(FakeHandler.seen[-1]['auth'])
+
+    def test_local_endpoints_are_literal_loopback_only(self):
+        self.assertEqual(ai_client.endpoint('http://[::1]:8080/v1/', True), ('http://[::1]:8080/v1', True))
+        for url in ['https://example.com', 'file:///C:/models', 'http://localhost@evil.test',
+                    'http://localhost.evil.test', 'http://127.0.0.1:65536', 'http://127.0.0.1?secret',
+                    'http://[::1]evil', 'http://127.0.0.1\\@evil', 'https://localhost/a#b',
+                    'http://127.0.0.1\r\n/', 'http://user:pass@localhost/']:
+            with self.subTest(url=url), self.assertRaises(AIError):
+                ai_client.client_from_settings({'preset': 'ollama', 'base_url': url, 'model': 'm'}, '')
+        with self.assertRaisesRegex(AIError, 'HTTPS'):
+            Client('http://api.example.invalid', 'm', 'fake').list_models()
+
+    def test_redirect_stops_before_any_second_request(self):
+        hits = []
+
+        class Redirect(FakeHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(302)
+                self.send_header('Location', '/never')
+                self.end_headers()
+
+        with HTTPServer(('127.0.0.1', 0), Redirect) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with self.assertRaisesRegex(AIError, '跳转'):
+                    Client(f'http://127.0.0.1:{server.server_port}', 'm', 'fake').list_models()
+                self.assertEqual(hits, ['/models'])
+            finally:
+                server.shutdown()
+
+    def test_model_service_errors_never_echo_credentials(self):
+        for code in (400, 401, 429, 500):
+            FakeHandler.replies = [(code, {'error': {'message': '不能回显 private-key'}})]
+            with self.assertRaises(AIError) as ctx:
+                Client(self.base, 'm', 'private-key').complete('s', 'u')
+            self.assertNotIn('private-key', str(ctx.exception))
+
     def test_json_mode_fallback_and_usage(self):
         FakeHandler.replies = [(400, {'error': {'message': 'response_format unsupported'}}), chat('{"ok": true}')]
         c = Client(self.base, 'm1', 'sk', json_mode=True)
@@ -118,6 +170,19 @@ class ClientTest(unittest.TestCase):
             Client(self.base, 'm', 'k').complete('s', 'u')
         self.assertIn('深度思考', str(ctx.exception))
 
+    def test_truncation_or_refusal_overrides_even_plausible_structured_text(self):
+        example = '{"results":[{"id":1,"verdict":"delete"}]}'
+        for choice in ({'message': {'content': example}, 'finish_reason': 'length'},
+                       {'message': {'content': example, 'refusal': 'unavailable'}},
+                       {'message': {'content': example}, 'finish_reason': 'content_filter'},
+                       {'message': {'content': ['invalid']}}, {'message': None}):
+            FakeHandler.replies = [(200, {'choices': [choice]})]
+            with self.assertRaises(AIError):
+                Client(self.base, 'm', 'k').complete_json('sys', 'ask')
+        FakeHandler.replies = [(200, {'content': [{'type': 'text', 'text': example}], 'stop_reason': 'max_tokens'})]
+        with self.assertRaises(AIError):
+            Client(self.base, 'm', 'k', protocol='anthropic').complete_json('sys', 'ask')
+
     def test_chat_keeps_the_conversation(self):
         FakeHandler.replies = [chat('第二个回答')]
         msgs = [{'role': 'user', 'content': '一'}, {'role': 'assistant', 'content': '回答'}, {'role': 'user', 'content': '二'},
@@ -140,7 +205,7 @@ class ClientTest(unittest.TestCase):
     def test_from_settings_requires_key(self):
         with self.assertRaises(AIError):
             ai_client.client_from_settings({'preset': 'deepseek', 'base_url': 'x', 'model': 'm'}, '')
-        ai_client.client_from_settings({'preset': 'ollama', 'base_url': 'x', 'model': 'm'}, '')
+        ai_client.client_from_settings({'preset': 'ollama', 'base_url': self.base, 'model': 'm'}, '')
 
 
 class ScriptedClient:
@@ -318,6 +383,16 @@ class AnalystTest(TempDirTest):
         saved = VerdictCache(os.path.join(self.tmp, 'cache.json'))  # what the next run finds on disk
         self.assertTrue(any(k.endswith('bigcache') for k in saved.data), 'the paid-for answer was kept')
 
+    def test_cache_rejects_equal_size_but_changed_evidence_and_invalid_confidence(self):
+        a = self.analyst()
+        a.analyze_space(self.scan, ScriptedClient(self.answer), self.settings)
+        folder = next(n for n in a.frontier(self.scan) if n.name == 'BigCache')
+        self.assertEqual(a._space_cached(self.scan, folder)['verdict'], 'clean')
+        folder.files += 1
+        self.assertIsNone(a._space_cached(self.scan, folder))
+        for confidence in ('nan', 'inf', float('-inf')):
+            self.assertEqual(a._clean_answer({'verdict': 'clean', 'confidence': confidence}, folder)['confidence'], 0)
+
     def test_budget_and_config_errors(self):
         a = self.analyst()
         a.frontier = lambda scan, min_size, limit=60: Analyst.frontier(a, scan, 1000, limit)
@@ -382,15 +457,70 @@ class AnalystTest(TempDirTest):
         self.assertEqual((again['suggestion'], again['source']), ('optional', 'cache'))
         self.assertIn('正开着', again['note'])
 
+    def test_file_review_respects_local_backup_guards_on_live_and_cached_advice(self):
+        file = {'name': 'state.backup', 'path': os.path.join(self.tmp, 'state.backup'), 'size': 100,
+                'mtime': 1, 'category': 'data', 'group': '大文件', 'note': '核对备份', 'manual_reason': '需要核对恢复用途'}
+        client = ScriptedClient(lambda row: {'id': row['id'], 'verdict': 'delete', 'reason': '直接删除'})
+        for expected in ('ai', 'cache'):
+            result = self.analyst().review_files([file], client)['files'][file['path']]
+            self.assertEqual((result['source'], result['verdict']), (expected, 'review'))
+            self.assertEqual(result['reason'], file['manual_reason'])
+        self.assertEqual(len(client.calls), 1)
+        self.assertNotIn('manual_reason', client.calls[0][0])
+
+    def test_partial_duplicate_verdict_cannot_be_cached_or_suggest_removal(self):
+        group = {'id': 0, 'size': 42, 'files': [{'path': os.path.join(self.tmp, name)} for name in ('a', 'b', 'c')]}
+        client = ScriptedClient(lambda g: {'id': g['id'], 'copies': [{'n': 1, 'verdict': 'delete'}]})
+        a = self.analyst()
+        report = a.review_duplicates([group], client)
+        self.assertEqual(report['unreviewed'], 2)
+        self.assertIn('2 份副本', report['errors'][0])
+        self.assertEqual(report['copies'][group['files'][0]['path']]['verdict'], 'careful')
+        self.assertFalse(a.cached_duplicates(group))
+        self.cache.put(a._dup_key(group), {'copies': {group['files'][0]['path']: {'verdict': 'delete'}}})
+        self.assertFalse(a.cached_duplicates(group))
+        a.review_duplicates([group], client)
+        self.assertEqual(len(client.calls), 2)
+
+    def test_ambiguous_duplicate_answers_and_empty_keepers_fail_closed(self):
+        group = {'size': 42, 'files': [{'path': 'a.png'}, {'path': 'b.png'}]}
+        a = self.analyst()
+        for rows in ([{'n': n, 'verdict': 'delete'} for n in (1, 2)], 42, None,
+                     [{'n': 1, 'verdict': 'keep'}, {'n': '1', 'verdict': 'delete'}],
+                     [{'n': True, 'verdict': 'delete'}, {'n': '3' * 5000, 'verdict': 'delete'}]):
+            reply = a.review_duplicates([group], ScriptedClient(lambda g: {'id': 1, 'copies': rows}))
+            self.assertTrue(reply['errors'])
+            self.assertFalse(reply['copies'])
+            self.assertFalse(a.cached_duplicates(group))
+
+    def test_no_response_or_rate_limit_does_not_spend_the_rest_of_a_batch(self):
+        class Limited:
+            usage = ai_client.Usage()
+            requests = 0
+
+            def complete_json(self, *_):
+                self.requests += 1
+                exc = AIError('limited')
+                exc.status = 429
+                raise exc
+        a = self.analyst()
+        c = Limited()
+        r = a.review_duplicates([{'files': [{'path': str(i)}]} for i in range(25)], c)
+        self.assertEqual((c.requests, r['unreviewed']), (1, 25))
+        self.assertEqual(r['errors'], ['limited'])
+        result = a.analyze_space(self.scan, ScriptedClient(lambda row: {}), self.settings)
+        self.assertTrue(result['errors'])
+        self.assertGreater(result['remaining']['count'], 0)
+
     def test_review_duplicates(self):
         docs = os.path.join(self.env['USERPROFILE'], 'Documents')
         yoga = {'path': os.path.join(docs, 'yoga', 'code', 'lib', 'Noto.woff'), 'mtime': 1.0, 'place': 'project',
                 'place_root': os.path.join(docs, 'yoga', 'code'),
-                'refs': {'found': ['src/style.css'], 'count': 1, 'searched': 30, 'complete': True}}
+                'refs': {'found': ['src/style.css'], 'count': 1, 'searched': 30, 'complete': True, 'inventory': 'local-only-marker'}}
         film = {'path': os.path.join(docs, 'film_v6', 'code', 'lib', 'Noto.woff'), 'mtime': 1.0, 'place': 'project',
                 'place_root': os.path.join(docs, 'film_v6', 'code'),
                 'refs': {'found': [], 'count': 0, 'searched': 12, 'complete': True}}
-        group = {'id': 0, 'size': 5 << 20, 'files': [yoga, film]}
+        group = {'id': 0, 'size': 5 << 20, 'files': [yoga, film], 'content_id': 'local-content-id'}
         # the model says 「delete」 for both: only the copy 盘序 found unmentioned may be called so
         client = ScriptedClient(lambda g: {'id': g['id'], 'copies': [{'n': c['n'], 'verdict': 'delete', 'reason': '旧工程'}
                                                                      for c in g['copies']]})
@@ -399,12 +529,29 @@ class AnalystTest(TempDirTest):
         self.assertEqual(out['copies'][yoga['path']]['verdict'], 'careful', 'its CSS loads it: never 「更推荐删除」')
         sent = json.dumps(client.calls, ensure_ascii=False)
         self.assertNotIn(self.env['USERPROFILE'], sent)
-        self.assertIn('src/style.css', sent, 'the model sees what 盘序 found')
+        self.assertNotIn('src/style.css', sent, 'a referencing file is not a reviewed copy')
+        self.assertEqual(client.calls[0][0]['copies'][0]['refs'], {'count': 1, 'searched': 30, 'complete': True})
+        self.assertNotIn('local-content-id', sent)
+        self.assertNotIn('local-only-marker', sent)
+        yoga['refs']['inventory'] = 'different-process'
+        self.assertTrue(self.analyst().cached_duplicates(group))
+        self.assertFalse(self.analyst().cached_duplicates({**group, 'content_id': 'different'}))
+        yoga['refs']['found'] = ['src/other.css']
+        self.assertFalse(self.analyst().cached_duplicates(group), 'the count is unchanged but the references differ')
+        yoga['refs']['found'] = ['src/style.css']
         self.assertEqual(client.calls[0][0]['copies'][1]['place'], 'project')
         # asked again: from the cache; once the project mentions the font, the group is asked anew
         again = ScriptedClient(lambda g: {})
         self.assertEqual(self.analyst().review_duplicates([group], again)['copies'][film['path']]['source'], 'cache')
         self.assertEqual(again.calls, [])
+        film['refs']['complete'] = False
+        incomplete = self.analyst().review_duplicates([group], client)
+        self.assertEqual(incomplete['copies'][film['path']]['verdict'], 'careful')
+        film['refs']['complete'] = True
+        film['manual_reason'] = '工程素材需单独确认'
+        guarded = self.analyst().review_duplicates([group], client)
+        self.assertEqual(guarded['copies'][film['path']]['verdict'], 'careful')
+        self.assertEqual(guarded['copies'][film['path']]['reason'], film.pop('manual_reason'))
         film['refs'] = {**film['refs'], 'found': ['index.html'], 'count': 1}
         self.analyst().review_duplicates([group], again)
         self.assertEqual(len(again.calls), 1)

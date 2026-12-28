@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from helpers import TempDirTest
 
-from panxu import ai_client, paths, sandbox
+from panxu import ai_client, fsops, paths, sandbox
 from panxu.api import Backend, Bridge
 
 
@@ -77,6 +77,237 @@ class CheckupTest(TempDirTest):
     def checkup(self, **options):
         return self.wait(self.call('checkup', options=options))
 
+    def test_continuation_is_bound_to_public_result_and_does_not_change_plan_choices(self):
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            plan = self.checkup(use_ai=False)
+        proposed = json.dumps(plan['items'], sort_keys=True)
+        first = plan['coverage']['duplicates']
+        self.assertGreater(first['deferred_files'], 0)
+        token = first['continuation_id']
+        nav = self.call('nav_summary')['dups']
+        self.assertTrue(nav['can_continue'])
+        self.assertEqual(nav['pending'], first['deferred_files'])
+        self.assertNotIn(token, json.dumps(nav))
+        self.assertNotIn('batches', json.dumps(self.call('dup_result')))
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': 'wrong'})['ok'])
+        with patch.object(self.backend.analyst, 'review_duplicates', side_effect=AssertionError('no AI')):
+            result = self.wait(self.call('dup_continue', continuation_id=token))
+        self.assertGreater(result['stats']['added_groups'], 0)
+        self.assertEqual(result['stats']['deferred_files'], 0)
+        self.assertFalse(self.call('nav_summary')['dups']['can_continue'])
+        after = self.call('plan')
+        self.assertEqual(after['coverage']['duplicates'], result['stats'])
+        self.assertEqual(json.dumps(after['items'], sort_keys=True), proposed)
+        self.assertIsNone(self.backend.dup_backlog)
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': token})['ok'])
+
+    def test_exclusions_and_independent_search_retire_the_old_continuation(self):
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            plan = self.checkup(use_ai=False)
+            old = plan['coverage']['duplicates']['continuation_id']
+            new = self.wait(self.call('dup_scan', roots=self.sb.drive_roots))['stats']['continuation_id']
+        self.assertNotEqual(old, new)
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': old})['ok'])
+        self.assertFalse(self.call('plan')['coverage']['duplicates'].get('continuation_id'))
+        self.assertTrue(self.call('plan')['coverage']['duplicates']['superseded'])
+        self.assertNotIn('superseded', self.call('dup_result')['stats'])
+        self.call('exclude_path', path=self.backend.env['USERPROFILE'])
+        self.assertIsNone(self.backend.dup_backlog)
+        self.assertFalse(self.call('dup_result')['stats'].get('continuation_id'))
+        self.assertFalse(self.call('nav_summary')['dups']['can_continue'])
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': new})['ok'])
+
+    def test_local_reference_review_is_bound_to_one_scanned_project_and_keeps_the_plan(self):
+        roots = [os.path.join(self.sb.drive_roots[0], 'Example' + n) for n in ('One', 'Two')]
+        for root in roots:
+            os.makedirs(root)
+            for leaf, body in [('package.json', b'{}'), ('main.js', b'/*secret text*/ load("wall.bin")'),
+                               ('wall.bin', b'w' * 1200000), ('tiles.bin', b't' * 1100000)]:
+                with open(os.path.join(root, leaf), 'wb') as out:
+                    out.write(body)
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_reference_bytes=0):
+            self.checkup(use_ai=False)
+        initial = self.call('dup_result')
+        by_path = {f['path']: f for g in initial['groups'] for f in g['files']}
+        wall, other = [os.path.join(root, 'wall.bin') for root in roots]
+        key = by_path[wall]['ref_key']
+        self.assertNotEqual(key, by_path[other]['ref_key'])
+        self.assertGreaterEqual(initial['stats']['reference_cut_short'], 2)
+        self.assertEqual(by_path[wall]['refs']['issues'], ['budget'])
+        before = json.dumps([self.call('plan'), initial], sort_keys=True)
+        self.assertFalse(self.bridge.call('dup_references', {'ref_key': roots[0]})['ok'])
+        report = self.wait(self.call('dup_references', ref_key=key))
+        self.assertTrue(report['complete'])
+        self.assertEqual(report['root'], roots[0])
+        self.assertEqual(set(report['copies']), {wall, os.path.join(roots[0], 'tiles.bin')})
+        self.assertEqual(report['copies'][wall]['found'], ['main.js'])
+        self.assertEqual(report['copies'][os.path.join(roots[0], 'tiles.bin')]['count'], 0)
+        self.assertNotIn('secret text', json.dumps(report))
+        self.assertEqual(json.dumps([self.call('plan'), self.call('dup_result')], sort_keys=True), before)
+        self.assertFalse(self.model.requests)
+        self.call('exclude_path', path=roots[0])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_key': key})['ok'])
+        self.backend._forget_dup_backlog()
+        self.assertNotIn('ref_key', json.dumps(self.call('dup_result')))
+
+    def test_large_reference_supplement_is_bound_to_finished_review_and_reads_only_large_text(self):
+        from panxu import references
+        root = os.path.join(self.sb.drive_roots[0], 'Artist')
+        os.makedirs(root)
+        for name in ('main.js', 'assets.json', 'levels.asset', 'skip.log'):
+            size = 128 if name == 'main.js' else references.REF_MAX_FILE + 1
+            with open(os.path.join(root, name), 'wb') as out:
+                out.write(b' ' * (size - 35) + b'wall.bin: synthetic secret marker!!')
+        path = os.path.join(root, 'wall.bin')
+        copy = {'ref_key': 'key', 'place': 'project', 'place_root': root, 'path': path,
+                'refs': {'count': 0, 'found': [], 'complete': False, 'issues': ['timeout']}}
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
+        original = json.dumps(self.backend.dups)
+        params = {'ref_key': 'key', 'large_only': True}
+        for bad in (params, {**params, 'large_only': 'yes'}, {**params, 'ref_key': root}):
+            self.assertFalse(self.bridge.call('dup_references', bad)['ok'])
+        small = self.wait(self.call('dup_references', ref_key='key'))
+        self.assertEqual(small['searched'], 1)
+        self.assertEqual(small['copies'][path]['issues'], ['large'])
+        self.assertEqual(small['copies'][path]['found'], ['main.js'])
+        opened = []
+        real_open = open
+        def track(p, *a, **kw):
+            opened.append(os.path.basename(p))
+            return real_open(p, *a, **kw)
+        with patch('panxu.references.open', track), patch('panxu.api.REF_MAX_FILES', 1):
+            partial = self.wait(self.call('dup_references', **params))
+            token = partial['resume_id']
+            self.assertTrue(token)
+            self.assertFalse(self.bridge.call('dup_references', {'ref_key': 'key', 'resume_id': token})['ok'])
+            done = self.wait(self.call('dup_references', **params, resume_id=token))
+        self.assertEqual(sorted(opened), ['assets.json', 'levels.asset'])
+        self.assertEqual(done['added_files'], 1)
+        self.assertTrue(done['complete'])
+        self.assertEqual(done['searched'], 2)
+        self.assertEqual(done['copies'][path]['count'], 3)
+        self.assertEqual(set(done['copies'][path]['found']), {'main.js', 'assets.json', 'levels.asset'})
+        self.assertNotIn('secret marker', json.dumps(done))
+        self.assertEqual(json.dumps(self.backend.dups), original)
+        self.assertFalse(self.model.requests)
+        self.call('exclude_path', path=root)
+        self.assertFalse(self.bridge.call('dup_references', params)['ok'])
+
+    def test_large_reference_review_does_not_claim_coverage_after_change_or_over_limit(self):
+        from panxu import references
+        root = os.path.join(self.sb.drive_roots[0], 'Changed')
+        os.makedirs(root)
+        large = os.path.join(root, 'main.js')
+        with open(large, 'wb') as out:
+            out.write(b' ' * (references.REF_MAX_FILE + 1))
+        with open(os.path.join(root, 'massive.json'), 'wb') as out:
+            out.truncate(16 * 1024 * 1024 + 1)
+        target = os.path.join(root, 'wall.bin')
+        copy = {'ref_key': 'changed', 'place': 'project', 'place_root': root, 'path': target, 'refs': {'complete': False}}
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
+        small = self.wait(self.call('dup_references', ref_key='changed'))
+        self.assertEqual(set(small['copies'][target]['issues']), {'large', 'oversized'})
+        with open(large, 'wb') as out:
+            out.write(b'wall.bin')
+        done = self.wait(self.call('dup_references', ref_key='changed', large_only=True))
+        self.assertEqual(done['searched'], 0)
+        self.assertFalse(done['complete'])
+        self.assertEqual(set(done['copies'][target]['issues']), {'changed', 'oversized'})
+
+    def test_first_scan_large_gap_can_be_checked_directly_without_reading_small_text_again(self):
+        from panxu import duplicates, references
+        root = os.path.join(self.sb.drive_roots[0], 'Public')
+        os.makedirs(root)
+        target = os.path.join(root, 'wall.bin')
+        with open(os.path.join(root, 'code.js'), 'wb') as out:
+            out.write(b'wall.bin')
+        with open(os.path.join(root, 'file.json'), 'wb') as out:
+            out.write(b' ' * references.REF_MAX_FILE + b'wall.bin')
+        copy = {'ref_key': 'first', 'place': 'project', 'place_root': root, 'path': target}
+        groups = [{'files': [copy]}]
+        duplicates.check_references(groups)
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': groups}
+        self.assertEqual(copy['refs']['issues'], ['large'])
+        done = self.wait(self.call('dup_references', ref_keys=['first'], large_only=True))
+        self.assertTrue(done['complete'])
+        self.assertEqual((done['added_files'], done['completed']), (1, 1))
+        self.assertEqual(done['reports']['first']['copies'][target]['count'], 2)
+        self.assertEqual(copy['refs']['count'], 1)
+        self.assertFalse(self.model.requests)
+
+    def test_batch_reference_review_resumes_once_and_cannot_expand_scope(self):
+        roots = [os.path.join(self.sb.drive_roots[0], 'Work' + n) for n in ('One', 'Two')]
+        files = []
+        for i, root in enumerate(roots):
+            os.makedirs(root)
+            for name in ('one.js', 'two.js', 'three.js'):
+                with open(os.path.join(root, name), 'wb') as out:
+                    out.write(b'load("wall.bin")')
+            files.append({'ref_key': str(i), 'path': os.path.join(root, 'wall.bin'), 'place_root': root,
+                          'place': 'project', 'refs': {'complete': False}})
+        self.backend.dups = {'stats': {'roots': roots}, 'groups': [{'files': files}]}
+        before = json.dumps(self.backend.dups)
+        keys = ['0', '1']
+        for bad in (['0', '0'], [], '0', ['0', roots[1]], [None], [[]]):
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': bad})['ok'])
+        with patch('panxu.api.REF_MAX_FILES', 2):
+            first = self.wait(self.call('dup_references', ref_keys=keys))
+        self.assertEqual(first['added_files'], 2)
+        self.assertTrue(first['resume_id'])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_key': '0', 'resume_id': first['resume_id']})['ok'])
+        last = self.wait(self.call('dup_references', ref_keys=keys, resume_id=first['resume_id']))
+        self.assertEqual(last['added_files'], 4)
+        self.assertEqual(last['searched'], 6)
+        self.assertTrue(last['complete'])
+        self.assertFalse(last['resume_id'])
+        self.assertEqual(last['reports']['1']['copies'][files[1]['path']]['count'], 3)
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'resume_id': first['resume_id']})['ok'])
+        self.assertEqual(before, json.dumps(self.backend.dups))
+        self.assertFalse(self.model.requests)
+        with patch('panxu.api.REF_MAX_FILES', 1), patch('panxu.api.REF_CONTINUOUS_SLICES', 3):
+            batch = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+            self.assertEqual((batch['slices'], batch['added_files']), (3, 3))
+            self.assertTrue(batch['resume_id'])
+        with patch('panxu.api.REF_MAX_FILES', 1):
+            finish = self.wait(self.call('dup_references', ref_keys=keys, continuous=True, resume_id=batch['resume_id']))
+        self.assertEqual(finish['added_files'], 3)
+        self.assertEqual(finish['searched'], 6)
+        self.assertTrue(finish['complete'])
+        self.assertEqual(before, json.dumps(self.backend.dups))
+        with patch('panxu.api.REF_MAX_FILES', 0):
+            stalled = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+        self.assertEqual((stalled['slices'], stalled['added_steps']), (1, 0))
+        own = files[0]
+        foreign = dict(own, account='Another profile', path=os.path.join(roots[0], 'private.bin'))
+        files.append(foreign)
+        scoped = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+        self.assertEqual(scoped['completed'], 1)
+        self.assertEqual(scoped['reports']['0']['omitted'], 1)
+        self.assertNotIn(foreign['path'], repr(scoped))
+        self.assertFalse(scoped['reports']['0']['complete'])
+        files.pop()
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': 'yes'})['ok'])
+        for cap in (0, True, '1', 1.5, 13):
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': True,
+                                                                  'slice_limit': cap})['ok'])
+        for params in ({'extended': True}, {'continuous': True, 'extended': 1},
+                       {'continuous': True, 'extended': True, 'slice_limit': 161}):
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, **params})['ok'])
+        with patch('panxu.api.REF_MAX_FILES', 1), patch('panxu.api.REF_EXTENDED_SLICES', 4):
+            longer = self.wait(self.call('dup_references', ref_keys=keys, continuous=True, extended=True))
+            self.assertEqual((longer['slices'], longer['added_files']), (4, 4))
+            finish = self.wait(self.call('dup_references', ref_keys=keys, resume_id=longer['resume_id'],
+                                         continuous=True, extended=True))
+            self.assertTrue(finish['complete'])
+            self.assertEqual((finish['slices'], finish['shared_files']), (2, 0))
+        with patch('panxu.api.REF_MAX_FILES', 1):
+            more = self.wait(self.call('dup_references', ref_keys=keys))
+        self.call('exclude_path', path=roots[0])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'resume_id': more['resume_id']})['ok'])
+        current = self.wait(self.call('dup_references', ref_keys=keys))
+        self.assertEqual(current['skipped'], ['0'])
+        self.assertNotIn('0', current['reports'])
+
     def test_careful_selection(self):
         plan = self.checkup(auto_select='careful')
         selected = [i for i in plan['items'] if i['selected']]
@@ -129,6 +360,58 @@ class CheckupTest(TempDirTest):
                 self.assertEqual((item['score'], item['selected']),
                                  (rows[item['rule']]['score'], rows[item['rule']]['selected']))
 
+    def test_rescan_shares_review_but_does_not_transfer_a_tick_to_a_different_scope(self):
+        plan = self.checkup(use_ai=False)
+        before = {r['id']: r for r in self.call('junk_result')}
+        old = before['user_temp']
+        first = [dict(r) for r in before.values()]
+        changed = next(r for r in first if r['id'] == 'user_temp')
+        changed.update(size=old['size'] + 4096, count=old['count'] + 1)
+        expanded = next(r for r in first if r['id'] == 'wer')
+        expanded.update(review={'roots': [*expanded['review']['roots'], 'extra-test-root']})
+        next(r for r in first if r['id'] == 'edge').update(available=False, size=0, count=0)
+        preserved = [i['id'] for i in plan['items'] if i['kind'] != 'rule']
+        with patch.object(self.backend.junk, 'scan', return_value=first):
+            rows = {r['id']: r for r in self.wait(self.call('junk_scan'))}
+        fresh = self.call('plan')
+        self.assertEqual(fresh['id'], plan['id'])
+        self.assertCountEqual(preserved, [i['id'] for i in fresh['items'] if i['kind'] != 'rule'])
+        rules = {i['rule']: i for i in fresh['items'] if i['kind'] == 'rule'}
+        self.assertNotIn('edge', rules)
+        self.assertEqual(rules['user_temp']['size'], old['size'] + 4096)
+        for key in ('user_temp', 'wer'):
+            self.assertTrue(rows[key]['reset_pick'])
+            self.assertEqual(rules[key]['review'], rows[key]['review'])
+            self.assertEqual(rules[key]['group'], 'review')
+            for item in (rules[key], rows[key]):
+                self.assertTrue(item['review_changed'])
+                self.assertFalse(item['selected'] or item['eligible'])
+                self.assertIn('重新核对', item['basis'][-1])
+        # An unchanged follow-up should preserve a manual tick, never make it a bulk suggestion.
+        again = [{k: v for k, v in row.items() if k not in ('review_changed', 'reset_pick')} for row in first]
+        with patch.object(self.backend.junk, 'scan', return_value=again):
+            stable = {r['id']: r for r in self.wait(self.call('junk_scan'))}['user_temp']
+        self.assertFalse(stable.get('reset_pick'))
+        self.assertTrue(stable['review_changed'])
+        self.assertFalse(stable['eligible'])
+
+    def test_stopped_checkup_does_not_replace_the_scope_of_an_older_plan(self):
+        original = [{'id': 'user_temp', 'review': {'roots': ['original']}}]
+        self.backend.junk_rows = original
+        self.backend.plan = {'id': 'existing', 'items': []}
+        def stop_after_junk(backend, job, options):
+            backend.junk_rows = [{'id': 'user_temp', 'review': {'roots': ['new']}}]
+            raise fsops.Cancelled()
+        with patch('panxu.checkup.run', side_effect=stop_after_junk):
+            job_id = self.call('checkup')
+            for _ in range(100):
+                result = self.call('job', job_id=job_id)
+                if result['status'] != 'running':
+                    break
+                time.sleep(0.01)
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(self.call('junk_result'), original)
+
     def test_home_options_scope_all_scan_stages_and_do_not_reuse_previous_ai(self):
         self.call('settings_save', changes={'checkup': {'other_drives': False, 'use_ai': False}})
         self.backend.dup_ai = {'old-path': {'verdict': 'delete', 'reason': 'previous run'}}
@@ -163,6 +446,20 @@ class CheckupTest(TempDirTest):
         self.assertIn(paths.key(d), {paths.key(r) for r in self.call('insights_roots')})
         self.assertIsNone(self.backend.settings.get()['checkup']['selected_drives'])
 
+    def test_one_shared_ai_limit_and_cache_costs_no_requests(self):
+        self.backend.settings.update({'ai': {'max_requests': 2}})
+        for _ in range(2):
+            before = len(self.model.requests)
+            plan = self.checkup()
+            ai = plan['ai']
+            self.assertEqual(ai['limit'], 2)
+            self.assertEqual(ai['attempts'], len(self.model.requests) - before)
+            self.assertLessEqual(ai['attempts'], 2)
+            self.assertEqual(ai['attempts'], sum(x['requests'] for x in ai['breakdown']))
+            self.assertEqual([x['scope'] for x in ai['breakdown']], ai['scopes'])
+            self.assertTrue(any(x['remaining'] for x in ai['breakdown']))
+        self.assertTrue(any(x['cached'] for x in ai['breakdown']))
+
     def test_ai_subscopes_only_call_the_chosen_analysis(self):
         # startup items, programs and services all go through explain_items: told apart by what is sent
         methods = {'space': 'analyze_space', 'files': 'review_files', 'duplicates': 'review_duplicates', 'startup': 'explain_items',
@@ -173,7 +470,11 @@ class CheckupTest(TempDirTest):
             with self.subTest(chosen=chosen), ExitStack() as stack:
                 spies = {method: stack.enter_context(patch.object(self.backend.analyst, method, wraps=getattr(self.backend.analyst, method)))
                          for method in set(methods.values())}
+                if chosen == 'duplicates':
+                    self.backend.settings.update({'ai': {'max_requests': 1}})
                 plan = self.checkup(ai_scopes={key: key == chosen for key in methods})
+                if chosen == 'duplicates':
+                    self.assertEqual(spies['review_duplicates'].call_args.kwargs['max_requests'], 1)
                 for method, spy in spies.items():
                     self.assertEqual(bool(spy.call_count), methods[chosen] == method, method)
                 if chosen in kinds:
@@ -287,16 +588,28 @@ class CheckupTest(TempDirTest):
         unity = next(i for i in plan['items'] if i['kind'] == 'paths' and i['source'] == 'ai' and i['paths'][0].endswith('Unity'))
         self.assertTrue(unity['selected'], 'a leftover cache with no installed program is still pre-ticked')
 
+    def _scanned_cache_rows(self, cases):
+        from panxu.scanner import SpaceScan
+        local = self.backend.env['LOCALAPPDATA']
+        base = os.path.relpath(local, self.tmp).replace('\\', '/')
+        for name, days, _ in cases:
+            self.make(f'{base}/{name}/Cache/test.tmp', age_days=days)
+        scan = SpaceScan([os.path.join(local, name) for name, _, _ in cases]).run()
+        rows = []
+        for name, _, confidence in cases:
+            path = os.path.join(local, name)
+            node = scan.find(path)
+            rows.append({'path': path, 'size': node.size, 'files': node.files, 'verdict': 'clean',
+                         'verdict_label': '可清理', 'confidence': confidence, 'source': 'ai',
+                         'mtime': node.mtime, 'node_id': node.id, 'reason': '缓存'})
+        return scan, rows
+
     def test_recently_changed_folders_are_never_pre_ticked(self):
         from panxu import checkup
         builder = checkup.PlanBuilder(paths.ProtectionPolicy(self.backend.env, allowed_roots=[self.sb.root],
                                                              drive_roots=self.sb.drive_roots))
-        local = self.backend.env['LOCALAPPDATA']
-        now = time.time()
-        rows = [{'path': os.path.join(local, name), 'size': 10, 'files': 1, 'verdict': 'clean', 'verdict_label': '可清理',
-                 'confidence': 0.95, 'source': 'ai', 'mtime': mtime, 'reason': '缓存'}
-                for name, mtime in (('Busy', now - 3600), ('Quiet', now - 90 * 86400))]
-        builder.add_ai_dirs(rows, self.backend.env)
+        scan, rows = self._scanned_cache_rows([('Busy', 1, 0.95), ('Quiet', 90, 0.95)])
+        builder.add_ai_dirs(rows, self.backend.env, scan=scan)
         busy, quiet = builder.items
         self.assertFalse(busy['selected'])
         self.assertTrue(any('最近' in b for b in busy['basis']))
@@ -322,6 +635,36 @@ class CheckupTest(TempDirTest):
         self.assertTrue(foo['basis'][-1].startswith('没有自动勾选'), foo['basis'])
         self.assertTrue(any('仍在使用的程序' in line for line in foo['basis']), foo['basis'])
         self.assertTrue(next(s for s in rows if s['path'].endswith('Unity'))['selected'])
+
+    def test_plan_rechecks_preselected_cache_before_recycling_the_directory(self):
+        plan = self.checkup()
+        cache = next(i for i in plan['items'] if i['source'] == 'ai' and i['selected'] and i['kind'] == 'paths')
+        target = cache['paths'][0]
+        new_file = os.path.join(target, '私人资料.docx')
+        with open(new_file, 'wb') as fh:
+            fh.write(b'new user file')
+        report = self.wait(self.call('plan_execute', item_ids=[cache['id']]))
+        self.assertEqual(report['recycled']['count'], 0)
+        self.assertIn('重新', report['failures'][0]['reason'])
+        self.assertTrue(os.path.isfile(new_file))
+        self.assertEqual(self.call('sandbox_recycle_list'), [])
+
+    def test_space_rechecks_preselected_cache_when_only_the_file_type_changed(self):
+        self.checkup(use_ai=False)
+        ai = self.wait(self.call('ai_analyze', use_cache=False))
+        suggestion = next(s for s in ai['suggestions'] if s['path'].endswith('Unity') and s['selected'])
+        target = suggestion['path']
+        old = os.path.join(target, 'cache', 'packages', 'packages.unity.com', 'com.unity.render-pipelines', 'pkg.tgz')
+        private = old + '.docx'
+        os.rename(old, private)
+        for source in ('ai', 'space'):
+            result = self.wait(self.call('delete_paths', items=[target], source=source))
+            self.assertEqual(result['done'], [])
+            self.assertIn('重新', result['failures'][0]['reason'])
+            self.assertTrue(os.path.isfile(private))
+        rejected = self.bridge.call('delete_paths', {'items': [target], 'mode': 'permanent', 'source': 'ai'})
+        self.assertFalse(rejected['ok'])
+        self.assertTrue(os.path.isfile(private))
 
     def test_a_portable_program_in_downloads_is_left_alone(self):
         prog = os.path.join(self.backend.env['USERPROFILE'], 'Downloads', 'Snipaste-2.11.3-x64')
@@ -374,8 +717,10 @@ class CheckupTest(TempDirTest):
         self.assertEqual(r['plan_changed'], ['rule:edge'])
         edge = next(i for i in self.call('plan')['items'] if i['id'] == 'rule:edge')
         self.assertIsNone(edge['blocked'])
-        self.assertEqual((edge['group'], edge['selected']), ('safe', True), 'a default rule goes back to 放心清理')
-        self.assertTrue(edge['basis'][-1].startswith('自动勾选'))
+        self.assertEqual((edge['group'], edge['selected']), ('safe', False), 'unlock without expanding permanent deletion')
+        self.assertIn('解除占用', edge['basis'][-1])
+        self.assertFalse(next(row for row in self.call('junk_result') if row['id'] == 'edge')['selected'])
+        self.assertFalse(self.call('running_check')['plan_changed'])
         self.assertEqual(sum(1 for b in edge['basis'] if b.startswith(('自动勾选', '没有'))), 1)
         self.sb.state['processes'] = ['msedge.exe']  # opened again
         self.assertEqual(self.call('running_check')['plan_changed'], ['rule:edge'])
@@ -431,10 +776,13 @@ class CheckupTest(TempDirTest):
         plan = self.checkup(use_ai=False, auto_threshold=5)  # explicit 积极 selection remains supported
         by_id = {i['id']: i for i in plan['items']}
         self.assertNotIn('rule:uv', by_id, 'uv manages its own shared cache')
-        for rule in ('npm', 'pip', 'gradle', 'shader_cache', 'adobe_media_cache', 'thumbcache'):
+        for rule in ('npm', 'pip', 'shader_cache', 'adobe_media_cache', 'thumbcache'):
             self.assertTrue(by_id['rule:' + rule]['selected'], rule)
             self.assertIn('勾选门槛（5 分）', by_id['rule:' + rule]['basis'][-1])
-        for rule in ('recycle_bin', 'windows_old', 'component_store'):
+        self.assertFalse(by_id['rule:gradle']['eligible'], 'offline dependencies require an explicit choice')
+        self.assertIn('离线', by_id['rule:gradle']['hold_reason'])
+        for rule in ('recycle_bin', 'windows_old', 'component_store', 'gradle', 'wer', 'cbs_logs',
+                     'delivery_opt', 'upgrade_leftovers', 'browser_downloads'):
             if 'rule:' + rule in by_id:
                 self.assertFalse(by_id['rule:' + rule]['selected'], rule)
         guessed = {i['title']: i for i in plan['items'] if i['source'] == 'heuristic'}
@@ -479,23 +827,19 @@ class CheckupTest(TempDirTest):
     def test_bold_ai_threshold_and_guards(self):
         from panxu import checkup
         policy = paths.ProtectionPolicy(self.backend.env, allowed_roots=[self.sb.root], drive_roots=self.sb.drive_roots)
-        local = self.backend.env['LOCALAPPDATA']
-        old = time.time() - 90 * 86400
-        rows = [{'path': os.path.join(local, name), 'size': 10, 'files': 1, 'verdict': 'clean', 'verdict_label': '可清理',
-                 'confidence': conf, 'source': 'ai', 'mtime': old, 'reason': '缓存'}
-                for name, conf in (('SureEnough', 0.72), ('Unsure', 0.6))]
+        scan, rows = self._scanned_cache_rows([('SureEnough', 90, 0.72), ('Unsure', 90, 0.6)])
         careful = checkup.PlanBuilder(policy, threshold=8)
-        careful.add_ai_dirs(rows, self.backend.env)
+        careful.add_ai_dirs(rows, self.backend.env, scan=scan)
         self.assertEqual([i['selected'] for i in careful.items], [False, False])
         bold = checkup.PlanBuilder(policy, threshold=5)
-        bold.add_ai_dirs(rows, self.backend.env)
+        bold.add_ai_dirs(rows, self.backend.env, scan=scan)
         self.assertEqual([i['selected'] for i in bold.items], [True, False])
         self.assertIn('70%', bold.items[1]['basis'][-1])
         # 「需要你确认」 is the model saying it cannot tell: its confidence in that is no reason to clean
-        unsure = [{**rows[0], 'path': os.path.join(local, name), 'verdict': 'review', 'verdict_label': '需要你确认',
-                   'confidence': conf} for name, conf in (('Sure', 0.95), ('Vague', 0.35))]
+        unsure = [{**row, 'verdict': 'review', 'verdict_label': '需要你确认', 'confidence': conf}
+                  for row, conf in zip(rows, (0.95, 0.35))]
         both = checkup.PlanBuilder(policy, threshold=5)
-        both.add_ai_dirs(unsure, self.backend.env)
+        both.add_ai_dirs(unsure, self.backend.env, scan=scan)
         self.assertEqual([i['score'] for i in both.items], [50, 50])
 
     def test_the_model_cannot_raise_an_older_version_it_only_knew_by_name(self):
@@ -524,7 +868,7 @@ class CheckupTest(TempDirTest):
             return {i['title']: i for i in builder.items}
         by_name = scores(said)
         self.assertEqual(by_name['delivery_notes.md']['score'], 35)
-        self.assertTrue(any('只看了文件名' in line for line in by_name['delivery_notes.md']['basis']))
+        self.assertTrue(any('没有读取文件内容' in line for line in by_name['delivery_notes.md']['basis']))
         self.assertEqual(by_name['notes - 副本.md']['score'], 85, 'an identical copy needs no content to be judged')
         self.assertEqual(scores({**said, 'with_content': True})['delivery_notes.md']['score'], 55)
         self.assertNotIn('pack.rar', by_name, 'an archive 盘序 could not check against its folder is not offered')
@@ -563,14 +907,16 @@ class CheckupTest(TempDirTest):
         self.assertEqual(by_title['hero.png']['score'], 50, 'only the build output goes: a build writes it again')
         self.assertIn('assets', by_title['hero.png']['keep'])
         wav = by_title['score.wav']
-        self.assertEqual((wav['score'], len(wav['paths'])), (85, 1))
+        self.assertEqual((wav['score'], len(wav['paths'])), (40, 1))
+        self.assertTrue(wav['manual_only'])
+        self.assertTrue(any('独立副本' in line for line in wav['basis']))
         self.assertIn('下载', wav['paths'][0], 'the loose copy goes, the project keeps its own')
         self.assertEqual(by_title['a.jpg']['score'], 85)
         mix = by_title['mix.wav']
         self.assertEqual(mix['score'], 50, 'the project keeps its copy; the one next to it may be its material')
         self.assertTrue(any('素材来源' in line for line in mix['basis']))
         take = by_title['take.wav']
-        self.assertEqual((take['score'], take['keep']), (85, os.path.join(docs, '故事', 'audio', 'take.wav')),
+        self.assertEqual((take['score'], take['keep']), (40, os.path.join(docs, '故事', 'audio', 'take.wav')),
                          'the copy next to the project stays, the one in 下载 goes')
 
     def test_duplicates_follow_what_the_project_mentions_and_the_ai(self):
@@ -603,6 +949,8 @@ class CheckupTest(TempDirTest):
         said = lambda verdict: {'verdict': verdict, 'verdict_label': verdict, 'reason': '测试'}  # noqa: E731
         # the model may hold a copy back...
         held = plan({film['path']: said('keep')})['Noto.woff']
+        self.assertIn('建议先保留', held['why'])
+        self.assertFalse(held['selected'] or held['eligible'])
         self.assertEqual((held['keep'], held['score']), (yoga['path'], 20), 'both stay: offered, but at 2 points')
         self.assertEqual(plan({archive['path']: said('careful')})['song.mp3']['score'], 40)
         # ...and choose which loose copy goes, but never remove what the project mentions
@@ -693,6 +1041,16 @@ class CheckupTest(TempDirTest):
         self.assertTrue(os.path.exists(item['paths'][0]))
         self.assertEqual(report['failures'][0]['reason'], '位于你设置的排除目录中')
 
+    def test_ask_includes_only_the_selected_copys_flags(self):
+        path = os.path.join(self.sb.drive_roots[0], 'project', 'file.png')
+        self.backend.dups = {'groups': [{'files': [
+            {'path': path, 'place': 'project', 'place_root': 'private-root',
+             'refs': {'found': ['private-name.js'], 'count': 1, 'searched': 9, 'complete': False}},
+            {'path': 'private-sibling'}]}]}
+        ctx = self.backend._file_context(path, False)
+        self.assertEqual(ctx['duplicate']['references'], {'count': 1, 'searched': 9, 'complete': False})
+        self.assertNotIn('private-', json.dumps(ctx))
+
     def test_ask_builds_context_without_user_names(self):
         plan = self.checkup()
         item = next(i for i in plan['items'] if i['source'] == 'heuristic' or i['source'] == 'ai')
@@ -719,6 +1077,34 @@ class CheckupTest(TempDirTest):
         self.assertTrue(startup['answer'])
         self.assertNotIn(leaked, self.model.requests[-1]['system'])
 
+    def test_advisor_document_scoped_to_current_permission_and_connection(self):
+        folder = os.path.join(self.backend.env['USERPROFILE'], 'Documents', 'sample-qa')
+        os.makedirs(folder)
+        path = os.path.join(folder, 'document.txt')
+        with open(path, 'w', encoding='utf-8') as out:
+            out.write('甲' * 800 + '尾部不得发送')
+        query = {'messages': [{'role': 'user', 'content': '简介'}], 'target': {'type': 'file', 'path': path},
+                 'include_content': True}
+        self.assertFalse(self.bridge.call('ai_ask', query)['ok'])
+        self.model.cache_scope = 'current'
+        self.backend.settings.update({'ai': {'send_file_content': True}})
+        with patch('panxu.insights.content_excerpt', side_effect=AssertionError('read too early')):
+            self.assertFalse(self.bridge.call('ai_ask', {**query, 'connection_signature': 'previous'})['ok'])
+        for _ in range(2):
+            result = self.wait(self.call('ai_ask', **query, connection_signature='current'))
+            self.assertFalse(result['cached'])
+            self.assertIn('甲' * 800, self.model.requests[-1]['system'])
+            self.assertNotIn('尾部不得发送', self.model.requests[-1]['system'])
+        self.backend.settings.update({'excluded_paths': [folder]})
+        with patch('panxu.insights.content_excerpt', side_effect=AssertionError('excluded')):
+            for kind in ('file', 'path'):
+                for content in (True, False):
+                    response = self.bridge.call('ai_ask', {**query, 'target': {'type': kind, 'path': path},
+                                                          'include_content': content})
+                    self.assertFalse(response['ok'])
+                    self.assertIn('排除', response['error'])
+        self.assertEqual(len(self.model.requests), 2)
+
     def test_file_content_needs_the_setting(self):
         self.checkup(use_ai=False)
         ids = [f['id'] for f in self.call('insights_result')['findings']]
@@ -733,6 +1119,68 @@ class CheckupTest(TempDirTest):
         self.assertTrue(any('毕业论文' in r.get('excerpt', '') or '基于深度学习' in r.get('excerpt', '') for r in sent))
         log = next(h for h in self.call('history') if h['kind'] == 'ai')
         self.assertTrue(log['details']['content_files'], 'the log records which documents were read')
+
+    def test_file_review_intersects_search_results_with_current_permission_and_preview(self):
+        self.checkup(use_ai=False)
+        self.backend.settings.update({'ai': {'send_file_content': True}})
+        ids = [f['id'] for f in self.call('insights_result')['findings']]
+        docs = self.call('ai_review_preview', finding_ids=ids)['content_files']
+        self.assertGreater(len(docs), 1)
+        one = docs[0]
+        allowed = [one['path'], 'not-in-the-scan']
+        preview = self.call('ai_review_preview', finding_ids=ids, file_paths=allowed)
+        self.assertEqual(preview['content_files'], [one])
+        self.assertEqual([f['path'] for f in preview['files']], [one['path']])
+        self.assertFalse(self.call('ai_review_preview', finding_ids=ids, file_paths=[])['files'])
+        with patch('panxu.insights.content_excerpt', return_value='ok') as excerpt:
+            result = self.wait(self.call('ai_review_files', finding_ids=ids, file_paths=allowed, include_content=True))
+            excerpt.assert_called_once_with(one['path'], 800)
+        self.assertEqual(list(result['files']), [one['path']])
+        self.assertEqual([r['name'] for batch in self.model.requests for r in batch], [one['name']])
+        self.backend.settings.update({'excluded_paths': [one['path']]})
+        self.assertFalse(self.bridge.call('ai_review_files', {'finding_ids': ids, 'file_paths': allowed})['ok'])
+
+    def test_review_of_one_copy_keeps_the_other_filename_and_group_fingerprint_local(self):
+        plan = self.checkup(use_ai=False)
+        original = '毕业论文_最终版.docx'
+        versions = next(f for f in self.backend.insights['findings'] if f['kind'] == 'name_versions'
+                        and any(x['name'] == original for x in f['files']))
+        copy = next(x for x in versions['files'] if original in x['note'])
+        path = copy['path']
+        self.wait(self.call('ai_review_files', finding_ids=[versions['id']], file_paths=[path]))
+        sent = [row for batch in self.model.requests for row in batch]
+        self.assertEqual([x['name'] for x in sent], [copy['name']])
+        self.assertIn('内容完全相同', sent[0]['note'])
+        self.assertNotIn(versions['id'], str(sent))
+        self.assertIsInstance(sent[0]['group_id'], int)
+        self.backend.file_ai[path]['reason'] = '保留' + original
+        item = next(i for i in plan['items'] if i.get('paths') == [path])
+        for payload in (sent, self.backend._ask_context({'type': 'file', 'path': path}, 'mine', False),
+                        self.backend._ask_context({'type': 'plan_item', 'id': item['id']}, 'home', False)):
+            self.assertNotIn(original, str(payload))
+        self.assertIn(original, copy['note'], 'local notes still identify the retained file')
+        self.assertNotIn(path, self.backend.large_ai)
+        previous = self.backend.file_ai
+        self.wait(self.call('insights_scan', roots=[os.path.dirname(path)]))
+        previous[path] = {'verdict': 'delete'}
+        self.assertNotIn(path, self.backend.file_ai, 'stale answers should not follow paths into a new scan')
+
+    def test_file_review_cache_depends_on_the_current_local_evidence(self):
+        self.checkup(use_ai=False)
+        x = {'name': '笔记.docx', 'path': self.make('笔记.docx', 120), 'mtime': 100, 'size': 120,
+             'group': '同一文件的多个版本', 'note': '与另一份内容完全相同'}
+        client = self.backend._client()
+        review = self.backend.analyst.review_files
+        self.assertEqual(review([x], client)['requests'], 1)
+        self.assertEqual(review([x], client)['requests'], 0)
+        self.assertEqual(review([{**x, 'note': '最新的一份'}], client)['requests'], 1)
+
+    def test_excerpt_skips_a_replaced_or_redirected_path(self):
+        from panxu import insights
+        path = self.make('article.txt', 100)
+        with patch.object(fsops, 'has_reparse_ancestor', return_value=True), \
+                patch('builtins.open', side_effect=AssertionError('unexpected file read')):
+            self.assertIsNone(insights.content_excerpt(path))
 
     def test_my_files_page_scores_follow_the_same_rule(self):
         self.checkup(use_ai=False)
@@ -790,6 +1238,24 @@ class CheckupTest(TempDirTest):
         self.assertFalse(os.path.exists(mentioned))
         self.assertTrue(all(os.path.exists(p) for p in copies if p != mentioned))
 
+    def test_unknown_recycle_receipts_do_not_inflate_confirmed_counts_or_release_bytes(self):
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i['action'] == 'recycle' and not i['blocked'] and i['size']
+                    and len(i['paths']) == 1)
+        with patch.object(fsops, '_arrived_in_bin', return_value=set()), \
+                patch.object(fsops.winapi, 'simulation', return_value=None):
+            report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['unconfirmed']['count'], 1)
+        self.assertGreater(report['unconfirmed']['bytes'], 0)
+        self.assertEqual(report['unconfirmed']['paths'], item['paths'])
+        for key in ('permanent', 'recycled'):
+            self.assertEqual((report[key]['bytes'], report[key]['count']), (0, 0))
+        entry = next(h for h in self.call('history') if h['kind'] == 'recycle')
+        self.assertEqual(entry['details']['unconfirmed_count'], 1)
+        self.assertEqual(entry['details']['permanent_bytes'], 0)
+        self.assertIn('待核实', entry['title'])
+        self.assertIn('待核实', report['items'][item['id']]['note'])
+
     def test_what_windows_deleted_instead_of_recycling_is_said_and_recorded(self):
         plan = self.checkup(use_ai=False)
         going = [i for i in plan['items'] if i['action'] == 'recycle' and not i['blocked'] and i['size']]
@@ -834,14 +1300,38 @@ class CheckupTest(TempDirTest):
         self.assertEqual(sorted(result['done']), sorted(every))
         self.assertFalse(any(os.path.exists(p) for p in every))
 
+    def test_duplicate_tools_leave_the_copy_when_the_keeper_disappears(self):
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i['source'] == 'dup' and 'NotoSerifJP' in i['title'])
+        os.remove(item['keep'])
+        job = self.call('dup_delete', paths_to_delete=item['paths'])
+        end = time.time() + 15
+        while time.time() < end:
+            status = self.call('job', job_id=job)
+            if status['status'] != 'running':
+                break
+            time.sleep(.05)
+        self.assertIn('保留文件', status.get('error') or '')
+        self.assertTrue(all(os.path.isfile(p) for p in item['paths']))
+        report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['recycled']['count'], 0)
+        self.assertTrue(any('保留文件' in r['reason'] for r in report['failures']))
+        self.assertTrue(all(os.path.isfile(p) for p in item['paths']))
+
     def test_duplicates_page_asks_the_ai_about_copies(self):
         docs = os.path.join(self.backend.env['USERPROFILE'], 'Documents')
         result = self.wait(self.call('dup_scan', roots=[docs], min_size_mb=1))
         fonts = next(g for g in result['groups'] if g['files'][0]['path'].endswith('NotoSerifJP-600.woff'))
         mentioned = [f for f in fonts['files'] if (f.get('refs') or {}).get('count')]
         self.assertEqual(len(mentioned), 1, 'one project loads the font from its CSS')
+        before = len(self.model.requests)
+        rejected = self.bridge.call('dup_ai_review', {'group_ids': [fonts['id']], 'file_paths': [mentioned[0]['path']]})
+        self.assertFalse(rejected['ok'], 'a changed set of copies must not send an unreviewed path')
+        self.assertEqual(len(self.model.requests), before)
         copies = self.wait(self.call('dup_ai_review', group_ids=[fonts['id']]))['copies']
         self.assertEqual(copies[mentioned[0]['path']]['verdict'], 'careful', 'the scripted model said delete: overruled')
+        reopened = next(g for g in self.call('dup_result')['groups'] if g['id'] == fonts['id'])
+        self.assertEqual([f['ai'] for f in reopened['files']], [copies[f['path']] for f in reopened['files']])
         again = self.wait(self.call('dup_scan', roots=[docs], min_size_mb=1))
         same = next(g for g in again['groups'] if g['id'] == fonts['id'])
         self.assertTrue(all(f['ai'] for f in same['files']), 'a new search shows the advice already given')

@@ -1,6 +1,8 @@
 """Read-only check-up of this PC: what 一键体检 would offer, and what looks wrong.
 
     python tools/real_check.py                    # no AI, report on screen
+    python tools/real_check.py --continue-duplicates  # explicit deep read, can take considerable time
+    python tools/real_check.py --continue-duplicates --continue-references
     python tools/real_check.py --ai               # also ask the configured model (sends anonymised names)
     python tools/real_check.py --save base.json   # keep a summary to compare with later
     python tools/real_check.py --compare base.json
@@ -24,6 +26,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -50,6 +53,10 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
     app_bases = [env[k] for k in ('LOCALAPPDATA', 'APPDATA', 'LOCALLOW', 'ProgramData') if env.get(k)]
     coverage = plan.get('coverage') or {}
     dup_scope = coverage.get('duplicates') or {}
+    if 'checked_files' in dup_scope:
+        accounted = sum(dup_scope.get(k, 0) for k in ('checked_files', 'candidate_errors', 'deferred_files'))
+        if accounted != dup_scope['candidates']:
+            add('severe', '已核对、读取异常和待比对的总数与候选数不符')
     if dup_scope.get('truncated'):
         if dup_scope.get('timed_out'):
             reason = '已达到本次内容比对的时间上限'
@@ -57,13 +64,22 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
             reason = f'内容读取量受限，尚有 {dup_scope["deferred_files"]:,} 个候选文件未完成比对'
         else:
             reason = '已达到本次体检的文件数上限'
-        add('warn', f'重复文件没有全部比对。{reason}，可按文件夹继续查找')
+        follow = '可在本次会话继续比对' if dup_scope.get('continuation_id') else '可按文件夹继续查找'
+        add('warn', f'重复文件没有全部比对。{reason}，{follow}')
+    if 'read_issue_counts' in dup_scope and sum(dup_scope['read_issue_counts'].values()) != dup_scope.get('read_errors', 0):
+        add('severe', '查重异常明细与总数不符')
+    if dup_scope.get('read_errors'):
+        add('warn', f'查重时有 {dup_scope["read_errors"]:,} 处无法读取或文件发生变化，未作为重复依据')
     if dup_scope.get('references_complete') is False:
         add('warn', '部分工程引用未核对完。即使文件内容相同，也请先确认工程是否需要这些副本。')
     home = env.get('USERPROFILE', '')
     public = env.get('PUBLIC', '')
     users = os.path.dirname(home.rstrip('\\/')) if home else ''
     for item in plan.get('items', []):
+        if item.get('kind') == 'dup':
+            protected = [f for f in item.get('dup_files', []) if f.get('manual_reason') and f['path'] in item['paths']]
+            if item.get('eligible') or item.get('selected') or (protected and not item.get('manual_only')):
+                add('severe', f'重复文件的手动选择保护失效：{item["title"]}')
         if item.get('rule') in NEVER_AUTO_RULES and (item.get('selected') or item.get('eligible')):
             add('severe', f'仅限手动确认的规则允许自动勾选：{item["title"]}')
         if item.get('group') == 'info' and (item['action'] != 'none' or item.get('selected')):
@@ -113,7 +129,11 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
             counts[item['category']] = counts.get(item['category'], 0) + 1
     for category, n in counts.items():
         if n > MANY_IN_CATEGORY:
-            add('warn', f'「{category}」有 {n} 项，可能在误报')
+            if category == '重复文件':
+                manual = sum(i.get('kind') == 'dup' and bool(i.get('manual_only')) for i in plan.get('items', []))
+                add('warn', f'重复文件较多（{n} 组），其中 {manual} 组需要逐项确认。请抽查路径和工程用途，防止误判。')
+            else:
+                add('warn', f'「{category}」有 {n} 项，可能在误报')
     if insights:
         stats = insights.get('stats') or {}
         if stats.get('truncated'):
@@ -136,7 +156,12 @@ def summary(plan: dict) -> dict:
         c = cats.setdefault(f'{item["group"]}/{item["category"]}', {'count': 0, 'size': 0})
         c['count'] += 1
         c['size'] += item['size'] or 0
+    duplicates = (plan.get('coverage') or {}).get('duplicates') or {}
     return {'time': time.time(), 'categories': cats,
+            'duplicates': {k: v for k, v in duplicates.items()
+                           if isinstance(v, (bool, int, float))
+                           or k in ('managed_build_counts', 'read_issue_counts', 'reference_issue_counts',
+                                    'reference_exclusions', 'reference_review')},
             'auto': sorted(item['id'] + ' ' + item['title'] for item in plan['items'] if item['selected'])}
 
 
@@ -160,6 +185,15 @@ def _pts(item: dict) -> str:
     return f'[{points(item["score"])}分]' if item.get('score') is not None else ''
 
 
+def _describe_exclusions(lines, phase, counts):
+    labels = {'dot_path': '点号开头的文件或目录', 'managed_path': '工具或应用管理的位置',
+              'protected_path': '系统或账户保护', 'excluded_path': '排除范围',
+              'practice': '演练目录', 'protected_copy': '受保护的副本'}
+    parts = [f'{label} {counts[code]:,} 个' for code, label in labels.items() if counts and counts.get(code)]
+    if parts:
+        lines.append(phase + '跳过的位置可能有多种原因。' + '，'.join(parts) + '。')
+
+
 def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_paths: bool, drive: dict | None,
            ai_used: bool) -> str:
     show = (lambda p: p) if full_paths else (lambda p: paths.anonymize(p, env))
@@ -175,12 +209,58 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                      + f'；{space.get("files", 0):,} 个文件，{space.get("dirs", 0):,} 个目录。')
     dups = coverage.get('duplicates') or {}
     if dups:
-        lines.append(f'重复比对：{dups.get("files", 0):,} 个候选文件，读取 {dups.get("hashed_bytes", 0) / GB:.2f} GB；'
-                     + ('已到本次上限，未全部完成。' if dups.get('truncated') else '已完成。'))
+        lines.append(f'查重列出 {dups.get("files", 0):,} 个文件，其中 {dups.get("candidates", 0):,} 个大小相同。'
+                     f'已核对 {dups.get("checked_files", 0):,} 个，待比对 {dups.get("deferred_files", 0):,} 个，'
+                     f'{dups.get("candidate_errors", 0):,} 个已变化或无法读取。')
+        lines.append(f'内容比对读取 {dups.get("hashed_bytes", 0) / GB:.2f} GiB，'
+                     f'确认 {dups.get("groups", 0):,} 组相同文件。副本占用不计入自动清理。')
+        managed = dups.get('managed_build_counts', {})
+        if managed:
+            lines.append(f'单独保护 {managed.get("unity", 0):,} 个 Unity 工程缓存、'
+                         f'{managed.get("cargo", 0) + managed.get("external_cargo", 0):,} 个 Rust 构建目录，未逐个查重。')
+        stages = {'directory': '列目录', 'entry': '读属性', 'identity': '核对文件信息', 'sample': '抽样', 'full': '全文比对'}
+        reasons = {'denied': '拒绝访问', 'busy': '被占用', 'missing': '已不存在', 'size': '大小变化',
+                   'mtime': '修改时间不一致', 'protected': '受保护或离线', 'replaced': '文件已替换', 'unreadable': '读取失败'}
+        for code, count in sorted(dups.get('read_issue_counts', {}).items()):
+            stage, _, reason = code.partition(':')
+            lines.append(f'  {stages.get(stage, "其他")} · {reasons.get(reason, "未能核实")} {count:,} 处')
+        if dups.get('review_in_tool'):
+            lines.append(f'首轮有 {dups["review_in_tool"]:,} 组涉及程序或工程，单独列在重复文件页。')
+        if 'initial_pending' in dups:
+            lines.append(f'从首轮剩余的 {dups["initial_pending"]:,} 个候选继续检查，'
+                         f'新增 {dups["supplemental_groups"]:,} 组，保持原方案勾选。')
         if dups.get('reference_locations'):
-            lines.append(f'工程引用：查阅 {dups["reference_files"]:,} 个文件，完整核对 '
-                         f'{dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置。')
-    titles = {'safe': '会自动勾选（放心清理）', 'review': '建议你看看', 'info': '仅供了解'}
+            lines.append(f'为核对工程引用，查阅了 {dups["reference_files"]:,} 个文件，'
+                         f'已完成 {dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置的限定范围检查。')
+            if dups.get('reference_cut_short') or dups.get('reference_skipped'):
+                lines.append(f'其中 {dups.get("reference_cut_short", 0):,} 个位置因本轮上限或暂停而未查完，'
+                             f'{dups.get("reference_skipped", 0):,} 个位置有跳过项或局部上限，两类可能重叠。')
+            _describe_exclusions(lines, '首轮', dups.get('reference_exclusions'))
+        review = dups.get('reference_review')
+        if review:
+            lines.append(f'另行补查 {review["requested"]:,} 个位置。范围内查完 {review["complete"]:,} 个，'
+                         f'有跳过项 {review["partial"]:,} 个，仍可继续 {review["pending"]:,} 个，'
+                         f'受保护或无法进入 {review["skipped"]:,} 个。')
+            lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有同名引用线索。'
+                         '仅作本地提示，原体检判断和勾选不变。')
+            _describe_exclusions(lines, '常规补查', review.get('exclusions'))
+            if review.get('shared_files'):
+                lines.append(f'嵌套位置共享了 {review["shared_files"]:,} 次文件查阅，'
+                             f'对应 {review["shared_bytes"] / GB:.2f} GiB。')
+            completed = dups.get('reference_completed', 0) + review['complete']
+            if (larger := review.get('larger')) is not None:
+                completed += larger['complete']
+                lines.append(f'对仍有大文本缺口的 {larger["requested"]:,} 个位置另查 2 至 16 MiB 的文本，'
+                             f'新增查完 {larger["complete"]:,} 个，仍有跳过项 {larger["partial"]:,} 个，'
+                             f'待继续 {larger["pending"]:,} 个，受保护或无法进入 {larger["skipped"]:,} 个。')
+                lines.append(f'另读 {larger["files"]:,} 份较大文本，{larger["added_hits"]:,} 份副本新增同名线索。'
+                             '两次补查的位置可能重叠。')
+                _describe_exclusions(lines, '较大文本补查', larger.get('exclusions'))
+            total = dups.get('reference_locations', 0)
+            if total:
+                lines.append(f'合计在限定范围内查完 {completed:,} / {total:,} 个位置，'
+                             f'其余 {total - completed:,} 个位置有跳过项或尚未查完。')
+    titles = {'safe': '会自动勾选（执行前请核对）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]
         size = sum(i['size'] or 0 for i in rows)
@@ -206,6 +286,102 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     return '\n'.join(lines)
 
 
+def follow_references(bridge, groups, max_passes=40, *, include_large=False) -> dict:
+    """Exercise the same bounded, cancellable review used by the UI. Never log source text or paths."""
+    if type(max_passes) is not int or not 1 <= max_passes <= 240:
+        raise ValueError('reference passes must be 1..240')
+    retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed'}
+    by_key = {}
+    for group in groups:
+        for f in group['files']:
+            if f.get('ref_key') and not f.get('blocked') and not f.get('account'):
+                by_key.setdefault(f['ref_key'], {})[f['path']] = f.get('refs') or {}
+    keys, bases = [], {}
+
+    def remember(key, copies):
+        if include_large and copies and all(r.get('inventory') and 'large' in r.get('issues', ()) for r in copies.values()):
+            bases[key] = {path: r.get('count', 0) for path, r in copies.items()}
+
+    for key, copies in by_key.items():
+        if any(retry.intersection(r.get('issues', ())) for r in copies.values()):
+            keys.append(key)
+        else:
+            remember(key, copies)
+    regular = _review_locations(bridge, keys, max_passes, remember=remember)
+    if include_large:
+        remaining = max_passes - regular['passes'] if not regular['pending'] else 0
+        regular['larger'] = _review_locations(bridge, list(bases), remaining, large_bases=bases)
+    return regular
+
+
+def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=None):
+    from panxu.api import REF_CONTINUOUS_SLICES, REF_EXTENDED_SLICES
+    large_only = large_bases is not None
+    label = '大文本补查' if large_only else '工程补查'
+    total = dict(requested=len(keys), complete=0, partial=0, skipped=0, pending=len(keys), files=0,
+                 hits=0, copies=0, bytes=0, passes=0, omitted=0, shared_files=0, shared_bytes=0)
+    if large_only:
+        total['added_hits'] = 0
+    gaps, exclusions = Counter(), Counter()
+    for i in range(0, len(keys), 256):
+        if total['passes'] >= max_passes:
+            break
+        chosen = keys[i:i + 256]
+        cursor = ''
+        while True:
+            remaining = max_passes - total['passes']
+            job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor, 'continuous': True,
+                              'large_only': large_only,
+                              'extended': remaining > REF_CONTINUOUS_SLICES,
+                              'slice_limit': min(REF_EXTENDED_SLICES, remaining)})
+            if not job['ok']:
+                raise RuntimeError('无法启动工程引用补查')
+            last_progress = 0.0
+            while True:
+                state = bridge.call('job', {'job_id': job['data']})['data']
+                if state['status'] != 'running':
+                    break
+                p = state.get('progress') or {}
+                if p.get('batch') and time.monotonic() - last_progress >= 20:
+                    last_progress = time.monotonic()
+                    print(f'{label}第 {total["passes"] + p["batch"]} 轮，本批已查阅 {p.get("searched", 0):,} 个文件，'
+                          f'已访问完 {p.get("done", 0)} / {len(chosen)} 个位置。', file=sys.stderr, flush=True)
+                time.sleep(0.25)
+            if state['status'] != 'done':
+                raise RuntimeError('工程引用补查未完成')
+            current = state['result']
+            cursor = current['resume_id']
+            total['passes'] += current['slices']
+            print(f'{label}第 {total["passes"]} 轮，最近 {current["slices"]} 轮新增 {current["added_files"]:,} 个文件，'
+                  f'本批剩余 {current["remaining"]} 个位置。', file=sys.stderr, flush=True)
+            if not cursor or current['paused'] or not current['added_steps'] or total['passes'] >= max_passes:
+                break
+        total['files'] += current['searched']
+        total['bytes'] += current['bytes']
+        total['shared_files'] += current.get('shared_files', 0)
+        total['shared_bytes'] += current.get('shared_bytes', 0)
+        total['skipped'] += len(current['skipped'])
+        total['pending'] -= len(chosen) - current['remaining']
+        for key, row in current['reports'].items():
+            if remember and row['finished']:
+                remember(key, row['copies'])
+            if large_only:
+                total['added_hits'] += sum(entry['count'] > large_bases[key][path] for path, entry in row['copies'].items())
+            total['complete'] += int(row['complete'])
+            total['partial'] += int(row['finished'] and not row['complete'])
+            total['copies'] += len(row['copies'])
+            total['omitted'] += row.get('omitted', 0)
+            total['hits'] += sum(bool(entry['count']) for entry in row['copies'].values())
+            gaps.update({reason for entry in row['copies'].values() for reason in entry.get('issues', ())})
+            exclusions.update({code for entry in row['copies'].values() for code in entry.get('exclusions', ())})
+        if current['paused'] or (cursor and not current['added_steps']):
+            break
+    total['issues'] = dict(gaps)
+    if exclusions:
+        total['exclusions'] = dict(exclusions)
+    return total
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Read-only check-up of this PC (nothing is changed).')
     parser.add_argument('--ai', action='store_true', help='also ask the configured model (anonymised names are sent)')
@@ -213,13 +389,30 @@ def main(argv=None) -> int:
     parser.add_argument('--careful', action='store_true', help='same as --threshold 8 (稳妥)')
     parser.add_argument('--no-space', action='store_true', help='skip the local fixed drive scan')
     parser.add_argument('--no-other-drives', action='store_true', help='skip whole-disk enumeration of other drives; keep personal locations')
-    parser.add_argument('--no-dups', action='store_true', help='skip the duplicate search')
+    duplicate_mode = parser.add_mutually_exclusive_group()
+    duplicate_mode.add_argument('--no-dups', action='store_true', help='skip the duplicate search')
+    duplicate_mode.add_argument('--continue-duplicates', action='store_true',
+                                help='also compare pending batches locally, without the initial read or time limit')
+    parser.add_argument('--continue-references', action='store_true',
+                        help='review unfinished project locations locally (40 rounds by default, no AI)')
+    parser.add_argument('--large-references', action='store_true',
+                        help='also review texts over 2 MiB up to 16 MiB within the same --reference-passes budget')
+    parser.add_argument('--reference-passes', type=int, metavar='N',
+                        help='maximum 45-second rounds for --continue-references (1..240)')
+    parser.add_argument('--exclude', action='append', default=[], metavar='DIR',
+                        help='exclude a directory in this temporary profile (repeatable)')
     parser.add_argument('--out', help='also write the report to this file')
     parser.add_argument('--save', help='write a summary (JSON) to compare with later')
     parser.add_argument('--compare', help='compare with a summary written by --save')
     parser.add_argument('--full-paths', action='store_true', help='do not replace the user name in paths')
     parser.add_argument('--sandbox', help=argparse.SUPPRESS)  # run against a 演练环境 (tests of this tool)
     args = parser.parse_args(argv)
+    if args.continue_references and args.no_dups:
+        parser.error('--continue-references requires duplicate checking')
+    if args.large_references and not args.continue_references:
+        parser.error('--large-references requires --continue-references')
+    if args.reference_passes is not None and (not args.continue_references or not 1 <= args.reference_passes <= 240):
+        parser.error('--reference-passes requires --continue-references and a value in 1..240')
 
     from panxu.api import Backend, Bridge
     from panxu.app import default_data_dir
@@ -234,11 +427,19 @@ def main(argv=None) -> int:
             sb = sandbox.Sandbox(args.sandbox)
             sandbox.activate(sb)
         backend = Backend(os.path.join(tmp, 'data'), sandbox=sb)
+        if args.exclude:
+            backend.settings.update({'excluded_paths': [os.path.abspath(p) for p in args.exclude]})
+        print(f'管理员模式 {backend.admin}', file=sys.stderr, flush=True)
         if args.ai:
+            from panxu.ai_client import PRESET_BY_ID
             real = Settings(real_data)
             ai = real.get()['ai']
-            key = os.environ.get('PANXU_AI_KEY', '') or real.get_secret('ai_key:' + ai['preset'])
-            if not key and ai.get('preset') != 'ollama':
+            preset = PRESET_BY_ID.get(ai.get('preset'), {})
+            if preset.get('requires_login'):
+                print('--ai 不读取订阅凭证。请在盘序设置页手动测试订阅连接。', file=sys.stderr)
+                return 2
+            key = ('' if preset.get('local') else os.environ.get('PANXU_AI_KEY', '')) or real.get_secret('ai_key:' + ai['preset'])
+            if not key and preset.get('needs_key', True):
                 print('--ai: 盘序里没有保存 API Key', file=sys.stderr)
                 return 2
             backend.settings.update({'ai': ai})
@@ -271,6 +472,63 @@ def main(argv=None) -> int:
             print(f'体检没有完成：{s.get("error") or s["status"]}', file=sys.stderr)
             return 2
         plan = s['result']
+        baseline = (plan.get('coverage') or {}).get('duplicates') or {}
+        if args.continue_duplicates and baseline.get('continuation_id'):
+            print(f'首轮确认 {baseline["groups"]:,} 组，已核对 {baseline["checked_files"]:,} 个候选，'
+                  f'继续比对其余 {baseline["deferred_files"]:,} 个。', file=sys.stderr, flush=True)
+            before = json.dumps(plan['items'], sort_keys=True)
+            pending = bridge.call('dup_continue', {'continuation_id': baseline['continuation_id']})
+            if not pending['ok']:
+                print(pending['error'], file=sys.stderr)
+                return 2
+            last_progress = 0.0
+            while True:
+                status = bridge.call('job', {'job_id': pending['data']})['data']
+                if status['status'] != 'running':
+                    break
+                if time.time() - last_progress >= 20:
+                    progress = status.get('progress') or {}
+                    text = (f'已查阅 {progress.get("searched", 0):,} 个工程文件' if progress.get('phase') == 'refs'
+                            else f'本轮已检查 {progress.get("completed_files", 0):,} 个候选，'
+                                 f'已读 {progress.get("bytes_done", 0) / GB:.2f} GiB')
+                    print(text, file=sys.stderr, flush=True)
+                    last_progress = time.time()
+                time.sleep(0.4)
+            if status['status'] != 'done':
+                print('续查未完成', status.get('error') or status['status'], file=sys.stderr)
+                return 2
+            plan = bridge.call('plan')['data']
+            current = plan['coverage']['duplicates']
+            if (json.dumps(plan['items'], sort_keys=True) != before or current != status['result']['stats']
+                    or current['deferred_files'] or current['candidates'] != baseline['candidates']):
+                print('严重异常，续查改变了原方案、候选总数或未核对全部批次。', file=sys.stderr)
+                return 2
+            current['initial_pending'] = baseline['deferred_files']
+            current['initial_groups'] = baseline['groups']
+            current['initial_errors'] = baseline['candidate_errors']
+            current['initial_checked'] = baseline['checked_files']
+            current['initial_seconds'] = baseline['seconds']
+            current['initial_wasted'] = baseline['wasted']
+            groups = status['result']['groups']
+            current['copies'] = sum(len(g['files']) for g in groups)
+            current['managed_groups'] = sum(all(f.get('place') for f in g['files']) for g in groups)
+            current['managed_additions'] = sum(g['id'] >= baseline['groups'] and all(f.get('place') for f in g['files'])
+                                               for g in groups)
+            current['ordinary_groups'] = sum(all(not (f.get('place') or f.get('manual_reason') or f.get('blocked'))
+                                                 for f in g['files']) for g in groups)
+            current['protected_builds'] = sum(f.get('place') == 'build' and bool(f.get('manual_reason'))
+                                              for g in groups for f in g['files'])
+        if args.continue_references:
+            before = json.dumps(plan, sort_keys=True)
+            review = follow_references(bridge, bridge.call('dup_result')['data']['groups'], args.reference_passes or 40,
+                                       include_large=args.large_references)
+            checks = [review, review['larger']] if args.large_references else [review]
+            if (json.dumps(bridge.call('plan')['data'], sort_keys=True) != before or
+                    any(sum(c[k] for k in ('complete', 'partial', 'skipped', 'pending')) != c['requested'] for c in checks)
+                    or sum(c['passes'] for c in checks) > (args.reference_passes or 40)):
+                print('严重异常，引用补查修改了原体检或统计不匹配。', file=sys.stderr)
+                return 2
+            plan['coverage']['duplicates']['reference_review'] = review
         env = backend.env
         findings = check_plan(plan, env, backend.insights, backend.junk_rows)
         drive = next((d for d in bridge.call('drives')['data'] if d['system']), None)

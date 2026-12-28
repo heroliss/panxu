@@ -7,7 +7,7 @@
   // ------------------------------------------------------------------ shared delete flow
   // paths: list of absolute paths. Returns the job result, or null if cancelled.
   // warning: what the user should read before confirming (shown above the list)
-  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning }) {
+  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings }) {
     let checks;
     try { checks = await PX.api.call('check_paths', { items: paths }); } catch (e) { PX.fail(e); return null; }
     const blocked = checks.filter((c) => c.blocked);
@@ -17,30 +17,46 @@
       return null;
     }
     const size = ok.reduce((s, c) => s + (c.size || 0), 0);
-    const cautions = ok.filter((c) => c.caution);
+    const unmeasured = ok.filter((c) => !Number.isFinite(c.size)).length;
+    const cautions = ok.filter((c) => c.caution || pathWarnings?.get(c.path));
     let mode = defaultMode;
-    const list = h('div.confirm-list');
-    for (const c of ok.slice(0, 300)) list.appendChild(h('div.row', h('div.name', h('div.mono-path', PX.displayPath(c.path)),
-      PX.sizeDifference(c) ? h('div.small.muted', PX.sizeDifference(c)) : null), h('div.size', fmt.bytes(c.size))));
-    if (ok.length > 300) list.appendChild(h('div.row.muted', `另有 ${ok.length - 300} 项`));
+    if (method === 'dup_delete' && ok.length !== paths.length) {
+      PX.toast('有副本已受保护或不存在。请重新查找后核对保留项。', true);
+      return null;
+    }
+    const list = PX.reviewList(ok, (c) => h('div.row', h('div.confirm-item', h('div.mono-path', PX.displayPath(c.path)),
+      PX.sizeDifference(c) ? h('div.small.muted', PX.sizeDifference(c)) : null,
+      c.caution ? h('div.small.caution-text', c.caution) : null,
+      pathWarnings?.get(c.path) ? h('div.small.caution-text', pathWarnings.get(c.path)) : null),
+    h('div.size', Number.isFinite(c.size) ? fmt.bytes(c.size) : '大小未知')));
+    const confirmLabel = () => mode === 'permanent' ? '确认永久删除' : '确认移入回收站';
     const choices = h('div');
     const drawChoices = () => {
       PX.clear(choices);
       const opt = (value, label, desc) => h('label.choice' + (mode === value ? '.on' : ''),
-        h('input', { type: 'radio', name: 'delmode', checked: mode === value, onchange: () => { mode = value; drawChoices(); } }),
+        h('input', { type: 'radio', name: 'delmode', checked: mode === value, onchange: () => {
+          mode = value;
+          const confirm = choices.closest('.modal')?.querySelector('.foot .btn:last-child');
+          if (confirm) {
+            confirm.textContent = confirmLabel();
+            confirm.classList.toggle('destructive', mode === 'permanent');
+            confirm.classList.toggle('primary', mode !== 'permanent');
+          }
+          for (const el of choices.children) el.classList.toggle('on', el.querySelector('input').checked);
+        } }),
         h('div', h('b', label), h('div.small.muted', desc)));
       choices.appendChild(opt('recycle', '移到回收站（推荐）', '可以从回收站恢复，清空回收站后才会真正释放空间。放不进回收站的大文件，Windows 会先问你是否直接删除。'));
       if (allowPermanent) choices.appendChild(opt('permanent', '直接删除', '立即释放空间，无法从回收站恢复。'));
     };
     drawChoices();
     const body = h('div',
-      h('div.summary', fmt.bytes(size)),
+      h('div.summary', PX.directEstimate({ direct: size, unmeasured })),
       warning ? PX.notice(warning, 'warn') : null,
+      cautions.length ? PX.notice(`有 ${cautions.length} 项需要留意，请逐项核对路径下的提示。`, 'warn') : null,
       list,
       blocked.length ? PX.notice(`${blocked.length} 项受保护，已排除：${blocked[0].blocked}`) : null,
-      cautions.length ? PX.notice(`${cautions.length} 项需要注意：${cautions[0].caution}`) : null,
       choices);
-    const confirmed = await PX.confirm({ title: title || `删除 ${ok.length} 项`, body, ok: '确认', okKind: 'primary' });
+    const confirmed = await PX.confirm({ title: title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
     if (!confirmed) return null;
 
     // stays until the work is done (a click beside it must not hide it): what is being moved, how far, for how long
@@ -82,24 +98,28 @@
     return result;
   };
 
-  // what a deletion did, honestly: what is in the Recycle Bin, and what Windows deleted for good because it did not
-  // fit there (the user said yes to Windows' own prompt)
+  // A path leaving its original folder does not prove a permanent deletion.
   PX.deleteResult = function (result) {
     const failures = result.failures || [];
     const skipped = result.skipped || [];
     const nuked = result.permanent || [];
-    const binned = result.done.length - nuked.length + (result.partial || []).length;
+    const uncertain = result.unconfirmed || [];
+    const binned = result.done.length - nuked.length - uncertain.length + (result.partial || []).length;
     const lines = h('div.confirm-list');
     if (result.mode === 'recycle') {
       if (binned) lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${binned} 项`), h('div.small.muted', '需要时可以从回收站还原')),
-        h('span.num', fmt.bytes(result.freed - (result.permanent_bytes || 0)))));
+        h('span.num', fmt.bytes(Math.max(0, result.freed - (result.permanent_bytes || 0) - (result.unconfirmed_bytes || 0))))));
+      if (uncertain.length) lines.appendChild(h('div.row', h('div', h('b', `还原状态待核实 ${uncertain.length} 项`),
+        h('div.small.muted', uncertain.slice(0, 3).map(PX.displayPath).join('、') + (uncertain.length > 3 ? ' 等，详见操作记录' : ''))),
+        h('span.num', fmt.bytes(result.unconfirmed_bytes || 0))));
       if (nuked.length) lines.appendChild(h('div.row', h('div', h('b', `直接删除 ${nuked.length} 项`), h('div.small.muted', nuked.slice(0, 3).map(PX.displayPath).join('、'))),
         h('span.num', fmt.bytes(result.permanent_bytes || 0))));
     } else {
       lines.appendChild(h('div.row', h('div', h('b', `永久删除 ${result.done.length} 项`)), h('span.num', fmt.bytes(result.freed))));
     }
     const body = h('div',
-      h('div.summary', fmt.bytes(result.freed)),
+      h('div.summary', (result.mode === 'recycle' ? '已处理 ' : '已释放 ') + fmt.bytes(result.freed)),
+      uncertain.length ? PX.notice(PX.binCaution, 'warn') : null,
       nuked.length ? PX.notice(`${nuked.length} 项太大，回收站放不下，你在 Windows 的提示里选了直接删除：已经彻底删除，不能从回收站还原。`, 'warn') : null,
       lines,
       skipped.length ? h('div', { style: { marginTop: '10px' } }, h('b', '正在被程序使用，已跳过：'),
@@ -107,8 +127,8 @@
         h('div.confirm-list', skipped.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null,
       failures.length ? h('div', { style: { marginTop: '10px' } }, h('b', `${result.failed} 项没有完成：`),
         h('div.confirm-list', failures.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null);
-    PX.modal({ title: nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
-      ...(result.mode === 'recycle' && binned > 0 ? [{ label: '打开回收站', onClick: () => {
+    PX.modal({ title: uncertain.length ? '请核对回收站' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
+      ...(result.mode === 'recycle' && (binned > 0 || uncertain.length) ? [{ label: '打开回收站', onClick: () => {
         PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail);
         return false;
       } }] : []),
@@ -126,12 +146,16 @@
     clearTimeout(searchTimer);
     const seq = ++searchSeq;
     const trimmed = q.trim();
-    if (!trimmed) { state.search = null; rerender(true); return; }
+    state.search = null;
+    rerender(true);  // no actionable rows from the previous query while awaiting a new one
+    if (!trimmed) return;
     searchTimer = setTimeout(async () => {
       try {
         const r = await PX.api.call('space_search', { query: trimmed, limit: 60 });
         if (seq === searchSeq) { state.search = r; rerender(true); }
-      } catch (e) { if (seq === searchSeq) PX.fail(e); }
+      } catch (e) {
+        if (seq === searchSeq) { state.search = { items: [], total: 0, failed: true }; rerender(true); PX.fail(e); }
+      }
     }, 120);
   });
   // the folder list's columns, the file types and the AI's suggestions: what each can be sorted by
@@ -241,8 +265,8 @@
     const stats = state.result && state.result.stats;
     const sub = state.status === 'scanning' ? '正在扫描 ' + PX.displayPath(state.target)
       : stats ? `${state.result.root.virtual ? state.result.root.name : PX.displayPath(state.result.root.path)}：${fmt.count(stats.dirs)} 个文件夹，${fmt.count(stats.files)} 个文件，用时 ${fmt.seconds(stats.seconds)}`
-        : '选择要分析的磁盘或文件夹';
-    container.appendChild(h('div.page-head', h('div.grow', h('h1', '空间分析'), h('div.sub', sub)), locationBar()));
+        : '按实际占用查看磁盘和文件夹，定位占用空间最多的内容。';
+    container.appendChild(h('div.page-head', h('div.grow', h('h1', '空间分析'), h('div.sub', sub)), state.result || state.status === 'scanning' ? locationBar() : null));
 
     if (state.status === 'scanning') {
       const p = state.progress;
@@ -255,7 +279,11 @@
     }
     if (!state.result || !state.node) {
       if (state.loading) { container.appendChild(PX.progressBar(null)); return; }
-      container.appendChild(PX.empty('选择一个磁盘开始', '扫描只读取文件夹和文件的大小，不会修改任何东西。系统盘通常需要 1 到 3 分钟。'));
+      container.appendChild(PX.toolIntro('map', '选择一个磁盘或文件夹',
+        '点击下方位置开始扫描。文件数量多时会花更长时间，可以随时停止。',
+        [['不知道从哪里开始', '系统盘空间不足时，先看用户目录内的下载、视频和应用数据。点击方块可逐层查看。'],
+          ['留意占用差异', '稀疏文件、压缩文件和云端占位文件显示的大小可能远超实际占用。大不代表可以删除。']],
+        locationBar()));
       return;
     }
     if (stats && stats.denied) {
@@ -310,12 +338,12 @@
     view.rows.clear();
     view.items = new Map(data.children.map((c) => [c.id, c]));
     const focused = items.find((it) => it.path === state.focus) || null;
-    const listWrap = h('div');
+    const listWrap = h('div.space-files');
     if (searching && state.search) {
       const total = state.search.total || 0;
       listWrap.appendChild(h('div.small.muted', { style: { marginBottom: '8px' } },
         total ? `找到 ${fmt.count(total)} 个匹配的文件夹` + (total > items.length ? `，按从大到小显示前 ${items.length} 个` : '') + '（双击进入，或点定位图标在空间图中查看）'
-          : '没有找到匹配的文件夹'));
+          : state.search.failed ? '未能完成搜索，请重试' : '没有找到匹配的文件夹'));
     }
     const head = (id, cls) => PX.sortHead(DIR_SORT, state.sort, id, (s) => { state.sort = s; rerender(true); }, cls);
     listWrap.appendChild(h('div.thead.space-head', h('span'), head('name'), head('size', 'r'), head('files', 'r'), head('mtime', 'r'), h('span')));
@@ -425,7 +453,7 @@
     const tags = isDir ? noteTags(x) : [];
     if (x.blocked) tags.unshift(PX.tag(x.blocked, 'bad', 'lock'));  // first: the line it is on is always shown
     const [lead, about] = x.ai && x.ai.reason ? ['AI：', x.ai.reason] : x.note && x.note.advice ? ['', x.note.advice] : ['', ''];
-    const hint = current ? '单击左边的列表或下面的图查看某一项，双击进入文件夹或打开文件。'
+    const hint = current ? '单击列表或图块看详情。双击进入文件夹或打开支持的文件。'
       : !isDir && !PX.canOpen(x.path) ? '这是程序或脚本，盘序不会直接运行它。' : '';
     const name = x.virtual ? x.name : current ? PX.displayPath(x.path) : PX.displayPath(x.name);
     return h('div.space-detail',
@@ -435,7 +463,7 @@
       h('div.sd-meta', h('span.sd-facts', facts.join(' · ')), tags),
       about || hint ? h('div.sd-text', { title: [lead + about, hint].filter(Boolean).join('\n') },
         lead ? h('b', lead) : null, about, hint ? h('span.sd-hint', (about ? ' ' : '') + hint) : null) : null,
-      x.virtual ? null : h('div.sd-actions',
+      x.virtual ? h('div.sd-actions', PX.helpButton('空间不够', '如何腾出空间')) : h('div.sd-actions',
         current ? null : isDir ? h('button.btn.small.primary', { type: 'button', onclick: () => {
           dirSearch.query = ''; state.search = null; open(x.id);
         } }, PX.icon('chev'), '进入')
@@ -457,8 +485,7 @@
   }
 
   let barEl = null;
-  const visibleSelected = () => [...state.node.children, ...state.node.files]
-    .filter((x) => !x.blocked && state.selected.has(x.path)).map((x) => x.path);
+  const visibleSelection = () => PX.spaceSelection(state.node, state.search, !!dirSearch.query.trim(), state.selected);
   function actionBar() {
     barEl = h('div.actionbar');
     fillBar();
@@ -467,12 +494,12 @@
   function fillBar() {
     if (!barEl) return;
     PX.clear(barEl);
-    const sel = visibleSelected();
-    barEl.hidden = !sel.length;
-    if (!sel.length) return;
-    const lookup = new Map([...state.node.children, ...state.node.files].map((x) => [x.path, x]));
-    const size = sel.reduce((s, p) => s + ((lookup.get(p) || {}).size || 0), 0);
-    barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 项`)));
+    const { paths: sel, targets, bytes } = visibleSelection();
+    barEl.hidden = !targets.length;
+    if (!targets.length) return;
+    barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(bytes)), h('span.muted',
+      `  ${dirSearch.query.trim() ? '当前搜索结果' : '当前目录'}已选 ${sel.length} 项`),
+      sel.length > targets.length ? h('div.small.muted', `子目录已包含在上级中，按 ${targets.length} 个位置处理`) : null));
     barEl.appendChild(h('button.btn', { type: 'button', onclick: () => {
       for (const p of sel) state.selected.delete(p);
       for (const p of sel) { const r = view.rows.get(p); if (r) { const cb = r.querySelector('input[type=checkbox]'); if (cb) cb.checked = false; } }
@@ -488,10 +515,17 @@
   const updateBar = () => fillBar();
 
   async function deleteSelected() {
-    const chosen = visibleSelected();
-    const result = await PX.deleteFlow({ paths: chosen, title: `删除 ${chosen.length} 项` });
+    const { targets: chosen, paths: checked } = visibleSelection();
+    if (!chosen.length) return;
+    const result = await PX.deleteFlow({ paths: chosen, title: `处理 ${chosen.length} 个已选位置`,
+      warning: checked.length > chosen.length ? '所选位置有包含关系。只列出上级目录，操作会影响目录内全部内容。' : '' });
     if (result) {
-      for (const p of result.done) state.selected.delete(p);
+      for (const p of checked) {
+        if (result.done.some((done) => p === done || p.startsWith(done + '\\'))) state.selected.delete(p);
+      }
+      dirSearch.query = '';
+      ++searchSeq;
+      state.search = null;
       state.types = null;
       try {
         state.result = await PX.api.call('space_result');
@@ -511,7 +545,7 @@
     const W = box.clientWidth, H = box.clientHeight;
     const top = (state.treemap.children || []).filter((c) => c.size > 0);
     if (!top.length) {
-      box.appendChild(h('div.tm', { style: { left: 0, top: 0, width: W + 'px', height: H + 'px', background: PX.kindColor(state.treemap.kind) } },
+      box.appendChild(h('div.tm', { style: { left: 0, top: 0, width: W + 'px', height: H + 'px', '--tile': PX.kindColor(state.treemap.kind) } },
         h('b', state.treemap.name), h('span', fmt.bytes(state.treemap.size))));
       return;
     }
@@ -522,7 +556,7 @@
       const row = it.id !== null ? view.items.get(it.id) : null;  // the same folder in the list
       const color = it.other ? 'var(--c-unknown)' : PX.kindColor(it.kind);
       const cell = h('div.tm' + (it.other ? '.other' : '') + (row && row === focused ? '.focus' : ''), {
-        style: { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px', background: color },
+        style: { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px', '--tile': color },
         title: `${it.name}  ${fmt.bytes(it.size)}` + (row ? '\n单击查看详情，双击进入' : ''),
         onclick: row ? () => focusItem(row, true) : null,
         ondblclick: row ? () => open(row.id) : null,
@@ -533,11 +567,11 @@
       if (roomy && r.h > 44) cell.appendChild(h('span', fmt.bytes(it.size)));
       // second level, drawn inside when there is room
       if (it.children && r.w > 70 && r.h > 60) {
-        const pad = 2, head = 30;
+        const pad = 2, head = 36;
         for (const s of PX.treemap(it.children.filter((c) => c.size > 0), pad, head, r.w - pad * 2 - 2, r.h - head - pad - 2)) {
           cell.appendChild(h('div.tm' + (s.item.other ? '.other' : ''), {
             style: { left: s.x + 'px', top: s.y + 'px', width: s.w + 'px', height: s.h + 'px',
-              background: 'color-mix(in srgb, ' + (s.item.other ? 'var(--c-unknown)' : PX.kindColor(s.item.kind)) + ' 78%, #000)',
+              '--tile': s.item.other ? 'var(--c-unknown)' : PX.kindColor(s.item.kind),
               borderColor: 'rgba(255,255,255,.35)' },
             title: `${s.item.name}  ${fmt.bytes(s.item.size)}` + (s.item.id !== null ? '\n双击直接进入' : ''),
             // a block inside a block: one click selects the folder around it, a double-click goes straight in
@@ -609,12 +643,7 @@
         actions: [{ label: '好的', kind: 'primary' }] });
       return;
     }
-    const preset = init.presets.find((p) => p.id === init.settings.ai.preset) || {};
-    if (preview.fresh && !init.has_key && preset.needs_key !== false) {
-      const go = await PX.confirm({ title: '先配置模型', body: h('div', 'AI 分析需要一个模型服务的 API Key。默认使用 DeepSeek，在设置中填写后即可使用。'), ok: '去设置' });
-      if (go) PX.go('settings');
-      return;
-    }
+    if (preview.fresh && !PX.checkupAIReady(init)) return PX.configureModel();
     const list = h('div.confirm-list');
     for (const c of preview.candidates) list.appendChild(h('div.row', h('div.name.mono-path', c.shown_as), h('div.size', c.cached ? '有缓存' : fmt.bytes(c.size))));
     const reused = preview.candidates.length - preview.fresh;
@@ -737,14 +766,16 @@
           h('div.size', fmt.bytes(s.size))));
       }
     }
-    const sel = res.suggestions.filter((s) => !s.blocked && ai.selected.has(s.path)).map((s) => s.path);
-    const size = res.suggestions.filter((s) => ai.selected.has(s.path)).reduce((a, s) => a + s.size, 0);
+    const chosen = PX.actionableFolders(res.suggestions, ai.selected);
+    const sel = chosen.map((s) => s.path);
+    const size = chosen.reduce((a, s) => a + s.size, 0);
     if (sel.length) {
       container.appendChild(h('div.actionbar',
         h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件夹`)),
         h('button.btn', { type: 'button', onclick: () => { for (const p of sel) ai.selected.delete(p); rerender(true); } }, '取消选择'),
         h('button.btn.primary', { type: 'button', onclick: async () => {
-          const r = await PX.deleteFlow({ paths: sel, title: `清理 ${sel.length} 个文件夹`, source: 'ai' });
+          const r = await PX.deleteFlow({ paths: sel, title: `移到回收站 · ${sel.length} 个文件夹`,
+            source: 'ai', allowPermanent: false, warning: '请核对文件夹内是否有需要保留的资料。盘序会再次检查可自动勾选的缓存目录，发现变化就保留。' });
           if (r) {
             for (const p of r.done) ai.selected.delete(p);
             state.types = null;

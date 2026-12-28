@@ -17,6 +17,7 @@ is allowed (every path still goes through ``ProtectionPolicy``).
 """
 from __future__ import annotations
 
+import collections
 import glob
 import hashlib
 import json
@@ -27,12 +28,14 @@ import time
 import uuid
 
 from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
-from .analyst import FILE_BATCH, newer_sibling
-from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, find_duplicates, must_stay, place_label, removal_score,
-                         verify_unchanged)
+from .analyst import DUP_BATCH, newer_sibling
+from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
+                         verify_group)
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
-from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_PROGRAM, SpaceScan
+from .review_budget import ReviewBudget, request_limit
+from .scanner import (FLAG_CLOUD, FLAG_CONTENT_DAT, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_OTHER_DATA,
+                      FLAG_PROGRAM, SpaceScan)
 
 GROUPS = {'safe': '放心清理', 'review': '建议你看看', 'info': '仅供了解'}
 ACTIONS = {'delete': '永久删除', 'recycle': '移到回收站', 'disable': '禁用开机启动', 'service': '改为手动启动',
@@ -53,7 +56,8 @@ MIN_AI_CONFIDENCE = 0.7      # below this a 「可清理」 verdict is never pre
 ACTIVE_DAYS = 7             # folders changed more recently are left for the user
 # rules never pre-ticked: no undo (Recycle Bin, rollback to the old Windows), very slow (DISM), or
 # possibly holding the user's own builds (mvn install puts them in the local repository)
-NEVER_AUTO_RULES = {'recycle_bin', 'windows_old', 'component_store', 'maven', 'dism_logs', 'crash_dumps', 'cargo'}
+NEVER_AUTO_RULES = {'recycle_bin', 'windows_old', 'component_store', 'maven', 'dism_logs', 'crash_dumps', 'cargo',
+                    'wer', 'cbs_logs', 'delivery_opt', 'upgrade_leftovers', 'gradle', 'browser_downloads'}
 # names inside a folder that suggest something worth keeping although nobody "made" it: game saves,
 # profiles, backups. A folder containing one is never pre-ticked.
 VALUABLE_DIRS = {'save', 'saves', 'savegames', 'savedgames', 'saved games', 'savedata', 'save data', '存档',
@@ -68,7 +72,7 @@ INFO_MIN = 1024 ** 3
 PERSONAL_PER_KIND = 80
 # your files smaller than this stay on 我的文件: in a cleanup plan they free nothing and only add a risk
 PLAN_MIN_FILE = 1024 * 1024
-DUPS_FOR_AI = 36   # groups of duplicates the check-up asks about (three requests)
+DUPS_FOR_AI = 36   # at most three requests for new groups, cache hits do not count
 # 「需要你确认」: the model cannot tell, so its confidence in saying so is no reason to clean (5 points, held)
 AI_REVIEW_SCORE = 50
 # every copy of a duplicates group chosen: that is deleting the file itself, not a spare copy (2 points)
@@ -83,7 +87,10 @@ APP_IDLE_DAYS = 365
 APP_IDLE_MIN = 200 * 1024 ** 2
 
 # big things worth explaining, in the order they are shown
+UPDATE_DOWNLOAD = '%SystemRoot%\\SoftwareDistribution\\Download'
 INFO_TARGETS = [
+    UPDATE_DOWNLOAD, '%SystemRoot%\\Installer', '%SystemRoot%\\System32\\DriverStore',
+    '%SystemDrive%\\Recovery', '%SystemDrive%\\$WinREAgent', '%ProgramData%\\Package Cache',
     '%SystemDrive%\\hiberfil.sys', '%SystemDrive%\\pagefile.sys', '%SystemDrive%\\System Volume Information',
     '%SystemRoot%\\WinSxS', '%LOCALAPPDATA%\\Docker', '%LOCALAPPDATA%\\wsl',
     '%LOCALAPPDATA%\\Packages\\CanonicalGroupLimited.*', '%ProgramFiles(x86)%\\Steam\\steamapps',
@@ -114,6 +121,12 @@ INFO_ACTIONS = {
 def info_actions(path: str) -> list[dict]:
     name = os.path.basename(path.rstrip('\\/')).lower()
     k = paths.key(path)
+    if k.endswith(r'\softwaredistribution\download'):
+        return [{'kind': 'settings', 'arg': 'storage', 'label': '打开 Windows 存储设置'}]
+    if k.endswith(r'\system32\driverstore') or name in ('recovery', '$winreagent'):
+        return []
+    if name in ('installer', 'package cache'):
+        return [{'kind': 'page', 'arg': 'apps', 'label': '查看已安装的应用'}]
     if name == 'models' and 'ollama' not in k:
         return [_REVEAL] if os.path.isdir(path) else []
     if name == 'store' and 'pnpm' not in k:
@@ -273,10 +286,12 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
     home = env.get('USERPROFILE')
     if home:
         bases.append(ntpath.join(home, 'AppData'))
-    bases = {paths.key(b) for b in bases if b} | {paths.key(b) for b in list(policy.subtrees) + list(policy.excluded)}
-    bases.update(paths.key(p) for _, p in devcache.managed(env))
-    bases.update(paths.key(p) for rule in RULES_BY_ID.values() for target in rule.targets if target.layout
-                 for p in resolve_target(target, env))
+    excluded = {paths.key(p) for p in policy.excluded}
+    bases = {paths.key(b) for b in bases if b} | {paths.key(b) for b in policy.subtrees} | excluded
+    managed = {paths.key(p) for _, p in devcache.managed(env)}
+    managed.update(paths.key(p) for rule in RULES_BY_ID.values() for target in rule.targets if target.layout
+                   for p in resolve_target(target, env))
+    bases.update(managed)
     # Shell folders can be redirected into another drive's Users tree. Trust
     # their confirmed locations and the ancestors needed to reach them, while
     # keeping sibling accounts outside the scan. Broad drive roots are not a
@@ -288,6 +303,15 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
     system_trees = paths._ROOT_SYSTEM_SUBTREES | {'program files', 'program files (x86)', 'programdata',
                                                 'config.msi', 'msocache', 'documents and settings'}
     chosen = {paths.key(r) for r in roots or []}
+    builds = {}
+
+    def build(path):
+        if ntpath.basename(path).lower() not in ('debug', 'library'):
+            return False
+        kind = devcache.build_kind(path)
+        if kind:
+            builds[paths.key(path)] = kind
+        return bool(kind)
 
     def skip(path):
         if policy.allowed_roots and not any(paths.is_within(path, root) for root in policy.allowed_roots):
@@ -314,9 +338,35 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             return True
         if key not in chosen and managed_dir(ntpath.basename(path.rstrip('\\/'))):
             return True
-        if ntpath.basename(path).lower() in ('debug', 'library') and devcache.build_kind(path):
+        if build(path):
             return True
+        # An explicit subfolder can start below the normal pruning point.
+        # Only inspect ancestors of chosen roots, never every file in a drive.
+        if key in chosen:
+            parent = os.path.dirname(os.path.abspath(path))
+            while parent and parent != os.path.dirname(parent):
+                if policy.allowed_roots and not any(paths.is_within(parent, p) for p in policy.allowed_roots):
+                    break
+                if ntpath.basename(parent).lower() in ('debug', 'library') and (
+                        fsops.has_reparse_ancestor(parent) or build(parent)):
+                    return True
+                parent = os.path.dirname(parent)
         return False
+    def explain_exclusion(path):
+        # Classify a boundary already skipped. Do not open it, reveal a protected
+        # path, or modify which locations are allowed to participate in a search.
+        key = paths.key(path)
+        name = ntpath.basename(key)
+        if paths.key_within_any(key, excluded):
+            return 'excluded_path'
+        if name.startswith('.'):
+            return 'dot_path'
+        if key in builds or paths.key_within_any(key, managed) or managed_dir(name):
+            return 'managed_path'
+        return 'protected_path'
+
+    skip.explain_exclusion = explain_exclusion
+    skip.managed_builds = builds
     return skip
 
 
@@ -333,14 +383,6 @@ def _size_text(n: int) -> str:
     return f'{n / 1024 ** 3:.1f} GB' if n >= 1024 ** 3 else f'{max(1, round(n / 1024 ** 2))} MB'
 
 
-class _Stub:
-    """A scan-node stand-in when only a suggestion's modification time is known."""
-    children = ()
-
-    def __init__(self, mtime):
-        self.mtime = mtime
-
-
 def valuable_inside(node, depth: int = 4) -> str | None:
     """Name of a sub-folder that looks like saves, a profile or a backup (scan nodes only, no disk access)."""
     stack = [(c, 1) for c in node.children or ()]
@@ -354,10 +396,67 @@ def valuable_inside(node, depth: int = 4) -> str | None:
     return None
 
 
+def _managed_count(groups):
+    return sum(all(f.get('place') for f in g['files']) for g in groups)
+
+
+def _tool_only(group, managed):
+    """Only local evidence decides which sets need the dedicated comparison tool."""
+    files = group['files']
+    return ((managed > 40 and all(f.get('place') for f in files))
+            or all(f.get('place') == 'program' or (f.get('refs') or {}).get('count') for f in files))
+
+
 def cache_like(name: str) -> bool:
     low = name.lower()
     return bool(re.search(r'(^|[^a-z])(caches?|temp|tmp|logs?|crash(?:es)?|dumps?|shaders?|thumbnails?)($|[^a-z])', low)
                 or low.endswith(('cache', 'caches')))
+
+
+def _cache_layout(path: str, node) -> bool:
+    """Accept a cache itself or an app directory containing only cache directories."""
+    name = os.path.basename(path.rstrip('\\/'))
+    if not node or not node.files or name.lower() in VALUABLE_DIRS or name.lower().startswith('savegame'):
+        return False
+    if cache_like(name):
+        return True
+    children = node.children or ()
+    return (bool(children) and all(cache_like(c.name) for c in children)
+            and node.files == sum(c.files for c in children))
+
+
+def _cache_review(node) -> list:
+    """Local metadata only. Keep this JSON-safe across an elevation handoff."""
+    return [node.files, node.dirs, node.size, node.logical_size, node.mtime, node.changed, node.flags]
+
+
+def _idea_index(path, node, env) -> bool:
+    """Only the exact index under the local versioned caches folder, never the IDE system directory."""
+    base = env.get('LOCALAPPDATA')
+    version, leaf = ntpath.split(path)
+    vendor, product = ntpath.split(version)
+    return bool(base and node.files == 1 and not node.dirs and leaf.lower() == 'caches'
+                and paths.key(vendor) == paths.key(ntpath.join(base, 'JetBrains'))
+                and re.fullmatch(r'intellijidea20[0-9]{2}\.[1-3]', product.lower()))
+
+
+def cache_changes(backend, reviews: dict, cancel) -> dict:
+    """Check selected, previously eligible directories again, without reading file contents."""
+    if not reviews:
+        return {}
+    policy = backend.policy()
+    blocked = {p: reason for p in reviews if (reason := policy.reason(p))}
+    targets = [p for p in reviews if p not in blocked]
+    if not targets:
+        return blocked
+    scan = SpaceScan(targets, threads=2, skip=space_skip(backend.env, policy, backend.app_dirs)).run(cancel)
+    for p in targets:
+        node = scan.find(p)
+        if (not node or _cache_review(node) != reviews[p] or node.flags & ~FLAG_CONTENT_DAT
+                or node.flags & FLAG_CONTENT_DAT and not _idea_index(p, node, backend.env) or not _cache_layout(p, node)
+                or valuable_inside(node) or policy.reason(p)):
+            blocked[p] = '目录已变化或无法完整核对，已保留整个目录。请重新扫描后确认'
+    return blocked
 
 
 def points(score) -> int | None:
@@ -374,6 +473,8 @@ def decision_note(item: dict, threshold: int) -> list[str]:
     pts = points(item['score'])
     if item['selected']:
         return [f'自动勾选：{item.get("auto_reason") or "可以清理"}，{pts} 分达到勾选门槛（{threshold} 分）']
+    if item.get('released'):
+        return ['没有自动勾选：程序已解除占用，请核对本项后自行勾选']
     if item.get('personal'):
         return ['没有自动勾选：你的文件只由你决定']
     if item.get('eligible'):
@@ -394,6 +495,15 @@ def rule_assessment(row: dict) -> dict:
     elif rule.id == 'dism_logs':
         score, hold = 45, '旧日志可能用于排查系统维护故障，需要你确认'
         basis = ['只包含 7 天前已轮换的 DISM 日志，不包含当前日志', hold]
+    elif rule.id in ('wer', 'cbs_logs'):
+        score, hold = 45, rule.note
+        basis = [rule.description, hold]
+    elif rule.id == 'delivery_opt':
+        score, hold = 55, rule.note
+        basis = ['根据默认缓存目录估算，执行前会再次核对缓存清单', hold]
+    elif rule.id == 'upgrade_leftovers':
+        score, hold = 45, '请先完成系统升级，确认无需排查安装问题后再清理'
+        basis = ['交给 Windows 磁盘清理处理安装文件和升级日志', hold]
     elif rule.id == 'component_store':
         score, hold = 60, '耗时较长，且无法预估释放空间，请你决定'
         basis = ['通过 Windows 自带工具清理已替代的组件']
@@ -402,8 +512,12 @@ def rule_assessment(row: dict) -> dict:
         basis = ['按固定的目录结构和缓存文件格式识别出的 Chromium 界面缓存（不是凭文件夹名字），清理后会重新生成',
                  '只取缓存本身，登录状态、设置和本地数据不动；正在运行的程序会整个跳过']
     elif rule.id == 'browser_downloads':
-        score, basis = 55, ['可以重新下载，但体积大、下载慢；仍在跑自动化测试的工程需要它']
-    elif rule.id in ('shader_cache', 'adobe_media_cache', 'gradle', 'unity_gi_cache', 'unreal_ddc'):
+        score, hold = 55, '自动化测试可能依赖已安装的浏览器，确认可重新安装后再清理'
+        basis = [hold]
+    elif rule.id == 'gradle':
+        score, hold = 60, '离线构建可能依赖这些文件，确认能重新获取依赖后再清理'
+        basis = [hold]
+    elif rule.id in ('shader_cache', 'adobe_media_cache', 'unity_gi_cache', 'unreal_ddc'):
         score, basis = 60, ['可以重建，但重新编译、分析媒体或构建的成本较高']
     elif rule.id == 'crash_dumps':
         score, hold = 45, '崩溃快照可能是排查故障的唯一记录，确认无需诊断后再清理'
@@ -517,7 +631,7 @@ class PlanBuilder:
             if rule is None:
                 continue
             size = row.get('size')
-            if not row.get('available') or (size is not None and size <= 0 and not row.get('count') and rule.mode != 'command'):
+            if not row.get('available') or (size is not None and size <= 0 and not row.get('count')):
                 continue
             blocked = None
             if row.get('running'):
@@ -541,7 +655,7 @@ class PlanBuilder:
                 self._reserved_finders.add(rule.id)
                 self._claim(root for _, root, _ in rule_entries(rule, self.policy.env))
 
-    def _folder_guards(self, path: str, node, owner: str | None, basis: list[str]) -> str | None:
+    def _folder_guards(self, path: str, node, owner: str | None, basis: list[str], *, old_version=False) -> str | None:
         """Reasons a folder must not be pre-ticked whatever the score (also added to the basis)."""
         if getattr(node, 'flags', 0) & (FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_EXCLUDED):
             basis.append('目录没有完整检查：包含无权访问、排除、链接或云端内容，不能凭部分结果清理整个目录')
@@ -557,6 +671,14 @@ class PlanBuilder:
         if getattr(node, 'flags', 0) & FLAG_PROGRAM:
             basis.append('里面有程序文件（.exe / .dll）：可能是程序本身，删掉后它就不能运行了')
             return '里面有程序文件'
+        if getattr(node, 'flags', 0) & FLAG_OTHER_DATA:
+            basis.append('有文件无法从类型和位置确认是缓存、日志或临时数据，可能包含设置或个人资料')
+            return '目录中可能混有需要保留的文件'
+        if getattr(node, 'flags', 0) & FLAG_CONTENT_DAT:
+            if not old_version or not _idea_index(path, node, self.policy.env):
+                basis.append('数据文件的用途无法确认，可能包含设置或个人资料')
+                return '数据文件需单独核对'
+            basis.append('仅包含旧版 IntelliJ IDEA 的缓存数据，未包含本地历史或配置')
         if owner and not cache_like(os.path.basename(path.rstrip('\\/'))):
             # the whole folder of an installed program also holds its settings, licence or templates;
             # only its cache-named sub-folders may be ticked
@@ -595,19 +717,27 @@ class PlanBuilder:
                 score = min(score, 70)
                 basis.append(f'属于仍在使用的程序「{owner}」：里面可能还有设置或许可证')
             node = None
-            if scan is not None and s.get('node_id') is not None:
+            if getattr(scan, 'complete', False) and s.get('node_id') is not None:
                 try:
-                    node = scan.node(s['node_id'])
+                    candidate = scan.node(s['node_id'])
+                    if paths.key(scan.path_of(candidate)) == paths.key(s['path']):
+                        node = candidate
                 except (KeyError, IndexError):
                     node = None
-            if node is None and s.get('mtime'):
-                node = _Stub(s['mtime'])
-            changed = max(getattr(node, 'changed', 0), getattr(node, 'mtime', 0))
+            changed = max(node.changed, node.mtime) if node else s.get('mtime') or 0
             if s['verdict'] == 'clean' and changed and self.now - changed >= 180 * 86400:
                 score += 5
                 basis.append('至少半年没有新增或修改文件，清理后立即重建的可能性较低')
             score = min(score, 85)
             hold = self._folder_guards(s['path'], node, owner, basis)
+            if not hold and (not node or not changed):
+                hold = '缺少本次扫描的目录或时间记录'
+                basis.append('无法用本次扫描核实目录内容和最近活动，不能只凭 AI 建议勾选')
+            elif not hold and not _cache_layout(s['path'], node):
+                hold = '目录结构无法确认为仅含缓存或临时数据'
+                basis.append('没有找到明确的缓存目录结构，整目录移走可能影响其他资料')
+            elif not hold:
+                basis.append('已核对目录结构和文件类型，未发现缓存、日志或临时数据以外的文件')
             if hold:
                 score = min(score, 40 if hold.startswith('最近') else 30)
             if not in_app_data:
@@ -630,7 +760,8 @@ class PlanBuilder:
                 'action': 'recycle', 'source': 'ai', 'confidence': s.get('confidence'),
                 'paths': [s['path']], 'node_id': s.get('node_id'), 'score': score, 'basis': basis,
                 'eligible': hold is None,
-                'auto_reason': f'AI 判断可清理（把握 {round(confidence * 100)}%），不属于仍在使用的程序，最近也没有改动',
+                'cache_review': _cache_review(node) if not hold else None,
+                'auto_reason': f'本机检查符合缓存或临时数据特征，近期没有改动，AI 判断可清理（把握 {round(confidence * 100)}%）',
                 'hold_reason': hold})
 
     def add_heuristics(self, scan, analyst, env: dict, analysed: set[int]):
@@ -655,11 +786,12 @@ class PlanBuilder:
                         if self.policy.reason(location):
                             continue
                         basis = [f'旧版本「{n.name}」旁边有更新的版本「{newer}」', f'{_ago(n_changed, self.now)}没有修改过']
-                        hold = self._folder_guards(location, candidate, None, basis)
+                        hold = self._folder_guards(location, candidate, None, basis, old_version=True)
                         if not cache_like(candidate.name):
                             hold = hold or '旧版本数据可能包含设置或本地历史，需要你确认'
                         self.add({'id': _ident('dir', location), 'kind': 'paths', 'category': '旧版本数据', 'title': candidate.name,
                               'eligible': not hold,
+                              'cache_review': _cache_review(candidate) if not hold else None,
                               'size': candidate.size, 'logical_size': candidate.logical_size, 'count': candidate.files, 'what': '',
                               'why': f'可能是旧版本留下的：{_ago(n_changed, self.now)}没有修改过。',
                               'effect': '如果还在用旧版本，它的设置和缓存会丢失。', 'action': 'recycle',
@@ -699,6 +831,7 @@ class PlanBuilder:
                               'title': app['name'] + ' · ' + candidate.name, 'paths': [path],
                               'size': candidate.size, 'logical_size': candidate.logical_size, 'count': candidate.files,
                               'action': 'recycle', 'score': 30 if hold else 65, 'eligible': not hold,
+                              'cache_review': _cache_review(candidate) if not hold else None,
                               'basis': basis, 'hold_reason': hold, 'source': 'heuristic',
                               'why': '有卸载记录的剩余目录，确认不再需要其中的资料后可移到回收站。',
                               'effect': '重新安装时，原有设置、离线资料或存档可能无法恢复。'})
@@ -747,20 +880,21 @@ class PlanBuilder:
                 base_score = x.get('score', file_score(f['kind'], x))
                 basis = [f'{f["kind_label"]}：{why}']
                 question = content_question(f['kind'], x)
+                manual = bool(x.get('disk_image') or x.get('manual_reason'))
                 if ai:
                     basis.append(f'AI：{ai.get("verdict_label", "")}' + (f'——{ai["reason"]}' if ai.get('reason') else ''))
                     if question and ai.get('verdict') == 'delete' and not ai.get('with_content'):
-                        basis.append(f'AI 只看了文件名，没有看内容：{question}，所以分数不因此提高')
+                        basis.append(f'AI 没有读取文件内容。{question}，因此不提高分数')
                 self.add({
                     'id': _ident('file', x['path']), 'kind': 'paths', 'group': 'review', 'category': f['kind_label'],
                     'finding': f['id'], 'finding_kind': f['kind'], 'title': x['name'], 'size': x['size'],
                     'logical_size': x.get('logical_size', x['size']),
                     'count': 1 if x.get('category') != 'folder' else 0, 'what': '',
-                    'advice': '' if x.get('disk_image') else f['advice'], 'why': why,
+                    'advice': '' if manual else f['advice'], 'why': why,
                     'effect': '', 'action': 'recycle', 'source': 'insight',
                     'confidence': f['confidence'] if x.get('remove') else min(f['confidence'], 0.4),
                     'paths': [x['path']], 'ai': ai, 'personal': True, 'score': with_ai(base_score, ai, bool(question)),
-                    'account': x.get('account'), 'basis': basis})
+                    'account': x.get('account'), 'manual_only': manual, 'basis': basis})
 
     def add_duplicates(self, dups: dict | None, dup_ai: dict | None = None):
         """One item per group of identical files: keep what is (or may be) in use, offer the rest. Each copy's
@@ -771,8 +905,19 @@ class PlanBuilder:
 
         def ai(f):
             return (dup_ai or {}).get(f['path'])
-        for g in (dups or {}).get('groups', []):
+        groups = (dups or {}).get('groups', [])
+
+        # Large collections of matched components belong in the dedicated comparison
+        # tool. Never propose hundreds of individual changes to a working installation.
+        managed = _managed_count(groups)
+        tool_only = sum(_tool_only(g, managed) for g in groups)
+        if dups and 'stats' in dups:
+            dups['stats']['review_in_tool'] = tool_only
+        for g in groups:
             files = g['files']
+            if _tool_only(g, managed):
+                self._claim(f['path'] for f in files)
+                continue
             if any(self._taken(f['path']) for f in files):
                 continue  # already offered elsewhere (e.g. as a version); two "keep one" rules could remove both
             stay = [f for f in files if must_stay(f, ai(f))]
@@ -783,13 +928,14 @@ class PlanBuilder:
                                                      AI_RANK.get((ai(f) or {}).get('verdict'), 1), *plain_first(f)))]
             # the group's copies with what is known about each: the item keeps them, so a later choice of the user
             # (api.m_plan_dup_choose) is scored by the same rules
-            copies = [{**{k: f[k] for k in ('path', 'mtime', 'size', 'logical_size', 'place', 'place_root', 'refs') if k in f}, 'ai': ai(f)}
+            copies = [{**{k: f[k] for k in ('path', 'mtime', 'size', 'logical_size', 'place', 'place_root', 'refs', 'manual_reason')
+                          if k in f}, 'ai': ai(f)}
                       for f in files]
             self._claim(f['path'] for f in keepers)  # what stays must not be offered by anything else
             self.add({
                 'id': f'dup:{_ident("g", "|".join(sorted(f["path"] for f in files)))[2:]}', 'kind': 'dup',
                 'group': 'review', 'category': '重复文件', 'what': '', 'action': 'recycle', 'source': 'dup',
-                'dup_size': g['size'], 'dup_files': copies, 'personal': True,
+                'dup_size': g['size'], 'dup_files': copies, 'content_id': g.get('content_id'), 'personal': True,
                 **dup_choice(g['size'], copies, {f['path'] for f in keepers})})
 
     def add_startup(self, items: list[dict], explained: dict, env: dict):
@@ -913,19 +1059,20 @@ class PlanBuilder:
                 if node is not None:
                     size = node.size
                     logical_size = node.logical_size
-                elif os.path.isfile(path):
+                elif template in ('%SystemDrive%\\hiberfil.sys', '%SystemDrive%\\pagefile.sys') and os.path.isfile(path):
                     try:
                         st = os.lstat(fsops.long_path(path))
                         size, logical_size = fsops.file_size(path, st), st.st_size
                     except OSError:
                         size = None
-                if not size or size < INFO_MIN and not path.lower().endswith('hiberfil.sys'):
+                if not size or size < INFO_MIN and template != UPDATE_DOWNLOAD and not path.lower().endswith('hiberfil.sys'):
                     continue
                 note = self.knowledge.annotate(path) if self.knowledge else None
                 self.add({'id': _ident('info', path), 'kind': 'info', 'group': 'info', 'category': '说明',
                           'title': (note or {}).get('label') or os.path.basename(path), 'size': size,
                           'logical_size': logical_size,
-                          'what': '', 'advice': (note or {}).get('advice', ''), 'why': '体积较大，但不能直接删除。',
+                          'what': '', 'advice': (note or {}).get('advice', ''),
+                          'why': '无法仅凭文件时间确认更新已经安装。' if template == UPDATE_DOWNLOAD else '占用较大，请通过对应的应用或系统设置管理。',
                           'action': 'none', 'source': 'knowledge', 'location': path, 'actions': info_actions(path)})
 
     # -- result ---------------------------------------------------------------------
@@ -962,7 +1109,7 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
     logical_size = size * len(remove)
     rated = [(f, *removal_score(f, f.get('ai'))) for f in remove]
     score = min(s for _, s, _ in rated)
-    basis = ['内容逐字节相同']
+    basis = ['文件长度相同，已核对完整内容的哈希值']
     if not keepers:
         # the user chose to let every copy go: the file itself goes, only the Recycle Bin still has it
         name = os.path.basename(copies[0]['path'])
@@ -970,15 +1117,27 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
             'title': f'{name} 等 {len(copies)} 份', 'size': removed_size, 'logical_size': logical_size, 'count': len(remove),
             'why': f'这 {len(copies)} 份全部移到回收站', 'effect': '一份都不保留：这个文件只能从回收站还原了。',
             'confidence': 0.2, 'paths': [f['path'] for f in remove], 'keep': None, 'keeps': [],
-            'score': min(score, ALL_COPIES_SCORE),
+            'score': min(score, ALL_COPIES_SCORE), 'manual_only': True,
             'basis': basis + [f'你选了全部 {len(copies)} 份：「{name}」一份都不剩，只能从回收站还原']
                      + list(dict.fromkeys(why for _, _, why in rated if why))[:3]}
-    if all(f.get('place') in IN_USE for f in copies) and any(f.get('place') != 'build' for f in copies):
+    drives = paths.simulated_drives()
+    letters = {next((letter for root, letter in drives.items() if paths.is_within(f['path'], root)),
+                    ntpath.splitdrive(f['path'])[0].upper()) for f in copies}
+    spans_drives = len(letters - {''}) > 1
+    loses_independent = (any(not f.get('place') and not f.get('manual_reason') for f in remove)
+                         and all(f.get('place') or f.get('manual_reason') for f in keepers))
+    if loses_independent:
+        score = min(score, 40)
+        basis.append('只剩程序、工程、备份或其他需要逐份核对的文件。它们可能被更新或覆盖，建议另留一份独立副本。')
+    elif all(f.get('place') in IN_USE for f in copies) and any(f.get('place') != 'build' for f in copies):
         # e.g. the same font in two projects' lib folders: each project may load its own copy
         basis.append('每一份都在程序文件夹或代码工程里：它们可能各自引用自己的那一份，删掉一份可能让那个程序或工程出问题')
     elif all(why is None for _, _, why in rated):
         where = place_label(keepers[0]) if keepers[0].get('place') else ''
         basis.append(f'保留{where}里的那份，只删零散的副本，内容不会丢失' if where else '保留一份，内容不会丢失')
+    if spans_drives:
+        score = min(score, 40)
+        basis.append('副本分布在不同磁盘，可能是特意保留的备份。请核对用途后再逐份选择。')
     mentioned = [f for f in keepers if (f.get('refs') or {}).get('count')]
     if mentioned:
         more = f'等 {len(mentioned)} 份' if len(mentioned) > 1 else ''
@@ -992,10 +1151,13 @@ def dup_choice(size: int, copies: list[dict], keep: set[str]) -> dict:
     return {
         'title': f'{os.path.basename(first)} 等 {len(copies)} 份', 'size': removed_size,
         'logical_size': logical_size, 'count': len(remove),
-        'why': f'保留「{folder}」里的那份' + (f'等 {len(keepers)} 份' if len(keepers) > 1 else '') + f'，其余 {len(remove)} 份移到回收站',
+        'why': ('建议先保留所有副本，请逐份核对用途' if all(must_stay(f, f.get('ai')) for f in copies) else
+                f'保留「{folder}」里的那份' + (f'等 {len(keepers)} 份' if len(keepers) > 1 else '') + f'，其余 {len(remove)} 份移到回收站'),
         'effect': '内容还在保留的那份里，但用到被删那份的程序或工程可能会找不到它。' if score < 85 else '',
         'confidence': 0.9 if score >= 85 else 0.4, 'paths': [f['path'] for f in remove], 'keep': first,
-        'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis}
+        'keeps': [f['path'] for f in keepers], 'score': score, 'basis': basis,
+        'manual_only': spans_drives or loses_independent or any(f.get('place') or f.get('manual_reason') or must_stay(f, f.get('ai'))
+                                               for f in remove)}
 
 
 def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, scan=None,
@@ -1007,9 +1169,12 @@ def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, sca
     builder.add_ai_dirs(suggestions, env, analyst, scan)
     by_path = {paths.key(item['paths'][0]): item for item in builder.items}
     for s in suggestions:
+        s.pop('cache_review', None)
         item = by_path.get(paths.key(s['path']))
         if item is not None:
             s.update(score=item['score'], basis=item['basis'], selected=item['selected'])
+            if item.get('cache_review'):
+                s['cache_review'] = item['cache_review']
         elif reason := policy.reason(s['path']):
             s.update(score=0, basis=['受保护的位置：' + reason, '没有自动勾选：保护规则不允许清理此位置'], selected=False)
         elif s.get('source') == 'knowledge':  # recognised without the model; may hold what someone parked there
@@ -1027,8 +1192,8 @@ def assess_ai_dirs(suggestions: list[dict], policy, env: dict, analyst=None, sca
 def refresh_running(plan: dict, running: dict[str, list[str]]) -> list[str]:
     """Re-evaluate 「请先关闭」 on rule items after programs were opened or closed.
 
-    A rule that is no longer blocked goes back to where the check-up would have put it (a default
-    rule: 放心清理, ticked). Other blocks (administrator rights) are left alone. Returns changed ids."""
+    A released rule becomes selectable again. Background polling must never enlarge
+    an existing selection. Other blocks (administrator rights) are left alone."""
     changed = []
     for item in plan['items']:
         if item.get('kind') != 'rule' or item['status'] != 'pending' or item['rule'] not in running:
@@ -1042,7 +1207,7 @@ def refresh_running(plan: dict, running: dict[str, list[str]]) -> list[str]:
             continue
         threshold = plan.get('threshold', DEFAULT_THRESHOLD)
         safe = bool(item.get('eligible')) and not blocked and points(item['score']) >= threshold
-        item.update(blocked=blocked, group='safe' if safe else 'review', selected=safe)
+        item.update(blocked=blocked, group='safe' if safe else 'review', selected=False, released=not blocked)
         item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))] \
             + decision_note(item, threshold)
         changed.append(item['id'])
@@ -1135,6 +1300,7 @@ def run(backend, job, options: dict | None = None) -> dict:
             count=f'已统计 {p.get("files", 0):,} 个文件'))
         backend.scan = scan
         backend.ai_results = {}
+        backend.large_ai = {}
         ready('space', 'large')
 
     broad_roots = insights_roots(env, settings, drives, whole_drives=whole_drives)
@@ -1151,19 +1317,18 @@ def run(backend, job, options: dict | None = None) -> dict:
         progress=lambda p: part(None, detail=p.get('current', ''), count=f'已看过 {p.get("files", 0):,} 个文件'))
     findings = ins.findings()
     backend.insights = {'findings': findings, 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
-    for finding in findings:
-        for file in finding['files']:
-            backend.file_ai.pop(file['path'], None)
+    file_answers = backend.file_ai = {}
     ready('mine')
 
     if opts.get('duplicates', True):
         stage('dups')
         min_mb = float(settings.get('duplicates', {}).get('min_size_mb', 1))
         excl_keys = {paths.key(p) for p in policy.excluded}
-        dups = find_duplicates(broad_roots, min_size=int(min_mb * 1024 * 1024),
+        backlog = DuplicateBacklog(frozenset(excl_keys))
+        dups = find_duplicates(broad_roots, backlog=backlog, min_size=int(min_mb * 1024 * 1024),
                                cross_drives=opts.get('cross_drive_duplicates', True), drive_roots=[d['root'] for d in drives],
                                skip=system_skip(env, policy, broad_roots),
-                               ref_skip=(lambda p: paths.within_any(p, excl_keys)) if excl_keys else None,
+                               ref_skip=system_skip(env, policy),
                                cancel=job.cancel,
                                container_roots=personal_roots(env, {}) + [d['root'] for d in drives]
                                                + [env.get('USERPROFILE'), env.get('PUBLIC')],
@@ -1173,6 +1338,7 @@ def run(backend, job, options: dict | None = None) -> dict:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
         backend.dups = dups
+        backend.dup_backlog = backlog if backlog.batches else None
         backend.dup_ai = {}  # a new scan must not reuse AI judgments when the user turned review off
         ready('dups')
 
@@ -1206,12 +1372,17 @@ def run(backend, job, options: dict | None = None) -> dict:
     if client is not None:
         stage('ai')
         anonymize = settings['ai'].get('anonymize_paths', True)
-        # as many file names as the request budget holds (it was a fixed 120: half of the default budget)
-        budget = max(1, int(settings['ai'].get('max_requests', 8)))
-        files = backend.files_for_ai([f['id'] for f in findings], include_content=False)[:budget * FILE_BATCH] if scopes['files'] else []
+        # Apply limits after looking up cached answers, so later runs can reach the next batch.
+        budget = request_limit(settings['ai'].get('max_requests'))
+        client = ReviewBudget(client, budget, job.cancel)
+        files = backend.files_for_ai([f['id'] for f in findings], include_content=False) if scopes['files'] else []
         # duplicates that need judging: a copy in a program, a project or next to one (loose copies are clear)
-        unclear = [g for g in (backend.dups or {}).get('groups', []) if any(f.get('place') for f in g['files'])] \
-            if opts.get('duplicates', True) and scopes['duplicates'] else []
+        groups = (backend.dups or {}).get('groups', []) if opts.get('duplicates', True) and scopes['duplicates'] else []
+        managed = _managed_count(groups)
+        foreign_roots = other_account_roots(env) if groups else []
+        unclear = [g for g in groups if not _tool_only(g, managed) and any(f.get('place') for f in g['files'])
+                   and not any(f.get('blocked') or f.get('account') or
+                               any(paths.is_within(f['path'], root) for root in foreign_roots) for f in g['files'])]
         enabled = [i for i in startup_items if i['enabled']] if scopes['startup'] else []
         # programs (not runtimes or drivers: those stay) and third-party services, with what 盘序 checked about them
         app_items = []
@@ -1224,6 +1395,18 @@ def run(backend, job, options: dict | None = None) -> dict:
                                  ('dups', bool(unclear)), ('startup', bool(enabled)), ('apps', bool(app_items)),
                                  ('services', bool(service_items))) if on]
         ai_info['used'], ai_info['scopes'] = bool(steps), steps
+        ai_info.update(limit=budget, breakdown=[], preset=settings['ai'].get('preset'))
+
+        def allocate(name, cap=None):
+            return client.allocate(len(steps) - steps.index(name) - 1, cap)
+
+        def record(name, result, rows, remaining=0):
+            before = sum(row['requests'] for row in ai_info['breakdown'])
+            counts = collections.Counter(row.get('source') for row in rows)
+            ai_info['breakdown'].append({'scope': name, 'requests': client.attempts - before,
+                                         'answered': counts['ai'], 'cached': counts['cache'],
+                                         'remaining': max(0, remaining), 'errors': len(result['errors'])})
+            ai_info['errors'].extend(result['errors'])
 
         def ai_part(name, label, fraction=0.0, **extra):
             i = steps.index(name)
@@ -1233,50 +1416,57 @@ def run(backend, job, options: dict | None = None) -> dict:
             return f'已问 {p.get("requests", 0)} 次'
         if 'space' in steps:
             ai_part('space', '空间分析')
+            part_settings = {**settings, 'ai': {**settings['ai'], 'max_requests': allocate('space')}}
             result = backend.analyst.analyze_space(
-                scan, client, settings, cancel=job.cancel,
+                scan, client, part_settings, cancel=job.cancel,
                 progress=lambda p: ai_part('space', '空间分析', p.get('requests', 0) / max(1, p.get('budget', 1)), count=asked(p)))
             backend.ai_results = {s['node_id']: s for s in result['suggestions']}
             for s in result['suggestions']:
                 s['blocked'] = policy.reason(s['path'])
                 s['caution'] = policy.caution(s['path'])
-            ai_info['errors'] += result['errors']
+            record('space', result, result['suggestions'], result['remaining']['count'])
         if files:
-            ai_part('files', '我的文件（只发送文件名和大小）')
+            files_label = '我的文件（名称、位置、大小、日期、类别和判断依据）'
+            ai_part('files', files_label)
             result = backend.analyst.review_files(
-                files, client, anonymize, max_requests=int(settings['ai'].get('max_requests', 8)), cancel=job.cancel,
-                progress=lambda p: ai_part('files', '我的文件（只发送文件名和大小）', p.get('done', 0) / max(1, p.get('total', 1)),
+                files, client, anonymize, max_requests=allocate('files'), cancel=job.cancel,
+                progress=lambda p: ai_part('files', files_label, p.get('done', 0) / max(1, p.get('total', 1)),
                                            count=f'{p.get("done", 0)} / {p.get("total", 0)} 个文件'))
             file_ai = result['files']
-            backend.file_ai.update(file_ai)
-            ai_info['errors'] += result['errors']
+            file_answers.update(file_ai)
+            record('files', result, file_ai.values(), len(files) - len(file_ai))
         if unclear:
-            ai_part('dups', '重复文件（只发送路径）')
+            dups_label = '重复文件（路径、大小、日期、工程位置和引用统计）'
+            ai_part('dups', dups_label)
+            dup_budget = allocate('dups', (DUPS_FOR_AI + DUP_BATCH - 1) // DUP_BATCH)
             result = backend.analyst.review_duplicates(
-                unclear[:DUPS_FOR_AI], client, anonymize, max_requests=DUPS_FOR_AI // 12, cancel=job.cancel,
-                progress=lambda p: ai_part('dups', '重复文件（只发送路径）', p.get('done', 0) / max(1, p.get('total', 1))))
+                unclear, client, anonymize,
+                max_requests=dup_budget, cancel=job.cancel,
+                progress=lambda p: ai_part('dups', dups_label, p.get('done', 0) / max(1, p.get('total', 1))))
             backend.dup_ai.update(result['copies'])
-            ai_info['errors'] += result['errors']
+            record('dups', result, result['copies'].values(), sum(len(g['files']) for g in unclear) - len(result['copies']))
         if enabled:
             ai_part('startup', '开机启动项')
             items = backend.startup_items_for_ai(enabled)
-            result = backend.analyst.explain_items(items, client, anonymize, cancel=job.cancel, max_requests=budget)
+            result = backend.analyst.explain_items(items, client, anonymize, cancel=job.cancel, max_requests=allocate('startup'))
             startup_ai = {i['id']: result['items'].get(i['key']) for i in items if result['items'].get(i['key'])}
-            ai_info['errors'] += result['errors']
+            record('startup', result, result['items'].values(), len(items) - len(result['items']))
         if app_items:
             ai_part('apps', '已安装的应用（名称、发布者和使用情况）')
-            result = backend.analyst.explain_items(app_items, client, anonymize, cancel=job.cancel, max_requests=budget)
+            result = backend.analyst.explain_items(app_items, client, anonymize, cancel=job.cancel, max_requests=allocate('apps'))
             app_ai = {i['id']: result['items'][i['key']] for i in app_items if result['items'].get(i['key'])}
-            ai_info['errors'] += result['errors']
+            record('apps', result, result['items'].values(), len(app_items) - len(result['items']))
         if service_items:
             ai_part('services', '第三方服务（名称、程序和盘序查到的情况）')
-            result = backend.analyst.explain_items(service_items, client, anonymize, cancel=job.cancel, max_requests=budget)
+            result = backend.analyst.explain_items(service_items, client, anonymize, cancel=job.cancel, max_requests=allocate('services'))
             service_ai = {i['id']: result['items'][i['key']] for i in service_items if result['items'].get(i['key'])}
-            ai_info['errors'] += result['errors']
+            record('services', result, result['items'].values(), len(service_items) - len(result['items']))
+        ai_info['attempts'] = client.attempts
+        ai_info['errors'] = list(dict.fromkeys(ai_info['errors']))
         ai_info['usage'] = client.usage.as_dict()
         ai_info['model'] = client.model
-        if client.usage.requests:
-            backend.oplog.add('ai', f'一键体检：AI 复核（{client.usage.requests} 次请求）',
+        if client.attempts:
+            backend.oplog.add('ai', f'一键体检 · AI 复核（{client.attempts} 次请求）',
                               details={'usage': ai_info['usage'], 'model': client.model, 'errors': ai_info['errors'][:5]})
 
     fsops.check_cancel(job.cancel)  # the AI steps above may have been the last thing running
@@ -1385,7 +1575,9 @@ def duplicate_reporter(part):
         value, label, count = dup_progress(p)
         if value is not None:
             high = max(high or 0, value)
-        part(high, detail=label, count=count)
+        meter = {k: p[k] for k in ('phase', 'completed_files', 'total_files', 'bytes_done', 'confirmed',
+                                   'candidate_errors', 'searched', 'done', 'total') if k in p}
+        part(high, detail=label, count=count, dup_meter=meter)
     return report
 
 
@@ -1426,6 +1618,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
     policy = backend.policy()
     report = {'deleted': {'count': 0, 'bytes': 0}, 'recycled': {'count': 0, 'bytes': 0}, 'disabled': [], 'services': [],
               'permanent': {'count': 0, 'bytes': 0, 'paths': []},
+              'unconfirmed': {'count': 0, 'bytes': 0, 'paths': []},
               # failures: what went wrong. skipped: left alone because a program has it open -- expected, not an
               # error (close the program and clean again)
               'failures': [], 'skipped': [], 'items': {}}
@@ -1499,15 +1692,15 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             if not item_ok and first_reason:
                 done(item, 'failed', first_reason)
         elif item['kind'] == 'dup':
-            files = {paths.key(f['path']): f for f in item['dup_files']}
-            changed = [p for p in item['paths'] if paths.key(p) not in files
-                       or not verify_unchanged(p, item['dup_size'], files[paths.key(p)]['mtime'])]
-            keeper_ok = not item['keep'] or (paths.key(item['keep']) in files
-                                             and verify_unchanged(item['keep'], item['dup_size'],
-                                                                  files[paths.key(item['keep'])]['mtime']))
-            if changed or not keeper_ok:
-                done(item, 'skipped', '文件在体检后被修改过，请重新体检')
-                report['failures'].append({'title': item['title'], 'reason': '文件在体检后被修改过'})
+            files = item['dup_files']
+            known = {paths.key(f['path']) for f in files}
+            keepers = item.get('keeps') or ([item['keep']] if item['keep'] else [])
+            job.update(stage='recycle', detail='核对副本和保留文件的内容：' + item['title'])
+            if ({paths.key(p) for p in [*item['paths'], *keepers]} != known
+                    or not verify_group(files, item['dup_size'], item.get('content_id'), job.cancel)):
+                reason = '副本或保留文件已变化、缺失或无法读取，请重新体检'
+                done(item, 'skipped', reason)
+                report['failures'].append({'title': item['title'], 'reason': reason})
                 continue
             item_ok = False
             first_reason = ''
@@ -1521,6 +1714,16 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                     to_recycle.append((item, p))
             if not item_ok and first_reason:
                 done(item, 'failed', first_reason)
+    reviews = {p: item.get('cache_review') for item, p in to_recycle
+               if item.get('eligible') and item['kind'] == 'paths' and item['source'] in ('ai', 'heuristic')}
+    if reviews:
+        job.update(stage='recycle', detail='重新核对已选缓存目录的范围和文件类型')
+        changed = cache_changes(backend, reviews, job.cancel)
+        for item, p in to_recycle:
+            if p in changed:
+                done(item, 'skipped', changed[p])
+                report['failures'].append({'title': item['title'], 'path': p, 'reason': changed[p]})
+        to_recycle = [(item, p) for item, p in to_recycle if p not in changed]
     if to_recycle:
         job.update(stage='recycle', detail='移到回收站')
         unique, taken = [], set()
@@ -1547,11 +1750,14 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             raise
         cancelled = job.cancel.is_set()
         gone = {paths.key(p) for p in recycled}
-        nuked = [p for p in stats.permanent]  # too large for the bin: Windows deleted them on the user's yes
+        nuked = stats.permanent
         nuked_keys = {paths.key(p) for p in nuked}
-        report['recycled']['count'] += len(recycled) - len(nuked) + len(stats.partial)
-        report['recycled']['bytes'] += stats.bytes - stats.permanent_bytes
+        uncertain_keys = {paths.key(p) for p in stats.unconfirmed}
+        report['recycled']['count'] += len(recycled) + len(stats.partial) - len(nuked) - len(stats.unconfirmed)
+        report['recycled']['bytes'] += stats.bytes - stats.permanent_bytes - stats.unconfirmed_bytes
         report['permanent'] = {'count': len(nuked), 'bytes': stats.permanent_bytes, 'paths': nuked[:50]}
+        report['unconfirmed'] = {'count': len(stats.unconfirmed), 'bytes': stats.unconfirmed_bytes,
+                                 'paths': stats.unconfirmed[:50]}
         for f in stats.problems():
             if f.get('reason') != '已取消':
                 report['failures'].append({'path': f.get('path'), 'reason': f.get('reason')})
@@ -1569,7 +1775,11 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             share += sum(stats.partial[p]['bytes'] for p in part)
             busy = sum(in_use[paths.key(p)]['left'] for p in item['paths'] if paths.key(p) in in_use)
             # In the Recycle Bin: the space comes back when it is emptied.
-            if ok and any(paths.within_any(p, nuked_keys) for p in ok):
+            if any(paths.within_any(p, uncertain_keys) for p in ok + part):
+                item['unconfirmed'] = True
+                done(item, 'done' if len(ok) == len(item['paths']) else 'partial',
+                     '还原状态待核实，请先检查回收站' + (f'，{busy} 个文件正在使用' if busy else ''), freed=share)
+            elif ok and any(paths.within_any(p, nuked_keys) for p in ok):
                 item['permanent'] = True
                 done(item, 'done' if len(ok) == len(item['paths']) else 'partial', '回收站放不下，按你在 Windows 提示里的选择直接删除了',
                      freed=share)
@@ -1593,12 +1803,11 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                 done(item, 'failed', '没有移到回收站')
         real_problems = [f for f in stats.problems() if f.get('reason') != '已取消']
         if recycled or real_problems or stats.partial or stats.held:
-            title = f'清理方案：移到回收站 {len(recycled) - len(nuked) + len(stats.partial)} 项' + (
-                f'，{len(nuked)} 项回收站放不下、已直接删除' if nuked else '') + ('（已停止）' if cancelled else '')
+            title = '清理方案 · ' + stats.recycle_title(recycled) + ('（已停止）' if cancelled else '')
             backend.oplog.add('recycle', title, freed=stats.bytes, items=recycled + list(stats.partial),
                               failures=real_problems + stats.skipped(),
                               details={'source': 'plan', 'mode': 'recycle', 'cancelled': cancelled,
-                                       'permanent': nuked[:200], 'permanent_bytes': stats.permanent_bytes}, replaces=pending)
+                                       **stats.recycle_details(200)}, replaces=pending)
         else:
             backend.oplog.drop(pending)
         backend.forget_paths(recycled, stats.measured)

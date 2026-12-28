@@ -78,6 +78,26 @@ def path_is_link(path: str) -> bool:
         return True
 
 
+def has_reparse_ancestor(path: str) -> bool:
+    """Check parents first. Never probe a descendant of a junction or placeholder."""
+    cur = os.path.abspath(path)
+    chain = []
+    while True:
+        chain.append(cur)
+        up = os.path.dirname(cur)
+        if up == cur or not up:
+            break
+        cur = up
+    for entry in reversed(chain):
+        try:
+            st = os.lstat(long_path(entry))
+        except (OSError, ValueError):
+            return True
+        if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            return True
+    return False
+
+
 def file_size(path: str, st: os.stat_result | None = None) -> int:
     """Local disk bytes, with no extra system call for ordinary files.
 
@@ -149,10 +169,12 @@ class DeleteStats:
     failed: int = 0
     in_use: int = 0
     failures: list = field(default_factory=list)
-    # recycle(): what left its place but never reached the Recycle Bin -- Windows deleted it for good (too large
-    # for the bin, and the user said yes to Windows' prompt). Counted in files / bytes as well.
+    # Only an explicit result can establish permanent deletion. An absent
+    # Windows receipt is ambiguous, and must never count as released space.
     permanent: list = field(default_factory=list)
     permanent_bytes: int = 0
+    unconfirmed: list = field(default_factory=list)
+    unconfirmed_bytes: int = 0
     # Successfully removed selections: path -> (disk bytes, logical bytes, files).
     # Internal accounting for updating scans/plans; not part of the public result.
     measured: dict[str, tuple[int, int, int]] = field(default_factory=dict)
@@ -197,6 +219,8 @@ class DeleteStats:
             self.failures.extend(other.failures[:room])
         self.permanent.extend(other.permanent)
         self.permanent_bytes += other.permanent_bytes
+        self.unconfirmed.extend(other.unconfirmed)
+        self.unconfirmed_bytes += other.unconfirmed_bytes
         self.measured.update(other.measured)
         self.partial.update(other.partial)
         self.held.update(other.held)
@@ -205,7 +229,9 @@ class DeleteStats:
         """What was left where it is because a program has it open -- not a failure: the folders that went
         except for such files (``partial``), and single files in use. {'path', 'reason', 'left'}."""
         out = [{'path': path, 'left': info['left'], 'by': [],
-                'reason': f'{info["left"]} 项正在使用，已跳过；其余已移到回收站'} for path, info in self.partial.items()]
+                'reason': f'{info["left"]} 项正在使用，已跳过。' +
+                          ('其余文件还原状态待核实' if info.get('unconfirmed') else '其余已移到回收站')}
+               for path, info in self.partial.items()]
         out += [{'path': f['path'], 'left': 1, 'by': f.get('by', []),
                  'reason': f['reason'] if f.get('in_use') else '正在使用，已跳过'} for f in self.failures if _is_in_use(f)]
         return out
@@ -213,6 +239,20 @@ class DeleteStats:
     def problems(self) -> list[dict]:
         """The failures that are not just 「in use」 (see skipped)."""
         return [f for f in self.failures if not _is_in_use(f)]
+
+    def recycle_details(self, limit=None):
+        return {'permanent': self.permanent[:limit], 'permanent_bytes': self.permanent_bytes,
+                'permanent_count': len(self.permanent), 'unconfirmed': self.unconfirmed[:limit],
+                'unconfirmed_count': len(self.unconfirmed), 'unconfirmed_bytes': self.unconfirmed_bytes}
+
+    def recycle_title(self, done):
+        binned = len(done) + len(self.partial) - len(self.permanent) - len(self.unconfirmed)
+        parts = [f'移到回收站 {binned} 项'] if binned > 0 else []
+        if self.permanent:
+            parts.append(f'{len(self.permanent)} 项已直接删除')
+        if self.unconfirmed:
+            parts.append(f'{len(self.unconfirmed)} 项还原状态待核实')
+        return '，'.join(parts) or '未移入回收站'
 
     def as_dict(self) -> dict:
         return {'files': self.files, 'dirs': self.dirs, 'bytes': self.bytes, 'failed': self.failed,
@@ -303,13 +343,15 @@ def remove_link(path: str, stats: DeleteStats) -> bool:
 
 
 def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = frozenset(), skip=None, on_error=None,
-               prune=None):
+               prune=None, on_omitted=None):
     """Yield (dirpath, files, subdirs) top-down; files/subdirs are DirEntry lists.
 
     Links are reported in neither list, so callers never cross them.
     ``skip_dirs`` holds lower-case folder names that are never entered.
     prune sees direct child names (even excluded markers), a root flag and the
     directory's name before anything is yielded. True protects its subtree.
+    on_omitted receives a reason when an evidence search would silently lose
+    coverage to a link or an offline directory. Never descend to investigate it.
     """
     stack = [root]
     while stack:
@@ -321,6 +363,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
                 continue
             st = os.lstat(long_path(current))
             if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+                if on_omitted:
+                    on_omitted('link' if st_is_link(st) else 'offline')
                 continue
             names = set() if prune else None
             with os.scandir(long_path(current)) as it:
@@ -334,6 +378,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
                         if skip and skip(entry_path):
                             continue
                         if is_link(entry):
+                            if on_omitted:
+                                on_omitted('link')
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if entry.name.lower() not in skip_dirs:
@@ -341,6 +387,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
                         else:
                             files.append(entry)
                     except OSError:
+                        if on_omitted:
+                            on_omitted('unreadable')
                         continue
         except OSError as exc:
             if on_error:
@@ -486,24 +534,59 @@ def path_size(path: str, cancel=None) -> tuple[int, int]:
     return size, count
 
 
-def _arrived_in_bin(gone: list[str], since: float) -> set[str] | None:
-    """Normalised paths among ``gone`` that reached the Recycle Bin (or whose volume's bin could not be checked),
-    or None when no volume's bin could be checked."""
-    if not gone:
-        return None
-    by_vol: dict[str, list[str]] = {}
+def _receipt_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _arrived_in_bin(gone, since, cancel=None):
+    """Poll only metadata, once per affected volume, with one delay budget for the whole operation."""
+    waiting: dict[str, set[str]] = {}
     for p in gone:
-        by_vol.setdefault(winapi.volume_root(p), []).append(p)
-    arrived: set[str] = set()
-    any_checked = False
-    for vol, vol_paths in by_vol.items():
-        found = winapi.recycled_since(vol, since)
-        if found is None:
-            arrived.update(os.path.normcase(os.path.abspath(p)) for p in vol_paths)
+        waiting.setdefault(winapi.volume_root(p), set()).add(_receipt_key(p))
+    arrived = set()
+    for delay in (0, .05, .15, .4):
+        if not waiting:
+            break
+        if delay:
+            if winapi.simulation() is not None or not winapi.IS_WINDOWS:
+                break
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                break
+        for vol, wanted in list(waiting.items()):
+            found = winapi.recycled_since(vol, since)
+            if found is None:
+                del waiting[vol]
+                continue
+            matched = wanted.intersection(map(_receipt_key, found))
+            arrived.update(matched)
+            wanted.difference_update(matched)
+            if not wanted:
+                del waiting[vol]
+    return arrived
+
+
+def _classify_recycled(stats, done, pieces, since, cancel):
+    roots = [*done, *stats.partial]
+    names = [name for root in roots for name in pieces.get(root, (root,))]
+    arrived = _arrived_in_bin(names, since, cancel)
+    # Only the sandbox knows exactly which files it permanently discarded.
+    simulated = winapi.simulation() is not None
+    for root in roots:
+        items = pieces.get(root, (root,))
+        matched = sum(_receipt_key(name) in arrived for name in items)
+        if items and matched == len(items):
             continue
-        any_checked = True
-        arrived.update(os.path.normcase(os.path.abspath(p)) for p in found)
-    return arrived if any_checked else None
+        size = stats.partial[root]['bytes'] if root in stats.partial else stats.measured[root][0]
+        if simulated and not matched and root not in pieces:
+            stats.permanent.append(root)
+            stats.permanent_bytes += size
+        else:
+            stats.unconfirmed.append(root)
+            stats.unconfirmed_bytes += size
+            if root in stats.partial:
+                stats.partial[root]['unconfirmed'] = True
 
 
 IN_USE = '正在被其他程序使用'
@@ -619,7 +702,7 @@ def _shell_recycle(items: list[str], hwnd, cancel=None) -> tuple[dict[str, int],
     return still, aborted
 
 
-def _recycle_pieces(folder: str, hwnd, cancel, budget: list, depth: int = 0) -> bool:
+def _recycle_pieces(folder: str, hwnd, cancel, budget: list, moved: list, depth: int = 0) -> bool:
     """For a folder that is a mixed bag (see ``piecewise``): move its entries that nobody is using, and for a
     sub-folder that will not go, that folder's entries. What a program uses is left alone, whole. Never enters
     a link. Returns True when the user aborted in Windows' own dialog."""
@@ -639,12 +722,13 @@ def _recycle_pieces(folder: str, hwnd, cancel, budget: list, depth: int = 0) -> 
         chunk = free[start:start + 64]
         budget[0] -= 1
         still, aborted = _shell_recycle(chunk, hwnd, cancel)
+        moved.extend(p for p in chunk if p not in still)
         budget[0] -= len(still)
         if aborted:
             return True
         for child in still:
             if depth + 1 < PIECE_DEPTH and budget[0] > 0 and os.path.isdir(long_path(child)) and not path_is_link(child):
-                if _recycle_pieces(child, hwnd, cancel, budget, depth + 1):
+                if _recycle_pieces(child, hwnd, cancel, budget, moved, depth + 1):
                     return True
     return False
 
@@ -655,8 +739,8 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
 
     Paths must already be validated by the caller's ProtectionPolicy. ``hwnd``
     parents Windows' own "cannot recycle, delete permanently?" prompt; what the
-    user let Windows delete that way is in ``stats.permanent`` (and still among
-    the returned paths: it is gone either way).
+    shell moved without a verifiable receipt is in ``stats.unconfirmed``. A
+    returned path has left its original location regardless of its destination.
 
     What a running program is using is not touched (``stats.held``, with the program's name), and it never
     costs the other items (see the notes above). ``piecewise``: paths (``paths.key`` values are not needed, the
@@ -674,6 +758,8 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
         size, logical, count = path_sizes(path, cancel)
         pending.append((path, size, logical, count))
     stats.total_items = len(pending)
+    pieces = {}
+    started = time.time()
     for start in range(0, len(pending), batch):
         if cancel is not None and cancel.is_set():
             for path, _, _, _ in pending[start:]:
@@ -692,10 +778,7 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
         # who is using what, before anything moves
         users = programs_using_each([p[0] for p in chunk], cancel)
         free = [p for p in chunk if not users[p[0]]]
-        started = time.time()
         stuck, aborted = _shell_recycle([p[0] for p in free], hwnd, cancel) if free else ({}, False)
-        gone = [path for path, _, _, _ in free if path not in stuck]
-        arrived = _arrived_in_bin(gone, started)
         for path, size, logical, count in free:
             if path in stuck:
                 continue
@@ -703,9 +786,6 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             stats.bytes += size
             stats.measured[path] = (size, logical, count)
             done.append(path)
-            if arrived is not None and os.path.normcase(os.path.abspath(path)) not in arrived:
-                stats.permanent.append(path)
-                stats.permanent_bytes += size
         stopped = cancel is not None and cancel.is_set()
         for path, size, logical, count in chunk:
             busy = users[path]
@@ -727,7 +807,8 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             stats.current = path
             if progress:
                 progress(stats)
-            aborted = _recycle_pieces(path, hwnd, cancel, [PIECE_CALLS])
+            pieces[path] = []
+            aborted = _recycle_pieces(path, hwnd, cancel, [PIECE_CALLS], pieces[path])
             if os.path.lexists(long_path(path)):
                 remove_dir(path)
             after, _, left = path_sizes(path) if os.path.lexists(long_path(path)) else (0, 0, 0)
@@ -758,4 +839,6 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             for path, _, _, _ in pending[start + batch:]:
                 stats.fail(path, '已取消')
             break
+    if done or stats.partial:
+        _classify_recycled(stats, done, pieces, started, cancel)
     return stats, done

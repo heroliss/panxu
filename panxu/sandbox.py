@@ -29,6 +29,7 @@ import zipfile
 from . import paths, winapi
 
 MARKER = paths.SANDBOX_MARKER  # also how the scans recognise a kept 演练环境
+MARKER_TEXT = 'PanXu simulation. Safe to delete.'
 USER = 'demo'
 OTHER_USER = '家人'   # a second account: its files show up only with 「检查其他账户的个人文件」
 KB, MB, GB = 1024, 1024 ** 2, 1024 ** 3
@@ -146,6 +147,7 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F('C/Windows/SoftwareDistribution/Download/8f1a2c/express.cab', 160 * MB, age=15))
     add(F('C/Windows/Logs/CBS/CbsPersist_20260901093011.log', 62 * MB, age=60))
     add(F('C/Windows/Logs/CBS/CBS.log', 8 * MB, age=0.2))
+    add(F('C/Windows/Logs/CBS/CbsPersist_notes.bak', 1024, age=60))
     add(F('C/Windows/Minidump/100126-15625-01.dmp', 2 * MB, age=33))
     add(F('C/Windows/MEMORY.DMP', 950 * MB, age=33))
     add(F('C/Windows/LiveKernelReports/WATCHDOG-20260801-1200.dmp', 310 * MB, age=90))
@@ -165,6 +167,9 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
 
     # -- ProgramData ---------------------------------------------------------------
     add(F('C/ProgramData/Microsoft/Windows/WER/ReportArchive/AppCrash_FooSoft.exe_7a1b/Report.wer', 1 * MB, age=10))
+    add(F('C/ProgramData/Microsoft/Windows/WER/ReportArchive/AppCrash_New/Report.wer', 4096, age=1))
+    add(F('C/ProgramData/Microsoft/Windows/WER/ReportQueue/AppCrash_Pending/Report.wer', 4096, age=30))
+    add(F('C/ProgramData/Microsoft/Windows/WER/Temp/collect.wer', 4096, age=30))
     add(F('C/ProgramData/Package Cache/{9C1A2B3C-0000-4D2E-8F11-1234567890AB}/VC_redist.x64.exe', 25 * MB, age=300))
     add(F('C/ProgramData/NVIDIA Corporation/Downloader/latest/566.36-desktop-win10-win11-64bit.exe', 690 * MB, age=50))
     add(F('C/ProgramData/FooSoft/UpdateCache/FooSoft_2.4.0_full.pkg', 1320 * MB, age=25))
@@ -274,7 +279,16 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F('D/Projects/ExampleRust/target/release/app.exe', 12 * MB, age=30))
     add(F('D/Projects/ExampleGame/Assets/sample.unity', data=b'scene', age=62))
     add(F('D/Projects/ExampleGame/ProjectSettings/ProjectVersion.txt', data=b'2022', age=61))
+    add(F('D/Projects/ExampleGame/Assets/Ship.prefab', data=b'game-source' * 98500, age=32))
+    add(F('D/Projects/ExampleGame/build/Ship.prefab', data=b'game-source' * 98500, age=8))
+    add(F('D/Projects/ExampleGame/Assets/Ship.prefab.meta', data=b'guid: example', age=32))
     add(F('D/Projects/ExampleGame/Library/Artifacts/part', 190 * MB, age=35))
+    add(F('D/Projects/BeeGame/Assets/Level.unity', data=b'source', age=62))
+    add(F('D/Projects/BeeGame/ProjectSettings/ProjectVersion.txt', data=b'example', age=61))
+    add(F('D/Projects/BeeGame/Library/ArtifactDB', 128 * MB, age=3))
+    add(F('D/Projects/BeeGame/Library/SourceAssetDB', 16 * MB, age=3))
+    add(F('D/Projects/BeeGame/Library/DataStore/state.db', 32 * MB, age=3))
+    add(F('D/Projects/BeeGame/Library/Bee/artifacts/generated.dll', 18 * MB, age=3))
     add(F(f'{L}/uv/cache/archive-v0/torch-2.5.1/torch_cpu.dll', 305 * MB, age=45))
     add(F(f'{L}/uv/cache/CACHEDIR.TAG', data=b'cache', age=45))
     add(F(f'{R}/Code/Cache/Cache_Data/data_1', 41 * MB, age=3))
@@ -663,9 +677,115 @@ def _decode(value):
     return value
 
 
+class DemoAccounts:
+    """Models the account chooser in memory. Never launches a browser or opens a real account vault."""
+    def __init__(self):
+        self.accounts = []
+        self.welcomed = False
+
+    def status(self):
+        return {'accounts': [dict(row) for row in self.accounts]}
+
+    def marker(self, ident):
+        return next((row['id'] for row in self.accounts if row['id'] == ident and row['enabled']), '')
+
+    def login(self, ident, cancel):
+        if not ident:
+            ident = f'demo-{len(self.accounts) + 1}'
+            self.accounts.append({'id': ident, 'label': '演练账号 ' + str(len(self.accounts) + 1)})
+        for row in self.accounts:
+            if row['id'] == ident:
+                row.update(enabled=True, signed_in=True, paused=False)
+        first, self.welcomed = not self.welcomed, True
+        return {**self.status(), 'selected': ident, 'welcome': first}
+
+    def logout(self, ident):
+        for row in self.accounts:
+            if row['id'] == ident:
+                row.update(enabled=False, signed_in=False)
+        return {**self.status(), 'revoked': True}
+
+
+class DemoModel:
+    """Scripted answers for the desktop simulation and offline developer tests."""
+
+    def __init__(self, ai):
+        from .ai_client import Usage
+        self.usage = Usage()
+        self.model = ai.get('model') or '演练内置模型'
+        self.preset = ai.get('preset')
+
+    def list_models(self):
+        if self.preset == 'chatgpt':
+            return [{'id': 'demo-text', 'name': '示例文字模型'}, {'id': 'demo-fast', 'name': '示例快速模型'}]
+        if self.preset in ('ollama', 'lmstudio', 'local'):
+            return ['demo-local', 'demo-local-small']
+        return ['demo-api', 'demo-api-small']
+
+    def complete_json(self, system, user):
+        self.usage.add({})
+        out = []
+        if '\n' not in user:
+            return {'ok': True}
+        for row in json.loads(user.split('\n', 1)[1]):
+            if 'subdirs' in row:
+                low = row['path'].lower()
+                cache = any(w in low for w in ('unity', 'playwright', 'cache'))
+                out.append({
+                    'id': row['id'],
+                    'verdict': 'clean' if cache else 'review',
+                    'app': 'Unity' if 'unity' in low else '',
+                    'reason': '程序自动生成的缓存目录，清理后下次使用时会重新生成' if cache else '目录中可能包含个人或配置数据，建议先打开确认',
+                    'effect': '首次重新打开相关程序或工程时会稍慢' if cache else '',
+                    'confidence': 0.85 if cache else 0.5,
+                })
+            elif 'group' in row:
+                out.append({'id': row['id'], 'verdict': 'review', 'what': '个人文档或下载文件',
+                            'reason': '属于个人文件，请确认不再需要后再移到回收站'})
+            elif 'copies' in row:  # duplicates: keep the first copy, the loose ones may go
+                out.append({'id': row['id'], 'copies': [
+                    {'n': c['n'],
+                     'verdict': 'keep' if c['n'] == 1 else 'careful' if c.get('place') else 'delete',
+                     'reason': ('保留这一份副本' if c['n'] == 1
+                                else '位于程序或工程目录内，删除前请确认是否仍被引用' if c.get('place')
+                                else '零散重复副本，另一处已有内容相同的文件')}
+                    for c in row['copies']]})
+            elif row.get('type') == '系统服务':  # updaters need not start at boot
+                is_updater = 'update' in row['name'].lower() or '更新' in row['name']
+                out.append({'id': row['id'],
+                            'what': '软件后台自动更新服务' if is_updater else '程序运行所需服务',
+                            'reason': '改为手动启动后，仍可在对应软件内正常检查更新' if is_updater else '相关程序功能可能依赖此服务，建议保持当前设置',
+                            'suggestion': 'disable' if is_updater else 'keep'})
+            elif row.get('type') == '已安装的程序':  # the ad-ridden viewer may go
+                is_adware = row['name'] == '快看图大师'
+                out.append({'id': row['id'],
+                            'what': '第三方看图软件' if is_adware else '常用软件或运行组件',
+                            'reason': '带有常驻更新服务与资讯组件，平时不用可以考虑卸载' if is_adware else '日常使用或被其他程序依赖，建议保留',
+                            'suggestion': 'uninstall' if is_adware else 'keep'})
+            else:
+                out.append({'id': row['id'], 'what': '随系统登录自启的程序', 'suggestion': 'optional',
+                            'reason': '关闭开机自启后开机更快，需要时手动打开即可'})
+        return {'results': out}
+
+    def chat(self, system, messages):
+        self.usage.add({})
+        q = (messages[-1].get('content') if messages else '') or ''
+        if '卸载' in q:
+            return '（演练模拟回答）这是一个示例程序。如果平时不用，可以点击「卸载…」运行它自带的卸载程序。'
+        if '禁用' in q or '服务' in q:
+            return '（演练模拟回答）禁用或改为手动启动后不会随开机自动运行，需要用到对应软件时仍可正常使用，且随时可在「操作记录」中撤销。'
+        return '（演练模拟回答）程序和工程文件请先保留。个人文件请确认有备份且不再需要，优先移入回收站。'
+
+    def complete(self, system, user, want_json=False):
+        if want_json:
+            return json.dumps(self.complete_json(system, user), ensure_ascii=False)
+        return self.chat(system, [{'role': 'user', 'content': user}])
+
+
 class Sandbox:
     def __init__(self, root: str):
         self.root = os.path.abspath(root)
+        self.allow_live_model = False  # opt-in from the two --live developer harnesses only
         self.lock = threading.RLock()
         self.state: dict = {}
         self.registry = SandboxRegistry(self)
@@ -698,17 +818,52 @@ class Sandbox:
     def exists(self) -> bool:
         return os.path.isfile(os.path.join(self.root, MARKER))
 
+    def _check_layout(self, *, fresh=False):
+        """Only claim a new empty directory, or reopen a complete PanXu simulation."""
+        from . import fsops
+        parent = self.root
+        while not os.path.lexists(parent):
+            above = os.path.dirname(parent)
+            if above == parent:
+                raise RuntimeError('演练位置不可访问，请另选本机空文件夹。')
+            parent = above
+        if (not os.path.isdir(parent) or fsops.has_reparse_ancestor(parent)
+                or self.root == os.path.dirname(self.root)):
+            raise RuntimeError('请在普通本机空文件夹中演练，避开磁盘根目录、链接和云端占位目录。')
+        if fresh:
+            if os.path.isdir(self.root):
+                with os.scandir(self.root) as entries:
+                    if next(entries, None) is not None:
+                        raise RuntimeError('该目录已有文件，未对它做任何更改。请另选空文件夹。')
+            return
+        # Validate all drives and the simulation profile before touching the first one.
+        for child in [*DRIVES, 'data', MARKER, 'state.json', 'state.json.tmp']:
+            target = self.native(child)
+            if os.path.lexists(target) and fsops.has_reparse_ancestor(target):
+                raise RuntimeError('演练目录中存在链接或无法核对的位置，请另选空文件夹。')
+        if (not self.exists() or not os.path.isfile(self.native('state.json'))
+                or not all(os.path.isdir(d) for d in self.drive_roots)):
+            raise RuntimeError('演练标记或模拟磁盘不完整，原文件夹已保留。请另选空文件夹。')
+        with open(self.native(MARKER), encoding='utf-8') as fh:
+            if fh.read(100).strip() != MARKER_TEXT:
+                raise RuntimeError('无法确认这个演练目录的用途，原文件夹已保留。')
+
     def ensure(self) -> 'Sandbox':
         if not self.exists():
             self.build()
         else:
+            self._check_layout()
             self.load()
         return self
 
     def load(self):
         with self.lock:
             with open(os.path.join(self.root, 'state.json'), encoding='utf-8') as fh:
-                self.state = json.load(fh)
+                state = json.load(fh)
+            if (not isinstance(state, dict) or not isinstance(state.get('registry'), dict)
+                    or not isinstance(state.get('services'), list) or not isinstance(state.get('recycle'), list)):
+                raise RuntimeError('演练状态不完整，原文件夹已保留。')
+            self.state = state
 
     def save(self):
         with self.lock:
@@ -719,22 +874,29 @@ class Sandbox:
 
     def reset(self):
         """Delete the simulated drives and build them again (settings and history are kept)."""
-        if os.path.isdir(self.root) and not self.exists():
-            raise RuntimeError('这个文件夹不是盘序的演练环境，不会删除它')
         with self.lock:
+            self._check_layout()
+            self.load()
             for d in list(DRIVES) + ['state.json']:
                 target = os.path.join(self.root, d)
                 if os.path.isdir(target):
                     shutil.rmtree(target, onerror=_force_remove)
                 elif os.path.exists(target):
                     os.remove(target)
-            self.build()
+            if any(os.path.lexists(path) for path in self.drive_roots):
+                raise RuntimeError('模拟磁盘仍被占用，未写入新的演练文件。')
+            self._populate()
 
     def build(self):
         with self.lock:
+            self._check_layout(fresh=True)
             os.makedirs(self.root, exist_ok=True)
-            with open(os.path.join(self.root, MARKER), 'w', encoding='utf-8') as fh:
-                fh.write('PanXu simulation. Safe to delete.\n')
+            with open(os.path.join(self.root, MARKER), 'x', encoding='utf-8') as fh:
+                fh.write(MARKER_TEXT + '\n')
+            self._populate()
+
+    def _populate(self):
+        with self.lock:
             now = time.time()
             files, empty_dirs = _layout()
             dir_ages: dict[str, float] = {}
@@ -760,12 +922,37 @@ class Sandbox:
             self.save()
 
     # -- winapi hooks -----------------------------------------------------------------
+    @staticmethod
+    def chatgpt_accounts():
+        return DemoAccounts()
+
+    @staticmethod
+    def simulated_model(ai, key, purpose):
+        from .ai_client import AIError, PRESET_BY_ID
+        preset = PRESET_BY_ID.get(ai.get('preset'), {})
+        if preset.get('requires_login') and not key:
+            raise AIError('请先在演练环境中模拟登录')
+        if preset.get('needs_key', True) and not key:
+            raise AIError('请在演练中填写模拟 API Key，无需真实密钥')
+        if purpose != 'models' and not ai.get('model'):
+            raise AIError('请选择演练模型')
+        return DemoModel(ai)
+
     def ai_probe(self, ai, key):
         """Fixed fake connectivity response; the simulation never calls a model endpoint."""
         if self.state.get('ai_connection_error'):
             from .ai_client import AIError
             raise AIError('演练模型连接失败')
         return {'reply': {'ok': True}, 'usage': {'requests': 1}, 'model': ai.get('model') or '演练内置模型'}
+
+    def simulate_download(self, package, job):
+        """No network, executable file, host cache or filesystem side effect."""
+        for step in range(1, 7):
+            if job.cancel.wait(.25):
+                from .fsops import Cancelled
+                raise Cancelled()
+            job.update(stage='transfer', received=package['size'] * step // 6, total=package['size'])
+        return {**package, 'simulated': True}
 
     def update_probe(self, current_version: str) -> dict:
         """Simulated GitHub release payload; the simulation never contacts GitHub."""
@@ -796,7 +983,7 @@ class Sandbox:
         if not paths.is_within(lnk_path, self.root):
             raise PermissionError('演练环境只能创建演练目录内的快捷方式')
         os.makedirs(os.path.dirname(lnk_path), exist_ok=True)
-        with open(lnk_path, 'w', encoding='utf-8') as fh:
+        with open(lnk_path, 'x', encoding='utf-8') as fh:
             json.dump({'target': target, 'working_dir': working_dir, 'arguments': arguments,
                        'icon': icon, 'description': description}, fh, ensure_ascii=False)
 

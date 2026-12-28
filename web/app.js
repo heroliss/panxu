@@ -5,8 +5,9 @@
   // 首页 gathers everything into one plan; the tools show one kind of thing in detail
   const NAV = [
     [null, [['home', '首页', 'home']]],
-    ['单项工具', [['junk', '垃圾清理', 'broom'], ['space', '空间分析', 'map'], ['mine', '我的文件', 'file'],
-      ['large', '大文件', 'big'], ['dups', '重复文件', 'copy'], ['apps', '应用', 'apps'], ['startup', '开机与服务', 'power']]],
+    ['空间与文件', [['junk', '垃圾清理', 'broom'], ['space', '空间分析', 'map'], ['mine', '我的文件', 'file'],
+      ['large', '大文件', 'big'], ['dups', '重复文件', 'copy']]],
+    ['系统管理', [['apps', '应用', 'apps'], ['startup', '开机与服务', 'power']]],
     ['记录与设置', [['history', '操作记录', 'history'], ['settings', '设置', 'gear']]],
   ];
   let current = null;
@@ -22,16 +23,23 @@
   });
 
   PX.renderRail = function () {
-    const rail = PX.clear(document.getElementById('rail'));
+    const rail = document.getElementById('rail');
+    const focus = rail.contains(document.activeElement) ? document.activeElement.id : null;
+    PX.clear(rail);
+    rail.appendChild(h('button.find-tools', { id: 'find-tools', type: 'button', 'aria-keyshortcuts': 'Control+k',
+      'aria-label': '查找工具与帮助', title: '查找工具与帮助 (Ctrl+K)', onclick: () => PX.guide.open() },
+    PX.icon('search'), h('span', '工具与帮助'), h('kbd', 'Ctrl K')));
     for (const [section, entries] of NAV) {
       if (section) rail.appendChild(h('div.nav-section', section));
       for (const [id, label, icon] of entries) {
-        const [badge, tip, kind] = PX.navMark(id, (PX.state.nav || {})[id], PX.state.junkTotal);
+        const [badge, tip, kind] = id === 'dups' && PX.activeJob?.() === 'dup_continue'
+          ? ['比对中', '正在继续比对，点击查看进度或暂停', '']
+          : PX.navMark(id, (PX.state.nav || {})[id], PX.state.junkTotal);
         const since = arrived && arrived.id === id ? Date.now() - arrived.at : null;
         const lit = since !== null && since < ARRIVE_MS;
         // a re-render of the rail (a badge changed) continues the animation instead of restarting it
         rail.appendChild(h('button.nav-item' + (id === current ? '.active' : '') + (lit ? '.arrived' : ''), {
-          type: 'button', 'aria-current': id === current ? 'page' : null, 'aria-label': label,
+          type: 'button', id: 'nav-' + id, 'aria-current': id === current ? 'page' : null, 'aria-label': label,
           onclick: () => PX.go(id, { fromRail: true }),
           style: lit ? { '--arrive-delay': -since + 'ms' } : null, title: tip ? `${label} · ${tip}` : label,
         }, PX.icon(icon), h('span', label),
@@ -39,19 +47,21 @@
           : badge ? h('em.nav-badge' + (kind ? '.' + kind : ''), { 'aria-label': tip }, badge) : null));
       }
     }
-    rail.appendChild(h('button.nav-item.advisor-btn', { type: 'button', title: 'AI 顾问', 'aria-label': 'AI 顾问',
+    rail.appendChild(h('button.nav-item.advisor-btn', { type: 'button', id: 'nav-advisor', title: 'AI 顾问', 'aria-label': 'AI 顾问',
       onclick: () => PX.advisor.open() }, PX.icon('spark'), h('span', 'AI 顾问')));
     const init = PX.state.init || {};
     const foot = h('div.rail-foot');
     if (init.sandbox) {
-      foot.appendChild(h('div.admin-ok', PX.icon('shield'), '演练环境'));
+      foot.appendChild(h('div.admin-ok', { title: '演练环境' }, PX.icon('shield'), h('span', '演练环境'), h('b.rail-short', { 'aria-hidden': 'true' }, '演练')));
     } else if (init.admin) {
-      foot.appendChild(h('div.admin-ok', PX.icon('shield'), '管理员模式'));
+      foot.appendChild(h('div.admin-ok', { title: '管理员模式' }, PX.icon('shield'), h('span', '管理员模式'), h('b.rail-short', { 'aria-hidden': 'true' }, '管理员')));
     } else {
-      foot.appendChild(h('div', '普通权限运行。部分系统项目需要管理员权限。'));
-      foot.appendChild(h('button.btn.small', { type: 'button', onclick: PX.restartAsAdmin }, PX.icon('shield'), '以管理员身份重启'));
+      foot.appendChild(h('div.admin-basic', { title: '普通权限，部分系统目录需要管理员权限' }, PX.icon('shield'), h('span', '普通权限'), h('b.rail-short', { 'aria-hidden': 'true' }, '普通')));
+      foot.appendChild(h('button.btn.small', { type: 'button', id: 'nav-elevate', title: '以管理员身份重启',
+        'aria-label': '以管理员身份重启', onclick: PX.restartAsAdmin }, h('span', '以管理员身份重启'), h('b.rail-short', { 'aria-hidden': 'true' }, '提权')));
     }
     rail.appendChild(foot);
+    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   };
 
   // which tools have results, and one figure each (Backend.m_nav_summary): asked again whenever a job ends, a
@@ -70,13 +80,21 @@
 
   PX.restartAsAdmin = async function () {
     if (PX.workBlocked()) return;
+    const dups = PX.state.nav?.dups;
     const ok = await PX.confirm({
       title: '以管理员身份重启',
-      body: h('div', 'Windows 会询问是否允许。已完成的检查结果、AI 结论和勾选会保留；重启后只补查系统垃圾和应用使用记录，无需重新整盘体检。补查发现的新项目由你勾选。'),
+      body: h('div', '盘序将向 Windows 请求管理员权限。系统可能直接允许，也可能显示确认提示。已完成的检查结果、AI 结论和勾选会保留。重启后只补查系统垃圾和应用使用记录，新增项目由你勾选。',
+        dups?.can_continue ? h('p', `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null,
+        PX.dupReferences?.count() ? h('p', '重启后将清除本次工程引用补查进度和报告。') : null),
       ok: '保留结果并重启',
     });
     if (!ok) return;
-    try { await PX.api.call('restart_as_admin', { page: PX.currentPage(), selection: PX.sel.export() }); } catch (e) { PX.fail(e); }
+    const hold = PX.modal({ title: '正在交接体检结果', locked: true, actions: [],
+      body: h('div', PX.progressBar(null), h('p', '正在准备新窗口。如果出现 Windows 权限提示，取消后可以回到当前窗口。')) });
+    try {
+      await PX.api.call('restart_as_admin', { page: PX.currentPage(), selection: PX.sel.export() });
+    } catch (e) { PX.fail(e); }
+    finally { hold.close(); }
   };
 
   // ---- where each page was scrolled to when the user left it: coming back lands there again, like a browser
@@ -126,7 +144,7 @@
     if (PX.aiStatus) { main.appendChild(PX.aiStatus.banner()); PX.aiStatus.render(); }
     main.appendChild(h('div.work-status', { id: 'work-status', hidden: true }));
     if (PX.renderActivity) PX.renderActivity();
-    const root = main.appendChild(h('div.page'));
+    const root = main.appendChild(h('div.page', { dataset: { page: id } }));
     main.scrollTop = 0;
     try {
       page.render(root, opts);
@@ -153,14 +171,10 @@
   document.addEventListener('click', (e) => {
     if (PX.endsSelection(e)) { e.stopPropagation(); e.preventDefault(); }
   }, true);
-  // Ctrl+F / Cmd+F focuses the active page's search input (expanding the home cleanup plan if needed)
+  // Ctrl+F / Cmd+F focuses the active page's search input.
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
       if (document.querySelector('.backdrop') || document.body.classList.contains('drawer-open')) return;
-      if (PX.isCurrent('home') && PX.home && PX.home.state.plan && !PX.home.state.planOpen) {
-        PX.home.state.planOpen = true;
-        PX.refresh('home');
-      }
       const box = document.querySelector('#main .search-box input[type="text"]');
       if (box) {
         e.preventDefault();
@@ -175,8 +189,11 @@
   // [what to say, the page that shows it (null: where it was started)]
   const bytes = (n) => PX.fmt.bytes(n || 0);
   const DONE = {
-    checkup: [(r) => '一键体检完成' + (r.summary && r.summary.safe.selected_size ? `：已勾选的可以释放 ${bytes(r.summary.safe.selected_size)}` : ''), 'home'],
-    plan_execute: [(r) => `清理完成：释放了 ${bytes(((r.deleted || {}).bytes || 0) + ((r.recycled || {}).bytes || 0))}`, 'home'],
+    checkup: [(r) => {
+      const impact = PX.planImpact((r.items || []).filter((it) => it.selected));
+      return '体检完成' + (impact.directCount ? ` · 预计直接释放 ${PX.directEstimate(impact)}` : '，请查看结果');
+    }, 'home'],
+    plan_execute: [PX.completedImpact, 'home'],
     junk_scan: [() => '垃圾扫描完成', 'junk'],
     junk_clean: [(r) => `垃圾清理完成：释放了 ${bytes(r.freed)}`, 'junk'],
     space_scan: [(r) => `空间分析完成：${PX.displayPath(r.root.path)} 共 ${bytes(r.root.size)}`, 'space'],
@@ -185,6 +202,7 @@
     ai_review_files: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个文件，结论写在每个文件下面`, 'mine'],
     large_ai_review: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个大文件，结论写在每个文件下面`, 'large'],
     dup_ai_review: [(r) => `AI 看完了 ${Object.keys(r.copies || {}).length} 个副本，建议写在每个副本下面`, 'dups'],
+    dup_continue: [(r) => `${r.stats.paused ? '已暂停' : '续查完成'}，本轮新确认 ${PX.fmt.count(r.stats.added_groups)} 组相同文件`, 'dups'],
     dup_scan: [(r) => (r.groups.length ? `找到 ${r.groups.length} 组重复文件，请核对副本用途` : '已比对的文件中没有发现副本'), 'dups'],
     app_residues_scan: [(r) => `软件残留检查完成：发现 ${(r.items || []).length} 项`, 'apps'],
     ai_explain: [() => 'AI 解释完成，结论写在每一项下面', null],
@@ -192,7 +210,7 @@
   };
   // jobs whose result replaces what these pages show: an old scroll position means nothing there any more
   const REPLACES = { checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'], junk_scan: ['junk'],
-    space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'], app_residues_scan: ['apps'] };
+    space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'], dup_continue: ['dups'], app_residues_scan: ['apps'] };
   PX.jobDone = function (method, result, ms, startedOn) {
     for (const id of REPLACES[method] || []) if (!PX.isCurrent(id)) PX.forgetScroll(id);
     const done = DONE[method];
@@ -236,13 +254,14 @@
     checking = true;
     try {
       const r = await PX.api.call('running_check');
-      PX.junk.applyRunning(r.running);
-      await PX.home.applyRunning(r.plan_changed);
+      const junkReleased = PX.junk.applyRunning(r.running);
+      const homeReleased = await PX.home.applyRunning(r.plan_changed);
+      const released = PX.isCurrent('home') ? homeReleased : junkReleased;
       if (byUser) {
         const still = [...new Set(Object.values(r.running).flat())];
         if (still.length) stillRunning(still);
-        else PX.toast('已重新检查，可以勾选了');
-      }
+        else PX.toast('已重新检查，可以自行勾选了');
+      } else if (released) PX.toast(`${released} 项已解除占用，可自行勾选。没有新增已选项。`);
     } catch (e) { if (byUser) PX.fail(e); }
     checking = false;
   };
@@ -301,11 +320,28 @@
   };
   PX.refresh = function (id) { if (current === id) PX.go(id); };
 
+  function launchFailed(error, retry) {
+    const launch = document.getElementById('launch');
+    if (!launch) { PX.fail(error); return; }
+    launch.classList.add('failed');
+    document.getElementById('launch-status').textContent = retry ? '暂时连不上盘序' : '工作台未能打开';
+    document.getElementById('launch-detail').textContent = error?.message || '请稍后重试。';
+    const button = document.getElementById('launch-retry');
+    button.hidden = !retry;
+    if (retry) {
+      button.onclick = () => {
+        button.hidden = true;
+        launch.classList.remove('failed');
+        document.getElementById('launch-status').textContent = '正在重新连接…';
+        boot();
+      };
+    }
+  }
   async function start() {
     try {
       PX.state.init = await PX.api.call('init');
     } catch (e) {
-      document.getElementById('main').appendChild(h('div.page', PX.notice('无法连接后台：' + e.message)));
+      launchFailed(e, true);
       return;
     }
     PX.applyTheme(PX.state.init.settings.theme);
@@ -321,20 +357,23 @@
       else await PX.junk.reload();
     }
     await PX.startActivity();
-    PX.go(resume?.restored ? resume.page : 'home');
+    PX.go(resume?.restored && PX.pages[resume.page] ? resume.page : 'home');
+    document.getElementById('launch')?.remove();
     PX.aiStatus?.start();
     PX.updater?.start();
     if (resume) PX.toast(resume.message, !resume.restored);
     if (resume?.refresh_pending) {
-      PX.api.run('admin_refresh', {}).then((plan) => {
+      PX.api.run('admin_refresh', {}).then(async (plan) => {
+        await PX.junk.reload({ elevated: true });
         if (plan) {
           PX.home.adopt(plan);
           PX.junk.syncRail(plan);
-        } else PX.junk.reload();
+        }
         PX.refresh(PX.currentPage());
-        PX.toast('管理员项目已补查，新发现的项目请手动勾选。');
+        PX.toast('管理员项目已补查。新增或范围变化的项目需要重新勾选。');
       }).catch(PX.fail);
     }
   }
-  document.addEventListener('DOMContentLoaded', start);
+  function boot() { start().catch((err) => launchFailed(err, false)); }
+  document.addEventListener('DOMContentLoaded', boot, { once: true });
 })();

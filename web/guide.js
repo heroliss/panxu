@@ -1,0 +1,145 @@
+/* Search the local help text only. A result opens a tool, never a scan or a cleanup. */
+(function () {
+  'use strict';
+  const { h } = PX;
+  const topics = [
+    ['home', 'home', '首页', '第一次体检怎么做',
+      '保留默认范围，先体检。结果里只看已选项，确认每一项的处理方式。关掉 AI 也能完成本地检查。', '开始 新手 入门 只读 安全 离线'],
+    ['space', 'map', '空间分析', '哪个文件夹占了空间',
+      '选中空间紧张的磁盘，从最大的方块逐层展开。先看下载和个人资料，系统目录请按说明处理。', 'c盘满了 硬盘不足 空间不够 文件夹大小 占用 磁盘容量'],
+    ['junk', 'broom', '垃圾清理', '只清理临时文件和缓存',
+      '展开一项查看位置和保留期限。程序运行时先保存工作并退出，再刷新占用状态。此处的清理会直接删除。', '清理垃圾 缓存太大 浏览器 无法删除 文件被占用 关不掉 temp'],
+    ['dups', 'copy', '重复文件', '找到相同的照片或视频',
+      '先选具体文件夹查重。盘序会核对文件内容。保留需要的原件和工程引用的副本，勾选前再核对路径。', '查重 相同照片 重复照片 相同文件 照片去重 副本 跨盘'],
+    ['dups', 'folder', '重复文件', '整盘查重没有比对完',
+      '在当前窗口点“继续比对”，可随时暂停。完成后看“续查新增”。退出、提权重启、更改排除项或重新查找会结束当前清单。也可缩小范围再查。', '候选文件 读取上限 比对未完成 暂缓 没查完 复查范围 16GB 继续查重 继续比对 暂停比对 续查新增'],
+    ['dups', 'copy', '重复文件', '同样的文件该保留哪份',
+      '先看“普通文件”，勾选“显示完整路径”核对所在位置。跨盘文件可能是备份，程序和工程可能各自依赖一份。没找到引用也不能确定文件没用。', '工程引用 备份 跨盘副本 核对位置 完整路径 批量选择 构建输出'],
+    ['dups', 'folder', '重复文件', '怎样补查项目引用',
+      '在“工程引用”查看可补查的位置和跳过原因。可选“连续补查”或“尽量查完”，随时暂停。只在本机查阅代码、文本和配置。普通文本查完后可另查至 16 MiB。查不到文件名也可能存在动态加载。', '工程引用补查 引用记录 跳过原因 单独补查 连续补查 尽量查完 收起进度 补查较大文本 2 MiB 16 MiB 源码 名称 依赖 判断用途'],
+    ['dups', 'shield', '重复文件', '查重跳过的位置怎么办',
+      '点“查重跳过”查看阶段、原因和位置。受保护目录请保持权限。文件被替换时，等编译、下载或同步结束再重新查找。已识别的 Unity 缓存和 Rust 构建目录另行保护。', '读取异常 读取失败 拒绝访问 修改时间 不一致 变化 位置 跳过'],
+    ['dups', 'copy', '重复文件', '数据库和备份内容相同，可以删一份吗',
+      '先在“特别留意”里核对用途。数据库可能依赖同目录下的日志，备份则用于回退。建议保留整套文件，通过所属应用管理备份。', '备份 恢复 回退 数据库 sqlite db vscdb bak backup 日志 模型 OBJ 特别留意'],
+    ['large', 'big', '大文件', '整理体积最大的文件',
+      '按大小或类型筛选，打开所在位置确认用途。虚拟硬盘、备份分卷和工程素材可能互相依赖，请整套核对。', '视频 安装包 压缩包 备份 虚拟机 镜像 vhd gho'],
+    ['mine', 'file', '我的文件', '整理下载、旧版本和个人资料',
+      '先看下载未完成、旧版本和空文件夹。打开路径看清上下文，按需移入回收站。其他账户的资料需单独确认。', '桌面 下载 文档 旧文件 过期 整理文件 个人文件'],
+    ['apps', 'apps', '应用', '卸载不用的应用，核对残留',
+      '先查看应用占用和最近使用情况。通过应用自己的卸载程序移除，卸载后再检查残留，保留可能要用的配置。', '软件 程序 删除应用 卸载 残留 安装包'],
+    ['startup', 'power', '开机与服务', '减少开机自动运行的程序',
+      '先从认识的第三方启动项入手，一次只改少量项目。看不懂的服务保持原状，遇到问题可查操作记录。', '开机慢 卡顿 自启动 后台 服务 启动速度'],
+    ['history', 'history', '操作记录', '撤销设置或找回误删的文件',
+      '启动项和服务可在支持撤销的记录中改回。移入回收站的文件请到 Windows 回收站还原。永久删除的项目无法在盘序恢复。', '恢复 还原 误删 找回文件 撤销 后悔 日志 历史'],
+    ['junk', 'trash', '垃圾清理', '为什么移到回收站后可用空间没变',
+      '移入回收站仍会占用空间。先在 Windows 回收站检查是否有要还原的内容。清空会影响各盘已有的回收站项目，且无法撤销。', '回收站 释放空间 清空 空间没变 没有释放'],
+    ['junk', 'folder', '垃圾清理', '开发工具缓存可以清吗',
+      '先退出构建和测试进程，确认能重新下载依赖。Gradle、Cargo 等本地缓存可能是离线构建的必需文件。工程产物优先用构建工具管理。', '开发缓存 rust cargo gradle npm pip nuget java debug 编译 构建 target'],
+    ['space', 'drive', '空间分析', '如何看待 Windows 更新和系统占用',
+      '不要手动清空驱动程序库、安装缓存或更新下载。先完成更新和必要的重启，再到 Windows 设置的“存储”中查看临时文件。', 'windows更新 系统文件 驱动 winsxs 安装程序缓存 系统盘'],
+    ['home', 'shield', '首页', '哪些位置没查到',
+      '在体检结果里查看检查范围。占位文件不会主动下载。普通权限看不到部分系统目录时，可以保留结果并以管理员身份重启。', '管理员 提权 uac 未检查 未完成 没有权限 拒绝访问 云端'],
+    ['settings', 'shield', '排除目录', '保护重要目录',
+      '将要保留的位置加入排除目录，避免误选上级文件夹。添加后建议重新扫描。', '排除 白名单 忽略 不要删除 保护', 'exclude'],
+    ['settings', 'scan', '体检与文件', '调整自动勾选门槛',
+      '分数只影响允许自动选择的项目。个人资料和需单独选择的项目会继续保留，处理仍需确认。', '评分 门槛 自动勾选 旧文件 个人位置', 'scope'],
+    ['settings', 'gear', '常规与外观', '切换主题或调整启动权限',
+      '可以选择浅色、深色或跟随系统。还可以调整启动时是否请求管理员权限。', '主题 深色 浅色 外观 快捷方式 权限', 'general'],
+    ['settings', 'gear', '常规与外观', '收起到托盘后怎样返回',
+      '点击任务栏右侧的盘序图标，或再次打开盘序。任务中关闭窗口时可选择继续运行，或等当前步骤安全停止后退出。', '系统托盘 图标 找不到窗口 最小化 后台运行 关闭 停止并退出', 'general'],
+    ['settings', 'info', '关于与更新', '查看版本与本地数据位置',
+      '在这里核对当前版本、更新选项，以及设置、缓存和记录的保存位置。', '版本 升级 更新 本地数据 许可', 'about'],
+    ['settings', 'info', '关于与更新', '下载和安装新版盘序',
+      '选择安装版或免安装 ZIP，下载后会核对大小和 SHA-256。到“已下载更新”中找到文件，退出旧版后再安装或解压。可单独移除不用的更新包。', '安装程序 升级包 便携版 下载更新 文件校验 sha256 更新包', 'about'],
+    ['settings', 'lock', '设置', '本地检查和 AI 复核有什么区别',
+      '首页可单次跳过 AI 复核。启用后可逐项控制要分析的摘要。启动连接检测是独立选项，只发固定测试消息，可在设置中关闭。', '隐私 数据 上传 联网 模型 离线 本地 ai 配置 额度 密钥', 'ai'],
+    ['settings', 'drive', 'AI 与隐私', '如何连接本机模型',
+      '启动本机推理服务并加载模型。选“本机模型”，核对地址后点“读取本机模型”，再选模型、测试连接。离线使用前请确认没有云端转发。', 'Ollama LM Studio 本地模型 llama.cpp 端口 推理服务', 'ai'],
+    ['settings', 'spark', 'AI 与隐私', '如何使用 ChatGPT 或 Claude 订阅',
+      'ChatGPT 通过系统浏览器授权，是否可用以你的账号和工作区为准。Claude 网页订阅可用“手动咨询”生成数字摘要，检查后再复制到网页。', 'ChatGPT Pro Plus Claude 授权 登录 订阅 管理用量 手动咨询', 'ai'],
+    ['settings', 'spark', 'AI 与隐私', '用示例试复核',
+      '选好模型后，预览三组虚构副本再发送。最多请求一次，不读取你的文件，不改动勾选。可在此调整体检请求上限或清空 AI 缓存。', '试用 AI 模型测试 请求上限 复核明细 试复核 额度 缓存', 'ai'],
+    ['history', 'info', '操作记录', '还原状态待核实是什么意思',
+      'Windows 暂时没有提供可确认的回收站记录。先不要清空回收站，在操作记录中核对原路径、处理时间和大小，再到回收站按原位置查看。', '还原待核实 回收站记录 恢复文件 确认状态'],
+  ].map(([page, icon, tool, title, tip, keywords, section]) => ({ page, icon, tool, title, tip, keywords, section }));
+
+  const normal = (value) => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s:：?？、]+/g, '');
+  function find(query, page) {
+    const tokens = String(query || '').trim().split(/\s+/).map(normal).filter(Boolean);
+    const matches = [];
+    for (const entry of topics) {
+      let rank = entry.page === page && !tokens.length ? 1 : 0;
+      for (const token of tokens) {
+        if (normal(entry.tool).includes(token)) rank += 6;
+        else if (normal(entry.title).includes(token)) rank += 4;
+        else if (normal(entry.keywords).includes(token)) rank += 3;
+        else if (normal(entry.tip).includes(token)) rank += 1;
+        else { rank = -1; break; }
+      }
+      if (rank >= 0) matches.push({ entry, rank });
+    }
+    return matches.sort((a, b) => b.rank - a.rank).map((m) => m.entry);
+  }
+
+  function open(query = '') {
+    if (document.querySelector('.backdrop') || document.body.classList.contains('drawer-open')) return;
+    const input = h('input', { type: 'text', 'aria-label': '搜索工具与帮助', autocomplete: 'off',
+      placeholder: '试试“C 盘满了”“误删”“开发缓存”', role: 'combobox', 'aria-expanded': 'true',
+      'aria-autocomplete': 'list', 'aria-controls': 'tool-suggestions' });
+    input.value = query;
+    const list = h('div.tool-suggestions', { role: 'listbox', id: 'tool-suggestions', 'aria-label': '本地帮助结果' });
+    const status = h('span.small.muted', { role: 'status' });
+    const body = h('div.guide', h('div.guide-field', PX.icon('search'), input),
+      h('div.guide-note', status, h('span.small.muted', '本地搜索，不调用 AI')), list);
+    const dlg = PX.modal({ title: '工具与帮助', body, wide: true, initialFocus: input, actions: [
+      { spacer: true, node: h('span.small.muted', '↑ ↓ 选择　Enter 打开工具　Esc 关闭') }, { label: '关闭' }] });
+    dlg.box.classList.add('tool-guide');
+    let entries, active;
+    const visit = (entry) => {
+      if (!entry) return;
+      dlg.close(false);
+      PX.go(entry.page, { top: true, section: entry.section });
+      document.getElementById('main')?.focus({ preventScroll: true });
+    };
+    const select = (index, scroll) => {
+      list.children[active]?.setAttribute('aria-selected', 'false');
+      active = index;
+      const option = list.children[active];
+      if (!option) { input.removeAttribute('aria-activedescendant'); return; }
+      option.setAttribute('aria-selected', 'true');
+      input.setAttribute('aria-activedescendant', option.id);
+      if (scroll) option.scrollIntoView({ block: 'nearest' });
+    };
+    const draw = () => {
+      entries = find(input.value, PX.currentPage());
+      PX.clear(list);
+      status.textContent = entries.length ? `${entries.length} 条建议 · 选择后只打开页面` : '没有匹配的工具，试试其他关键词';
+      entries.forEach((entry, i) => {
+        list.appendChild(h('div.tool-suggestion', { role: 'option', id: 'guide-opt-' + i, 'aria-selected': 'false',
+          onclick: () => visit(entry), onmousedown: (e) => e.preventDefault() }, PX.icon(entry.icon),
+        h('div', h('b', entry.title), h('div.small.muted', entry.tip)), h('span', entry.tool, PX.icon('chev'))));
+      });
+      if (!entries.length) list.appendChild(h('p.muted', '可搜索“清理”“相同照片”“找回文件”或“隐私”。'));
+      list.scrollTop = 0;
+      select(entries.length ? 0 : -1, false);
+    };
+    input.addEventListener('input', draw);
+    input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229 || !entries.length) return;
+      if (e.key === 'Enter') { e.preventDefault(); visit(entries[active]); }
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        select((active + (e.key === 'ArrowUp' ? -1 : 1) + entries.length) % entries.length, true);
+      }
+    });
+    draw();
+    input.select();
+  }
+  PX.guide = { find, open };
+  if (typeof document !== 'undefined') document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !e.isComposing && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (!e.repeat) open();
+    }
+  });
+})();

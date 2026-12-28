@@ -1,6 +1,7 @@
 import os
 import time
 import unittest
+from unittest.mock import patch
 
 from helpers import TempDirTest
 
@@ -28,6 +29,34 @@ class SandboxTestCase(TempDirTest):
 
 
 class BuildTest(SandboxTestCase):
+    def test_desktop_demo_is_offline_and_does_not_import_or_keep_any_real_credentials(self):
+        from panxu.api import Backend
+        from panxu.app import prepare_sandbox
+        from panxu.settings import Settings
+        real = os.path.join(self.tmp, 'private')
+        os.makedirs(real)
+        read = Settings._read
+
+        def guard(path):
+            self.assertFalse(paths.is_within(path, real))
+            return read(path)
+
+        with patch.object(Settings, '_read', staticmethod(guard)), \
+                patch('panxu.ai_client.send', side_effect=AssertionError), \
+                patch.object(Settings, 'import_legacy_key', side_effect=AssertionError):
+            sb, data = prepare_sandbox(self.sb.root, real)
+            demo = Backend(data, sandbox=sb, legacy_key_paths=[os.path.join(real, 'older')])
+            self.addCleanup(demo.jobs.stop)
+            self.assertEqual(demo.settings.get()['ai']['model'], 'demo-local')
+            self.assertIn('演练', demo._client().chat('system', []))
+            demo.m_settings_save({'ai': {'preset': 'deepseek'}})
+            demo.m_set_api_key('deepseek', 'demo')
+            self.assertIn('演练', demo._client().chat('system', []))
+            self.assertFalse(os.path.exists(demo.settings.secret_path))
+            with patch.object(winapi, 'flash_window') as flash:
+                demo.m_flash_window()
+                flash.assert_called_once_with(('盘序（演练环境）',))
+
     def test_environment_points_into_the_sandbox(self):
         for key in ('SystemRoot', 'USERPROFILE', 'LOCALAPPDATA', 'ProgramData', 'TEMP'):
             self.assertTrue(paths.is_within(self.env[key], self.sb.root), key)
@@ -67,6 +96,32 @@ class BuildTest(SandboxTestCase):
         with self.assertRaises(RuntimeError):
             sandbox.Sandbox(other).reset()
         self.assertTrue(os.path.exists(os.path.join(other, 'a.txt')))
+
+    def test_simulation_never_claims_an_existing_folder_or_trusts_a_marker_alone(self):
+        other = os.path.join(self.tmp, 'existing')
+        os.makedirs(os.path.join(other, 'C'))
+        keep = os.path.join(other, 'C', 'keep.txt')
+        with open(keep, 'w') as fh:
+            fh.write('keep')
+        candidate = sandbox.Sandbox(other)
+        with self.assertRaises(RuntimeError):
+            candidate.ensure()
+        self.assertFalse(candidate.exists())
+        for value in ('', 'PanXu simulation. Safe to delete.\n'):
+            with open(os.path.join(other, sandbox.MARKER), 'w') as fh:
+                fh.write(value)
+            with self.assertRaises(RuntimeError):
+                candidate.ensure()
+            with self.assertRaises(RuntimeError):
+                candidate.reset()
+        with open(keep) as fh:
+            self.assertEqual(fh.read(), 'keep')
+
+    def test_reset_checks_all_drive_boundaries_before_modifying_any(self):
+        with patch('panxu.fsops.has_reparse_ancestor', side_effect=lambda p: p == self.sb.native('D')), \
+                patch('panxu.sandbox.shutil.rmtree', side_effect=AssertionError('premature deletion')):
+            with self.assertRaises(RuntimeError):
+                self.sb.reset()
 
 
 class PolicyTest(SandboxTestCase):
@@ -157,6 +212,15 @@ class RecycleTest(SandboxTestCase):
             with open(p, 'wb') as fh:
                 fh.write(data)
             self.assertEqual(winapi._dollar_i_original(p), original)
+            self.assertIsNone(winapi._dollar_i_original(p, since=1.0))
+        stamp = (116444736000000000 + 10_000_000 * 100).to_bytes(8, 'little')
+        with open(p, 'wb') as fh:
+            fh.write(v2[:16] + stamp + v2[24:])
+        self.assertEqual(winapi._dollar_i_original(p, since=99.5), original)
+        self.assertIsNone(winapi._dollar_i_original(p, since=100.5))
+        with open(p, 'wb') as fh:
+            fh.write(v2[:-2])
+        self.assertIsNone(winapi._dollar_i_original(p))
         with open(p, 'wb') as fh:
             fh.write(b'short')
         self.assertIsNone(winapi._dollar_i_original(p))

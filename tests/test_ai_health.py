@@ -24,6 +24,41 @@ class HealthTest(TempDirTest):
     def key(self):
         self.settings.set_secret('ai_key:deepseek', 'test-secret')
 
+    def test_window_poll_reuses_public_health_without_repeated_secret_access(self):
+        self.key()
+        with patch.object(self.settings, 'get_secret', wraps=self.settings.get_secret) as read:
+            first = self.health.status()
+            for _ in range(29):
+                self.now += 1
+                self.assertEqual(first, self.health.status(heartbeat=True))
+            self.assertEqual(read.call_count, 1)
+            self.now += 1
+            self.health.status(heartbeat=True)
+            self.assertEqual(read.call_count, 2)
+            self.settings.update({'ai': {'model': 'changed'}})
+            updated = self.health.status()
+            self.assertNotEqual(first['signature'], updated['signature'])
+            self.assertEqual(self.health.status(heartbeat=True)['model'], 'changed')
+            self.assertEqual(read.call_count, 3)
+        self.assertNotIn('test-secret', str(vars(self.health)))
+        self.assertFalse(self.calls)
+
+    def test_only_plan_limit_links_to_chatgpt_usage(self):
+        error = AIError('test')
+        error.status = 429
+        self.key()
+        self.health.record(self.health.configuration()[0], error)
+        self.assertFalse(self.health.status()['plan_limit'])
+        self.health.accounts = SimpleNamespace(marker=lambda _: 'approved')
+        self.settings.update({'ai': {'preset': 'chatgpt', 'chatgpt_account': 'sample', 'model': 'model'}})
+        signature = self.health.configuration()[0]
+        for status, limited in ((429, True), (401, False), (403, False)):
+            error.status = status
+            self.health.record(signature, error)
+            self.assertIs(self.health.status()['plan_limit'], limited)
+        self.health.record(signature)
+        self.assertFalse(self.health.status()['plan_limit'])
+
     def finish(self):
         end = time.time() + 5
         while self.health._running and time.time() < end:
@@ -49,6 +84,10 @@ class HealthTest(TempDirTest):
         self.assertEqual(self.health.status()['state'], 'ready')
         for changes in ({'model': 'another'}, {'base_url': 'https://test.invalid/v1'}, {'json_mode': False}):
             self.settings.update({'ai': changes})
+            if 'base_url' in changes:
+                self.assertEqual(self.health.status()['state'], 'unconfigured')
+                self.assertEqual(self.health.configuration()[2], '')
+                self.settings.set_secret('ai_key:deepseek', 'separate-endpoint')
             self.assertEqual(self.health.status()['state'], 'untested')
             self.health.test()
         self.settings.set_secret('ai_key:deepseek', 'other-key')
@@ -129,6 +168,53 @@ class HealthTest(TempDirTest):
 
 
 class HealthApiTest(TempDirTest):
+    def test_remember_model_per_service_but_never_copy_permissions_or_key(self):
+        base = os.path.join(self.tmp, 'data')
+        backend = Backend(base, env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        old = backend.settings.get()['ai']
+        model = 'custom-disk-model'
+        backend.m_settings_save({'ai': {'model': model, 'send_file_content': True}})
+        settings = backend.m_save_model_key('deepseek', 'fixture-only-private', old['base_url'])['settings']
+        self.assertFalse(settings['ai_check_on_start'] or settings['ai']['send_file_content'] or settings['checkup']['use_ai'])
+        backend.m_settings_save({'ai': {'preset': 'ollama', 'model': 'local-demo'}})
+        restarted = Backend(base, env=self.posix_env())
+        self.addCleanup(restarted.jobs.stop)
+        restored = restarted.m_settings_save({'ai': {'preset': 'deepseek'}})
+        self.assertTrue(restored['has_key'])
+        self.assertNotIn('fixture-only-private', str(restored))
+        self.assertEqual(restored['settings']['ai']['model'], model)
+        self.assertFalse(restored['settings']['checkup']['use_ai'])
+        local = restarted.m_settings_save({'ai': {'preset': 'ollama'}})
+        self.assertEqual(local['settings']['ai']['model'], 'local-demo')
+        self.assertFalse(local['has_key'])
+
+    def test_api_key_never_follows_a_change_of_origin_port_or_api_path(self):
+        from panxu.api import UserError
+        backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        url = 'https://provider.invalid/v1'
+        preset = {'preset': 'custom', 'base_url': url, 'model': 'demo'}
+        backend.m_settings_save({'ai': preset})
+        self.assertTrue(backend.m_set_api_key('custom', 'first', url))
+        backend.m_settings_save({'ai_check_on_start': True, 'checkup': {'use_ai': True}, 'ai': {'send_file_content': True}})
+        for other in ('https://other.invalid/v1', 'https://provider.invalid:3001/v1', url + '/alternate'):
+            changed = backend.m_settings_save({'ai': {'base_url': other}})
+            self.assertFalse(changed['has_key'])
+            self.assertFalse(changed['settings']['ai_check_on_start'])
+            self.assertFalse(changed['settings']['checkup']['use_ai'])
+            self.assertFalse(changed['settings']['ai']['send_file_content'])
+            with self.assertRaises(UserError):
+                backend.m_set_api_key('custom', 'stale-input', url)
+            self.assertTrue(backend.m_set_api_key('custom', 'second', other))
+        self.assertEqual(backend.settings.get_secret('ai_key:custom', ai=preset), 'first')
+        self.assertTrue(backend.m_settings_save({'ai': {'base_url': url + '/'}})['has_key'])
+        self.assertEqual(backend.ai_health.configuration()[2], 'first')
+        with self.assertRaises(UserError):
+            backend.m_settings_save({'ai': {'base_url': url + '?token=invalid'}})
+        self.assertFalse(backend.m_settings_save({'ai': {'preset': 'local'}})['has_key'])
+        self.assertEqual(backend.ai_health.configuration()[2], '')
+
     def test_probe_with_real_transport_for_openai_and_anthropic_against_fake_server(self):
         from http.server import HTTPServer
         from test_ai import FakeHandler, chat

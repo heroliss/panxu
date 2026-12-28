@@ -176,10 +176,17 @@ def build_kind(path: str) -> str:
     if not _plain(path, directory=True):
         return ''
     if name == 'library':
+        # Some Unity projects have Bee/artifacts but no Library/Artifacts.
+        # Require both editor DBs in that layout and check each parent before
+        # probing its children. Never open, hash or clean individual DBs here.
         if (_plain(os.path.join(parent, 'Assets'), directory=True)
                 and _plain(os.path.join(parent, 'ProjectSettings'), directory=True)
                 and _plain(os.path.join(parent, 'ProjectSettings', 'ProjectVersion.txt'))
-                and _plain(os.path.join(path, 'Artifacts'), directory=True)):
+                and (_plain(os.path.join(path, 'Artifacts'), directory=True)
+                     or (_plain(os.path.join(path, 'ArtifactDB'))
+                         and _plain(os.path.join(path, 'SourceAssetDB'))
+                         and _plain(os.path.join(path, 'Bee'), directory=True)
+                         and _plain(os.path.join(path, 'Bee', 'artifacts'), directory=True)))):
             return 'unity'
         return ''
     if not (_plain(os.path.join(parent, '.rustc_info.json'))

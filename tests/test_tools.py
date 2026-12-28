@@ -4,6 +4,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 from helpers import ROOT, WIN_ENV, TempDirTest
 
@@ -84,16 +85,32 @@ class CheckPlanTest(unittest.TestCase):
         self.assertEqual([level for level, _ in levels], ['severe'] * 3)
         warning, = self.levels([item(title='disk.GHO', personal=True, size=30 * real_check.GB)])
         self.assertIn('备份链', warning[1])
+        sample = item(kind='dup', category='重复文件', personal=True, eligible=False, selected=False,
+                      paths=['D:\\art.tga'], dup_files=[{'path': 'D:\\art.tga', 'manual_reason': '素材'}])
+        self.assertIn('重复文件的手动选择保护失效', self.levels([sample])[0][1])
+        self.assertFalse(self.levels([{**sample, 'manual_only': True}]))
 
     def test_content_budget_and_reference_coverage_are_distinct(self):
         stats = {'truncated': True, 'deferred_files': 1234, 'references_complete': False}
         warnings = real_check.check_plan({'coverage': {'duplicates': stats}}, WIN_ENV)
         self.assertIn('1,234', warnings[0]['text'])
         self.assertIn('工程引用', warnings[1]['text'])
-        stats.update(reference_files=1453, reference_completed=2, reference_locations=5)
+        stats.update(reference_files=1453, reference_completed=2, reference_locations=5,
+                     reference_exclusions={'dot_path': 2, 'managed_path': 3, 'nonexistent': 1})
         text = real_check.render({'items': [], 'coverage': {'duplicates': stats}}, warnings, WIN_ENV,
                                  0, False, None, False)
-        self.assertIn('工程引用：查阅 1,453 个文件，完整核对 2 / 5 个位置', text)
+        self.assertIn('核对工程引用，查阅了 1,453 个文件，已完成 2 / 5 个位置', text)
+        self.assertIn('点号开头的文件或目录 2 个，工具或应用管理的位置 3 个', text)
+        self.assertNotIn('nonexistent', text)
+        errors = real_check.check_plan({'coverage': {'duplicates': {'read_errors': 3}}}, WIN_ENV)
+        self.assertIn('3 处无法读取', errors[0]['text'])
+
+    def test_inconsistent_candidate_counts_fail_and_saved_counters_omit_private_queue(self):
+        stats = {'checked_files': 3, 'deferred_files': 7, 'candidates': 11,
+                 'continuation_id': 'private', 'roots': ['private'], 'deferred_scopes': ['private']}
+        plan = {'items': [], 'coverage': {'duplicates': stats}}
+        self.assertEqual(real_check.check_plan(plan, WIN_ENV)[0]['level'], 'severe')
+        self.assertNotIn('private', json.dumps(real_check.summary(plan)))
 
     def test_compare(self):
         old = {'categories': {'review/重复文件': {'count': 10, 'size': 1}, 'review/空文件夹': {'count': 1, 'size': 0}},
@@ -106,6 +123,98 @@ class CheckPlanTest(unittest.TestCase):
 
 
 class SandboxRunTest(TempDirTest):
+    def test_large_text_followup_uses_original_and_reviewed_locations_and_shares_the_round_limit(self):
+        from panxu import references, sandbox
+        from panxu.api import Backend, Bridge
+        sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        sandbox.activate(sb)
+        try:
+            backend = Backend(os.path.join(self.tmp, 'data'), sandbox=sb)
+            rows, roots = [], []
+            for key in ('initial', 'resumed'):
+                root = os.path.join(sb.drive_roots[0], 'PrivateRoot-' + key)
+                os.makedirs(root)
+                roots.append(root)
+                for name, text in (('index.js', b'other'), ('levels.json', b'font.bin' + b' ' * references.REF_MAX_FILE)):
+                    with open(os.path.join(root, name), 'wb') as fh:
+                        fh.write(text)
+                row = {'path': os.path.join(root, 'font.bin'), 'ref_key': key, 'place': 'project',
+                       'place_root': root, 'refs': {'complete': False, 'issues': ['timeout']}}
+                if key == 'initial':
+                    scan = references.ReferenceScan({key: [row]})
+                    scan.advance()
+                    row['refs'] = scan.evidence(key, row['path'])
+                rows.append(row)
+            groups = [{'files': rows}]
+            backend.dups = {'groups': groups, 'stats': {'roots': roots}}
+            baseline = json.dumps(groups, sort_keys=True)
+            bridge = Bridge(backend)
+            log = io.StringIO()
+            with redirect_stderr(log):
+                standard = real_check.follow_references(bridge, groups)
+                short = real_check.follow_references(bridge, groups, 1, include_large=True)
+                both = real_check.follow_references(bridge, groups, 2, include_large=True)
+            self.assertNotIn('larger', standard)
+            self.assertEqual((short['passes'], short['larger']['passes'], short['larger']['pending']), (1, 0, 2))
+            self.assertEqual((both['requested'], both['partial'], both['complete']), (1, 1, 0))
+            larger = both['larger']
+            self.assertEqual((larger['passes'], larger['files'], larger['complete'], larger['pending']), (1, 2, 2, 0))
+            self.assertEqual(larger['added_hits'], 2)
+            self.assertEqual(json.dumps(groups, sort_keys=True), baseline)
+            self.assertNotIn('PrivateRoot', repr(both) + log.getvalue())
+            self.assertNotIn('font.bin', repr(both) + log.getvalue())
+        finally:
+            sandbox.deactivate()
+
+    def test_reference_review_counts_only_final_snapshots_and_keeps_private_paths_out(self):
+        from panxu import sandbox
+        from panxu.api import Backend, Bridge
+        sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        sandbox.activate(sb)
+        try:
+            backend = Backend(os.path.join(self.tmp, 'data'), sandbox=sb)
+            root = os.path.join(sb.drive_roots[0], 'PrivateWorkspace')
+            os.makedirs(root)
+            for n in range(5):
+                with open(os.path.join(root, f'{n}.js'), 'w') as fh:
+                    fh.write('font.bin')
+            row = {'path': os.path.join(root, 'font.bin'), 'ref_key': 'tok', 'place': 'project', 'place_root': root,
+                   'refs': {'complete': False, 'issues': ['timeout']}}
+            backend.dups = {'groups': [{'files': [row]}], 'stats': {'roots': [root]}}
+            with patch('panxu.api.REF_MAX_FILES', 2), redirect_stderr(io.StringIO()):
+                summary = real_check.follow_references(Bridge(backend), backend.dups['groups'])
+            self.assertEqual(summary['requested'], 1)
+            self.assertEqual(summary['passes'], 3)
+            self.assertEqual(summary['files'], 5)
+            self.assertEqual(summary['hits'], 1)
+            self.assertEqual(summary['complete'], 1)
+            self.assertEqual(summary['pending'], 0)
+            self.assertNotIn('PrivateWorkspace', repr(summary))
+            with patch('panxu.api.REF_MAX_FILES', 1), redirect_stderr(io.StringIO()):
+                short = real_check.follow_references(Bridge(backend), backend.dups['groups'], max_passes=2)
+            self.assertEqual((short['passes'], short['files'], short['pending']), (2, 2, 1))
+            for limit in (0, False, -1, 241):
+                with self.assertRaises(ValueError):
+                    real_check.follow_references(Bridge(backend), backend.dups['groups'], max_passes=limit)
+        finally:
+            sandbox.deactivate()
+
+    def test_deep_read_continues_the_same_session_and_preserves_selection(self):
+        out, err = io.StringIO(), io.StringIO()
+        save = os.path.join(self.tmp, 'deep.json')
+        with redirect_stdout(out), redirect_stderr(err), patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
+            code = real_check.main(['--sandbox', os.path.join(self.tmp, 'deep'), '--save', save,
+                                    '--continue-duplicates', '--continue-references', '--large-references'])
+        self.assertIn(code, (0, 1), err.getvalue())
+        with open(save, encoding='utf-8') as fh:
+            stats = json.load(fh)['duplicates']
+        self.assertEqual(stats['deferred_files'], 0)
+        self.assertIn('reference_review', stats)
+        self.assertIn('larger', stats['reference_review'])
+        self.assertEqual(stats['initial_pending'], stats['candidates'])
+        self.assertGreater(stats['supplemental_groups'], 0)
+        self.assertIn('保持原方案勾选', out.getvalue())
+
     def test_report_on_a_simulated_pc(self):
         out, err = io.StringIO(), io.StringIO()
         save = os.path.join(self.tmp, 'base.json')

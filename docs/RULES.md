@@ -97,6 +97,13 @@
 
 新实现保留 `eligible + 分数门槛` 的单一自动勾选规则。扫描和清理都遵守用户排除目录；整目录建议不能再覆盖已由规则计入的位置。老版本目录含规则日志时只继续建议未覆盖的子目录，不删除父目录来绕过日志保留期限。
 
+## 管理员检查中的系统文件
+
+- **更新下载只解释占用。** 删除旧规则 `wu_download`。超过 24 小时不能说明一个包已经装完。仅当本次空间分析确实读到了目录时显示大小，引导用户先完成更新，再查看 Windows 存储设置。不把[更新故障排查中的重置步骤](https://support.microsoft.com/en-us/windows/deployment/updates-lifecycle/troubleshoot-problems-updating-windows)当作日常清理。
+- **诊断记录由用户决定。** 按 [Windows 错误报告存储类型](https://learn.microsoft.com/en-us/windows/win32/api/werapi/ne-werapi-report_store_types)分开待处理与归档记录，仅匹配 `ReportArchive` 中超过 7 天的 `.wer` 文件。保留 `ReportQueue`、临时目录和其他附件。按 [Windows 更新日志说明](https://learn.microsoft.com/en-us/windows/deployment/update/windows-update-logs)保留当前 CBS 日志，只列出超过 7 天、文件名为 `CbsPersist_` 加 14 位数字的 `.log` 或 `.cab`。组件维护进程运行时跳过。
+- **系统工具均不自动勾选。** [传递优化清理命令](https://learn.microsoft.com/en-us/powershell/module/deliveryoptimization/delete-deliveryoptimizationcache?view=windowsserver2025-ps)按系统范围运行，不提供逐文件选择。默认缓存目录为空、无法完整估算、与排除目录重叠或未经本轮检查时禁止运行。清理前再核对路径、大小、时间和文件标识，发生变化需重扫。估算无法反映重定向、固定项目等所有系统行为。安装日志、Gradle 离线依赖和自动化测试浏览器也需手动选择。
+- **大目录说明用途。** [驱动程序库](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/driver-store)、[Windows Installer 缓存](https://learn.microsoft.com/en-us/troubleshoot/windows-client/application-management/missing-windows-installer-cache)、[安装包缓存](https://learn.microsoft.com/en-us/visualstudio/install/disable-or-move-the-package-cache)和[恢复环境](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-recovery-environment--windows-re--technical-reference?view=windows-11)只展示实测占用，不计入预计释放。
+
 ## 2026-11-06：软件残留及系统缓存补充
 
 - 新版 Teams：微软的[缓存维护说明](https://learn.microsoft.com/en-us/troubleshoot/microsoftteams/teams-administration/clear-teams-cache)确认新版独立包的 LocalCache 路径。本规则进一步仅取 EBWebView/Default 下 Cache、Code Cache、GPUCache，保留 Cookies、Local Storage 和其他应用资料；进程 ms-teams.exe 存在时不执行。目录子项白名单依据 WebView/Chromium 的缓存用途，不能扩大为整个 LocalCache 或应用重置。

@@ -338,6 +338,11 @@ class ProtectionPolicy:
         self.excluded += [_real(p) for p in self.excluded if _real(p) != p]
         self.users_dirs = {key(ntpath.dirname(home))} if home else set()
 
+    def is_excluded(self, path: str) -> bool:
+        """Match the user's own exclusions even when looking up an earlier scan."""
+        return bool(self.excluded) and any(is_within(form, base) for form in (path, _real(path))
+                                           for base in self.excluded)
+
     def reason(self, path: str) -> str | None:
         """Why ``path`` must not be deleted, or None if allowed."""
         if not isinstance(path, str) or not _absolute(path):

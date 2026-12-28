@@ -3,10 +3,173 @@
 const assert = require('assert');
 global.window = global;
 const PX = require('../web/ui.js');
+require('../web/guide.js');
+assert.strictEqual(PX.guide.find('Ｃ 盘满了')[0].page, 'space');
+assert.strictEqual(PX.guide.find('误删')[0].page, 'history');
+assert.strictEqual(PX.guide.find('相同照片')[0].page, 'dups');
+assert.strictEqual(PX.guide.find('继续查重')[0].page, 'dups');
+assert.match(PX.guide.find('暂停比对')[0].tip, /继续比对.*续查新增/);
+assert.match(PX.guide.find('工程引用')[0].tip, /完整路径.*备份/);
+assert.match(PX.guide.find('引用补查')[0].tip, /本机.*动态加载/);
+assert.match(PX.guide.find('连续补查')[0].tip, /连续补查/);
+assert.match(PX.guide.find('Ollama')[0].tip, /本机模型/);
+assert.match(PX.guide.find('Claude')[0].tip, /手动咨询/);
+assert.strictEqual(PX.guide.find('托盘')[0].section, 'general');
+assert.strictEqual(PX.guide.find('更新包')[0].section, 'about');
+assert.match(PX.guide.find('试复核')[0].tip, /虚构副本/);
+assert.strictEqual(PX.guide.find('Gradle')[0].page, 'junk');
+assert.strictEqual(PX.guide.find('隐私')[0].page, 'settings');
+assert.strictEqual(PX.guide.find('隐私')[0].section, 'ai');
+assert.strictEqual(PX.guide.find('排除目录')[0].section, 'exclude');
+assert.strictEqual(PX.guide.find('主题')[0].section, 'general');
+assert.strictEqual(PX.guide.find('自动勾选')[0].section, 'scope');
+assert.strictEqual(PX.guide.find('', 'large')[0].page, 'large');
+assert.strictEqual(PX.guide.find('???不存在的主题').length, 0);
+assert.strictEqual(new Set(PX.guide.find('').map((t) => t.page)).size, 10);
 require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 
+PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
+PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
+  { id: 'new', available: true, selected: true }, { id: 'busy', available: true, blocked: 'in use' }]);
+assert.deepStrictEqual(PX.sel.export(), { rules: ['same'], paths: ['mine'], items: [] });
+PX.sel.restore({ rules: ['same', 'changed', 'manually-reviewed', 'vanished'], paths: ['file'] });
+PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'changed', available: true, review_changed: true, reset_pick: true },
+  { id: 'manually-reviewed', available: true, review_changed: true, reset_pick: false }]);
+assert.deepStrictEqual(PX.sel.export(), { rules: ['same', 'manually-reviewed'], paths: ['file'], items: [] });
+PX.sel.restore({});
+assert.strictEqual(PX.scoreTick({ score: 100, personal: true, account: 'Other' }, 5, true), null);
+assert.strictEqual(PX.scoreTick({ score: 100, eligible: true, review_changed: true }, 5, false), null);
+assert.strictEqual(PX.scoreTick({ score: 100, personal: true, manual_only: true }, 5, true), null);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'rule', action: 'delete', eligible: false }), false);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'rule', action: 'delete', eligible: true }), true);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'paths', action: 'recycle', hold_reason: '用途不明' }), false);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'paths', action: 'recycle', personal: true }), true);
+assert.strictEqual(PX.bulkPlanItem({ kind: 'dup', action: 'recycle', personal: true, manual_only: true }), false);
+assert.strictEqual(PX.bulkPlanItem({ action: 'disable', eligible: true }), false);
+{
+  const pending = { status: 'pending', action: 'recycle', group: 'review' };
+  assert.strictEqual(PX.planFilter({ ...pending, blocked: '已占用' }, true), 'blocked');
+  assert.strictEqual(PX.planFilter({ ...pending, group: 'info', action: 'none' }, true), 'info');
+  assert.strictEqual(PX.planFilter({ ...pending, action: 'uninstall' }, true), 'review');
+  assert.strictEqual(PX.planFilter({ ...pending, status: 'done' }, false), null);
+  assert.strictEqual(PX.planFilter({ ...pending, group: 'safe' }, false), 'review');
+  assert.strictEqual(PX.planFilter(pending, true), 'selected');
+  const items = Array.from({ length: 95 }, (_, i) => ({ ...pending, group: i < 24 ? 'safe' : i < 82 ? 'review' : 'info',
+    action: i < 82 ? 'recycle' : 'none', blocked: i === 81 ? '已占用' : null }));
+  const count = (selected) => items.reduce((by, it, i) => { by[PX.planFilter(it, selected(i))]++; return by; },
+    { selected: 0, review: 0, blocked: 0, info: 0 });
+  assert.deepStrictEqual(count((i) => i < 24), { selected: 24, review: 57, blocked: 1, info: 13 });
+  assert.deepStrictEqual(count((i) => i < 25), { selected: 25, review: 56, blocked: 1, info: 13 });
+  assert.deepStrictEqual(count(() => false), { selected: 0, review: 81, blocked: 1, info: 13 });
+}
+const cacheRule = { name: '应用缓存' }, cache = { available: true, size: 123, eligible: true };
+const ready = { visible: true, reason: '', ready: true, bulk: true, unknown: false };
+assert.deepStrictEqual(PX.junkStatus(cacheRule, cache, false), ready);
+assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, review_changed: true }, true), { ...ready, bulk: false });
+assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, held: [{}] }, true), ready);
+for (const row of [{ ...cache, scope_blocked: true }, { ...cache, running: ['app'] }, { busy_files: 1 }, { held: [{}] },
+  { unreadable: 1 }, { needs_admin: true }, { error: '未知' }, { ...cache, blocked: '重新检查' }]) {
+  const state = PX.junkStatus(cacheRule, row, false);
+  assert(state.visible && state.reason && !state.bulk && !state.ready && !state.unknown);
+}
+assert.strictEqual(PX.junkStatus({ admin: true }, cache, false).ready, false);
+assert.strictEqual(PX.junkStatus(cacheRule, { available: false, running: ['other channel'] }, false).visible, false);
+assert.strictEqual(PX.junkStatus(cacheRule, { ...cache, size: null, eligible: false }, true).unknown, true);
+const original = { path: 'source.png', mtime: 10, ai: { verdict: 'delete' } };
+const built = { ...original, path: 'b', mtime: 5, place: 'build' };
+const manual = { ...original, path: 'protected.tga', manual_reason: '工程素材' };
+const extraCopy = { ...original, path: 'copy2.png', mtime: 15 };
+const database = { ...original, path: 'state.vscdb', manual_reason: '数据库' };
+const recovery = { ...extraCopy, path: 'state.vscdb.BACKUP', manual_reason: '备份' };
+assert.strictEqual(PX.duplicateKind({ files: [database, recovery] }), 'caution');
+assert.strictEqual(PX.copyPlanNote({ keeps: ['D:\\data\\notes.db'], paths: ['D:\\data\\notes.db.bak'] }),
+  '保留「notes.db」，确认后移走「notes.db.bak」');
+assert.strictEqual(PX.copyPlanNote({ keep: 'D:\\images\\shot.png', paths: ['E:\\images\\shot.png'] }),
+  '保留「D:\\images\\shot.png」，确认后移走「E:\\images\\shot.png」');
+assert.strictEqual(PX.copyPlanNote({ keeps: [], paths: ['only'], why: '全部移到回收站' }), '全部移到回收站');
+assert.match(PX.copyPlanNote({ keeps: ['one'], paths: ['x', 'y'] }), /等 2 份/);
+assert.match(PX.copyPlanNote({ keeps: ['a'.repeat(110)], paths: ['x'] }), /展开核对完整路径/);
+assert.deepStrictEqual([...PX.copyWarnings([database, recovery], new Set([recovery.path]))], [[recovery.path, '备份']]);
+assert.strictEqual(PX.copyWarnings([original, extraCopy], new Set([extraCopy.path])).size, 0);
+assert.match(PX.copyWarnings([original, built], new Set([original.path])).get(original.path), /不再保留独立/);
+assert.match(PX.copyWarnings([{ path: 'D:\\原件.png' }, { path: 'E:\\备件.png' }], new Set(['D:\\原件.png'])).get('D:\\原件.png'), /不同磁盘/);
+for (const byAI of [false, true]) {
+  assert.deepStrictEqual(PX.bulkCopies([database, recovery], 'newest', byAI), []);
+  assert.deepStrictEqual(PX.bulkCopies([original, recovery], 'oldest', byAI), []);
+}
+const listed = { children: [{ path: 'D:\\here', size: 2 }], files: [] };
+const found = { items: [{ path: 'C:\\demo', size: 17 }, { path: 'C:\\demo\\files', size: 8 },
+  { path: 'C:\\demo2', size: 21 }, { path: 'D:\\protected', size: 64, blocked: 'protected' }] };
+const picks = new Set([listed.children[0].path, ...found.items.map((x) => x.path)]);
+assert.deepStrictEqual(PX.spaceSelection(listed, found, true, picks), {
+  paths: ['C:\\demo', 'C:\\demo\\files', 'C:\\demo2'], targets: ['C:\\demo', 'C:\\demo2'], bytes: 38 });
+assert.deepStrictEqual(PX.spaceSelection(listed, null, true, picks), { paths: [], targets: [], bytes: 0 });
+assert.deepStrictEqual(PX.spaceSelection(listed, found, false, picks), {
+  paths: ['D:\\here'], targets: ['D:\\here'], bytes: 2 });
+const copyGroups = [{ files: [original, extraCopy] }, { files: [manual, built] }];
+assert.deepStrictEqual(PX.reviewableFindings([{ id: 'empty', kind: 'empty_folders', files: [original] },
+  { id: 'files', files: [original, { path: 'private', account: 'guest' }, { path: 'skip', blocked: 'excluded' }] }]),
+[{ id: 'files', files: [original] }]);
+const namedFile = { name: '最终版.docx', path: 'E:\\文档\\最终版.docx' };
+const namedCopy = { name: '最终版 - 副本.docx', path: 'E:\\存档\\最终版 - 副本.docx',
+  note: '和「最终版.docx」内容完全相同', ai: { reason: '保留最终版.docx' } };
+assert(PX.matchesFilePath(namedFile, '最终版.DOCX'));
+assert(PX.matchesFilePath(namedCopy, 'e:/存档'));
+assert(!PX.matchesFilePath(namedCopy, '最终版.docx'));
+assert(PX.matchesFilePath(namedCopy, ''));
+const readyForReview = { files: [original, { path: 'inside', place: 'project' }] };
+assert.deepStrictEqual(PX.duplicateReviewGroups([readyForReview, { files: [original, built] },
+  { files: [original, { place: 'project', blocked: 'protected' }] }, { files: [original, extraCopy] }]), [readyForReview]);
+const beforeScan = { groups: [{ content_id: 'same', files: [original, extraCopy, built] }] };
+for (const newer of [{ manual_reason: '发现配套文件' }, { refs: { count: 1 } }, { refs: { complete: false } },
+  { place: 'program' }, { blocked: '受保护' }]) {
+  const changed = { groups: [{ content_id: 'same', files: [original, { ...extraCopy, ...newer }, built] }] };
+  const picked = new Set([original.path]);
+  assert.strictEqual(PX.reconcileCopies(beforeScan, changed, picked), 1);
+  assert.strictEqual(picked.size, 0);
+  assert.strictEqual(PX.reconcileCopies(changed, changed, new Set([original.path])), 0);
+}
+const priorTicks = new Set([original.path, extraCopy.path, 'other']);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ content_id: 'same', files: [built, original, extraCopy] }] }, priorTicks), 0);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ content_id: 'same', files: [original, extraCopy] }] }, priorTicks), 2);
+assert.deepStrictEqual([...priorTicks], ['other']);
+priorTicks.add(original.path);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [{ ...beforeScan.groups[0], content_id: 'changed' }] }, priorTicks), 1);
+assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set(), 'oldest'), [extraCopy]);
+assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set([original.path]), 'oldest'), []);
+assert.deepStrictEqual(PX.suggestCopies(copyGroups, new Set([original.path]), 'oldest', true), []);
+const folderRows = [{ verdict: 'clean' }, { verdict: 'keep' }, { verdict: 'review', expanded: true },
+  { verdict: 'review' }, { verdict: 'clean', blocked: 'protected' }, { verdict: 'unknown' }].map((s, path) => ({ ...s, path }));
+assert.deepStrictEqual(PX.actionableFolders(folderRows, new Set(folderRows.map((s) => s.path))), [folderRows[0], folderRows[3]]);
+for (const byAI of [true, false]) {
+  for (const place of ['build', 'program', 'project', 'near']) {
+    assert.deepStrictEqual(PX.bulkCopies([original, { ...built, place }], 'oldest', byAI), []);
+    assert.deepStrictEqual(PX.bulkCopies([original, extraCopy, { ...built, place }], 'oldest', byAI), [extraCopy]);
+  }
+  assert.deepStrictEqual(PX.bulkCopies([original, built, extraCopy], 'oldest', byAI), [extraCopy]);
+  assert.deepStrictEqual(PX.bulkCopies([manual, built], 'oldest', byAI), []);
+  assert.deepStrictEqual(PX.bulkCopies([original, extraCopy], 'newest', byAI), [original]);
+}
+
 // Moving to the bin and later emptying it must not count the same bytes twice.
+const impact = PX.planImpact([{ action: 'recycle', size: 700 }, { action: 'delete', size: 250 },
+  { action: 'delete', rule: 'component_store', size: 0 }, { action: 'disable' }, { action: 'service' },
+  { action: 'uninstall', size: 300 }, { action: 'none', size: 900 }, { action: 'delete', size: 150, blocked: 'in use' },
+  { action: 'delete', size: 900, status: 'done' }]);
+assert.deepStrictEqual(impact, { direct: 250, directCount: 2, unmeasured: 1, bin: 700, binCount: 1, changes: 2 });
+assert.strictEqual(PX.directEstimate(impact), '250 B + 未知');
+assert.strictEqual(PX.directEstimate(PX.planImpact([{ action: 'delete', rule: 'component_store' }])), '无法估算');
+assert.match(PX.completedImpact({ deleted: { bytes: 800 }, permanent: { bytes: 50 }, recycled: { bytes: 200 } }),
+  /直接释放 850 B.*回收站 200 B.*尚未释放/);
+assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释放'));
+const uncertainReceipt = PX.completedImpact({ unconfirmed: { count: 2, bytes: 300 } });
+assert.match(uncertainReceipt, /2 项还原状态待核实/);
+assert.doesNotMatch(uncertainReceipt, /直接释放|移入回收站/);
+const mixedBin = { kind: 'recycle', freed: 800, details: { permanent_bytes: 50, unconfirmed_bytes: 300 } };
+assert.strictEqual(PX.historyReleased(mixedBin), 50);
+assert.strictEqual(PX.historyBinned(mixedBin), 450);
+assert.strictEqual(PX.historyBinned({ ...mixedBin, state: 'interrupted' }), 0);
 const history = [{ kind: 'recycle', freed: 100 }, { kind: 'junk', freed: 95 },
   { kind: 'recycle', freed: 80, details: { permanent_bytes: 20 } }];
 assert.strictEqual(history.reduce((n, row) => n + PX.historyReleased(row), 0), 115);
@@ -18,6 +181,16 @@ assert.match(PX.recycleSummary({ ...bin, remaining: [54, 1], measured: false, fr
 
 // Home-only defaults migrate without changing standalone tools; an empty disk selection stays empty.
 const homeDisks = [{ root: 'C:\\', fixed: true, system: true }, { root: 'D:\\', fixed: true }, { root: 'F:\\', removable: true }];
+const savedOptions = Object.freeze({ use_ai: true, selected_drives: ['D:\\'], duplicates: false });
+assert.deepStrictEqual(PX.runOptions(savedOptions, true), { ...savedOptions, use_ai: false });
+assert.strictEqual(PX.runOptions(savedOptions, false, false).use_ai, false);
+assert.strictEqual(PX.runOptions(savedOptions).use_ai, true);
+const unit = 1024 ** 3;
+const twoDrives = [{ ...homeDisks[0], total: 50 * unit, free: 7 * unit }, { ...homeDisks[1], total: 900 * unit, free: 80 * unit }];
+assert.match(PX.spaceAdvice(twoDrives).title, /C: 空间告急/);
+assert.match(PX.spaceAdvice(twoDrives.slice(1)).title, /D: 空间紧张/);
+assert.strictEqual(PX.spaceAdvice([]).page, 'mine');
+assert.match(PX.spaceAdvice([{}]).title, /暂无/);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks), ['C:\\', 'D:\\']);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { other_drives: false }), ['C:\\']);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { selected_drives: ['d:/', 'F:\\', 'X:\\'] }), ['D:\\', 'F:\\']);
@@ -41,11 +214,230 @@ assert.strictEqual(partial.find((r) => r.page === 'mine').status, '部分完成'
 assert.strictEqual(partial.find((r) => r.page === 'dups').status, '部分完成');
 assert.match(partial.find((r) => r.page === 'dups').note, /同一磁盘/);
 const refs = { references_complete: false, reference_completed: 7, reference_locations: 12 };
+const testDrives = [{ root: 'C:\\', fixed: true, system: true }, { root: 'E:/', fixed: true }, { root: 'F:', fixed: false }];
+assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: ['e:\\', 'c:'] }), ['C:\\', 'E:/']);
+assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { other_drives: false }), ['C:\\']);
+assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: [] }), []);
+assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: ['e:/folder/', 'f:\\'] }), ['F:']);
+const aiReady = (preset, model, features, extras = {}) => PX.checkupAIReady({
+  settings: { ai: { preset, model } }, presets: [{ id: preset, ...features }], ...extras });
+assert.strictEqual(aiReady('chatgpt', 'model', { needs_key: false, requires_login: true }, { has_key: true }), false);
+assert.strictEqual(aiReady('chatgpt', 'model', { requires_login: true }, { has_login: true }), true);
+assert.strictEqual(aiReady('chatgpt', '  ', { requires_login: true }, { has_login: true }), false);
+assert.strictEqual(aiReady('lmstudio', 'local', { needs_key: false, local: true }), true);
+assert.strictEqual(aiReady('custom', 'model', {}), false);
+assert.match(PX.fileRiskNote({ place: 'program', ai: { verdict: 'delete' } }), /保留/);
+assert.match(PX.fileRiskNote({ refs: { complete: false } }), /动态加载/);
+assert.match(PX.fileRiskNote({ refs: { complete: true, count: 1 } }), /同名引用/);
+assert.strictEqual(PX.fileRiskNote({}), '');
+{
+  const original = { ...refs, scan_id: 'original', groups: 7, deferred_files: 'private.txt', wasted: 16 * 1024 ** 2,
+    roots: ['E:\\private.txt'], read_errors: -1, read_issue_counts: { 'private.txt': 1 } };
+  const plan = { coverage: { duplicates: original, space: { files: 365, denied: Infinity, errors: ['private.txt'] } } };
+  const tool = { stats: { ...original, scan_id: 'standalone', reference_completed: 4 }, groups: [{ path: 'private.txt' }] };
+  const previous = PX.dupReferences;
+  PX.dupReferences = { progress: (id) => id === 'original' ? { complete: 2, partial: 1, waiting: 2 } : null };
+  const text = PX.inquirySummary(plan, tool);
+  assert.match(text, /已统计文件数 365/);
+  assert.match(text, /组数 7 组/);
+  assert.match(text, /查完的位置数 9/);
+  assert.match(text, /可继续补查的位置数 2/);
+  assert.match(PX.referenceNote(original), /补查后.*9 \/ 12.*2 个可继续/);
+  assert.doesNotMatch(text, /original|standalone|private|Infinity|读取异常数|待比对候选文件数/);
+  const impact = { direct: 2048, directCount: 2, bin: 'private.txt', binCount: 1, unmeasured: -2, changes: 'private.txt' };
+  const draft = PX.inquirySummary(plan, tool, impact);
+  assert.match(draft, /永久清理项数 2.*\n.*2 KB/);
+  assert.match(draft, /不会立即释放空间/);
+  assert.doesNotMatch(draft, /private|无法估算|系统设置变更数/);
+  assert.match(PX.inquirySummary(null, tool), /查完的位置数 4/);
+  assert.doesNotMatch(PX.inquirySummary({ coverage: {} }, tool), /工程引用/);
+  original.superseded = true;
+  assert.match(PX.inquirySummary(plan, tool), /查完的位置数 4/);
+  assert.doesNotMatch(PX.inquirySummary(plan, null), /工程引用/);
+  assert.match(PX.referenceNote(original), /7 \/ 12/);
+  PX.dupReferences = previous;
+}
+assert.deepStrictEqual(PX.comparisonRatio({ candidates: 10001, checked_files: 10000 }).text, '99%');
+assert.strictEqual(PX.comparisonRatio({ candidates: 10001, checked_files: 1 }).text, '<1%');
+assert.strictEqual(PX.comparisonRatio({ candidates: 100, checked_files: 100 }).text, '100%');
+assert.strictEqual(PX.comparisonRatio({ candidates: 0, checked_files: 0 }), null);
+assert.strictEqual(PX.comparisonRatio({ candidates: 6, checked_files: 9 }), null);
+const diagnostic = { read_errors: 8, candidate_errors: 1, checked_files: 10,
+  read_issue_counts: { 'identity:mtime': 6, 'directory:denied': 1, 'sample:missing': 1 } };
+assert.strictEqual(PX.readIssues(diagnostic).length, 3);
+assert.strictEqual(PX.duplicateSkips(diagnostic), '查重跳过 8 处（含 1 个候选）');
+assert.strictEqual(PX.duplicateSkips({ read_errors: 7 }), '查重跳过 7 处');
+assert.strictEqual(PX.duplicateSkips({ read_errors: 1, candidate_errors: 1 }), '查重跳过 1 个候选');
+assert.strictEqual(PX.duplicateSkips({ read_errors: 0 }), '');
+assert.deepStrictEqual(PX.readIssueTotals(diagnostic), { before: 7, during: 1, changed: 1 });
+assert.strictEqual(PX.readIssueTotals({ ...diagnostic, read_errors: 9 }), null);
+assert.strictEqual(PX.readIssueTotals({}), null);
+assert.deepStrictEqual(PX.readIssueTotals({ read_errors: 10,
+  read_issue_counts: { 'directory:denied': 1, 'full:replaced': 4, 'sample:size': 2, 'full:denied': 3 } }),
+{ before: 1, during: 9, changed: 6 });
+assert.strictEqual(PX.protectedBuildNote({}), '');
+assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { unity: 3, cargo: 2, external_cargo: 1, other: 4 } }),
+  '3 个 Unity 工程缓存、3 个 Rust 构建目录');
+assert.strictEqual(PX.protectedBuildNote({ managed_build_counts: { unity: 'unknown', cargo: -1 } }), '');
+assert.match(PX.duplicateLimits(diagnostic), /修改时间不一致 6 处.*拒绝访问 1 处/);
+assert.doesNotMatch(PX.duplicateLimits(diagnostic), /已不存在/);
+assert.match(PX.duplicateLimits({ truncated: true, hash_limit: 16 * 1024 ** 3, deferred_files: 1238 }),
+  /16\.0 GB.*1,238 个候选/);
+assert.match(PX.duplicateLimits({ read_errors: 2 }), /2 处无法读取/);
+assert.strictEqual(PX.duplicateLimits({ truncated: false }), '');
+assert.match(PX.checkupCoverage({ coverage: { space: { files: 200, denied: 2, cloud_files: 3, incomplete: true } } })
+  .find((r) => r.page === 'space').note, /200 个文件.*2 处无法读取.*3 个云端/);
+assert.strictEqual(PX.checkupCoverage({ coverage: { duplicates: { read_errors: 2 } } })
+  .find((r) => r.page === 'dups').status, '部分完成');
 const refRow = PX.checkupCoverage({ coverage: { duplicates: refs } }).find((r) => r.page === 'dups');
 assert.strictEqual(refRow.status, '部分完成');
 assert.match(refRow.note, /工程引用.*7 \/ 12/);
 assert.match(PX.referenceNote({ references_complete: false }), /未核对完/);
 assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
+{
+  const pace = PX.referencePace(1000);
+  const p = { total: 177, done: 176, searched: 270000, steps: 300000 };
+  assert.strictEqual(pace(p, 1000), '本次用时 0:00');
+  assert.match(pace({ ...p, searched: 270120 }, 11000), /近 10 秒新查阅 120 个文件/);
+  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 26000), /近 15 秒新检查 31 个目录或文件/);
+  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 41000), /近 15 秒暂无新计数/);
+  assert.strictEqual(pace({ searched: 3, steps: 4 }, 3724000), '本次用时 1:02:03');
+}
+const skippedRef = { ref_key: 'session', place_root: 'D:\\code', refs: { complete: false, issues: ['timeout', 'large'] } };
+assert(PX.canReviewRefs(skippedRef));
+assert(PX.canReviewRefs({ ...skippedRef, refs: { complete: false, issues: ['location_limit'] } }));
+const locationReview = PX.reviewLocations([{ files: [skippedRef, { ...skippedRef, blocked: '排除' }] },
+  { files: [{ ...skippedRef, ref_key: 'other', account: 'other' }] }]);
+assert.strictEqual(locationReview.length, 2);
+assert.strictEqual(locationReview[0].files.length, 2);
+assert.strictEqual(locationReview[0].file, skippedRef);
+assert.strictEqual(PX.referenceAction(null, false), 'start');
+assert.strictEqual(PX.referenceAction({ finished: false }, true), 'resume');
+assert.strictEqual(PX.referenceAction({ finished: false }, false), 'restart');
+assert.strictEqual(PX.referenceAction({ finished: true, complete: false }, true), 'report');
+assert.strictEqual(PX.referenceAction({ finished: true, complete: true }, false), 'report');
+assert(!locationReview[1].file);
+assert(!PX.canReviewRefs({ ...skippedRef, account: 'other' }));
+assert(!PX.canReviewRefs({ ...skippedRef, blocked: '已排除' }));
+assert(!PX.canReviewRefs({ ...skippedRef, ref_key: undefined }));
+assert(!PX.canReviewRefs({ ...skippedRef, refs: { complete: false, issues: ['excluded', 'large'] } }));
+assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MiB/);
+{
+  const one = { ref_key: 'exclude', place_root: 'D:\\demo', refs: { complete: false, issues: ['excluded'],
+    exclusions: ['dot_path', 'managed_path'] } };
+  const rows = PX.reviewLocations([{ files: [one, { ...one }] }]);
+  assert.match(PX.referenceGaps(rows[0]), /点号.*管理/);
+  assert.match(PX.referenceBoundaryHint('dot_path'), /跳过/);
+  assert.deepStrictEqual(PX.referenceReview(rows).causes.map((c) => c.code).sort(), ['dot_path', 'managed_path']);
+  const reports = new Map([['exclude', { finished: true, copies: { a: { issues: ['excluded'],
+    exclusions: ['excluded_path'] } } }]]);
+  assert.deepStrictEqual(PX.referenceReview(rows, reports).causes.map((c) => c.code), ['excluded_path']);
+  assert.strictEqual(PX.canReviewRefs(one), false);
+}
+{
+  const loc = (key, issues) => ({ ref_key: key, place_root: 'D:\\' + key, refs: { complete: false, issues } });
+  const limited = loc('assets', ['large', 'excluded']);
+  const rows = PX.reviewLocations([{ files: [limited, { ...limited }, loc('locked', ['link'])] }]);
+  const fixed = PX.referenceReview(rows);
+  assert.deepStrictEqual(fixed.ready, []);
+  assert.strictEqual(fixed.skipped.length, 2);
+  assert.match(fixed.hint, /跳过.*查看原因/);
+  assert.doesNotMatch(fixed.hint, /补查|可以继续/);
+  assert.deepStrictEqual(Object.fromEntries(fixed.causes.map((c) => [c.code, c.rows.length])),
+    { large: 1, excluded: 1, link: 1 }, 'one location may have several gaps, never count copies twice');
+  const more = PX.reviewLocations([{ files: [skippedRef, loc('full', ['timeout']), loc('ended', ['budget']),
+    loc('stale', ['timeout']), loc('unavailable', ['unreadable']), loc('other', ['budget'])] }]);
+  const reports = new Map([['full', { complete: true, finished: true, copies: {} }],
+    ['ended', { complete: false, finished: true, copies: { a: { issues: ['large'] }, b: { issues: ['large'] } } }],
+    ['stale', { complete: false, finished: false, copies: {} }]]);
+  const batch = PX.referenceReview(more, reports, new Set(['unavailable']), ['session']);
+  assert.deepStrictEqual(batch.ready.map((r) => r.key).sort(), ['other', 'stale']);
+  assert.strictEqual(batch.resuming.length, 1);
+  assert.strictEqual(batch.complete, 1);
+  assert.strictEqual(batch.skipped.length, 2);
+  assert.match(batch.hint, /继续/);
+  assert.deepStrictEqual(batch.causes.map((c) => c.code).sort(), ['large', 'unavailable']);
+  assert.deepStrictEqual(batch.larger.map((r) => r.key), ['ended']);
+  const large = { ...limited, refs: { ...limited.refs, inventory: 'local' } };
+  const only = PX.reviewLocations([{ files: [large] }]);
+  assert(PX.canReviewLarge(large));
+  assert(!PX.canReviewLarge({ ...large, account: 'other' }));
+  assert(!PX.canReviewLarge({ ...large, blocked: '已排除' }));
+  assert(!PX.canReviewLarge({ ...large, refs: { ...large.refs, issues: ['oversized'] } }));
+  assert.match(PX.referenceReview(only).hint, /可另查较大文本/);
+  const largeReports = new Map([['assets', { finished: false, large_only: true, copies: {} }]]);
+  assert.strictEqual(PX.referenceReview(only, largeReports, new Set(), ['assets']).resuming.length, 1);
+  assert.strictEqual(PX.referenceReview(only, largeReports).larger.length, 1);
+  largeReports.set('assets', { finished: true, large_only: true, copies: { a: { issues: ['excluded'] } } });
+  assert.strictEqual(PX.referenceReview(only, largeReports).larger.length, 0);
+  assert.match(PX.referenceReview(only, largeReports).hint, /跳过项.*查看原因/);
+  assert.match(PX.referenceReview(more).hint, /6 个位置可补查/);
+  assert.match(PX.referenceReview(more.filter((r) => r.key === 'full'), reports).hint, /已补查.*查看报告/);
+  const tally = PX.referenceBreakdown({ reference_completed: 7, reference_locations: 13 }, batch);
+  assert.strictEqual(tally.total, 13);
+  assert.strictEqual(tally.full, true);
+  assert.deepStrictEqual(tally.counts.map(([, , n]) => n), [8, 1, 2, 2]);
+  assert.strictEqual(PX.referenceBreakdown({ reference_completed: 7, reference_locations: 14 }, batch).total, 6);
+  const filtered = PX.filterReferenceRows(more, batch.ready, ' d:/STALE ');
+  assert.deepStrictEqual(filtered.shown.map((r) => r.key), ['stale']);
+  assert.deepStrictEqual(filtered.actionable, filtered.shown);
+  assert.strictEqual(PX.filterReferenceRows(more, batch.ready, 'ended').actionable.length, 0);
+  assert.strictEqual(PX.filterReferenceRows(more, batch.ready, 'missing').shown.length, 0);
+}
+assert.strictEqual(PX.duplicateBuckets([{ files: [skippedRef] }], new Set()).refs.length, 1);
+const partialDups = { candidates: 9002, checked_files: 2560, deferred_files: 6440, candidate_errors: 2, paused: true,
+  hash_limit: 16 * 1024 ** 3, read_upper_bytes: 160 * 1024 ** 3, continuation_id: 'one' };
+assert.match(PX.duplicateCoverage(partialDups), /已核对 2,560.*待比对 6,440.*2 个/);
+assert.strictEqual(PX.duplicateAdditions({}), '');
+assert.strictEqual(PX.duplicateAdditions({ added_groups: 55, supplemental_groups: 59 }), '续查累计新增 59 组，本轮新增 55 组');
+assert.strictEqual(PX.duplicateAdditions({ added_groups: 0 }), '续查新增 0 组');
+assert.doesNotMatch(PX.duplicateLimits(partialDups), /读取上限/);
+assert.match(PX.duplicateLimits(partialDups), /已暂停/);
+const dupsRow = (stats, active = false) => PX.checkupCoverage({ coverage: { duplicates: stats } }, active).find((r) => r.page === 'dups');
+assert.strictEqual(dupsRow(partialDups, true).status, '正在比对');
+assert.doesNotMatch(dupsRow(partialDups, true).note, /已暂停/);
+assert.strictEqual(dupsRow(partialDups).note.match(/6,440/g).length, 1);
+assert.match(dupsRow({ ...partialDups, superseded: true }).note, /工具页已重新查找/);
+const readFail = { candidates: 8, checked_files: 6, candidate_errors: 2, read_errors: 2 };
+assert.strictEqual(dupsRow(readFail).status, '部分完成');
+assert.doesNotMatch(dupsRow(readFail).note, /2 处/);
+assert.match(dupsRow({ ...readFail, read_errors: 5 }).note, /2 个已变化.*3 处/);
+assert.strictEqual(PX.duplicateKind({ files: [original, extraCopy] }), 'loose');
+assert.strictEqual(PX.duplicateKind({ files: [built, original] }), 'mixed');
+assert.strictEqual(PX.duplicateKind({ files: [built, { place: 'project' }] }), 'project');
+assert.strictEqual(PX.duplicateKind({ files: [{ place: 'program' }, { place: 'program' }] }), 'program');
+assert.strictEqual(PX.duplicateKind({ files: [manual, original] }), 'caution');
+assert.strictEqual(PX.duplicateKind({ files: [original, { blocked: '受保护' }] }), 'caution');
+assert(PX.acrossDrives({ files: [{ path: 'C:\\a' }, { path: 'E:\\a' }] }));
+assert(!PX.acrossDrives({ files: [{ path: 'C:\\a' }, { path: 'c:\\b' }] }));
+assert(PX.acrossDrives({ files: [{ path: 'C:\\a' }, { path: '\\\\archive\\backups\\a' }] }));
+assert(PX.acrossDrives({ files: [{ path: '\\\\archive\\work\\a' }, { path: '\\\\archive\\backups\\a' }] }));
+assert(!PX.acrossDrives({ files: [{ path: '\\\\archive\\Work\\a' }, { path: '//ARCHIVE/work/b' }] }));
+const across = { files: [{ path: 'C:\\X.zip' }, { path: 'D:\\copy.zip' }], continued: true };
+assert.deepStrictEqual(PX.bulkCopies(across.files, 'oldest'), []);
+assert.strictEqual(PX.bulkPlanItem({ personal: true, action: 'recycle', dup_files: across.files }), false);
+assert.strictEqual(PX.scoreTick({ score: 100, personal: true, dup_files: across.files }, 5, true), null);
+const buckets = PX.duplicateBuckets([across, { files: [manual, built] }, { files: [built, built] }], new Set(['D:\\copy.zip']));
+assert.deepStrictEqual([buckets.all.length, buckets.loose.length, buckets.caution.length, buckets.build.length], [3, 1, 1, 1]);
+assert.deepStrictEqual(buckets.cross, buckets.continued);
+assert.deepStrictEqual(buckets.selected, [across]);
+assert.deepStrictEqual(PX.duplicatePageCopies(across.files, '', new Set(['D:\\copy.zip']), true)[0], across.files[1]);
+assert.deepStrictEqual(PX.duplicatePageCopies(across.files, 'x.zip', new Set(['D:\\copy.zip']), true)[0], across.files[0]);
+const longGroup = [...Array.from({ length: 13 }, (_, i) => ({ path: 'C:\\copies\\photo-' + i })), { path: 'D:\\backup\\photo-0' }];
+const shownCopies = PX.duplicatePageCopies(longGroup, '', new Set(), false);
+assert.strictEqual(shownCopies[1], longGroup.at(-1));
+assert.strictEqual(longGroup[1].path, 'C:\\copies\\photo-1');
+assert.deepStrictEqual(new Set(shownCopies), new Set(longGroup));
+assert.strictEqual(PX.duplicatePageCopies(longGroup, 'photo-11', new Set(), false)[0], longGroup[11]);
+assert.strictEqual(PX.duplicatePageCopies(longGroup, '', new Set([longGroup[8].path]), true)[0], longGroup[8]);
+assert.strictEqual(PX.duplicateProgress({ phase: 'refs', done: 1, total: 2 }, 0.99, true).references, true);
+const absent = new Set([original.path, 'unrelated']);
+assert.strictEqual(PX.reconcileCopies(beforeScan, { groups: [] }, absent), 1);
+assert.deepStrictEqual([...absent], ['unrelated']);
+const resumed = PX.duplicateProgress({ phase: 'full', completed_files: 945, total_files: 5540,
+  bytes_done: 3 * 1024 ** 3, confirmed: 130 }, 0, true);
+assert.match(resumed.text, /945.*5,540.*130 组.*3\.0 GB/);
+assert(Math.abs(resumed.fraction - 945 / 5540) < 0.001);
 const largeDup = PX.duplicateProgress({ phase: 'full', bytes_done: 3 * 1024 ** 3, bytes_total: 4 * 1024 ** 3 });
 const quickDup = PX.duplicateProgress({ phase: 'quick', done: 2, total: 5 }, largeDup.fraction);
 assert.strictEqual(quickDup.fraction, largeDup.fraction);
@@ -241,6 +633,10 @@ assert.match(PX.navMark('junk', nav)[1], /建议清理 4.0 GB/);
 assert.match(PX.navMark('junk', nav, 1024)[1], /已选 1 KB/);
 assert.strictEqual(PX.navMark('mine', { size: 2 * 1024 ** 3, count: 4 })[2], '');
 assert.strictEqual(PX.navMark('dups', { size: 10, count: 0 })[0], true);
+assert.strictEqual(PX.navMark('dups', { size: 8 * 1024 ** 3, count: 2456 })[0], '2,456 组');
+assert.strictEqual(PX.navMark('dups', { pending: 1, count: 0, can_continue: true })[0], '可续查');
+assert.strictEqual(PX.navMark('dups', { pending: 1, count: 0 })[0], '待复查');
+assert.strictEqual(PX.navMark('dups', { count: 0, incomplete: true })[0], '有遗漏');
 assert.strictEqual(PX.navMark('startup', { count: 2 })[0], '2 项');
 assert.strictEqual(PX.navMark('space', { size: 0 })[0], true);
 // Elevation is another process: explicit shared choices must survive its UI initialization.
@@ -273,6 +669,27 @@ assert.deepStrictEqual(PX.driveHealth({ total: 500 * GB, free: 6 * GB, system: t
 assert.deepStrictEqual(PX.driveHealth({ total: 1000 * GB, free: 90 * GB, system: false }), ['tight', '空间紧张', 'warn']);
 assert.deepStrictEqual(PX.driveHealth({ total: 1000 * GB, free: 40 * GB, system: false }), ['crit', '空间告急', 'bad']);
 
-Promise.resolve(aiStatusDone).then(() => {
+async function earlyCancellation() {
+  const line = {}, button = {}, calls = [];
+  const pending = PX.cancelOnStart(line, '正在停止', async (id) => { calls.push(id); return true; });
+  assert.strictEqual(await pending.stop(button), false);
+  assert.strictEqual(button.disabled, true);
+  assert.strictEqual(line.textContent, '正在停止');
+  assert.deepStrictEqual(calls, []);
+  await pending.started('one');
+  await pending.stop(button);
+  assert.deepStrictEqual(calls, ['one']);
+  const retry = PX.cancelOnStart(line, '正在停止', async (id) => {
+    if (calls.push(id) === 2) throw Error('offline');
+    return false;
+  });
+  await retry.started('two');
+  await retry.stop(button);
+  assert.strictEqual(button.disabled, false);
+  await retry.stop(button);
+  assert.match(line.textContent, /任务已结束/);
+  assert.deepStrictEqual(calls, ['one', 'two', 'two']);
+}
+Promise.all([aiStatusDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

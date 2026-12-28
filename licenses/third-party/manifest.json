@@ -1,7 +1,7 @@
 {
-  "schema_version": 1,
-  "checked_at": "2026-11-02",
-  "scope": "Installed build dependencies and existing Windows portable package; license inventory, not a legal compliance guarantee.",
+  "schema_version": 2,
+  "checked_at": "2026-12-28",
+  "scope": "PanXu 2.6.0 Windows x64 installer and portable package. The native inventory describes the staged application. Build dependencies, unbundled runtime and reference material are separately identified.",
   "components": [
     {
       "name": "pywebview",
@@ -54,9 +54,9 @@
     },
     {
       "name": "typing_extensions",
-      "version": "4.15.0",
+      "version": "4.16.0",
       "delivery": "bundled",
-      "official_url": "https://pypi.org/project/typing_extensions/4.15.0/",
+      "official_url": "https://pypi.org/project/typing_extensions/4.16.0/",
       "license_expression": "PSF-2.0"
     },
     {
@@ -129,6 +129,27 @@
       "official_url": "https://github.com/jtushman/proxy_tools",
       "license_expression": "BSD-2-Clause style upstream text; installed metadata says MIT",
       "note": "Preserve upstream LICENSE verbatim, including its unusual trailing text; installed source header attributes Armin Ronacher and Jonathan Tushman."
+    },
+    {
+      "name": "PyJWT",
+      "version": "2.15.1",
+      "delivery": "bundled",
+      "official_url": "https://pypi.org/project/PyJWT/2.15.1/",
+      "license_expression": "MIT"
+    },
+    {
+      "name": "cryptography",
+      "version": "50.0.2",
+      "delivery": "bundled",
+      "official_url": "https://pypi.org/project/cryptography/50.0.2/",
+      "license_expression": "Apache-2.0 OR BSD-3-Clause"
+    },
+    {
+      "name": "NSIS",
+      "version": "3.13",
+      "delivery": "installer-stub-and-plugins",
+      "official_url": "https://nsis.sourceforge.io/License",
+      "license_expression": "Zlib (including the selected zlib compression module)"
     }
   ],
   "files": [
@@ -261,15 +282,15 @@
     {
       "path": "licenses/third-party/typing_extensions/LICENSE",
       "component": "typing_extensions",
-      "version": "4.15.0",
+      "version": "4.16.0",
       "kind": "license",
       "bytes": 13936,
       "sha256": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf",
       "source": {
         "type": "installed_distribution",
         "distribution": "typing_extensions",
-        "relative_path": "typing_extensions-4.15.0.dist-info/licenses/LICENSE",
-        "official_url": "https://pypi.org/project/typing_extensions/4.15.0/"
+        "relative_path": "typing_extensions-4.16.0.dist-info/licenses/LICENSE",
+        "official_url": "https://pypi.org/project/typing_extensions/4.16.0/"
       }
     },
     {
@@ -887,6 +908,89 @@
         "type": "official_licensing_page_verbatim_html",
         "url": "https://sqlite.org/copyright.html"
       }
+    },
+    {
+      "path": "licenses/third-party/pyjwt/AUTHORS.rst",
+      "component": "PyJWT",
+      "version": "2.15.1",
+      "kind": "notice",
+      "bytes": 322,
+      "sha256": "925ce43461029eedbf558ec0b7cf7fc4b045def5120ebb97937c70814071cf07",
+      "source": {
+        "type": "installed_distribution",
+        "distribution": "PyJWT",
+        "relative_path": "pyjwt-2.15.1.dist-info/licenses/AUTHORS.rst",
+        "official_url": "https://pypi.org/project/PyJWT/2.15.1/"
+      }
+    },
+    {
+      "path": "licenses/third-party/pyjwt/LICENSE",
+      "component": "PyJWT",
+      "version": "2.15.1",
+      "kind": "license",
+      "bytes": 1085,
+      "sha256": "797a7a20231d4c433e9f1911db1731d06b5828b98f499819a034f7c0f56f5ce5",
+      "source": {
+        "type": "installed_distribution",
+        "distribution": "PyJWT",
+        "relative_path": "pyjwt-2.15.1.dist-info/licenses/LICENSE",
+        "official_url": "https://pypi.org/project/PyJWT/2.15.1/"
+      }
+    },
+    {
+      "path": "licenses/third-party/cryptography/LICENSE",
+      "component": "cryptography",
+      "version": "50.0.2",
+      "kind": "license",
+      "bytes": 197,
+      "sha256": "3e0c7c091a948b82533ba98fd7cbb40432d6f1a9acbf85f5922d2f99a93ae6bb",
+      "source": {
+        "type": "installed_distribution",
+        "distribution": "cryptography",
+        "relative_path": "cryptography-50.0.2.dist-info/licenses/LICENSE",
+        "official_url": "https://pypi.org/project/cryptography/50.0.2/"
+      }
+    },
+    {
+      "path": "licenses/third-party/cryptography/LICENSE.APACHE",
+      "component": "cryptography",
+      "version": "50.0.2",
+      "kind": "license",
+      "bytes": 11360,
+      "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
+      "source": {
+        "type": "installed_distribution",
+        "distribution": "cryptography",
+        "relative_path": "cryptography-50.0.2.dist-info/licenses/LICENSE.APACHE",
+        "official_url": "https://pypi.org/project/cryptography/50.0.2/"
+      }
+    },
+    {
+      "path": "licenses/third-party/cryptography/LICENSE.BSD",
+      "component": "cryptography",
+      "version": "50.0.2",
+      "kind": "license",
+      "bytes": 1532,
+      "sha256": "602c4c7482de6479dd2e9793cda275e5e63d773dacd1eca689232ab7008fb4fb",
+      "source": {
+        "type": "installed_distribution",
+        "distribution": "cryptography",
+        "relative_path": "cryptography-50.0.2.dist-info/licenses/LICENSE.BSD",
+        "official_url": "https://pypi.org/project/cryptography/50.0.2/"
+      }
+    },
+    {
+      "path": "licenses/third-party/nsis/COPYING.txt",
+      "component": "NSIS",
+      "version": "3.13",
+      "kind": "license",
+      "bytes": 15632,
+      "sha256": "388357c1215ff403c5ebde3a5ecd273e68f8b79a579996775245d1ee65442aba",
+      "source": {
+        "type": "compiler_distribution",
+        "relative_path": "nsis-3.13/COPYING",
+        "official_url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
+      }
     }
   ],
   "runtime_versions": {
@@ -896,18 +1000,21 @@
     "zlib": "1.3.1.zlib-ng",
     "expat": "expat_2.7.3",
     "libmpdec": "4.0.0",
-    "zstd": "1.5.7"
+    "zstd": "1.5.7",
+    "cryptography_openssl": "OpenSSL 4.0.3 29 Sep 2026",
+    "vc_runtime_from_cpython": "14.42.34438.0"
   },
   "observed_bundle": {
     "path": "dist/PanXu",
-    "exe_sha256": "75e58b443219d59bfabad904afe9b95b7dafbfc5804142b68dcf4099c9bdf263",
     "third_party_top_level_modules": [
       "_distutils_hack",
       "bottle",
       "cffi",
       "clr",
       "clr_loader",
+      "cryptography",
       "jinja2",
+      "jwt",
       "markupsafe",
       "packaging",
       "proxy_tools",
@@ -975,6 +1082,7 @@
       "pyi_rth_pkgutil",
       "pyi_rth_multiprocessing",
       "pyi_rth_inspect",
+      "pyi_rth_cryptography_openssl",
       "pyi_rth_setuptools"
     ]
   },
@@ -1019,502 +1127,218 @@
       ]
     }
   ],
-  "pending_before_public_binary_distribution": [
-    {
-      "component": "Microsoft/.NET Framework facade assemblies shipped under pythonnet/runtime",
-      "status": "pending_exact_upstream_provenance_and_redistribution_terms",
-      "reason": "Preserved Pythonnet distribution license and .NET reference notices. Facade DLL versions/hashes are recorded, but sample hashes do not match NETStandard.Library 2.0.0/2.0.3; do not relabel these Microsoft files as PanXu PolyForm or assume Pythonnet MIT covers them. No public binary redistribution assurance is made."
-    },
-    {
-      "component": "Native Windows redistributables",
-      "status": "preserve_original_vendor_terms_and_recheck_for_public_distribution",
-      "reason": "Current package contains Python Windows DLL/pyd/UCRT/VC runtime redistribution files. The installed Python LICENSE includes Additional Conditions for this Windows binary build; retain those and do not relicense Microsoft code."
-    }
-  ],
-  "facade_binary_inventory": [
-    {
-      "path": "_internal/pythonnet/runtime/Microsoft.Win32.Primitives.dll",
-      "sha256": "5eaa2e82a26b0b302280d08f54dc9da25165dd0e286be52440a271285d63f695",
-      "bytes": 21216
-    },
-    {
-      "path": "_internal/pythonnet/runtime/netstandard.dll",
-      "sha256": "8be4a2270f8b2bea40f33f79869fdcca34e07bb764e63b81ded49d90d2b720dd",
-      "bytes": 98616
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.AppContext.dll",
-      "sha256": "9dc115ac4aadd6a94d87c7a8a3f61803cc25a3d73501d7534867df6b0d8a0d39",
-      "bytes": 21176
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Collections.Concurrent.dll",
-      "sha256": "cc62f3b867d50083c2932061f20662c698d2e1a741c4d2f9df1fd2d435e3ef3c",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Collections.dll",
-      "sha256": "c2250e9e51b44d8ab8c5b892592766925f6580ee00b95026621d0afb037c2707",
-      "bytes": 21696
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Collections.NonGeneric.dll",
-      "sha256": "529943c0cdf24f57e94bf03fac5f40b94a638625027a02df79e1e8cb5d9bc696",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Collections.Specialized.dll",
-      "sha256": "938da38561da54793944e95e94b6e11cf83aacd667487297d428fbce1c06dc9c",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.ComponentModel.dll",
-      "sha256": "5e61d755616cb10524f5f31e9b70c65a7fff8e30e25ce711ac8b354d657ab479",
-      "bytes": 21192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.ComponentModel.EventBasedAsync.dll",
-      "sha256": "22108e32e0b6e42f5f52a4cb17b9b6fa3dfd547ecd9eef9c67226dbec54d23e5",
-      "bytes": 21768
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.ComponentModel.Primitives.dll",
-      "sha256": "bfcd867f71c887429dfe008d7ec5d1853d15b3932d4ce8991694293477b5be37",
-      "bytes": 21752
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.ComponentModel.TypeConverter.dll",
-      "sha256": "0dbb92ecd5dfa7fc258bc6deed4cecf1b37f895457fd06976496926abdb317bb",
-      "bytes": 22784
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Console.dll",
-      "sha256": "b537313413f80105f143cc144feeae2ac93f44747727de309a71d57d2650034a",
-      "bytes": 21160
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Data.Common.dll",
-      "sha256": "1c7bff6f16bb618648e699b723aeafe511515cd6aad699c25faae2a507e22811",
-      "bytes": 154448
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.Contracts.dll",
-      "sha256": "9c4ae61e0e8365762efe3d34c5595029f2c12e0079e6070720e2cef0882c84e5",
-      "bytes": 21736
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.Debug.dll",
-      "sha256": "55a30d92d163cf1807bea6dc13b4c13e70aebbb034dc77eaef4f4394730dcd8e",
-      "bytes": 21208
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.FileVersionInfo.dll",
-      "sha256": "7c25a74772e135257235640a0264ddc05235e14f3627896cfe735e9955155f83",
-      "bytes": 21248
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.Process.dll",
-      "sha256": "28b165cddb82a2507114394ae398995ef8a50c549214f8678aa66054f6927754",
-      "bytes": 21728
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.StackTrace.dll",
-      "sha256": "cae99f910874288afbf810968d13b79d755cd4b2006609ec036ea4934181cba5",
-      "bytes": 23936
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.TextWriterTraceListener.dll",
-      "sha256": "63eab38ee9f4dcd686c8e6a4f01e1e2a9bb91e52b20ab4dde0c28061e9261860",
-      "bytes": 21280
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.Tools.dll",
-      "sha256": "260c6250ef9b57dca99b4cecc533f9a34857b5a32b5351202f776163841200aa",
-      "bytes": 21208
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.TraceSource.dll",
-      "sha256": "c81a57d0634c462a6cf49844059e9b170f650ccdf0789519ffd4ae7d28e2718d",
-      "bytes": 21744
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Diagnostics.Tracing.dll",
-      "sha256": "b84b93be455cc7d14ec0c88ce08dafac7b6aac2e549c969e7126eb48c31f8b1c",
-      "bytes": 31608
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Drawing.Primitives.dll",
-      "sha256": "2805a18724a24034ad6acb315dac516e479cecc5f3753204052657e560932d5d",
-      "bytes": 21208
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Dynamic.Runtime.dll",
-      "sha256": "f600acc811720183c639cebe5618baf9c8135b85b9cbdc0758bc9b2dcc6dd7a9",
-      "bytes": 22224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Globalization.Calendars.dll",
-      "sha256": "b56ffb65b842daae13f3020b0b04646db92f89801d2a2f89087d145a996d43f7",
-      "bytes": 21744
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Globalization.dll",
-      "sha256": "56bd0c02c734abf4d7fd1ef2e8b6a9e4bf5e4bab4e606cd1023d63b02852fa61",
-      "bytes": 21192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Globalization.Extensions.dll",
-      "sha256": "c7e91bd148ed22ee1ff8ebd3e58b199a30af90aa37499bcf8da34409672f2ed9",
-      "bytes": 25992
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.Compression.dll",
-      "sha256": "da18d61bb6b7d35c56cb4f392fae0844cca73f72a043a08994beccb531ff3b77",
-      "bytes": 110944
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.Compression.ZipFile.dll",
-      "sha256": "7720ee13405ea8a3c204703a181e67dc6d66835e9df263c09d04d8b48b41eb26",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.dll",
-      "sha256": "c191a43029edd4eb8eee003356f1fe79aa45071c25433a7a3589590e9089eed9",
-      "bytes": 21144
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.FileSystem.dll",
-      "sha256": "9a4595dbb128e2d8f373b3ac45478e7131f4d181b50ec821ec8cb88bd46bd5b8",
-      "bytes": 21192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.FileSystem.DriveInfo.dll",
-      "sha256": "984575c44cab17d46587af6cc8c22c409b79bec280fd771e6af93a0a0c20e5b0",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.FileSystem.Primitives.dll",
-      "sha256": "5c84dd40d67c0e59906511d2b09da8e28c454b5979eb5fde74213f9d4bdbc564",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.FileSystem.Watcher.dll",
-      "sha256": "c9e2562f1a1b86acdb6957cf916aced9c4f8b71ebb16dfa0050252146205ad37",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.IsolatedStorage.dll",
-      "sha256": "0e80a2e256d16e487bc847d1857ed7cd088f176254ba2a385d675338b836b0fc",
-      "bytes": 21208
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.MemoryMappedFiles.dll",
-      "sha256": "81b6527ac2d18782ac24ae463c11dd1d70ab1bc89f626b7347a592229b371a1d",
-      "bytes": 21216
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.Pipes.dll",
-      "sha256": "80a229b2917fc3a5d941ff9745a6be0065028afdf9509300410d2721c71f1198",
-      "bytes": 21168
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.IO.UnmanagedMemoryStream.dll",
-      "sha256": "86f1f12e47f260985b08bb966598123578eb5e48bef9bb086f04e16e9d53bb32",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Linq.dll",
-      "sha256": "349c7fbe9ae2b78c2f90239bddfcea5b16a0faac1fe83553a816c50c3e9089b1",
-      "bytes": 21152
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Linq.Expressions.dll",
-      "sha256": "bf97f67165231c2a42b95f11d80337b082e2b2be54351da44c8a10c06194b369",
-      "bytes": 22224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Linq.Parallel.dll",
-      "sha256": "30a49d16436e3a05569c99a0c2d21755c2fa323c5b925f9f21c10287cc97d9c9",
-      "bytes": 21192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Linq.Queryable.dll",
-      "sha256": "719ac73bb261e0a13574f5a198126ccf40352264958defb555280d005134c704",
-      "bytes": 21192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.Http.dll",
-      "sha256": "b5d20736f84f335ef4c918a5ba41c3a0d7189397c71b166ccc6c342427a94ece",
-      "bytes": 198472
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.NameResolution.dll",
-      "sha256": "222bd77c5692c2961e8c3638f6511d6f7cbeb9e0977e2d5c3bca6739a5311f37",
-      "bytes": 21208
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.NetworkInformation.dll",
-      "sha256": "2e2d28a0802d8c8c08c0d422f48733ad8bf1dfae75f5682a4a3df8898e7e819f",
-      "bytes": 22248
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.Ping.dll",
-      "sha256": "4d97e8481b9a27042bb903245625735d82ff627c66797de619303c1e705d0d6a",
-      "bytes": 21168
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.Primitives.dll",
-      "sha256": "9a8ba725f8e953c933285065228a9409036f9137d03016b127ccea8a19452466",
-      "bytes": 22216
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.Requests.dll",
-      "sha256": "f2e74a3ec2dc753c9a48fa9a677775f949eb1e02fc1bb8bf38c39e8d2ab147eb",
-      "bytes": 21184
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.Security.dll",
-      "sha256": "d0d90152136a0acf340fb345098f2e5c718bb13f3b5a809d7be4d9948b8574d4",
-      "bytes": 21696
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.Sockets.dll",
-      "sha256": "694f4c61b6bae0aefac07a1e861c12c03cb6002f30091e4c8b05bb9c8ccf0d3d",
-      "bytes": 30544
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.WebHeaderCollection.dll",
-      "sha256": "69b48ff8e6f40b84cdddb95bcdbb34e1184a2e29cb4ccc0fc9f1a2493648ee37",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.WebSockets.Client.dll",
-      "sha256": "19766a20b62b038abc3e863f2d6e7b55fabee4d9cbcad3eb1d7bd3ebfe8d023a",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Net.WebSockets.dll",
-      "sha256": "99920ce34a01a0c07efd86d6e134bb401993515d001b7567a4116ad222993a63",
-      "bytes": 21192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.ObjectModel.dll",
-      "sha256": "870ee1141cb61abfce44507e39bfdd734f2335e34d89ecfffb13838195a6b936",
-      "bytes": 21696
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Reflection.dll",
-      "sha256": "63aaf632ee7f3bc852c4d71c742cf1d26f18f784f6c89113e056b2599ba8f514",
-      "bytes": 22200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Reflection.Extensions.dll",
-      "sha256": "3d2551d6458b84566025fddfe5dad479cab5785428efd6814860d36ad1811c9a",
-      "bytes": 21224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Reflection.Primitives.dll",
-      "sha256": "0383dc02fdf0b5d4612d8caaad13d594cac1609c8240b73dfd6ea5803f5e17ea",
-      "bytes": 21736
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Resources.Reader.dll",
-      "sha256": "e3036362506d96c9c00ed6393a2afcacd9f2e71cd2a35c1d638a61e85d2fb040",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Resources.ResourceManager.dll",
-      "sha256": "62dce4679e33c079e11f41b096bc803b30b1d963a1ea79efa84187cebbc06afe",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Resources.Writer.dll",
-      "sha256": "daaabd07f1b94be19d72913360286e469f454886850afcc603506eaab03150e4",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.CompilerServices.VisualC.dll",
-      "sha256": "18a610b8bad43cf784cde4d4902a238f2281c2a677daae790cab55f6da915979",
-      "bytes": 21784
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.dll",
-      "sha256": "50ad612d4cf6113de26b2870da099c4817f59e64a2da98f05803b4a2e2304919",
-      "bytes": 29360
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Extensions.dll",
-      "sha256": "f9feb277f86241f55425182a26decf50a210675d4f040ec542af3fb3dd287de6",
-      "bytes": 21720
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Handles.dll",
-      "sha256": "7a81d2a001b543b2a55c9affc845a5df7edab1fd308c6979bbd982b1b826b57c",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.InteropServices.dll",
-      "sha256": "383a1f9dac655c6805c24d4a03bc5fbeb9abd1536de5510f5756259eefcb4871",
-      "bytes": 24296
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.InteropServices.RuntimeInformation.dll",
-      "sha256": "76432f414458e93b54ceb02fc348e652a84744108102f3a83792d8a804040eb8",
-      "bytes": 28624
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Numerics.dll",
-      "sha256": "16e7efd6c19b2e3e516ae1bc7b3175d0e22f1ad357701f229e353da348eee182",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Serialization.Formatters.dll",
-      "sha256": "c343f7bf08a4c97a90ba607a492c721533333173fa63f65f6e5de9ceee65fc16",
-      "bytes": 21264
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Serialization.Json.dll",
-      "sha256": "e8d531f0aaa674f794b7f43ec76e4e32ad93f3c136020cf4b6e3433832f9c0df",
-      "bytes": 21240
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Serialization.Primitives.dll",
-      "sha256": "575e26a455892f1fd77b730e6928f70b760e76094afe5bcb677d854daf869ac5",
-      "bytes": 27048
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Runtime.Serialization.Xml.dll",
-      "sha256": "557858e44a51a74646ad07a85cba56af1da13ad26ac2f74ee5d8c3e8a171c221",
-      "bytes": 24816
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Claims.dll",
-      "sha256": "8270d1248950ee8aee5c2ac2e321df07e65c7a94004ae03c857deacd231a5542",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Cryptography.Algorithms.dll",
-      "sha256": "967dddbfe7f1ceb933b5875d65c59cdb835bb063f287a361e8b35dd814a9b14d",
-      "bytes": 47016
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Cryptography.Csp.dll",
-      "sha256": "566775f5502c3c1fa70acade145293df5d02c1a9f031820d429605e9b4584b44",
-      "bytes": 21240
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Cryptography.Encoding.dll",
-      "sha256": "1f5c1abe1b2720680170388569354d8cda9d558b53aff7caf175ce0f7e3733e5",
-      "bytes": 21256
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Cryptography.Primitives.dll",
-      "sha256": "b755d0b55a465d07c9dd3fc11822487d1e649b684aef91a4ce9b935b416a01b9",
-      "bytes": 21784
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Cryptography.X509Certificates.dll",
-      "sha256": "3c8630acb43c12a6a317227ff2922056ecd991fe945464fdf7ea81f1293a479f",
-      "bytes": 22832
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.Principal.dll",
-      "sha256": "02416bc542be82002b8b81adbbbcdcc8d098104020d09b571dc674b5bc19a177",
-      "bytes": 21208
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Security.SecureString.dll",
-      "sha256": "18032d190d0d599823e59c8dd8b588909bef8888b8bf304723a138b61f1b911f",
-      "bytes": 22392
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Text.Encoding.dll",
-      "sha256": "0ab1f7f87b7c2afca57d394e4f4e262c82ba3209cb0a750cd66401fb33f21eca",
-      "bytes": 21696
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Text.Encoding.Extensions.dll",
-      "sha256": "cbe29672cd2b6a0ea97b55f3844fbede3e591996f39c3aa1f829f2fa50551fa9",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Text.RegularExpressions.dll",
-      "sha256": "c98a52bd017df01aea7b955e6f219537d391a62c2c2b976684da282f9cd7cacf",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.dll",
-      "sha256": "4dc8d588ec63641c28422d648e8de5e2c030eb7afec2071a99dd3bd9a204557f",
-      "bytes": 22192
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.Overlapped.dll",
-      "sha256": "f17ff442b77a6cfe9c118d2f8fae1ab6c814a0d4f35c5844996be84f3fcc8592",
-      "bytes": 37752
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.Tasks.dll",
-      "sha256": "0110616dfe870b8bcf25df8f6ce38ef5aac39e728ddaa3420ea199f5a7e80a16",
-      "bytes": 22224
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.Tasks.Parallel.dll",
-      "sha256": "3468e0c875db94a8f45d56ab76bbcc677b942ca51a23649ba3c5ad1b20e391f1",
-      "bytes": 21232
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.Thread.dll",
-      "sha256": "9d4faea9892d4ecfabf61986687fc6cb30f5f51a6b62819b9571ff58e04c4dd5",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.ThreadPool.dll",
-      "sha256": "3d9ebc81b1bd3234666c8ce403a5f17a726867c68ffa5de4ec8ee92599335658",
-      "bytes": 21216
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Threading.Timer.dll",
-      "sha256": "04b9235f64c9c846f8a767230714895da87c7ae2cd0105e9d14835ae46f0fed8",
-      "bytes": 21200
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.ValueTuple.dll",
-      "sha256": "efd8155cec6f3683b701fe94f555d225332d283126bb36b36d9a20ea9d7fc724",
-      "bytes": 79176
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Xml.ReaderWriter.dll",
-      "sha256": "5f560e1dd529bb2529d7052e04008449f58d0439c2bb43437d7b5d39f84f949f",
-      "bytes": 21712
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Xml.XDocument.dll",
-      "sha256": "4f6a14e4ba2a2b26b8b8433d5f82f75a96af5a4f036d9447373b07271493917b",
-      "bytes": 21696
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Xml.XmlDocument.dll",
-      "sha256": "8957f0bcea6ab8a011a53ae62466505199f11a228f87f3809931d974f87078ce",
-      "bytes": 21712
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Xml.XmlSerializer.dll",
-      "sha256": "21493f7f615a099e795f7fae7ecce6082414d1d427790bdf4b103623a3ab34eb",
-      "bytes": 21712
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Xml.XPath.dll",
-      "sha256": "24daa1faee0478ba58febe8ee789eb88be0a14d350b57ad8b10690c55976b2e1",
-      "bytes": 21176
-    },
-    {
-      "path": "_internal/pythonnet/runtime/System.Xml.XPath.XDocument.dll",
-      "sha256": "b33d08149a756a401628d11bfddfeeaca1f03c0578395bb061dae44f8a12ce5d",
-      "bytes": 22904
-    }
-  ],
   "upstream_version_evidence": {
     "cpython_external_dependencies": "https://github.com/python/cpython/blob/v3.14.0/PCbuild/get_externals.bat",
     "note": "The installed Python 3.14.0 binary runtime versions agree with its release dependency pins for OpenSSL3.0.18, SQLite3.50.4, XZ5.2.5, zlib-ng2.2.4; Python license notices are copied from this exact installed distribution."
+  },
+  "installer": {
+    "compiler": "NSIS 3.13 Unicode",
+    "archive_sha256": "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8",
+    "makensis_sha256": "4ec390d0f96f9728507fbc2f4e91311dd90bfc6c8ddfe2159357b3651ae151c0",
+    "compression": "zlib"
+  },
+  "binary_inventory": [
+    {
+      "path": "_internal/VCRUNTIME140.dll",
+      "bytes": 120400,
+      "sha256": "052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4"
+    },
+    {
+      "path": "_internal/VCRUNTIME140_1.dll",
+      "bytes": 49776,
+      "sha256": "6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8"
+    },
+    {
+      "path": "_internal/_asyncio.pyd",
+      "bytes": 78672,
+      "sha256": "bdd004633904171c4d00b84deb69707667b676156840d7869a38edb7ba52d25b"
+    },
+    {
+      "path": "_internal/_bz2.pyd",
+      "bytes": 87896,
+      "sha256": "f0643f805a011efc704df472bb431ba231e6ae31fb7ba71328df1b6f1a9e1aa2"
+    },
+    {
+      "path": "_internal/_cffi_backend.cp314-win_amd64.pyd",
+      "bytes": 181248,
+      "sha256": "58bbe1eb15f9ab8e9ea45715a8311e2366b360d910a4685448bdd728d5177a01"
+    },
+    {
+      "path": "_internal/_ctypes.pyd",
+      "bytes": 141656,
+      "sha256": "f761aad10818806531aa431143b30f0d90a0a402b60f6f1c6e406fcc08f4e6b8"
+    },
+    {
+      "path": "_internal/_decimal.pyd",
+      "bytes": 287576,
+      "sha256": "a33b1562acc8201411971f54444bd9c648f2d194d9914f0eb734904882213828"
+    },
+    {
+      "path": "_internal/_elementtree.pyd",
+      "bytes": 138584,
+      "sha256": "e28d76c0accf1fb4709ed2b01bdf2ca1c6aab309cda2b9ee8cb35363caf6f5cc"
+    },
+    {
+      "path": "_internal/_hashlib.pyd",
+      "bytes": 69464,
+      "sha256": "052f824d5e3a046aa401efef86307c0c7746a0d8ff85c855d4225d6fe565bb07"
+    },
+    {
+      "path": "_internal/_lzma.pyd",
+      "bytes": 161112,
+      "sha256": "3a0c632ba1b9bef724e87e42011942ba90b0dee1b47bcd563728899e95dcb723"
+    },
+    {
+      "path": "_internal/_multiprocessing.pyd",
+      "bytes": 38744,
+      "sha256": "a8fd9f42314077d35060055f946176ad5753e6bdee9ac175c675d5be8796ea24"
+    },
+    {
+      "path": "_internal/_overlapped.pyd",
+      "bytes": 58200,
+      "sha256": "d08ccd8aa330d52f7793995194f79465a47cc6aab9dcbac017a72cd3c96398f8"
+    },
+    {
+      "path": "_internal/_queue.pyd",
+      "bytes": 36696,
+      "sha256": "4fd91087253a1507a5e5068eb366e77826efc27a568707ed4796d638df1fcf1a"
+    },
+    {
+      "path": "_internal/_socket.pyd",
+      "bytes": 87384,
+      "sha256": "6a016011e78e2476eb19dbe7330b373b9e2c66ff6c0be9bd64ff008ee53647ef"
+    },
+    {
+      "path": "_internal/_ssl.pyd",
+      "bytes": 183640,
+      "sha256": "1edd9575243ae8322f6a21e9eecc933701c5820f05e7b0ebc0b51cb80592da77"
+    },
+    {
+      "path": "_internal/_uuid.pyd",
+      "bytes": 28504,
+      "sha256": "2f141001cc496ff2f462e5247276d16a4f92ff741c75c81ed4e12e16ad859b10"
+    },
+    {
+      "path": "_internal/_wmi.pyd",
+      "bytes": 40280,
+      "sha256": "2aec82cd41bfc201fd04143023c7493f117436041f66120ddcd4a24b131ca9db"
+    },
+    {
+      "path": "_internal/_zstd.pyd",
+      "bytes": 503640,
+      "sha256": "74f64a5d724cad1c10ca9ba579b6af198178406b0a4f061685326e79cffa3eea"
+    },
+    {
+      "path": "_internal/clr_loader/ffi/dlls/amd64/ClrLoader.dll",
+      "bytes": 10752,
+      "sha256": "07f62bcb1b70320f221ffb2cfc5ce6133815195f3e7cdb8d833222506188c2ac"
+    },
+    {
+      "path": "_internal/cryptography/hazmat/bindings/_rust.pyd",
+      "bytes": 9897472,
+      "sha256": "1d4332a447cab13dec8e3a533ad579e0e562b79e40822c931f33769758fc7156"
+    },
+    {
+      "path": "_internal/libcrypto-3.dll",
+      "bytes": 5229424,
+      "sha256": "e03dd02fdcfb791981c9962827cfcf495f2a47a514c1526efb57f847a9df514a"
+    },
+    {
+      "path": "_internal/libffi-8.dll",
+      "bytes": 39696,
+      "sha256": "eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a"
+    },
+    {
+      "path": "_internal/libssl-3.dll",
+      "bytes": 794992,
+      "sha256": "1e4bc0638682bfcbb36f4465d6a2e9944d917a60f05ecc8ddf9e96847e05e13f"
+    },
+    {
+      "path": "_internal/markupsafe/_speedups.cp314-win_amd64.pyd",
+      "bytes": 13312,
+      "sha256": "6333da2f431abb0d75a6488ff457efb7bc9e33b6afc1ce5ad48475fce2ef5838"
+    },
+    {
+      "path": "_internal/psutil/_psutil_windows.pyd",
+      "bytes": 70656,
+      "sha256": "0035450801bd7d938e9e146c5ec28e619cb5a5f4a18cdc53ac7e9734c7f94f78"
+    },
+    {
+      "path": "_internal/pyexpat.pyd",
+      "bytes": 216920,
+      "sha256": "489ec5678cf44e878ce72a84a9149d67dbe926bdcf8d337ee8fd06b04b3f994b"
+    },
+    {
+      "path": "_internal/python3.dll",
+      "bytes": 74064,
+      "sha256": "27972cedfa8ca9f6835a2cbbff95336b15773a05b10067e3b084409095341068"
+    },
+    {
+      "path": "_internal/python314.dll",
+      "bytes": 6760280,
+      "sha256": "f1722bd369d79fecbc85f3ed2790c30c330b9413fd74332f95b086e60dfacc2a"
+    },
+    {
+      "path": "_internal/pythonnet/runtime/Python.Runtime.dll",
+      "bytes": 445952,
+      "sha256": "648e6b415be8f45018af71f377aa3a97772799b353ac3a5e8612a99313de4907"
+    },
+    {
+      "path": "_internal/select.pyd",
+      "bytes": 33624,
+      "sha256": "5c4103eef14aebd195425d42196895ffb87bf6a25ab4651242bebf0a6b25cf1d"
+    },
+    {
+      "path": "_internal/unicodedata.pyd",
+      "bytes": 758104,
+      "sha256": "552317719cb70d92b73d9cd0d54c314ebab2f4dd1c468221e49c3190f24a4e7e"
+    },
+    {
+      "path": "_internal/webview/lib/Microsoft.Web.WebView2.Core.dll",
+      "bytes": 649800,
+      "sha256": "8219a3135436c147f8eb02fb831e99596103eebc18b6d7b794ca93f4c67018a2"
+    },
+    {
+      "path": "_internal/webview/lib/Microsoft.Web.WebView2.WinForms.dll",
+      "bytes": 39016,
+      "sha256": "c48f8d729dc531288d2c53a6241effe7922ed1b947850b2442008a945c098c48"
+    },
+    {
+      "path": "_internal/webview/lib/WebBrowserInterop.x64.dll",
+      "bytes": 7168,
+      "sha256": "f6a646470f0e1058224a52e8e2e217501dca46939b30bfc9a5dd4dcdd43f088d"
+    },
+    {
+      "path": "_internal/webview/lib/runtimes/win-arm64/native/WebView2Loader.dll",
+      "bytes": 147016,
+      "sha256": "0937030efc718f3da77c5e0978fb5046e381d0bb7b01acaad31a535a1b588a33"
+    },
+    {
+      "path": "_internal/webview/lib/runtimes/win-x64/native/WebView2Loader.dll",
+      "bytes": 161864,
+      "sha256": "eb5335edeaa6f2122c044e82aab2351dc8c9b4e0fe5e578c71922fb61be285e7"
+    },
+    {
+      "path": "_internal/webview/lib/runtimes/win-x86/native/WebView2Loader.dll",
+      "bytes": 121928,
+      "sha256": "04814b2c59314c6452d61b821a4a3a5c5f8e8577b55b985f6a7a4b59f8907ec5"
+    }
+  ],
+  "platform_runtime": {
+    "windows": "Windows 10/11 x64",
+    "external": [
+      ".NET Framework 4.7.2+ with facades",
+      "Universal CRT",
+      "Microsoft Edge WebView2 Runtime"
+    ],
+    "excluded": [
+      "pythonnet/runtime Microsoft facade copies",
+      "ucrtbase.dll",
+      "api-ms-win-*.dll",
+      "pywebview-android.jar",
+      "WebBrowserInterop.x86.dll",
+      "x86 ClrLoader.dll"
+    ],
+    "cpython": "The VCRUNTIME DLLs are exact copies from the Windows CPython distribution. See Additional Conditions for this Windows binary build in python/LICENSE.txt."
   }
 }

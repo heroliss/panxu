@@ -14,7 +14,9 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import nullcontext
+from functools import lru_cache
 
 from . import APP_NAME, __version__, ai_client, checkup, fsops, insights, itemfacts, paths, winapi
 from .analyst import FILE_BATCH, Analyst, VerdictCache
@@ -22,11 +24,17 @@ from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
-from .duplicates import find_duplicates, verify_unchanged
+from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
+from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_large_evidence
 from .jobs import BusyError, JobManager, UserError
 from .windowing import WindowControls
+from .window_exit import WindowExit
 from .ai_health import AIHealth
-from .updater import LATEST_RELEASE_URL, UpdateChecker, safe_github_url
+from .review_budget import request_limit
+from . import review_sample
+from .chatgpt_accounts import Accounts, Vault
+from .chatgpt_client import ChatGPTClient
+from .updater import LATEST_RELEASE_URL, UpdateChecker, UpdateError, safe_github_url
 from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
@@ -36,13 +44,17 @@ from .settings import Settings
 from .startup import StartupManager
 
 log = logging.getLogger(__name__)
+REF_CONTINUOUS_SLICES = 12
+REF_EXTENDED_SLICES = 160
+REF_PASS_SECONDS = 45
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
-SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan app_residues_scan
+SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue dup_references app_residues_scan
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
-    service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh'''.split())
+    service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
+    chatgpt_login chatgpt_logout ai_sample_review update_download update_discard'''.split())
 
 SETTINGS_URIS = {
     'storage': 'ms-settings:storagesense',
@@ -65,6 +77,15 @@ RUNS_CODE = {'.exe', '.com', '.scr', '.pif', '.cpl', '.msi', '.msix', '.msixbund
              '.searchconnector-ms', '.xll', '.xbap'}
 
 
+def distribution(executable: str, local: str, *, is_file=os.path.isfile) -> dict:
+    """Only a UI suggestion for downloads. Never execute a marker or trust it as update metadata."""
+    folder = os.path.dirname(executable)
+    installed = os.path.join(local, 'Programs', 'PanXu', 'app')
+    setup = (bool(local) and os.path.normcase(folder) == os.path.normcase(installed)
+             and is_file(os.path.join(folder, 'PanXu.install')))
+    return {'kind': 'setup' if setup else 'portable', 'guide': os.path.join(folder, 'QuickStart.html')}
+
+
 class Backend:
     def __init__(self, data_dir: str, window_provider=None, relaunch=None, sandbox=None, env: dict | None = None,
                  legacy_key_paths: list[str] | None = None):
@@ -79,8 +100,8 @@ class Backend:
             sandbox_mod.activate(sandbox)
         self.env = env or paths.environment()
         self.admin = winapi.is_admin()
-        self.settings = Settings(data_dir)
-        if legacy_key_paths:
+        self.settings = Settings(data_dir, session_secrets=sandbox is not None)
+        if legacy_key_paths and sandbox is None:
             try:
                 self.settings.import_legacy_key(legacy_key_paths)
             except Exception:  # noqa: BLE001 - a broken old file must not stop the program
@@ -98,11 +119,15 @@ class Backend:
                                        runner=sandbox.sc if sandbox is not None else None)
         self.apps = AppManager(registry=registry, env=self.env, admin=self.admin, oplog=self.oplog)
         self.cache = VerdictCache(os.path.join(data_dir, 'ai_cache.json'))
+        self.cache.select(self.settings.get()['ai'])
         self.analyst = Analyst(self.cache, self.env, self.knowledge, app_matcher=self._match_app)
         # shared state: whatever one page (or the check-up) finds, the others see
         self.scan: SpaceScan | None = None
         self.ai_results: dict[int, dict] = {}
         self.dups: dict | None = None
+        self.dup_backlog: DuplicateBacklog | None = None
+        self._reference_session = None
+        self._reference_bases = {}
         self.junk_rows: list[dict] | None = None
         self.startup_ai: dict = {}
         self.app_ai: dict = {}       # program id -> the model's advice (the check-up or 「AI 解释这些程序」)
@@ -110,17 +135,21 @@ class Backend:
         self.app_residues: dict | None = None
         self.insights: dict | None = None
         self.file_ai: dict[str, dict] = {}
+        self.large_ai: dict[str, dict] = {}  # space and personal-file scans have different evidence
         self.dup_ai: dict[str, dict] = {}   # duplicate copy -> the model's advice (Analyst.review_duplicates)
         self.plan: dict | None = None
         self._app_index: tuple[float, list] | None = None
-        self._icons: dict[tuple, str | None] = {}
-        self._type_icons: dict[str, str | None] = {}
+        self._icon = lru_cache(maxsize=512)(_file_icon)
+        self._type_icon = lru_cache(maxsize=256)(_type_icon)
         self._window = window_provider
-        self.window_controls = WindowControls(window_provider)
+        self.window_controls = WindowControls(window_provider, self.jobs.running,
+                                              lambda: self.settings.get()['minimize_to_tray'])
+        self.window_exit = WindowExit(self.jobs, self.window_controls)
         self._relaunch = relaunch
         self.restart_ui = {}
         self.resume = None
-        self.ai_health = AIHealth(self.settings, self._probe_ai)
+        self.accounts = sandbox.chatgpt_accounts() if sandbox is not None else Accounts(Vault(data_dir))
+        self.ai_health = AIHealth(self.settings, self._probe_ai, accounts=self.accounts)
         self.updater = UpdateChecker(self.settings, __version__, self._probe_update)
         self.app_dirs = [os.path.dirname(os.path.abspath(__file__)), data_dir]
         if getattr(sys, 'frozen', False):
@@ -134,12 +163,20 @@ class Backend:
                                           drive_roots=self.sandbox.drive_roots)
         return paths.ProtectionPolicy(self.env, excluded, self.app_dirs)
 
+    def _model_client(self, ai, key, purpose):
+        preset = ai_client.PRESET_BY_ID.get(ai.get('preset'), {})
+        if self.sandbox is not None and (preset.get('requires_login') or not self.sandbox.allow_live_model):
+            return self.sandbox.simulated_model(ai, key, purpose)
+        if preset.get('requires_login'):
+            return ChatGPTClient(ai, self.accounts, key, purpose)
+        return ai_client.client_from_settings(ai, key, purpose=purpose)
+
     def _client(self, purpose: str = 'classify'):
-        s = self.settings.get()
-        key = self.settings.get_secret('ai_key:' + s['ai']['preset'])
+        signature, ai, key, _ = self.ai_health.configuration()
         try:
-            return self.ai_health.observe(ai_client.client_from_settings(s['ai'], key, purpose=purpose),
-                                          self.ai_health.signature(s['ai'], key))
+            client = self._model_client(ai, key, purpose)
+            client.cache_scope = signature
+            return self.ai_health.observe(client, signature)
         except ai_client.AIError as exc:
             raise UserError(str(exc)) from None
 
@@ -152,12 +189,16 @@ class Backend:
     def _probe_ai(self, ai, key):
         if self.sandbox is not None:
             return self.sandbox.ai_probe(ai, key)
-        timeout = 30 if ai.get('preset') == 'ollama' else min(12, float(ai.get('timeout') or 12))
-        client = ai_client.client_from_settings({**ai, 'timeout': timeout}, key)
+        preset = ai_client.PRESET_BY_ID.get(ai.get('preset'), {})
+        timeout = 30 if preset.get('local') or preset.get('requires_login') else min(12, float(ai.get('timeout') or 12))
+        purpose = 'manual_test' if ai.get('_manual_test') else 'classify'
+        client = self._model_client({**ai, 'timeout': timeout}, key, purpose)
         client.max_tokens = 64
         reply = ai_client.extract_json(client.complete('你是连接测试助手。只输出 JSON。', '请回复 {"ok": true}', want_json=True))
         if reply.get('ok') is not True:
             raise ai_client.AIError('连接测试未返回确认信息')
+        if preset.get('requires_login') and purpose == 'manual_test':
+            self.accounts.pause(ai['chatgpt_account'], key, 0)
         return {'reply': reply, 'usage': client.usage.as_dict(), 'model': client.model}
 
     def _probe_update(self, current_version: str):
@@ -218,10 +259,15 @@ class Backend:
                     item.update(status='done', result='已处理', selected=False, paths=[])
                 elif len(surviving) != len(item['dup_files']):
                     item['dup_files'] = surviving
-                    kept_keys = {paths.key(k) for k in item.get('keep', [])}
+                    original = item.get('keeps') or ([item['keep']] if item.get('keep') else [])
+                    kept_keys = {paths.key(k) for k in original}
                     keep = {f['path'] for f in surviving if paths.key(f['path']) in kept_keys}
-                    if (not keep and not item.get('chosen')) or len(keep) == len(surviving):
+                    if len(keep) == len(surviving):
+                        item.update(status='done', result='已处理', selected=False, paths=[])
+                        continue
+                    if not keep and (original or not item.get('chosen')):
                         keep = checkup.default_keepers(surviving)
+                        item.update(chosen=False, selected=False)
                     item.update(checkup.dup_choice(item['dup_size'], surviving, keep))
                     reasons = [policy.reason(p) for p in item['paths'] if policy.reason(p)]
                     cautions = [policy.caution(p) for p in item['paths'] if policy.caution(p)]
@@ -270,11 +316,14 @@ class Backend:
             self.dups['groups'] = groups
             self.dups['stats'].update(groups=len(groups), wasted=sum(g['wasted'] for g in groups))
 
-    def files_for_ai(self, finding_ids: list, include_content: bool) -> list[dict]:
+    def files_for_ai(self, finding_ids: list, include_content: bool, file_paths: list | None = None) -> list[dict]:
         """「我的文件」 findings flattened into what analyst.review_files sends."""
         if not self.insights:
             raise UserError('请先整理一次「我的文件」')
         wanted = {str(i) for i in finding_ids or []}
+        allowed = None if file_paths is None else {p for p in file_paths if isinstance(p, str)}
+        policy = self.policy()
+        seen = set()
         out = []
         for f in self.insights['findings']:
             if f['id'] not in wanted or f['kind'] == 'empty_folders':
@@ -282,11 +331,18 @@ class Backend:
             for x in f['files']:
                 if x.get('account'):
                     continue  # another account's file: not even its name is ours to send to a model
+                path = x['path']
+                if path in seen or (allowed is not None and path not in allowed) or policy.reason(path):
+                    continue
+                seen.add(path)
                 row = {'path': x['path'], 'name': x['name'], 'size': x['size'],
                        'logical_size': x.get('logical_size', x['size']), 'mtime': x['mtime'],
-                       'category': x.get('category', 'other'), 'group': f['kind_label'], 'note': x.get('note', ''),
+                       'category': x.get('category', 'other'), 'group': f['kind_label'],
+                       'note': insights.review_note(f['kind'], x),
                        'group_id': f['id'] if f['kind'] == 'name_versions' else ''}
-                if include_content:
+                if x.get('manual_reason'):
+                    row['manual_reason'] = x['manual_reason']
+                if include_content and not x.get('manual_reason'):
                     excerpt = insights.content_excerpt(x['path'], 800)
                     if excerpt:
                         row['excerpt'] = excerpt
@@ -320,9 +376,12 @@ class Backend:
     # ------------------------------------------------------------------ general
     def m_init(self):
         s = self.settings.get()
+        package = (distribution(sys.executable, self.env.get('LOCALAPPDATA', ''))
+                   if self.sandbox is None and getattr(sys, 'frozen', False) else None)
         return {
             'version': __version__, 'admin': self.admin, 'windows': winapi.IS_WINDOWS, 'resume': self.resume,
-            'settings': s, 'has_key': self.settings.has_secret('ai_key:' + s['ai']['preset']),
+            'package': package,
+            **self._public_settings(s),
             'presets': ai_client.PRESETS, 'drives': self.m_drives(), 'rules': self.junk.catalogue(),
             'groups': [{'id': g, 'name': n} for g, n in GROUPS], 'start_types': START_TYPES,
             'home': self.env.get('USERPROFILE', ''), 'system_drive': self._system_drive(),
@@ -385,7 +444,11 @@ class Backend:
             files = [x for f in self.insights['findings'] for x in f['files']]
             out['mine'] = {'size': sum(x.get('size') or 0 for x in files), 'count': len(files)}
         if self.dups:
-            out['dups'] = {'size': self.dups['stats'].get('wasted') or 0, 'count': len(self.dups['groups'])}
+            stats = self.dups['stats']
+            out['dups'] = {'size': stats.get('wasted') or 0, 'count': len(self.dups['groups']),
+                           'pending': stats.get('deferred_files') or 0,
+                           'can_continue': bool(self.dup_backlog and stats.get('continuation_id')),
+                           'incomplete': bool(stats.get('file_limit_reached') or stats.get('read_errors'))}
         pending = [i for i in (self.plan or {}).get('items', []) if i['status'] == 'pending']
         if self.plan:
             coverage = self.plan.get('coverage') or {}
@@ -408,16 +471,20 @@ class Backend:
     def m_job(self, job_id: str):
         return self.jobs.status(job_id)
 
+    def m_job_received(self, job_id: str):
+        return self.jobs.received(job_id)
+
     def m_activity(self):
         return {'jobs': [j for j in self.jobs.running() if j.get('synchronized')],
-                'window': self.window_controls.state(), 'ai_health': self.ai_health.status(),
+                'window': self.window_controls.state(), 'exit_request': self.window_exit.pending(),
+                'ai_health': self.ai_health.status(heartbeat=True),
                 'update': self.updater.status()}
 
     def m_ai_health(self):
         return self.ai_health.status()
 
-    def m_ai_health_check(self):
-        return self.ai_health.check(force=True)
+    def m_ai_health_check(self, manual: bool = False):
+        return self.ai_health.check(force=True, manual=bool(manual))
 
     def m_ai_health_ack(self, signature: str):
         return self.ai_health.acknowledge(signature)
@@ -434,20 +501,55 @@ class Backend:
     def m_open_update_url(self, kind: str = 'download'):
         status = self.updater.status()
         raw = status.get('download_url') if kind == 'download' else status.get('release_url')
-        url = safe_github_url(raw) or LATEST_RELEASE_URL
+        url = LATEST_RELEASE_URL if kind == 'latest' else safe_github_url(raw) or LATEST_RELEASE_URL
         if self.sandbox is None:
             winapi.open_uri(url)
         return {'url': url, 'simulated': self.sandbox is not None}
 
-    def m_create_shortcut(self, where: str = 'desktop'):
+    def m_update_download(self, version: str, kind: str, sha256: str):
+        from . import downloads
+
+        def run(job):
+            job.update(stage='release', stage_label='核对正式版信息')
+            try:
+                package = self.updater.package(version, kind, sha256)
+                fsops.check_cancel(job.cancel)
+                if self.sandbox is not None:
+                    return self.sandbox.simulate_download(package, job)
+                return downloads.download(self.data_dir, package, job)
+            except UpdateError as exc:
+                raise UserError(str(exc)) from None
+        return self.jobs.start('update_download', run, group='update')
+
+    def m_update_files(self):
+        from . import downloads
+        return [] if self.sandbox is not None else downloads.inventory(self.data_dir)
+
+    def m_update_discard(self, sha256: str, name: str):
+        from . import downloads
+        if self.sandbox is not None:
+            raise UserError('演练环境没有实际更新包')
+        try:
+            return downloads.discard(self.data_dir, sha256, name)
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
+
+    def m_create_shortcut(self, where: str = 'desktop', alternate: bool = False):
         if where not in ('desktop', 'start_menu'):
             raise UserError('未知的快捷方式位置')
+        if self.sandbox is None and paths.is_foreign_user():
+            raise UserError('请在自己的 Windows 账号下以普通权限创建快捷方式')
         if where == 'desktop':
             folder = winapi.known_folder('desktop')
         else:
             appdata = self.env.get('APPDATA') or os.path.join(self.env.get('USERPROFILE') or os.path.expanduser('~'), 'AppData', 'Roaming')
             folder = os.path.join(appdata, 'Microsoft', 'Windows', 'Start Menu', 'Programs')
-        lnk_path = paths.native(os.path.join(folder, f'{APP_NAME}.lnk'))
+        variant = '演练版' if self.sandbox is not None else '源码版'
+        if self.sandbox is None and getattr(sys, 'frozen', False):
+            kind = distribution(sys.executable, self.env.get('LOCALAPPDATA', ''))['kind']
+            variant = '安装版' if kind == 'setup' else '免安装版'
+        other = f'{APP_NAME}（{variant}）.lnk'
+        lnk_path = paths.native(os.path.join(folder, other if alternate else f'{APP_NAME}.lnk'))
         desc = '盘序 · Windows 磁盘清理助手'
         if self.sandbox is not None:
             target = self.sandbox.native('C/Tools/PanXu/PanXu.exe')
@@ -466,12 +568,17 @@ class Backend:
                 target, workdir, args = os.path.abspath(sys.executable), root, f'"{os.path.join(root, "run.py")}"'
         try:
             winapi.create_shortcut(lnk_path, target, working_dir=workdir, arguments=args, icon=icon, description=desc)
+        except FileExistsError:
+            return {'path': lnk_path, 'where': where, 'exists': True, 'alternate': '' if alternate else other}
         except OSError as exc:
             raise UserError(f'未能创建快捷方式：{exc}') from None
-        return {'path': lnk_path, 'where': where}
+        return {'path': lnk_path, 'where': where, 'exists': False}
 
     def m_window_action(self, action: str):
         return self.window_controls.perform(action)
+
+    def m_window_exit(self, ticket: str, choice: str):
+        return self.window_exit.reply(ticket, choice)
 
     def m_cancel_job(self, job_id: str):
         return self.jobs.cancel(job_id)
@@ -482,12 +589,22 @@ class Backend:
         if self.sandbox is not None:
             raise UserError('演练环境不会请求真实管理员权限')
         with self.jobs.submission():
-            self.jobs._check_busy()
             from .handoff import ui_state
-            self.restart_ui = ui_state(selection, page)
-        if self._relaunch is None or not self._relaunch():
-            raise UserError('没有获得管理员权限（可能在系统提示中选择了「否」）')
-        return True
+            snapshot = ui_state(selection, page)
+            # Reserve an idle process before saving the snapshot. Do not hold
+            # the submission lock across runas or a native window callback.
+            if not self.jobs.begin_exit():
+                raise UserError('请等 AI 顾问回答完成，再以管理员身份重启')
+            self.restart_ui = snapshot
+        accepted = False
+        try:
+            accepted = self._relaunch is not None and self._relaunch()
+            if not accepted:
+                raise UserError('没有获得管理员权限（可能在系统提示中选择了「否」）')
+            return True
+        finally:
+            if not accepted:
+                self.jobs.abort_exit()
 
     def m_admin_refresh(self):
         """After the one-use hand-off, supplement privileged rules without repeating disk/hash/AI work."""
@@ -504,19 +621,35 @@ class Backend:
             threshold = (self.plan or {}).get('threshold', self.settings.get()['checkup']['auto_threshold'])
             builder = checkup.PlanBuilder(self.policy(), threshold=threshold)
             builder.add_junk(rows)
-            # Preserve explicit choices. Newly discovered or previously blocked rules remain unticked.
+            # An existing rule may have acquired an entirely new system root.
+            # A tick for the user part must never transfer to that larger scope.
+            merged = {r['id']: {**r, 'reset_pick': False} for r in self.junk_rows or []}
             chosen = set((self.resume.get('selection') or {}).get('rules') or [])
+            changed = set()
+            for row in rows:
+                previous = merged.get(row['id']) or {}
+                if previous.get('blocked') or self._rule_changed(previous, row):
+                    row.update(review_changed=True, reset_pick=True)
+                    changed.add(row['id'])
+                elif previous.get('review_changed'):
+                    row.update(review_changed=True, reset_pick=False)
+            chosen.difference_update(changed)
             for item in builder.items:
                 item['selected'] = item['rule'] in chosen and not item['blocked']
-                if not item['selected']:
+                if item['rule'] in changed or merged.get(item['rule'], {}).get('review_changed'):
+                    item.update(review_changed=True, eligible=False, group='review', hold_reason='检查范围有变化，请单独核对')
                     item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))]
-                    item['basis'].append('提权补查：保留原有选择，新发现的项目请手动勾选')
+                    item['basis'].append('已保留你手动勾选的项目' if item['selected'] else '检查范围有变化，请重新核对并勾选')
+                    continue
+                if not item['selected']:
+                    item['group'] = 'review'
+                    item['basis'] = [b for b in item['basis'] if not b.startswith(('自动勾选', '没有自动勾选', '没有勾选'))]
+                    item['basis'].append('提权补查保留了你未勾选的选择')
             assessed = {i['rule']: i for i in builder.items}
             for row in rows:
                 item = assessed.get(row['id'])
                 if item:
                     row.update({k: item[k] for k in ('score', 'basis', 'eligible', 'selected', 'blocked')})
-            merged = {r['id']: r for r in self.junk_rows or []}
             merged.update({r['id']: r for r in rows})
             if self.junk_rows is not None:
                 self.junk_rows = list(merged.values())
@@ -590,13 +723,9 @@ class Backend:
         """Jobs that delete or move files right now (closing PanXu would cut them off)."""
         return self.jobs.running('modify')
 
-    def stop_changes(self, timeout: float = 8.0) -> bool:
-        """Stop them cleanly: each finishes the file it is on and writes its 操作记录 entry."""
-        return self.jobs.stop('modify', timeout)
-
     def m_flash_window(self):
         """Flash PanXu's taskbar button (a slow job finished while another window was in front)."""
-        return winapi.flash_window((APP_NAME, APP_NAME + '（演练环境）'))
+        return winapi.flash_window((APP_NAME + ('（演练环境）' if self.sandbox is not None else ''),))
 
     def m_open_path(self, path: str):
         """Open a file with its default program, or a folder, like a double-click in Explorer. Programs,
@@ -708,18 +837,54 @@ class Backend:
         """Reuse the most recent tool/check-up scan without another filesystem walk."""
         return self.junk_rows
 
+    @staticmethod
+    def _rule_changed(previous: dict, row: dict) -> bool:
+        """Compare the reviewed boundary as well as the displayed estimate, not just the rule id."""
+        if not previous.get('available') or previous.get('scope_blocked'):
+            return True
+        return any(row.get(k) != previous.get(k) for k in
+                   ('review', 'count', 'size', 'logical_size', 'unreadable', 'busy_files', 'held', 'needs_admin'))
+
     def m_junk_scan(self):
         def run(job):
             def progress(i, total, name):
                 job.update(index=i, total=total, current=name)
             rows = self.junk.scan(cancel=job.cancel, progress=progress)
-            builder = checkup.PlanBuilder(self.policy(), threshold=self.settings.get()['checkup']['auto_threshold'])
+            fsops.check_cancel(job.cancel)
+            threshold = (self.plan or {}).get('threshold', self.settings.get()['checkup']['auto_threshold'])
+            builder = checkup.PlanBuilder(self.policy(), threshold=threshold)
             builder.add_junk(rows)
             assessed = {i['rule']: i for i in builder.items}
+            previous = {r['id']: r for r in self.junk_rows or []}
+            old = {i['rule']: i for i in (self.plan or {}).get('items', []) if i['kind'] == 'rule'}
             for row in rows:
                 item = assessed.get(row['id'])
                 if item:
+                    last = previous.get(row['id'], {})
+                    prior = old.get(row['id'])
+                    changed = (self.junk_rows is not None and self._rule_changed(last, row)) or (
+                        self.plan is not None and (not prior or prior['status'] != 'pending'))
+                    if changed or last.get('review_changed'):
+                        # Sticky bulk guard, but only the scan which widened the scope
+                        # clears the tick. Reopening the page keeps a later manual choice.
+                        row.update(review_changed=True, reset_pick=changed)
+                        item.update(review_changed=True, selected=False, eligible=False, group='review',
+                                    hold_reason='检查范围或数量有变化，请重新核对')
+                        item['basis'] = [b for b in item['basis'] if not b.startswith(
+                            ('自动勾选', '没有自动勾选', '没有勾选'))] + checkup.decision_note(item, threshold)
                     row.update({k: item[k] for k in ('score', 'basis', 'eligible', 'selected', 'blocked')})
+            if self.plan is not None:
+                # Both execution paths must use the boundary the user just saw.
+                # Keep handled records if nothing new was found, drop stale pending rows.
+                retained = [i for i in self.plan['items'] if i['kind'] != 'rule' or
+                            (i['rule'] not in assessed and i['status'] != 'pending')]
+                items = retained + builder.items
+                checkup.sort_plan_items(items)
+                self.plan['items'] = items
+                self.plan.setdefault('coverage', {})['junk'] = {
+                    'rules': len(rows), 'refreshed_at': time.time(),
+                    'unavailable': sum(bool(r.get('error') or r.get('scope_blocked')) for r in rows)}
+                self.plan['summary'] = checkup.summarize(self.plan)
             self.junk_rows = rows
             return rows
         return self.jobs.start('junk_scan', run)
@@ -814,6 +979,7 @@ class Backend:
             scan.run(cancel=job.cancel, progress=lambda p: job.update(**p))
             self.scan = scan
             self.ai_results = {}
+            self.large_ai = {}
             return {'root': self._node_row(scan, scan.root), 'stats': scan.stats, 'scanned_at': scan.finished_at}
         return self.jobs.start('space_scan', run, group='space')
 
@@ -913,7 +1079,8 @@ class Backend:
         scan = self._require_scan()
         policy = self.policy()
         cutoff = time.time() - older_days * 86400 if older_days else None
-        rows = []
+        rows, more = [], False
+        limit = max(1, int(limit))
         for f in scan.top_files:
             if f['size'] < min_mb * 1024 * 1024:
                 break
@@ -922,12 +1089,14 @@ class Backend:
                 continue
             if cutoff and f['mtime'] > cutoff:
                 continue
+            if len(rows) >= limit:
+                more = True
+                break
             rows.append({**f, 'name': os.path.basename(f['path']), 'category': cat,
                          'category_label': paths.category_label(cat), 'blocked': policy.reason(f['path']),
-                         'note': self.knowledge.annotate(f['path']), 'ai': self.file_ai.get(f['path'])})
-            if len(rows) >= limit:
-                break
-        return {'files': rows, 'scanned_root': scan.root_path or scan.root.name, 'scanned_at': scan.finished_at}
+                         'manual_reason': insights.file_caution(f['path']),
+                         'note': self.knowledge.annotate(f['path']), 'ai': self.large_ai.get(f['path'])})
+        return {'files': rows, 'more': more, 'scanned_root': scan.root_path or scan.root.name, 'scanned_at': scan.finished_at}
 
     def large_files_for_ai(self, files: list) -> list[dict]:
         """Files of the 大文件 list in what analyst.review_files sends. Only files the scan listed, and none
@@ -942,16 +1111,18 @@ class Backend:
                 continue
             seen.add(f['path'])
             note = self.knowledge.annotate(f['path']) or {}
+            warning = insights.file_caution(f['path'])
             out.append({'path': f['path'], 'name': os.path.basename(f['path']), 'size': f['size'],
                         'logical_size': f.get('logical_size', f['size']), 'mtime': f['mtime'],
                         'category': paths.category_of(f['path']), 'group': '大文件', 'group_id': '',
-                        'note': note.get('advice') or ''})
+                        'manual_reason': warning, 'note': warning or note.get('advice') or ''})
         return out
 
     def m_large_ai_review(self, files: list):
         """「让 AI 看看这些大文件」: names, folders, sizes and dates, as many as the request budget holds."""
         s = self.settings.get()
-        budget = max(1, int(s['ai'].get('max_requests', 8)))
+        budget = request_limit(s['ai'].get('max_requests'))
+        answers = self.large_ai  # a later scan replaces the dictionary, including while a request is in flight
         rows = self.large_files_for_ai(files)
         # answered files cost nothing; the budget bounds the ones the model has not seen yet
         known = [r for r in rows if self.analyst.cache.get(self.analyst._file_key(r))]
@@ -964,11 +1135,11 @@ class Backend:
         def run(job):
             result = self.analyst.review_files(rows, client, s['ai'].get('anonymize_paths', True), max_requests=budget,
                                                cancel=job.cancel, progress=lambda p: job.update(**p))
-            self.file_ai.update(result['files'])
+            answers.update(result['files'])
             if result['requests']:
-                self.oplog.add('ai', f'AI 查看 {len(rows)} 个大文件', details={
+                self.oplog.add('ai', f'AI 复核 {len(result["sent"])} 个大文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
-            return {'files': result['files'], 'usage': result['usage'], 'errors': result['errors'], 'sent': len(rows)}
+            return {'files': result['files'], 'usage': result['usage'], 'errors': result['errors'], 'sent': len(result['sent'])}
         return self.jobs.start('ai_review', run, group='ai')
 
     # ------------------------------------------------------------------ deletion of selected paths
@@ -994,9 +1165,11 @@ class Backend:
         return out
 
     def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space'):
+        if source == 'ai' and mode != 'recycle':
+            raise UserError('AI 建议的文件夹只能选择移到回收站')
         return self._delete(items, mode, 'space' if source not in ('space', 'large_files', 'ai', 'plan', 'leftovers') else source)
 
-    def _delete(self, items: list, mode: str, source: str, after=None):
+    def _delete(self, items: list, mode: str, source: str, after=None, before=None):
         if mode not in ('recycle', 'permanent'):
             raise UserError('未知的删除方式')
         items = [p for p in items or [] if isinstance(p, str)]
@@ -1017,26 +1190,40 @@ class Backend:
             seen.add(k)
             selected.append(p)
 
+        # Home and the space tools share selections. A change of tabs must not bypass the check.
+        reviews = {paths.key(p): i['cache_review'] for i in (self.plan or {}).get('items', [])
+                   if i.get('cache_review') and i['status'] == 'pending' for p in i['paths']}
+        reviews.update({paths.key(s['path']): s['cache_review'] for s in self.ai_results.values()
+                        if s.get('cache_review')})
+        required = {p: reviews[paths.key(p)] for p in selected if paths.key(p) in reviews}
+
         def run(job):
-            total = len(selected)
+            if before:
+                before(job)
             stats = fsops.DeleteStats()
+            changed = checkup.cache_changes(self, required, job.cancel)
+            for path, reason in changed.items():
+                stats.fail(path, reason)
+            ready = [p for p in selected if p not in changed]
+            total = len(ready)
             done = []
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
-            pending = self.oplog.begin(kind, f'{verb} {total} 项', items=selected)
+            pending = self.oplog.begin(kind, f'{verb} {total} 项', items=ready)
             try:
                 if mode == 'recycle':
                     def on_progress(s):
                         job.update(total=s.total_items or total, done=s.done_items, current=s.current, freed=s.bytes,
                                    failed=s.failed)
                         self.oplog.progress(pending, freed=s.bytes, done=s.files)
-                    hwnd = self.window_controls.hwnd() or winapi.find_window(APP_NAME)
-                    part, recycled = fsops.recycle(selected, cancel=job.cancel, hwnd=hwnd,
+                    hwnd = self.window_controls.hwnd() or winapi.find_window(
+                        APP_NAME + ('（演练环境）' if self.sandbox is not None else ''))
+                    part, recycled = fsops.recycle(ready, cancel=job.cancel, hwnd=hwnd,
                                                    progress=on_progress)
                     done.extend(recycled)
                     stats.merge(part)
                 else:
-                    for i, p in enumerate(selected):
+                    for i, p in enumerate(ready):
                         fsops.check_cancel(job.cancel)
                         job.update(done=i, total=total, current=p, freed=stats.bytes)
                         self.oplog.progress(pending, freed=stats.bytes, done=len(done))
@@ -1054,13 +1241,12 @@ class Backend:
                 cancelled = job.cancel.is_set()
                 if done or stats.failed or stats.partial or stats.held:
                     title = f'{verb} {len(done) + len(stats.partial)} 项' + ('（已停止）' if cancelled else '')
-                    if stats.permanent:  # too large for the bin: Windows deleted them, on the user's yes
-                        title = (f'移到回收站 {len(done) - len(stats.permanent)} 项，{len(stats.permanent)} 项回收站放不下、已直接删除'
-                                 + ('（已停止）' if cancelled else ''))
+                    if mode == 'recycle':
+                        title = stats.recycle_title(done) + ('（已停止）' if cancelled else '')
                     self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial),
                                    failures=stats.problems() + stats.skipped(),
                                    details={'source': source, 'mode': mode, 'cancelled': cancelled,
-                                            'permanent': stats.permanent[:200], 'permanent_bytes': stats.permanent_bytes},
+                                            **stats.recycle_details(200)},
                                    replaces=pending)
                 else:
                     self.oplog.drop(pending)
@@ -1071,7 +1257,7 @@ class Backend:
             problems = stats.problems()
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
-                    'mode': mode, 'permanent': stats.permanent, 'permanent_bytes': stats.permanent_bytes}
+                    'mode': mode, **stats.recycle_details()}
         return self.jobs.start('delete', run, group='modify')
 
     # ------------------------------------------------------------------ AI on space
@@ -1129,6 +1315,173 @@ class Backend:
         return sorted(suggestions, key=lambda r: r['size'], reverse=True)
 
     # ------------------------------------------------------------------ duplicates
+    def _forget_dup_backlog(self):
+        self.dup_backlog = None
+        self._reference_session = None
+        self._reference_bases.clear()
+        if self.dups:
+            self.dups.pop('read_examples', None)
+        for group in (self.dups or {}).get('groups', []):
+            for f in group['files']:
+                f.pop('ref_key', None)
+        coverage = (self.plan or {}).get('coverage') or {}
+        for stats in ((self.dups or {}).get('stats'), coverage.get('duplicates')):
+            if stats:
+                stats.pop('continuation_id', None)
+
+    def m_dup_continue(self, continuation_id: str):
+        """Use the private queue, never client-supplied paths or a new search scope."""
+        previous, backlog = self.dups, self.dup_backlog
+        policy = self.policy()
+        excluded = frozenset(paths.key(p) for p in policy.excluded)
+        if (not previous or not backlog or not backlog.batches or backlog.excluded != excluded
+                or continuation_id != backlog.token or previous['stats'].get('continuation_id') != backlog.token):
+            raise UserError('本次待比对清单已失效，请重新查找。')
+        skip = checkup.system_skip(self.env, policy, previous['stats']['roots'])
+        ref_skip = checkup.system_skip(self.env, policy)
+
+        def run(job):
+            result, pending = continue_duplicates(
+                previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
+                skip=skip, ref_skip=ref_skip)
+            if self.dup_backlog is not backlog or previous is not self.dups:
+                raise UserError('查找范围已变化，请重新查找。')
+            self.dups, self.dup_backlog = result, pending
+            self._reference_session = None
+            self._reference_bases.clear()
+            coverage = (self.plan or {}).get('coverage') or {}
+            if (coverage.get('duplicates') or {}).get('continuation_id') == continuation_id:
+                # Only coverage changes. Confirmed additions stay in the tool for manual review.
+                coverage['duplicates'] = result['stats']
+            return self.m_dup_result()
+        return self.jobs.start('dup_continue', run, group='dups')
+
+    def _reference_targets(self, result, keys, policy, skip):
+        by_key = {key: [] for key in keys}
+        for group in result['groups']:
+            for f in group['files']:
+                key = f.get('ref_key')
+                if (key in by_key and f.get('place') in ('project', 'near')
+                        and not (f.get('refs') or {}).get('complete')):
+                    by_key[key].append(f)
+        if not all(by_key.values()):
+            raise UserError('工程位置已失效，请重新查找。')
+        targets, omitted = {}, {}
+        for key, copies in by_key.items():
+            root = next((f['place_root'] for f in copies if not f.get('account')), None)
+            if not root:
+                continue
+            if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
+                    or skip(root) or fsops.has_reparse_ancestor(root) or policy.reason(root)
+                    or not os.path.isdir(fsops.long_path(root))):
+                continue
+            rows = [{'path': f['path'], 'place_root': root} for f in copies
+                    if not f.get('account') and paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
+                    and not skip(f['path']) and not policy.reason(f['path'])]
+            if rows:
+                targets[key] = rows
+                omitted[key] = len(copies) - len(rows)
+        return targets, omitted, by_key
+
+    def _large_reference_bases(self, targets, by_key):
+        """Use only finished, same-scan evidence. Never take a previous report from the UI."""
+        bases = {}
+        for key, files in targets.items():
+            basis = self._reference_bases.get(key)
+            if basis is None:
+                basis = {f['path']: f.get('refs') or {} for f in by_key[key]}
+            rows = {f['path']: basis.get(f['path']) or {} for f in files}
+            if not rows or any('large' not in row.get('issues', ()) or not row.get('inventory')
+                               or set(row['issues']).intersection(('timeout', 'budget', 'stopped', 'location_limit'))
+                               for row in rows.values()):
+                raise UserError('请先查完普通文本，仅有较大文本待核对的位置可以使用此补查。')
+            bases[key] = rows
+        return bases
+
+    def m_dup_references(self, ref_key: str = '', ref_keys=None, resume_id: str = '', continuous: bool = False,
+                         slice_limit: int | None = None, extended: bool = False, large_only: bool = False):
+        """Read explicitly chosen scanned locations. Never accept paths or change the check-up."""
+        result = self.dups
+        keys = ref_keys if ref_keys is not None else [ref_key]
+        limit = 256 if continuous is True else 64
+        if not isinstance(extended, bool) or extended and continuous is not True:
+            raise UserError('请明确选择连续补查方式。')
+        slices = REF_EXTENDED_SLICES if extended else REF_CONTINUOUS_SLICES if continuous else 1
+        if slice_limit is not None:
+            if type(slice_limit) is not int or not 1 <= slice_limit <= slices:
+                raise UserError('补查轮数不在允许范围内。')
+            slices = slice_limit
+        if (not result or not isinstance(continuous, bool) or not isinstance(large_only, bool)
+                or not isinstance(keys, list) or not 1 <= len(keys) <= limit
+                or not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys)
+                or (ref_key and ref_keys is not None) or not isinstance(resume_id, str)):
+            raise UserError(f'请在本次结果中选择 1 至 {limit} 个不同的工程位置。')
+        saved = self._reference_session
+        if resume_id and (not saved or saved['token'] != resume_id or saved['keys'] != keys
+                          or saved['large_only'] != large_only):
+            raise UserError('这次补查的进度已失效，请重新补查。')
+        policy = self.policy()
+        skip = checkup.system_skip(self.env, policy)
+        targets, omitted, by_key = self._reference_targets(result, keys, policy, skip)
+        if not targets and ref_keys is None:
+            raise UserError('该位置受保护、已排除或不可访问，无法补查。')
+        if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
+            raise UserError('可查范围已变化，请重新补查。')
+        bases = self._large_reference_bases(targets, by_key) if large_only else {}
+        scan = saved['scan'] if resume_id else ReferenceScan(targets, large_only=large_only)
+        for key, count in omitted.items():
+            if count:
+                scan.locations[key].exclude(kind='protected_copy')
+        session = {'keys': keys, 'excluded': policy.excluded, 'targets': targets, 'scan': scan, 'token': '',
+                   'large_only': large_only}
+
+        def run(job):
+            self._reference_session = session
+            before, steps = scan.searched, scan.visited
+            deadline = time.monotonic() + REF_PASS_SECONDS * slices
+            for batch in range(1, slices + 1):
+                checkpoint = scan.visited
+                seconds = min(REF_PASS_SECONDS, max(0, deadline - time.monotonic()))
+                stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p, batch=batch, batches=slices),
+                                     skip=skip, follow_up=True, concurrent_reads=continuous,
+                                     max_seconds=seconds, max_files=REF_MAX_FILES,
+                                     max_bytes=REF_MAX_BYTES)
+                if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
+                    raise UserError('结果或排除范围已更改，请重新核对。')
+                if not scan.pending or scan.paused or scan.visited == checkpoint or time.monotonic() >= deadline:
+                    break
+            reports = {}
+            for key, files in targets.items():
+                loc = scan.locations[key]
+                report = {'root': loc.root, **loc.coverage(), 'omitted': omitted[key], 'large_only': large_only,
+                          'copies': {f['path']: scan.evidence(key, f['path']) for f in files}}
+                if large_only:
+                    report['copies'] = {p: combine_large_evidence(bases[key][p], evidence, report['finished'])
+                                        for p, evidence in report['copies'].items()}
+                    report['complete'] = report['complete'] and all(c['complete'] for c in report['copies'].values())
+                else:
+                    # An empty value also retires stale evidence from an earlier pass.
+                    self._reference_bases[key] = report['copies'] if report['finished'] and any(
+                        'large' in c.get('issues', ()) for c in report['copies'].values()) else {}
+                reports[key] = report
+            if large_only:
+                stats['completed'] = sum(r['complete'] for r in reports.values())
+                stats['complete'] = stats['completed'] == len(targets)
+            if scan.pending:
+                session['token'] = uuid.uuid4().hex
+            else:
+                self._reference_session = None
+            common = {'resume_id': session['token'], 'paused': scan.paused, 'passes': scan.passes,
+                      'slices': batch, 'added_steps': scan.visited - steps, 'added_files': scan.searched - before,
+                      'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
+                      'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
+                      'remaining': scan.unfinished}
+            if ref_keys is None:
+                return {**reports[ref_key], **common}
+            return {**stats, **common, 'complete': stats['complete'] and len(targets) == len(keys),
+                    'reports': reports, 'skipped': [k for k in keys if k not in targets]}
+        return self.jobs.start('dup_references', run, group='dups')
+
     def m_dup_result(self):
         if self.dups:
             policy = self.policy()
@@ -1148,18 +1501,17 @@ class Backend:
         return checkup.space_roots(self.env, settings, drives, whole_drives=whole)
 
     def m_dup_scan(self, roots: list, min_size_mb: float = 1):
-        roots = [r for r in roots or [] if isinstance(r, str) and os.path.isdir(r)]
-        if not roots:
+        if not isinstance(roots, list) or not roots:
             raise UserError('请至少选择一个存在的文件夹')
+        if any(not isinstance(r, str) or not r or fsops.has_reparse_ancestor(r) or not os.path.isdir(r) for r in roots):
+            raise UserError('有位置不存在、无法读取或经过链接。请核对查找范围后再试。')
         policy = self.policy()
         drives = self.m_drives()
         # your own folders inside the chosen places go first, as in the check-up: within the bounds they are
         # searched before the rest of a disk
         ordered = checkup.ordered_roots(self.env, self.settings.get(), roots)
         skip = checkup.system_skip(self.env, policy, ordered)
-        excl = self.settings.get().get('excluded_paths', []) + self.app_dirs
-        excl_keys = {paths.key(p) for p in excl if p}
-        ref_skip = (lambda p: paths.within_any(p, excl_keys)) if excl_keys else None
+        ref_skip = checkup.system_skip(self.env, policy)
         containers = checkup.personal_roots(self.env, {}) + [d['root'] for d in drives] \
             + [self.env.get('USERPROFILE'), self.env.get('PUBLIC')]
         # a whole disk is searched with the check-up's bounds (reads, time); a chosen folder completely
@@ -1168,23 +1520,39 @@ class Backend:
                                            for r in roots) else {}
 
         def run(job):
-            result = find_duplicates(ordered, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
+            backlog = DuplicateBacklog(frozenset(paths.key(p) for p in policy.excluded))
+            result = find_duplicates(ordered, backlog=backlog, min_size=int(float(min_size_mb) * 1024 * 1024), skip=skip,
                                      ref_skip=ref_skip, container_roots=containers, **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
+            # Only restore previously displayed advice. A local-only search never starts an AI request.
+            advice = {}
             for g in result['groups']:
+                if any(f['path'] in self.dup_ai for f in g['files']):
+                    advice.update(self.analyst.cached_duplicates(g))
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
-                    f['ai'] = self.dup_ai.get(f['path'])
+                    f['ai'] = advice.get(f['path'])
+            self._forget_dup_backlog()
+            original = ((self.plan or {}).get('coverage') or {}).get('duplicates')
+            if original:
+                original['superseded'] = True
+            self.dup_ai = advice
             self.dups = result
+            self.dup_backlog = backlog if backlog.batches else None
             return result
         return self.jobs.start('dup_scan', run, group='dups')
 
-    def m_dup_ai_review(self, group_ids: list):
+    def m_dup_ai_review(self, group_ids: list, file_paths: list | None = None):
         """Ask the model which copy of these groups is safer to delete (paths and 盘序's findings only)."""
         if not self.dups:
             raise UserError('请先查找重复文件')
         wanted = {int(i) for i in group_ids or [] if isinstance(i, (int, str)) and str(i).isdigit()}
-        groups = [g for g in self.dups['groups'] if g['id'] in wanted]
+        allowed = None if file_paths is None else {p for p in file_paths if isinstance(p, str)}
+        policy = self.policy()
+        answers = self.dup_ai
+        groups = [g for g in self.dups['groups'] if g['id'] in wanted and all(
+            (allowed is None or f['path'] in allowed) and not f.get('account') and not self._other_account_file(f['path'])
+            and not policy.reason(f['path']) for f in g['files'])]
         if not groups:
             raise UserError('没有可以发送的重复文件')
         s = self.settings.get()['ai']
@@ -1192,35 +1560,39 @@ class Backend:
 
         def run(job):
             result = self.analyst.review_duplicates(groups, client, s.get('anonymize_paths', True),
-                                                    max_requests=int(s.get('max_requests', 8)), cancel=job.cancel,
+                                                    max_requests=request_limit(s.get('max_requests')), cancel=job.cancel,
                                                     progress=lambda p: job.update(**p))
-            self.dup_ai.update(result['copies'])
+            answers.update(result['copies'])
             for g in groups:
                 for f in g['files']:
-                    f['ai'] = self.dup_ai.get(f['path'])
+                    f['ai'] = answers.get(f['path'])
             if result['requests']:
-                self.oplog.add('ai', f'AI 查看 {len(groups)} 组重复文件', details={
+                self.oplog.add('ai', f'AI 查看 {result["submitted"]} 组重复文件', details={
                     'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5]})
-            return {'copies': result['copies'], 'usage': result['usage'], 'errors': result['errors']}
+            return {'copies': result['copies'], 'usage': result['usage'], 'errors': result['errors'],
+                    'unreviewed': result['unreviewed']}
         return self.jobs.start('dup_ai_review', run, group='ai')
 
     def m_dup_delete(self, paths_to_delete: list):
         if not self.dups:
             raise UserError('请先查找重复文件')
         chosen = {paths.key(p) for p in paths_to_delete or [] if isinstance(p, str)}
-        targets = []
+        targets, groups = [], []
         for g in self.dups['groups']:
             members = [f for f in g['files'] if paths.key(f['path']) in chosen]
-            if not members:
-                continue
-            # every copy of a group is the user's call too: the page warns, and all go to the Recycle Bin
-            for f in members:
-                if not verify_unchanged(f['path'], g['size'], f['mtime']):
-                    raise UserError(f'「{f["path"]}」在查找后被修改过，请重新查找')
-                targets.append(f['path'])
-        if not targets:
-            raise UserError('没有选择任何文件')
-        return self._delete(targets, 'recycle', 'duplicates')  # forget_paths updates the groups
+            if members:
+                groups.append(g)
+                targets.extend(f['path'] for f in members)
+        if not targets or {paths.key(p) for p in targets} != chosen:
+            raise UserError('所选副本已不在当前结果中，请重新查找')
+
+        def preflight(job):
+            for i, group in enumerate(groups, 1):
+                job.update(current=f'核对副本和保留文件的内容（{i}/{len(groups)}）')
+                if not verify_group(group['files'], group['size'], group.get('content_id'), job.cancel):
+                    raise UserError('副本或保留文件已变化、缺失或无法读取。未移走任何文件，请重新查找。')
+
+        return self._delete(targets, 'recycle', 'duplicates', before=preflight)
 
     # ------------------------------------------------------------------ startup & services
     def m_startup_list(self):
@@ -1281,7 +1653,8 @@ class Backend:
 
         def run(job):
             job.update(count=len(items))
-            result = self.analyst.explain_items(items, client, s['ai'].get('anonymize_paths', True), use_cache)
+            result = self.analyst.explain_items(items, client, s['ai'].get('anonymize_paths', True), use_cache,
+                                                 cancel=job.cancel, max_requests=request_limit(s['ai'].get('max_requests')))
             by_id = {i['id']: result['items'].get(i['key']) for i in items}
             # kept like the check-up's answers, so the page shows them again after switching away
             shared = {'startup': self.startup_ai, 'apps': self.app_ai, 'services': self.service_ai}[kind]
@@ -1333,17 +1706,6 @@ class Backend:
         except ValueError as exc:
             raise UserError(str(exc)) from None
 
-    def _icon(self, path: str, index: int = 0) -> str | None:
-        from . import icons
-        key = (paths.key(path), index)
-        if key not in self._icons:
-            try:
-                png = icons.file_icon(path, index)
-            except (OSError, ValueError):
-                png = None
-            self._icons[key] = icons.data_url(png) if png else None
-        return self._icons[key]
-
     def m_app_icons(self, ids: list):
         """{app id: PNG data URL} for the given programs; programs without a usable icon are left out."""
         wanted = {str(i) for i in ids or []}
@@ -1367,18 +1729,12 @@ class Backend:
 
     def m_type_icons(self, kinds: list):
         """{'.pdf' | 'folder': PNG data URL}: the icon Explorer shows for a file type, for file lists."""
-        from . import icons
         out = {}
         for k in (kinds or [])[:200]:
             k = str(k).lower()
-            if k not in self._type_icons:
-                try:
-                    png = icons.type_icon(k)
-                except (OSError, ValueError):
-                    png = None
-                self._type_icons[k] = icons.data_url(png) if png else None
-            if self._type_icons[k]:
-                out[k] = self._type_icons[k]
+            url = self._type_icon(k)
+            if url:
+                out[k] = url
         return out
 
     def m_apps_measure_all(self):
@@ -1484,6 +1840,7 @@ class Backend:
                                 + checkup.account_containers(accounts),
                 accounts=accounts, progress=lambda p: job.update(**p))
             self.insights = {'findings': ins.findings(), 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
+            self.file_ai = {}
             return self.m_insights_result()
         return self.jobs.start('insights_scan', run, group='insights')
 
@@ -1513,21 +1870,22 @@ class Backend:
         # the Recycle Bin
         return self._delete(chosen, 'recycle', 'insights')
 
-    def m_ai_review_preview(self, finding_ids: list):
+    def m_ai_review_preview(self, finding_ids: list, file_paths: list | None = None):
         """What would be sent: the confirmation dialog lists it, content files separately."""
-        files = self.files_for_ai(finding_ids, include_content=False)
-        readable = [f for f in files if os.path.splitext(f['path'])[1].lower() in
+        files = self.files_for_ai(finding_ids, include_content=False, file_paths=file_paths)
+        readable = [f for f in files if not f.get('manual_reason') and os.path.splitext(f['path'])[1].lower() in
                     insights.TEXT_EXTS | set(insights.OFFICE)]
         s = self.settings.get()['ai']
         return {'files': [{'path': f['path'], 'name': f['name'], 'size': f['size']} for f in files],
                 'content_files': [{'path': f['path'], 'name': f['name']} for f in readable],
                 'content_allowed': bool(s.get('send_file_content')), 'anonymize': bool(s.get('anonymize_paths', True))}
 
-    def m_ai_review_files(self, finding_ids: list, include_content: bool = False):
+    def m_ai_review_files(self, finding_ids: list, include_content: bool = False, file_paths: list | None = None):
         s = self.settings.get()
         if include_content and not s['ai'].get('send_file_content'):
             raise UserError('设置中没有允许读取文档内容')
-        files = self.files_for_ai(finding_ids, include_content=False)
+        answers = self.file_ai
+        files = self.files_for_ai(finding_ids, include_content=False, file_paths=file_paths)
         if not files:
             raise UserError('没有可以发送的文件')
         client = self._client()
@@ -1536,18 +1894,21 @@ class Backend:
             if include_content:
                 for f in files:
                     fsops.check_cancel(job.cancel)
+                    if f.get('manual_reason'):
+                        continue
                     excerpt = insights.content_excerpt(f['path'], 800)
                     if excerpt:
                         f['excerpt'] = excerpt
             result = self.analyst.review_files(files, client, s['ai'].get('anonymize_paths', True),
-                                               max_requests=int(s['ai'].get('max_requests', 8)), cancel=job.cancel,
+                                               max_requests=request_limit(s['ai'].get('max_requests')), cancel=job.cancel,
                                                progress=lambda p: job.update(**p))
-            self.file_ai.update(result['files'])
+            answers.update(result['files'])
             if result['requests']:
-                sent = sum(1 for f in files if f.get('excerpt'))
-                self.oplog.add('ai', f'AI 查看 {len(files)} 个文件' + (f'（含 {sent} 个文档的开头内容）' if sent else ''),
+                submitted = set(result['sent'])
+                content = [f['path'] for f in files if f.get('excerpt') and f['path'] in submitted]
+                self.oplog.add('ai', f'AI 复核 {len(submitted)} 个文件' + (f'（含 {len(content)} 个文档的开头内容）' if content else ''),
                                details={'usage': result['usage'], 'model': client.model, 'errors': result['errors'][:5],
-                                        'content_files': [f['path'] for f in files if f.get('excerpt')]})
+                                        'content_files': content})
             return {'files': result['files'], 'usage': result['usage'], 'errors': result['errors']}
         return self.jobs.start('ai_review', run, group='ai')
 
@@ -1557,7 +1918,20 @@ class Backend:
             raise UserError('清理正在进行，完成后再体检')
 
         def run(job):
-            return checkup.run(self, job, options if isinstance(options, dict) else {})
+            old_plan, old_rows = self.plan, self.junk_rows
+            old_duplicates = self.dups, self.dup_ai, self.dup_backlog
+            try:
+                return checkup.run(self, job, options if isinstance(options, dict) else {})
+            finally:
+                # A stopped run may have published its junk stage but never replaced
+                # the plan. Do not let old ticks refer to that intermediate scope.
+                if self.plan is old_plan and (old_rows is not None or old_plan is not None):
+                    self.junk_rows = old_rows
+                if self.plan is old_plan and (old_plan or old_duplicates[0]):
+                    self.dups, self.dup_ai, self.dup_backlog = old_duplicates
+                if self.dups is not old_duplicates[0]:
+                    self._reference_session = None
+                    self._reference_bases.clear()
         return self.jobs.start('checkup', run, group='checkup')
 
     def m_plan(self):
@@ -1633,16 +2007,19 @@ class Backend:
         return self.plan
 
     # ------------------------------------------------------------------ 问 AI
-    def m_ai_ask(self, messages: list, target: dict | None = None, page: str = '', include_content: bool = False):
+    def m_ai_ask(self, messages: list, target: dict | None = None, page: str = '', include_content: bool = False,
+                 connection_signature: str = ''):
         if not isinstance(messages, list) or not messages:
             raise UserError('请输入问题')
-        context = self._ask_context(target if isinstance(target, dict) else {'type': 'global'}, str(page or ''),
-                                    bool(include_content))
         client = self._client('advise')
+        if connection_signature and connection_signature != getattr(client, 'cache_scope', ''):
+            raise UserError('模型连接已更改，请重新确认提问对象和内容。')
+        context = self._ask_context(target if isinstance(target, dict) else {'type': 'global'}, str(page or ''),
+                                    include_content is True)
 
         def run(job):
             try:
-                res = self.analyst.ask(client, context, messages)
+                res = self.analyst.ask(client, context, messages, use_cache='excerpt' not in context.get('about', {}))
                 return {**res, 'model': res.get('model') or client.model}
             except (ai_client.AIError, ValueError) as exc:
                 raise UserError(str(exc)) from None
@@ -1657,12 +2034,15 @@ class Backend:
         if self.sandbox is not None and not paths.is_within(path, self.sandbox.root):
             raise UserError('演练环境不会读取电脑上的真实文件')
         policy = self.policy()
+        if policy.is_excluded(path):
+            raise UserError('这个位置已排除，不会将它发给 AI')
         ctx = {'path': self._anon(path)}
         node = self.scan.find(path) if self.scan is not None and self.scan.complete else None
         if node is not None:
             ctx.update(type='文件夹', size=fmt_size(node.size), logical_size=fmt_size(node.logical_size),
                        size_basis='本机磁盘占用', files=node.files, modified=fmt_date(node.mtime),
-                       largest_subfolders=[[c.name, fmt_size(c.size)] for c in (node.children or ())[:8]])
+                       largest_subfolders=[[c.name, fmt_size(c.size)] for c in (node.children or ())[:8]
+                                           if not policy.is_excluded(self.scan.path_of(c))])
             hints = self.analyst.hints(node)
             if hints:
                 ctx['hints'] = hints
@@ -1736,6 +2116,9 @@ class Backend:
                 raise UserError('清理方案已更新，请重新打开')
             if item.get('account'):
                 raise UserError('这是其他账户的文件，盘序不会把它的名字或内容发给 AI')
+            policy = self.policy()
+            if any(policy.is_excluded(p) for p in item['paths']):
+                raise UserError('这个项目包含已排除的位置，不会将它发给 AI')
             ctx['about'] = {'type': '清理方案中的一项', 'title': item['title'], 'group': checkup.GROUPS[item['group']],
                             'action': checkup.ACTIONS[item['action']], 'source': checkup.SOURCES[item['source']],
                             'size': fmt_size(item['size'] or 0), 'what': item['what'], 'why': self._anon_text(item['why']),
@@ -1747,6 +2130,10 @@ class Backend:
             if len(item['paths']) == 1:
                 detail = (self._file_context(item['paths'][0], False) if item.get('personal')
                           else self._path_context(item['paths'][0]))
+                if item.get('source') == 'insight':
+                    # Local why/basis can name a keeper outside the question's scope.
+                    evidence = detail.get('found_as', {})
+                    ctx['about'].update(why=evidence.get('note', ''), basis=[evidence.get('group', item.get('category', ''))])
                 ctx['about']['detail'] = detail
             elif item.get('kind') in ('service', 'app'):
                 # the same facts as asking about it on its own page (whether it runs, which program it belongs to)
@@ -1772,7 +2159,17 @@ class Backend:
             raise UserError('这是其他账户的文件，盘序不会把它的名字或内容发给 AI')
         if self.sandbox is not None and not paths.is_within(path, self.sandbox.root):
             raise UserError('演练环境不会读取电脑上的真实文件')
+        policy = self.policy()
+        if policy.is_excluded(path):
+            raise UserError('这个文件已排除，不会将它发给 AI')
         ctx = {'path': self._anon(path), 'type': paths.category_label(paths.category_of(path))}
+        # Only the selected copy's local flags. Never disclose its siblings or the sources mentioning it.
+        copy = next((f for group in (self.dups or {}).get('groups', []) for f in group['files']
+                     if f['path'] == path), None)
+        if copy:
+            refs = copy.get('refs') or {}
+            ctx['duplicate'] = {'place': copy.get('place'), 'requires_review': bool(copy.get('manual_reason')),
+                                'references': {k: refs[k] for k in ('complete', 'count', 'searched') if k in refs}}
         try:
             st = os.lstat(fsops.long_path(path))
             ctx.update(size=fmt_size(fsops.file_size(path, st)), logical_size=fmt_size(st.st_size),
@@ -1782,20 +2179,24 @@ class Backend:
         for f in (self.insights or {}).get('findings', []):
             hit = next((x for x in f['files'] if paths.key(x['path']) == paths.key(path)), None)
             if hit:
-                ctx['found_as'] = {'group': f['kind_label'], 'reason': f['reason'], 'note': hit.get('note', '')}
+                ctx['found_as'] = {'group': f['kind_label'], 'note': insights.review_note(f['kind'], hit)}
                 break
-        if path in self.file_ai:
-            r = self.file_ai[path]
-            ctx['earlier_ai_verdict'] = {'verdict': r['verdict_label'], 'what': r['what'], 'reason': r['reason']}
+        earlier = (self.file_ai if 'found_as' in ctx else self.large_ai).get(path)
+        if earlier:
+            # A previous batch's free text can mention files outside this question.
+            ctx['earlier_ai_verdict'] = {'verdict': earlier['verdict_label']}
         if include_content:
             if not self.settings.get()['ai'].get('send_file_content'):
                 raise UserError('设置中没有允许读取文档内容')
-            excerpt = insights.content_excerpt(path, 1200)
+            if policy.reason(path) or insights.file_caution(path):
+                raise UserError('这个文件受保护或需要特别留意，请取消读取文档内容后再提问')
+            excerpt = insights.content_excerpt(path, 800)
             if excerpt:
                 ctx['excerpt'] = excerpt
         return ctx
 
     def _global_context(self) -> dict:
+        policy = self.policy()
         out: dict = {'drives': [{'drive': d.get('letter') or d['root'], 'label': d['label'], 'total': fmt_size(d['total']),
                                  'free': fmt_size(d['free']), 'system': d['system']} for d in self.m_drives()]}
         if self.junk_rows:
@@ -1807,10 +2208,12 @@ class Backend:
                 nodes.append(child)
                 nodes.extend((child.children or ())[:5])
             nodes.sort(key=lambda n: -n.size)
-            out['largest_folders'] = [[self._anon(self.scan.path_of(n)), fmt_size(n.size)] for n in nodes[:10]]
+            out['largest_folders'] = [[self._anon(self.scan.path_of(n)), fmt_size(n.size)] for n in nodes[:10]
+                                      if not policy.is_excluded(self.scan.path_of(n))]
         if self.plan:
             out['cleanup_plan'] = [[self._anon_text(i['title']), checkup.GROUPS[i['group']], fmt_size(i['size'] or 0)]
-                                   for i in self.plan['items'] if not i.get('account')][:15]
+                                   for i in self.plan['items'][:15]
+                                   if not i.get('account') and not any(policy.is_excluded(p) for p in i['paths'])]
         return out
 
     # ------------------------------------------------------------------ 演练环境
@@ -1839,7 +2242,9 @@ class Backend:
             sb.reset()
         except (RuntimeError, OSError) as exc:
             raise UserError(f'重建失败：{exc}') from None
+        self._forget_dup_backlog()
         self.scan, self.ai_results, self.dups, self.junk_rows = None, {}, None, None
+        self.large_ai = {}
         self.startup_ai, self.app_ai, self.service_ai = {}, {}, {}
         self.app_residues = None
         self.insights, self.file_ai, self.dup_ai, self.plan, self._app_index = None, {}, {}, None, None
@@ -1903,7 +2308,14 @@ class Backend:
     def _refresh_exclusions(self):
         """Sync in-memory plan and residue items when excluded_paths changes so the UI reflects it without rescanning."""
         policy = self.policy()
+        self._reference_session = None
+        self._reference_bases.clear()
         default_threshold = self.settings.get().get('checkup', {}).get('auto_threshold', checkup.DEFAULT_THRESHOLD)
+        if self.dups and self.dups.get('read_examples'):
+            self.dups['read_examples'] = [row for row in self.dups['read_examples']
+                                          if not policy.reason(row['path'])]
+        if self.dup_backlog and self.dup_backlog.excluded != frozenset(paths.key(p) for p in policy.excluded):
+            self._forget_dup_backlog()
         plan = self.plan
         if plan and self._refresh_item_exclusions(plan.get('items', []), policy, plan.get('threshold', default_threshold)):
             plan['summary'] = checkup.summarize(plan)
@@ -1983,26 +2395,134 @@ class Backend:
         self._refresh_exclusions()
         return {'settings': s, 'path': norm}
 
+    def _public_settings(self, s):
+        ai = s['ai']
+        subscription = ai['preset'] == 'chatgpt'
+        return {'settings': s, 'has_key': not subscription and bool(self.settings.get_secret('ai_key:' + ai['preset'], ai=ai)),
+                'has_login': subscription and bool(self.accounts.marker(ai.get('chatgpt_account')))}
+
     def m_settings_save(self, changes: dict):
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
+        changes = {k: v for k, v in changes.items() if k not in ('model_profiles', 'update_state')}
+        if isinstance(changes.get('ai'), dict):
+            settings = self.settings.get()
+            prior = settings['ai']
+            edits = dict(changes['ai'])
+            if 'max_requests' in edits:
+                edits['max_requests'] = request_limit(edits['max_requests'])
+            service = edits.get('preset', prior['preset'])
+            if not isinstance(service, str) or service not in ai_client.PRESET_BY_ID:
+                raise UserError('未知的模型服务')
+            preset = ai_client.PRESET_BY_ID[service]
+            if service != prior['preset']:
+                fields = ('base_url', 'model', 'json_mode')
+                profiles = {row['preset']: {key: row[key] for key in fields if key in row}
+                            for row in settings['model_profiles'] if isinstance(row, dict)
+                            and isinstance(row.get('preset'), str) and row['preset'] in ai_client.PRESET_BY_ID}
+                profiles[prior['preset']] = {key: prior[key] for key in fields}
+                for key, value in profiles.pop(service, {}).items():
+                    if isinstance(value, type(prior[key])):
+                        edits.setdefault(key, value)
+                changes['model_profiles'] = [dict(preset=name, **entry) for name, entry in profiles.items()]
+                edits.setdefault('base_url', preset['base_url'])
+                edits.setdefault('model', (preset.get('models') or [''])[0])
+                edits.setdefault('protocol', preset['protocol'])
+                edits.setdefault('json_mode', preset.get('json_mode', False))
+            draft = {**prior, **edits}
+            if preset.get('requires_login'):
+                edits.update(base_url=preset['base_url'], protocol='responses', json_mode=False)
+            elif 'base_url' in edits or preset.get('local'):
+                address = draft.get('base_url') or preset['base_url']
+                try:
+                    edits['base_url'] = ai_client.endpoint(address, bool(preset.get('local')))[0] if address else ''
+                except ai_client.AIError as exc:
+                    raise UserError(str(exc)) from None
+                if preset.get('local'):
+                    edits['protocol'] = preset['protocol']
+            changes = {**changes, 'ai': edits}
+            # Switching to another service or subscription never implicitly opts into paid startup
+            # requests or automatic analysis of file metadata.
+            if (draft['preset'] != prior['preset'] or edits.get('base_url', prior['base_url']) != prior['base_url']
+                    or (preset.get('requires_login') and
+                    draft.get('chatgpt_account') != prior.get('chatgpt_account'))):
+                changes['ai_check_on_start'] = False
+                changes['checkup'] = {**(changes.get('checkup') or {}), 'use_ai': False}
+                edits['send_file_content'] = False
         s = self.settings.update(changes)
+        if 'ai' in changes:
+            self.cache.select(s['ai'])
         if 'excluded_paths' in changes:
             self._refresh_exclusions()
-        return {'settings': s, 'has_key': self.settings.has_secret('ai_key:' + s['ai']['preset'])}
+        return self._public_settings(s)
 
-    def m_set_api_key(self, preset: str, key: str):
+    def m_set_api_key(self, preset: str, key: str, base_url: str | None = None):
         if preset not in ai_client.PRESET_BY_ID:
             raise UserError('未知的模型服务')
-        self.settings.set_secret('ai_key:' + preset, (key or '').strip())
-        return self.settings.has_secret('ai_key:' + preset)
+        if ai_client.PRESET_BY_ID[preset].get('requires_login'):
+            raise UserError('请使用 ChatGPT 登录，不要粘贴 API Key 或登录凭证')
+        ai = self.settings.get()['ai']
+        if preset != ai['preset'] or (base_url is not None and base_url != ai['base_url']):
+            raise UserError('服务地址已经变化，请再次核对后保存密钥')
+        if key and not ai['base_url']:
+            raise UserError('请先填写完整的接口地址，再保存密钥')
+        value = (key or '').strip()
+        if value != self.settings.get_secret('ai_key:' + preset, ai=ai):
+            # Do not carry a previous account's consent over to a replacement key.
+            self.settings.update({'ai_check_on_start': False, 'checkup': {'use_ai': False},
+                                  'ai': {'send_file_content': False}})
+        self.settings.set_secret('ai_key:' + preset, value, ai=ai)
+        return bool(self.settings.get_secret('ai_key:' + preset, ai=ai))
+
+    def m_save_model_key(self, preset: str, key: str, base_url: str):
+        self.m_set_api_key(preset, key, base_url)
+        return self._public_settings(self.settings.get())
 
     def m_has_api_key(self, preset: str):
         return self.settings.has_secret('ai_key:' + str(preset))
 
+    def m_chatgpt_status(self):
+        try:
+            return self.accounts.status()
+        except ai_client.AIError as exc:
+            raise UserError(str(exc)) from None
+
+    def m_chatgpt_login(self, account: str = ''):
+        def sign_in(job):
+            job.update(message='请在系统浏览器中完成 ChatGPT 授权，等待期间可以取消')
+            try:
+                return self.accounts.login(str(account), job.cancel)
+            except ai_client.AIError as exc:
+                raise UserError(str(exc)) from None
+        return self.jobs.start('chatgpt_login', sign_in)
+
+    def m_chatgpt_logout(self, account: str):
+        def sign_out(job):
+            job.update(message='正在撤销 ChatGPT 授权并清除本机凭证')
+            try:
+                result = self.accounts.logout(str(account))
+                ai = self.settings.get()['ai']
+                if ai['preset'] == 'chatgpt' and account == ai['chatgpt_account']:
+                    self.settings.update({'ai_check_on_start': False, 'checkup': {'use_ai': False},
+                                          'ai': {'send_file_content': False}})
+                return result
+            except ai_client.AIError as exc:
+                raise UserError(str(exc)) from None
+        return self.jobs.start('chatgpt_logout', sign_out)
+
+    def m_open_ai_page(self, page: str):
+        url = {'usage': 'https://chatgpt.com/settings/usage', 'chatgpt': 'https://chatgpt.com/',
+               'claude': 'https://claude.ai/new', 'ollama': 'https://ollama.com/download/windows',
+               'lmstudio': 'https://lmstudio.ai/download'}.get(page)
+        if not url:
+            raise UserError('未知的模型服务网页')
+        if self.sandbox is None:
+            winapi.open_uri(url)
+        return {'simulated': self.sandbox is not None}
+
     def m_ai_models(self):
         try:
-            return self._client().list_models()
+            return self._client('models').list_models()
         except ai_client.AIError as exc:
             raise UserError(str(exc)) from None
 
@@ -2012,9 +2532,52 @@ class Backend:
         except ai_client.AIError as exc:
             raise UserError(f'测试失败：{exc}') from None
 
+    def m_ai_sample_preview(self):
+        # The bridge never accepts sample paths, custom prompts or user-supplied model credentials.
+        client = self._client()
+        return {'groups': review_sample.examples(), 'model': client.model, 'signature': client.cache_scope,
+                'simulated': self.sandbox is not None}
+
+    def m_ai_sample_review(self, signature: str):
+        client = self._client()
+        if not signature or signature != client.cache_scope:
+            raise UserError('模型连接已更改，请重新核对示例和接收方')
+
+        def run(job):
+            job.update(message='正在复核 3 组虚构副本，不读取磁盘文件')
+            result = review_sample.review(self.analyst, client, job.cancel)
+            if result['requests']:
+                self.oplog.add('ai', '用虚构文件试用 AI 复核', details={
+                    'model': client.model, 'usage': result['usage'], 'answered': result['answered'],
+                    'total': result['total'], 'errors': result['errors'][:2]})
+            fsops.check_cancel(job.cancel)
+            return result
+        return self.jobs.start('ai_sample_review', run, group='ai')
+
+    def m_ai_cache_info(self):
+        return self.cache.summary()
+
     def m_ai_clear_cache(self):
         self.cache.clear()
         return True
+
+
+def _file_icon(path: str, index: int = 0) -> str | None:
+    from . import icons
+    try:
+        data = icons.file_icon(path, index)
+        return icons.data_url(data) if data else None
+    except (OSError, ValueError):
+        return None
+
+
+def _type_icon(kind: str) -> str | None:
+    from . import icons
+    try:
+        data = icons.type_icon(kind)
+        return icons.data_url(data) if data else None
+    except (OSError, ValueError):
+        return None
 
 
 class _NoCallClient:

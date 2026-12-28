@@ -139,6 +139,27 @@ class FsOpsTest(TempDirTest):
         self.assertTrue(os.path.exists(f))
 
 
+@unittest.skipUnless(winapi.IS_WINDOWS, 'Windows file attributes')
+class RecycleReceiptTest(TempDirTest):
+    def test_current_account_and_matching_payload_are_both_required(self):
+        # The entire bin, including both account folders, is an isolated fixture.
+        from pathlib import Path
+        owner = 'S-1-5-1234'
+        for sid, name, exists in ((owner, 'kept', True), (owner, 'gone', False), ('S-1-5-9876', 'other', True)):
+            folder = Path(self.tmp) / '$Recycle.Bin' / sid
+            folder.mkdir(parents=True, exist_ok=True)
+            raw = ('X:\\demo\\' + name + '\0').encode('utf-16-le')
+            header = (2).to_bytes(8, 'little') + bytes(8) + (116444737000000000).to_bytes(8, 'little')
+            (folder / ('$I' + name)).write_bytes(header + (len(raw) // 2).to_bytes(4, 'little') + raw)
+            if exists:
+                (folder / ('$R' + name)).write_bytes(b'fixture')
+        with patch.object(winapi, '_recycle_owner', return_value=owner):
+            self.assertEqual(winapi.recycled_since(self.tmp, 98.0), {r'X:\demo\kept'})
+            self.assertEqual(winapi.recycled_since(self.tmp, 101.0), set())
+        with patch.object(winapi, '_recycle_owner', return_value=None):
+            self.assertIsNone(winapi.recycled_since(self.tmp, 98.0))
+
+
 class RecycleInUseTest(TempDirTest):
     """fsops.recycle with stand-ins that behave as Windows does (measured on a real PC).
 
@@ -154,6 +175,7 @@ class RecycleInUseTest(TempDirTest):
         self.shared = {}     # file -> program: open, but Windows would move it
         self.calls = []
         self.manager = True  # the Restart Manager answers
+        received = set()
 
         def shell(items, hwnd=None):
             self.calls.append(list(items))
@@ -161,6 +183,7 @@ class RecycleInUseTest(TempDirTest):
                 if any(paths.is_within(f, path) for f in self.locked):
                     return 124, False
                 os.rename(path, os.path.join(self.bin, f'{len(self.calls)}-{n}-{os.path.basename(path)}'))
+                received.add(path)
             return 0, False
 
         def using(files):
@@ -168,7 +191,7 @@ class RecycleInUseTest(TempDirTest):
                 return None
             held = {**self.locked, **self.shared}
             return sorted({held[f] for f in files if f in held})
-        for name, value in (('recycle_paths', shell), ('recycled_since', lambda root, since: None),
+        for name, value in (('recycle_paths', shell), ('recycled_since', lambda root, since: received),
                             ('programs_using', using)):
             patcher = patch.object(winapi, name, value)
             patcher.start()
@@ -229,6 +252,58 @@ class RecycleInUseTest(TempDirTest):
         self.assertEqual(stats.held, {b: []})    # in use, by whom cannot be told
         self.assertEqual(stats.failures[0]['reason'], '正在被其他程序使用，已整个跳过')
         self.assertEqual(len(self.files_in(b)), 4)
+
+    def test_delayed_receipts_retry_only_metadata_and_share_one_wait_budget(self):
+        items = [self.make(f'late/{n}.tmp', 70) for n in range(4)]
+        with patch.object(winapi, 'volume_root', return_value='X:/'), \
+                patch.object(winapi, 'recycled_since', side_effect=[set(), {items[0]}, set(items[1:])]) as read, \
+                patch.object(fsops.time, 'sleep') as sleep, patch.object(winapi, 'IS_WINDOWS', True):
+            stats, done = fsops.recycle(items, batch=1)
+        self.assertEqual(self.calls, [[p] for p in items])
+        self.assertEqual(done, items)
+        self.assertEqual((stats.permanent, stats.unconfirmed), ([], []))
+        self.assertEqual((read.call_count, sleep.call_count), (3, 2))
+
+    def test_absent_or_unreadable_receipts_never_imply_permanent_deletion(self):
+        for evidence in (None, set()):
+            with self.subTest(available=evidence is not None):
+                p = self.make(f'missing/{len(self.calls)}.tmp', 90)
+                with patch.object(winapi, 'recycled_since', return_value=evidence) as read, \
+                        patch.object(fsops.time, 'sleep'):
+                    stats, done = fsops.recycle([p])
+                self.assertEqual(done, [p])
+                self.assertEqual((stats.permanent, stats.permanent_bytes), ([], 0))
+                self.assertEqual((stats.unconfirmed, stats.unconfirmed_bytes), ([p], 90))
+                self.assertNotIn('直接删除', stats.recycle_title(done))
+                self.assertIn('待核实', stats.recycle_title(done))
+                self.assertLessEqual(read.call_count, 4)
+
+    def test_mixed_receipts_and_cancelled_recheck_do_not_repeat_moves(self):
+        a, b = (self.make(f'volume/{x}.tmp', 120) for x in 'ab')
+        import threading
+        cancel = threading.Event()
+
+        def delayed(volume, since):
+            cancel.set()
+            return {a} if volume == 'one' else None
+
+        with patch.object(winapi, 'volume_root', side_effect=lambda p: 'one' if p == a else 'two'), \
+                patch.object(winapi, 'recycled_since', side_effect=delayed):
+            stats, done = fsops.recycle([a, b], cancel=cancel)
+        self.assertEqual((done, self.calls), ([a, b], [[a, b]]))
+        self.assertEqual(stats.unconfirmed, [b])
+        self.assertEqual(stats.unconfirmed_bytes, 120)
+        self.assertEqual(stats.permanent, [])
+
+    def test_partial_folder_without_receipts_preserves_locked_items_and_reports_uncertainty(self):
+        p = self.folder('mixed')
+        self.shared[os.path.join(p, 'one.bin')] = 'Viewer'
+        with patch.object(winapi, 'recycled_since', return_value=None):
+            stats, done = fsops.recycle([p], piecewise={p})
+        self.assertEqual(done, [])
+        self.assertEqual(self.files_in(p), ['one.bin'])
+        self.assertEqual((stats.unconfirmed, stats.unconfirmed_bytes), ([p], 2000))
+        self.assertIn('待核实', stats.skipped()[0]['reason'])
 
     def test_a_mixed_bag_folder_gives_up_what_nobody_uses(self):
         # a Temp folder at the top of a drive: many programs' leftovers side by side
@@ -299,32 +374,6 @@ class JobStopTest(unittest.TestCase):
         self.assertEqual(recorded, [len(steps)], 'it stopped and wrote its record')
         self.assertEqual(len(jobs.running('space')), 1, 'only the changes are stopped')
         jobs.stop()
-
-
-class CloseWindowTest(unittest.TestCase):
-    def test_closing_during_a_cleanup_asks_and_stops_it_cleanly(self):
-        from panxu.app import confirm_close
-
-        class FakeBackend:
-            def __init__(self, busy):
-                self.busy, self.stopped = busy, False
-
-            def changes_running(self):
-                return self.busy
-
-            def stop_changes(self, timeout):
-                self.stopped = True
-                return True
-        asked = []
-        idle = FakeBackend([])
-        self.assertTrue(confirm_close(idle, lambda text: asked.append(text)))
-        self.assertEqual(asked, [], 'nothing running: closes without a question')
-        busy = FakeBackend([{'progress': {'done': 12}}])
-        self.assertFalse(confirm_close(busy, lambda text: asked.append(text) or False))
-        self.assertIn('已处理 12 项', asked[-1])
-        self.assertFalse(busy.stopped, 'the user kept it open: the cleanup goes on')
-        self.assertTrue(confirm_close(busy, lambda text: True))
-        self.assertTrue(busy.stopped, 'stopped cleanly before the window closes')
 
 
 class OpLogTest(TempDirTest):
@@ -399,6 +448,26 @@ class OpLogTest(TempDirTest):
 
 
 class SettingsTest(TempDirTest):
+    def test_malformed_notice_does_not_break_activity_or_reset_scope(self):
+        from panxu.ai_health import AIHealth
+        from panxu.settings import SETTINGS_VERSION
+        with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
+            json.dump({'version': 'broken', 'ai_status_notice': False, 'ai': {'model': [], 'preset': {}},
+                       'checkup': {'use_ai': False, 'selected_drives': [], 'ai_scopes': False},
+                       'excluded_paths': ['keep']}, fh)
+        s = Settings(self.tmp)
+        h = AIHealth(s, lambda *_: self.fail('status must be local'))
+        self.assertTrue(h.status()['notice_due'])
+        self.assertFalse(h.acknowledge(h.status()['signature'])['notice_due'])
+        s.update({'ai_status_notice': {'time': 'bad'}, 'checkup': None, 'excluded_paths': False})
+        self.assertTrue(h.status()['notice_due'])
+        saved = Settings(self.tmp).get()
+        self.assertEqual(saved['version'], SETTINGS_VERSION)
+        self.assertEqual(saved['excluded_paths'], ['keep'])
+        self.assertFalse(saved['checkup']['use_ai'])
+        self.assertEqual(saved['checkup']['selected_drives'], [])
+        self.assertIsInstance(saved['checkup']['ai_scopes'], dict)
+
     def test_home_checkup_choices_default_to_full_scope_and_persist(self):
         s = Settings(self.tmp)
         self.assertTrue(s.get()['checkup']['other_drives'])
@@ -474,6 +543,31 @@ class SettingsTest(TempDirTest):
         self.assertEqual(s.get_secret('ai_key:deepseek'), 'sk-legacy')
         self.assertEqual(s.get()['ai']['model'], 'deepseek-flash')
         self.assertIsNone(s.import_legacy_key([old]), 'only when no key is configured yet')
+        self.assertFalse(s.get()['ai_check_on_start'])
+        self.assertFalse(s.get()['checkup']['use_ai'])
+        s.set_secret('ai_key:deepseek', '')
+        reopened = Settings(os.path.dirname(s.path))
+        self.assertIsNone(reopened.import_legacy_key([old]))
+        self.assertFalse(reopened.has_secret('ai_key:deepseek'))
+        existing = Settings(os.path.join(self.tmp, 'existing'))
+        existing.update({'ai': {'preset': 'local', 'base_url': 'http://127.0.0.1:8080/v1'}})
+        self.assertIsNone(existing.import_legacy_key([old]))
+        self.assertEqual(existing.get()['ai']['preset'], 'local')
+        self.assertFalse(existing.has_secret('ai_key:deepseek'))
+
+    def test_failed_writes_do_not_change_active_credentials_or_settings(self):
+        s = Settings(self.tmp)
+        s.set_secret('ai_key:deepseek', 'old')
+        before = s.get()
+        with patch.object(s, '_write', side_effect=OSError('disk full')):
+            for value in ('new', ''):
+                with self.assertRaises(OSError):
+                    s.set_secret('ai_key:deepseek', value)
+                self.assertEqual(s.get_secret('ai_key:deepseek'), 'old')
+            with self.assertRaises(OSError):
+                s.update({'ai': {'base_url': 'https://new.invalid'}})
+            self.assertEqual(s.get(), before)
+        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), 'old')
 
     def test_secret_roundtrip(self):
         s = Settings(self.tmp)
@@ -482,8 +576,50 @@ class SettingsTest(TempDirTest):
         s.set_secret('ai_key:deepseek', '')
         self.assertFalse(s.has_secret('ai_key:deepseek'))
 
+    def test_existing_custom_endpoint_keeps_its_encrypted_key_only_at_that_address(self):
+        s = Settings(self.tmp)
+        url = 'https://configured.invalid/v1'
+        s.set_secret('ai_key:deepseek', 'example')
+        s._write(s.path, {'version': 4, 'ai': {'preset': 'deepseek', 'base_url': url}})
+        previous = Settings._read(s.secret_path)
+        upgraded = Settings(self.tmp)
+        self.assertEqual(upgraded.get_secret('ai_key:deepseek'), 'example')
+        self.assertEqual(list(Settings._read(s.secret_path).values()), list(previous.values()))
+        upgraded.update({'ai': {'base_url': 'https://api.deepseek.com'}})
+        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), '')
+        upgraded.update({'ai': {'base_url': url}})
+        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), 'example')
+
 
 class CrashReportTest(TempDirTest):
+    def test_distribution_suggests_a_download_only_for_the_known_install(self):
+        from panxu.api import distribution
+        installed = os.path.join(self.tmp, 'Programs', 'PanXu', 'app')
+        target = os.path.join(installed, 'PanXu.exe')
+        marker = os.path.join(installed, 'PanXu.install')
+        package = distribution(target, self.tmp, is_file=lambda p: p == marker)
+        self.assertEqual(package['kind'], 'setup')
+        self.assertEqual(package['guide'], os.path.join(installed, 'QuickStart.html'))
+        self.assertEqual(distribution(target, self.tmp, is_file=lambda p: False)['kind'], 'portable')
+        self.assertEqual(distribution(os.path.join(self.tmp, 'PanXu.exe'), self.tmp,
+                                      is_file=lambda p: True)['kind'], 'portable')
+
+    def test_packaged_failure_gives_a_repair_route_if_it_cannot_log(self):
+        import io
+        from contextlib import redirect_stderr
+        from panxu import app
+        with patch.object(app.sys, 'frozen', True, create=True), patch.object(app.winapi, 'message_box') as box, \
+                patch.object(app, 'setup_logging', side_effect=OSError), redirect_stderr(io.StringIO()):
+            try:
+                raise RuntimeError('缺少组件')
+            except RuntimeError:
+                app.report_crash(self.tmp)
+        message = box.call_args.args[0]
+        self.assertIn('QuickStart.html', message)
+        self.assertIn('WebView2', message)
+        self.assertIn('无法写入日志', message)
+        self.assertNotIn('pip install', message)
+
     def test_an_error_is_logged_and_shown_without_a_console(self):
         import io
         import logging

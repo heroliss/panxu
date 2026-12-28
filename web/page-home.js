@@ -12,9 +12,9 @@
   // what a row is, as an icon in front of its title, when it is not a file or folder with an icon of its own
   const KIND_ICON = { rule: 'broom', startup: 'power', service: 'gear', app: 'apps' };
   const GROUP = {
-    safe: ['g-safe', '只处理勾选的项目。缓存会直接删除，软件残留会移到回收站。'],
-    review: ['g-review', '可能可以清理，但需要你看一眼再决定。你的文件只会移到回收站。'],
-    info: ['g-info', '体积较大但不能直接删除的东西，以及应该怎么处理。'],
+    safe: ['g-safe', '符合本次体检的勾选门槛，可自行勾选或取消。', '建议清理'],
+    review: ['g-review', '有些文件可能仍在使用，先看原因和位置。', '需要判断'],
+    info: ['g-info', '这里显示实际占用，不计入预计释放。', '占用说明'],
   };
   // where each category is handled in detail
   const CAT_PAGE = { 垃圾文件: ['junk', '垃圾清理'], 应用数据: ['space', '空间分析'], 其他目录: ['space', '空间分析'],
@@ -36,7 +36,8 @@
   const THRESHOLDS = [9, 8, 7, 6, 5].map((t) => [t, `≥ ${t} 分`]);
   const state = { status: 'idle', plan: null, planId: null, open: new Set(), progress: {}, report: null, jobId: null,
     withMine: false, picked: null, run: { started: Date.now(), stage: null, stageAt: Date.now(), shown: 0, left: null },
-    executing: 0, entering: null, freeBefore: null, savingOption: null, activeOptions: null, optionsOpen: new Set(), planOpen: false,
+    executing: 0, entering: null, savingOption: null, activeOptions: null, optionsOpen: new Set(),
+    filter: 'all', confirming: false,
     sort: { key: 'score', dir: 'desc' } };
   let root = null;
   const planSearch = PX.makeSearch('搜索名称、程序或路径', () => draw(true));
@@ -46,19 +47,6 @@
       .filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
   };
-
-  function strata(drive, reclaim, cls) {
-    const total = drive.total || 1;
-    const rec = Math.min(reclaim || 0, drive.used);
-    const [health] = PX.driveHealth(drive);
-    const classes = [cls, health].filter(Boolean).join('.');
-    const bar = h('div.strata' + (classes ? '.' + classes : ''), { role: 'img',
-      'aria-label': `已用 ${fmt.bytes(drive.used)}，可用 ${fmt.bytes(drive.free)}` });
-    bar.appendChild(h('i.used', { style: { width: ((drive.used - rec) / total) * 100 + '%' } }));
-    if (rec > 0) bar.appendChild(h('i.reclaim', { style: { width: (rec / total) * 100 + '%' } }));
-    return bar;
-  }
-  PX.strata = strata;
 
   const items = () => (state.plan ? state.plan.items : []);
   // a program is uninstalled by its own uninstaller, one at a time: it has a button, not a tick
@@ -78,13 +66,16 @@
   function adopt(plan) {
     // a new check-up resets the ticks to what it suggests; the same plan only refreshes statuses
     if (plan.id !== state.planId) {
+      if (plan.coverage?.duplicates && !plan.coverage.duplicates.superseded) PX.dupReferences?.clear();
       PX.sel.rules.clear(); PX.sel.paths.clear(); PX.sel.items.clear();
       for (const it of plan.items) if (it.selected && selectable(it)) PX.sel.set(it, true);
       if (PX.junk) PX.junk.state.touched = true;
       PX.junk?.syncRail(plan);
       state.planId = plan.id;
       state.open = new Set();
-      state.planOpen = false;
+      state.optionsOpen.delete('next');
+      state.filter = 'all';
+      state.withMine = false;
       state.picked = null;
       planSearch.query = '';
     }
@@ -109,13 +100,19 @@
     draw(true);
   }
 
-  async function checkup() {
+  async function checkup(localOnly = false) {
     if (state.status === 'running' || state.status === 'executing' || state.savingOption) return;
     if (PX.workBlocked()) return;
+    const dups = PX.state.nav?.dups;
+    if (dups?.can_continue && PX.state.init.settings.checkup.duplicates !== false) {
+      const ok = await PX.confirm({ title: '重新体检会替换查重结果', ok: '开始新体检',
+        body: h('div', `还有 ${fmt.count(dups.pending)} 个候选文件待比对。需要保留这份清单时，请取消并到「重复文件」继续比对。`) });
+      if (!ok || PX.workBlocked()) return;
+    }
     state.status = 'running';
-    state.activeOptions = { ...(PX.state.init.settings.checkup || {}) };
-    const opts = state.activeOptions;
     const aiReady = PX.checkupAIReady(PX.state.init);
+    state.activeOptions = PX.runOptions(PX.state.init.settings.checkup, localOnly === true, aiReady);
+    const opts = state.activeOptions;
     state.progress = { stages: (PX.state.init.checkup_stages || []).filter((s) =>
       (s.id !== 'space' || opts.space_scan !== false) && (s.id !== 'dups' || opts.duplicates !== false)
       && (s.id !== 'apps' || opts.apps_services !== false) && (s.id !== 'ai' || (PX.checkupAIEnabled(opts) && aiReady))) };
@@ -128,6 +125,7 @@
       PX.state.init.drives = await PX.api.call('drives');
     } catch (e) {
       state.status = state.plan ? 'done' : 'idle';
+      await PX.junk?.reload();
       if (!e.cancelled) PX.fail(e);
     }
     state.jobId = null;
@@ -136,22 +134,26 @@
   }
 
   async function execute() {
+    if (state.confirming || state.status !== 'done' || PX.workBlocked()) return;
+    state.confirming = true;
+    try { await reviewSelection(); }
+    finally { state.confirming = false; }
+  }
+  async function reviewSelection() {
     const chosen = selectedItems();
     if (!chosen.length) return;
     let preview;
     try { preview = await PX.api.call('plan_preview', { item_ids: chosen.map((it) => it.id) }); } catch (e) { PX.fail(e); return; }
     const body = h('div');
-    const total = (preview.delete.size || 0) + (preview.recycle.size || 0);
-    body.appendChild(h('div.summary', `选中约 ${fmt.bytes(total)}`));
-    if (preview.recycle.size) {
-      body.appendChild(h('div.small.muted',
-        `预计直接释放 ${fmt.bytes(preview.delete.size || 0)}，另有 ${fmt.bytes(preview.recycle.size)} 将移入回收站，移入时不释放空间。`));
-    }
-    const lines = h('div.confirm-list');
+    const impact = PX.planImpact(chosen);
+    if (preview.delete.count) body.appendChild(h('div.summary', `预计直接释放 ${PX.directEstimate({ ...impact, direct: preview.delete.size || 0 })}`));
+    if (preview.recycle.count) body.appendChild(h('p.muted', `另有 ${fmt.bytes(preview.recycle.size)} 将移入回收站，暂不释放空间。`));
+    if (impact.unmeasured) body.appendChild(PX.notice('组件存储清理无法预估大小，运行时请保持供电。', 'warn'));
+    const lines = h('div.confirm-list.summary-list');
     if (preview.delete.count) {
       lines.appendChild(h('div.row', h('div', h('b', `永久删除 ${preview.delete.count} 项`), h('div.small.muted',
         preview.delete.titles.slice(0, 6).join('、') + (preview.delete.count > 6 ? ' 等' : '') + '。删除后无法从回收站恢复。')),
-      h('span.num', fmt.bytes(preview.delete.size))));
+      h('span.num', PX.directEstimate({ ...impact, direct: preview.delete.size || 0 }))));
     }
     if (preview.recycle.count) {
       lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${preview.recycle.count} 项`), h('div.small.muted',
@@ -167,10 +169,32 @@
         preview.service.titles.join('、') + '。开机时不再自动运行，需要它的程序仍能按需启动；可以在「开机与服务」或「操作记录」里改回。')), h('span')));
     }
     body.appendChild(lines);
+    const q = planSearch.query.trim().toLowerCase();
+    const outside = chosen.filter((it) => !fitsFilter(it) || !matchPlanItem(it, q)).length;
+    if (outside) body.appendChild(PX.notice(`含当前筛选外的 ${outside} 项。请核对完整清单，或取消并调整勾选。`, 'warn'));
+    const guarded = chosen.filter((it) => it.manual_only && it.action === 'recycle');
+    if (guarded.length) body.appendChild(PX.notice(`其中 ${guarded.length} 项需单独核对用途，请查看下方的路径和提示。`, 'warn'));
+    const expanded = h('details.confirm-details', h('summary', PX.icon('chev'), `逐项核对已选清单（${chosen.length} 项）`),
+      PX.reviewList(chosen, (it) => {
+        const paths = it.paths || [];
+        const warnings = it.dup_files ? PX.copyWarnings(it.dup_files, new Set(paths)) : null;
+        const action = PX.ACTIONS[it.action]?.[1] || '';
+        return h('div.row', h('div.confirm-item', h('b', it.title), h('div.small.muted', action),
+          paths.map((p) => h('div', h('div.small.mono-path', PX.displayPath(p)),
+            warnings?.get(p) ? h('div.small.caution-text', warnings.get(p)) : null)),
+          it.manual_only && it.source === 'insight' && it.why ? h('div.small.caution-text', it.why) : null,
+          it.kind === 'dup' && it.keeps?.length ? h('div.small.muted', '保留 ', it.keeps.map(PX.displayPath).join('、')) : null,
+          it.caution || it.effect ? h('div.small.caution-text', it.caution || it.effect) : null),
+        h('span.num.small', it.action === 'delete' ? PX.directEstimate(PX.planImpact([it])) : it.action === 'recycle' ? fmt.bytes(it.size) : ''));
+      }));
+    expanded.open = !!outside || !!guarded.length;
+    body.appendChild(expanded);
     if (chosen.some((it) => it.rule === 'recycle_bin')) {
       body.appendChild(PX.notice('将清空所有磁盘的回收站，原有文件无法还原。'
         + (preview.recycle.count ? '本次新移入的文件会在清空后放入回收站。' : ''), 'warn'));
     }
+    if (preview.recycle.count) body.appendChild(h('p.small.muted',
+      '放不进回收站时，Windows 可能另行询问是否永久删除。需要保留还原机会时，请取消该提示。'));
     if ((preview.all_copies || []).length) {
       body.appendChild(PX.notice(`${preview.all_copies.length} 组重复文件你选了全部副本，这些文件一份都不保留，只能从回收站还原：`
         + preview.all_copies.slice(0, 3).join('、') + (preview.all_copies.length > 3 ? ' 等' : ''), 'warn'));
@@ -181,13 +205,24 @@
         + '它们会进入你的回收站：对方登录后看不到，也不能自己还原。请先确认对方不再需要。', 'warn'));
     }
     if (preview.skipped.length) body.appendChild(h('div.small.muted', `${preview.skipped.length} 项会跳过：` + preview.skipped.slice(0, 3).map((s) => `${s.title}（${s.reason}）`).join('；')));
-    const ok = await PX.confirm({ title: `执行选中的 ${chosen.length} 项`, body, ok: '开始清理', wide: true });
+    const executable = preview.delete.count + preview.recycle.count + preview.disable.count + (preview.service?.count || 0);
+    if (!executable) {
+      PX.modal({ title: '没有可处理的选项', body, actions: [{ label: '返回核对' }] });
+      return;
+    }
+    const label = preview.delete.count ? (impact.binCount || impact.changes ? '确认删除并处理' : '确认永久删除')
+      : preview.recycle.count ? (impact.changes ? '确认移入并更改设置' : '确认移入回收站') : '确认更改设置';
+    const ok = await PX.confirm({ title: `核对已选的 ${chosen.length} 项`, body, ok: label, okKind: preview.delete.count ? 'destructive' : 'primary', wide: true });
     if (!ok) return;
+    const current = selectedItems();
+    if (current.length !== chosen.length || current.some((it, i) => it.id !== chosen[i].id)) {
+      PX.toast('可处理项目已变化，请重新核对勾选。', true);
+      draw(true);
+      return;
+    }
     state.status = 'executing';
     state.progress = {};
     state.executing = chosen.reduce((s, it) => s + (it.size || 0), 0);
-    const sys = (PX.state.init.drives || []).find((d) => d.system);
-    state.freeBefore = sys ? sys.free : null;
     draw();
     try {
       state.report = await PX.api.run('plan_execute', { item_ids: chosen.map((it) => it.id) }, (p) => { state.progress = p; draw(true); },
@@ -195,6 +230,8 @@
       const fresh = await PX.api.call('plan');
       if (fresh) state.plan = fresh;
       for (const it of items()) if (it.status !== 'pending') PX.sel.set(it, false);
+      if (state.filter === 'selected' && !selectedItems().length) state.filter = 'all';
+      planSearch.query = '';
       PX.state.init.drives = await PX.api.call('drives');
       if (PX.sandbox) PX.sandbox.refresh();
       if (PX.junk) PX.junk.reload();
@@ -242,78 +279,135 @@
       const r = await PX.api.call('settings_save', { changes: { checkup: { [key]: value } } });
       PX.state.init.settings = r.settings;
       PX.state.init.has_key = r.has_key;
+      PX.state.init.has_login = !!r.has_login;
     } catch (e) { PX.fail(e); }
     state.savingOption = null;
     draw(true);
     if (PX.isCurrent('home')) document.getElementById(focusId)?.focus({ preventScroll: true });
   }
 
+  function disclosure(key, title, cls = 'checkup-advanced') {
+    return h('details.' + cls, { open: state.optionsOpen.has(key), ontoggle: (e) => {
+      if (!e.target.isConnected) return;
+      if (e.target.open) state.optionsOpen.add(key); else state.optionsOpen.delete(key);
+    } }, h('summary', PX.icon('chev'), title));
+  }
+
+  // A small, purely decorative stack of drives. The adjacent bars carry the real measurements.
+  function driveArt() {
+    const art = h('div.drive-art', { 'aria-hidden': 'true' });
+    art.innerHTML = `<svg viewBox="0 0 178 114" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="case-top" x2=".82" y2=".95"><stop stop-color="#fff"/><stop offset="1" stop-color="#bcd3ff"/></linearGradient>
+        <linearGradient id="case-side"><stop stop-color="#95baff"/><stop offset=".55" stop-color="#739cf6"/><stop offset=".57" stop-color="#527ce1"/><stop offset="1" stop-color="#3453ba"/></linearGradient>
+        <linearGradient id="case-blue" x2=".8" y2=".8"><stop stop-color="#72a9ff"/><stop offset="1" stop-color="#284cde"/></linearGradient>
+        <g id="disk-case">
+          <path d="M28 30v10q0 4 6 6l53 19q7 2 13-1l42-21q5-3 5-6V27L92 8Z" fill="url(#case-side)"/>
+          <path d="M32 26 76 5q6-3 12-1l54 18q10 4 0 9l-43 21q-6 3-13 0L33 34q-10-4-1-8" fill="url(#case-top)" stroke="#fff" stroke-width="1.5"/>
+          <path d="m40 41 18 6" stroke="#3559af" stroke-width="3" stroke-linecap="round"/>
+          <path d="m80 55 4 1.4" stroke="#e0fff8" stroke-width="3" stroke-linecap="round"/>
+        </g>
+      </defs>
+      <ellipse cx="92" cy="79" rx="70" ry="26" fill="#315ccc" opacity=".09"/>
+      <ellipse cx="92" cy="80" rx="83" ry="32" stroke="#84a4ee" stroke-dasharray="3 5" fill="none" opacity=".6"/>
+      <use href="#disk-case" y="37"/><use href="#disk-case" y="19"/><use href="#disk-case" y="1"/>
+      <path d="m40 29 39-19q4-2 8-1l49 17q5 2 0 4L97 49q-4 2-8 0L40 33q-5-2 0-4" fill="url(#case-blue)"/>
+      <path d="m69 28 22-11m-11 14 17-8m-6 12 11-5" fill="none" stroke="white" stroke-width="3.6" stroke-linecap="round"/>
+      <path d="M20 14v10m-5-5h10m127 41v8m-4-4h8" stroke="#7da1ef" stroke-linecap="round" stroke-width="2"/>
+    </svg>`;
+    return art;
+  }
+
+  const driveName = (d) => d.letter || PX.displayPath(d.root).replace(/\\$/, '');
+  function spaceAdvice(drives, selected) {
+    const advice = PX.spaceAdvice(drives.filter((d) => selected.includes(d.root)));
+    return h('aside.space-advice', { 'aria-label': '空间建议' },
+      h('div.advice-heading', PX.icon('bulb'), '空间建议'), driveArt(),
+      h('div.advice-copy', h('h3', advice.title), h('p', advice.detail)),
+      h('button.advice-link', { type: 'button', onclick: () => PX.go(advice.page) }, advice.action, PX.icon('arrow')));
+  }
+
   function checkupChoices(box, drives) {
     const init = PX.state.init;
-    const ck = { ...(state.status === 'running' ? state.activeOptions : init.settings.checkup),
-      ...(state.savingOption ? { [state.savingOption.key]: state.savingOption.value } : {}) };
-    const busy = state.status === 'running' || state.status === 'executing' || !!state.savingOption;
-    const driveName = (d) => d.letter || PX.displayPath(d.root).replace(/\\$/, '');
+    const ck = { ...init.settings.checkup, ...(state.savingOption ? { [state.savingOption.key]: state.savingOption.value } : {}) };
+    const busy = !!state.savingOption;
     const selected = PX.checkupDriveRoots(drives, ck);
+    const fixed = drives.filter((d) => d.fixed).map((d) => d.root);
+    const system = drives.filter((d) => d.system).map((d) => d.root);
+    const allFixed = selected.length === fixed.length && fixed.every((r) => selected.includes(r));
+    const next = allFixed ? system : fixed;
     const aiReady = PX.checkupAIReady(init);
     const config = box.appendChild(h('div.checkup-config'));
-    const scope = config.appendChild(h('section', { 'aria-label': '检查范围' }, h('h2.section-title', '检查范围')));
+    const scope = config.appendChild(h('section.disk-scope', { 'aria-label': '检查范围' },
+      h('div.scope-head', h('h2', '检查范围'), h('span.small.muted', { role: 'status' }, `已选 ${selected.length} / ${drives.length} 个磁盘`),
+        (system.length && fixed.length > 1) || (!allFixed && fixed.length) ? h('button.btn.quiet.small',
+          { type: 'button', id: 'scope-preset', disabled: busy, onclick: () => saveOption('selected_drives', next, 'scope-preset') },
+          allFixed ? '仅选系统盘' : '选中本地固定盘') : null)));
     const disks = scope.appendChild(h('div.checkup-drives'));
     for (const [index, d] of drives.entries()) {
       const id = 'checkup-drive-' + index;
       const on = selected.includes(d.root);
-      disks.appendChild(h('label.checkup-drive',
-        h('input', { type: 'checkbox', id, checked: on, disabled: busy, 'aria-label': '整盘检查 ' + driveName(d), onchange: (e) => {
-          const next = selected.filter((p) => p !== d.root);
-          if (e.target.checked) next.push(d.root);
-          saveOption('selected_drives', next, id);
-        } }),
-        h('span', h('b', driveName(d)), h('span.small.muted', ' ' + (d.label || (d.system ? '系统盘' : d.removable ? '移动磁盘' : '本地磁盘')))),
-        h('span.small.muted.drive-capacity', `可用 ${fmt.bytes(d.free)} / ${fmt.bytes(d.total)}`), strata(d, 0, 'thin')));
+      const name = driveName(d);
+      const label = d.label || (d.system ? '系统盘' : d.removable ? '可移动磁盘' : '本地磁盘');
+      const [health, warning] = PX.driveHealth(d);
+      const measured = d.total > 0 && Number.isFinite(d.free);
+      const used = measured ? Math.max(0, Math.min(d.total, d.total - d.free)) : 0;
+      const percent = measured ? fmt.pct(used, d.total) : null;
+      const usage = measured ? `已用 ${fmt.bytes(used)}，占 ${percent}%，可用 ${fmt.bytes(d.free)}，共 ${fmt.bytes(d.total)}` : '容量暂不可用';
+      disks.appendChild(h('label.checkup-drive' + (!on ? '.not-chosen' : '') + (health ? '.' + health : ''), { title: `${name} ${label} · ${usage}` },
+        h('input', { type: 'checkbox', id, checked: on, disabled: busy, 'aria-label': '整盘检查 ' + name, 'aria-describedby': id + '-usage',
+          onchange: (e) => { const roots = selected.filter((p) => p !== d.root); if (e.target.checked) roots.push(d.root);
+            saveOption('selected_drives', roots, id); } }),
+        h('span.drive-symbol', PX.icon(d.system ? 'windows' : 'drive')),
+        h('span.drive-identity', h('b', name), h('span', label)),
+        h('span.drive-ratio', h('span', h('span', warning || '已用'), h('b.num', measured ? percent + '%' : '—')),
+          h('span.drive-track', { 'aria-hidden': 'true' }, h('i', { style: { width: (percent ?? 0) + '%' } }))),
+        h('span.drive-capacity', { id: id + '-usage', 'aria-label': usage },
+          measured ? [h('span', h('b.num', fmt.bytes(d.free)), ' 可用'), h('span.muted', '共 ', fmt.bytes(d.total))] : '容量未知')));
     }
-    const names = init.other_accounts || [];
-    if (names.length) {
-      const can = !!(init.admin || init.sandbox);
-      const block = scope.appendChild(h('div.checkup-option.checkup-accounts'));
-      block.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-other_accounts', checked: can && !!ck.other_accounts,
-        disabled: busy || !can, 'aria-describedby': 'checkup-other_accounts-help',
-        onchange: (e) => saveOption('other_accounts', e.target.checked) }), '其他账户的个人文件', h('span.small.muted', names.join('、'))));
-      block.appendChild(h('div.small.muted', { id: 'checkup-other_accounts-help' }, can
-        ? '在「我的文件」里一并列出，标明是谁的；不会自动勾选，不发送给 AI，它们的应用数据照常跳过'
-        : '需要管理员权限才能读取其他账户的文件夹'));
-      if (!can) block.appendChild(h('button.btn.quiet.small.checkup-configure', { type: 'button', disabled: busy, onclick: PX.restartAsAdmin }, '以管理员身份重启'));
-    }
-    scope.appendChild(h('div.small.muted.checkup-scope', { role: 'status' },
-      `${state.status === 'running' ? '本次' : state.plan ? '下次' : ''}整盘检查：${selected.length ? drives.filter((d) => selected.includes(d.root)).map(driveName).join('、') : '未选择磁盘'}。`,
-      h('br'), '用户目录、公共文件夹、已迁移的常用文件夹和添加的位置始终检查。'));
+    if (!drives.length) disks.appendChild(h('p.muted', '暂未读取到磁盘信息，可先检查常用位置。'));
+    scope.appendChild(h('div.scope-foot', PX.icon('info'), h('div',
+      selected.length ? '常用位置也会检查，包括用户目录、公共文件夹和你添加的位置。' : '未选整盘，仍检查常用位置、垃圾规则和已启用的系统项目。',
+      h('button.text-link', { type: 'button', onclick: () => PX.go('settings', { top: true, section: 'exclude' }) }, '管理排除项'))));
+    config.appendChild(spaceAdvice(drives, selected));
 
-    const analysis = config.appendChild(h('section.checkup-analysis', { 'aria-label': '分析选项' }, h('h2.section-title', '分析选项')));
-    function toggle(key, label, help, unavailable = false) {
-      const block = analysis.appendChild(h('div.checkup-option'));
-      block.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-' + key, checked: !unavailable && ck[key] !== false,
-        disabled: busy || unavailable, 'aria-describedby': 'checkup-' + key + '-help', onchange: (e) => saveOption(key, e.target.checked) }), label));
-      block.appendChild(h('div.small.muted', { id: 'checkup-' + key + '-help' }, help));
-      return block;
+    const analysis = box.appendChild(h('section.analysis', { 'aria-label': '分析选项' },
+      h('div.scope-head', h('h2', '分析选项'), h('span.small.muted', '选择会自动保存'),
+        h('button.btn.small.quiet', { type: 'button', onclick: () => PX.guide.open('体检') }, PX.icon('info'), '体检说明'))));
+    const choices = analysis.appendChild(h('div.analysis-options'));
+    function toggle(key, icon, label, help, unavailable = false) {
+      const id = 'checkup-' + key;
+      const row = choices.appendChild(h('div.checkup-option', PX.icon(icon),
+        h('div.option-words', h('label', { for: id }, label), h('p', { id: id + '-help' }, help)),
+        h('label.switch', h('input', { id, type: 'checkbox', role: 'switch', checked: !unavailable && ck[key] !== false,
+          'aria-describedby': id + '-help', disabled: busy || unavailable, onchange: (e) => saveOption(key, e.target.checked) }), h('span'))));
+      return row.querySelector('.option-words');
     }
-    function advanced(block, key, title) {
-      return block.appendChild(h('details.checkup-advanced', { open: state.optionsOpen.has(key), ontoggle: (e) => {
-        if (!e.target.isConnected) return;
-        if (e.target.open) state.optionsOpen.add(key); else state.optionsOpen.delete(key);
-      } }, h('summary', title)));
-    }
-    if (ck.space_scan === false) {
-      toggle('space_scan', '空间与残留扫描', '统计磁盘目录占用、大文件与软件残留目录');
-    }
-    toggle('apps_services', '检查应用与服务', '已安装程序的占用和最近使用、第三方服务的启动方式；只读取，不会卸载或修改');
-    const duplicate = toggle('duplicates', '查找重复文件', ck.cross_drive_duplicates !== false ? '校验内容，包含盘内和跨盘重复' : '校验内容，只查同一磁盘内的重复');
-    const dupDetails = advanced(duplicate, 'duplicates', '查重选项');
-    dupDetails.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-cross_drive_duplicates', checked: ck.cross_drive_duplicates !== false,
-      disabled: busy || ck.duplicates === false, onchange: (e) => saveOption('cross_drive_duplicates', e.target.checked) }), '比较不同磁盘之间的重复文件'));
-    dupDetails.appendChild(h('p.small.muted', '关闭可减少部分内容读取，但会漏掉只存在于不同盘之间的副本。'));
+    toggle('space_scan', 'map', '空间与大文件', '统计目录占用，查找大文件和软件残留。');
+    toggle('apps_services', 'apps', '应用与服务', '查看应用使用情况和第三方服务的启动方式。');
+    const dup = toggle('duplicates', 'copy', '查找重复文件', ck.cross_drive_duplicates !== false
+      ? '核对文件内容，包括不同磁盘间的副本。' : '核对文件内容，只比较同一磁盘内的副本。');
+    const dupDetails = dup.appendChild(disclosure('duplicates', '查重选项'));
+    dupDetails.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-cross_drive_duplicates',
+      checked: ck.cross_drive_duplicates !== false, disabled: busy || ck.duplicates === false,
+      onchange: (e) => saveOption('cross_drive_duplicates', e.target.checked) }), '跨磁盘比较'));
+    dupDetails.appendChild(h('p', '整盘查重有读取和时间上限。要深入检查某一处，可在“重复文件”中单选文件夹。'));
 
-    const ai = toggle('use_ai', 'AI 复核', aiReady ? (init.settings.ai.preset === 'ollama' ? '使用本地模型，分项选择分析内容' : '使用模型额度，分项选择分析内容') : '配置模型后可用', !aiReady);
-    if (!aiReady) ai.appendChild(h('button.btn.quiet.small.checkup-configure', { type: 'button', disabled: busy, onclick: () => PX.go('settings') }, '配置模型'));
-    const aiDetails = advanced(ai, 'ai', '选择 AI 分析内容');
+    const hideUser = init.settings.ai.anonymize_paths !== false;
+    const ai = toggle('use_ai', 'spark', 'AI 复核', aiReady
+      ? (ck.use_ai === false || !PX.checkupAIEnabled(ck) ? '本轮不用模型，只做本地检查。'
+        : init.sandbox ? '使用模拟回答，不会向真实模型发送数据。'
+          : init.settings.ai.preset === 'chatgpt' ? '发送摘要至 OpenAI，使用 ChatGPT 订阅或点数。'
+          : init.presets?.find((p) => p.id === init.settings.ai.preset)?.local ? '向本机模型服务发送所选类别的摘要。' : '仅向模型发送选中类别的摘要，会消耗额度。')
+      : '尚未配置模型，本地检查可正常使用。', !aiReady);
+    if (aiReady && !hideUser && PX.checkupAIEnabled(ck)) {
+      ai.appendChild(h('button.text-link.path-warning', { type: 'button', disabled: busy,
+        onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, PX.icon('info'), '原始路径可能含用户名。查看隐私设置'));
+    }
+    if (!aiReady) ai.appendChild(h('button.text-link', { type: 'button', disabled: busy, onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, '配置模型'));
+    const aiDetails = ai.appendChild(disclosure('ai', '选择发送内容'));
+    if (aiReady) aiDetails.appendChild(h('p', `本次体检所有类别共用 ${init.settings.ai.max_requests} 次请求。命中缓存不占次数。`,
+      h('button.text-link', { type: 'button', onclick: () => PX.go('settings', { top: true, section: 'ai' }) }, '调整上限')));
     const aiGrid = aiDetails.appendChild(h('div.checkup-ai-scopes'));
     for (const [key, title] of PX.checkupAIScopes) {
       const parent = PX.checkupScopeParent[key];
@@ -324,81 +418,74 @@
         onchange: (e) => saveOption('ai_scopes', { ...ck.ai_scopes, [key]: e.target.checked }, id) }),
         title + (parentOff ? `（${parent[1]}）` : '')));
     }
-    aiDetails.appendChild(h('p.small.muted', '仅控制首页体检；个人文件只发送名称等信息，不上传文件内容。'
-      + '程序和服务发送名称、发布者、版本或说明、程序路径（默认隐藏用户名）和盘序查到的使用情况。'));
-    if (ck.use_ai !== false && aiReady && !PX.checkupAIEnabled(ck)) ai.appendChild(h('div.small.muted', '未启用任何 AI 分项，本次只用本地规则检查。'));
-  }
-
-  function hero(c) {
-    const drives = PX.state.init.drives || [];
-    const sys = drives.find((d) => d.system) || drives[0];
-    if (!sys) return;
-    // The plan now spans disks; its total must not be drawn as freeable space on C:.
-    const reclaim = 0;
-    const [v, u] = fmt.split(sys.free);
-    const name = sys.letter || sys.root.replace(/\\$/, '');
-    const [health, healthLabel, healthTag] = PX.driveHealth(sys);
-    const usedColor = health === 'crit' ? 'var(--danger)' : health === 'tight' ? 'var(--amber)' : 'var(--ink-2)';
-    // after a cleanup: how much more free space the drive really has now (the Recycle Bin still holds the rest)
-    const gained = state.report && state.freeBefore !== null ? sys.free - state.freeBefore : 0;
-    const box = c.appendChild(h('section.hero',
-      h('div.hero-top', h('span.hero-figure', v, h('small', u)),
-        gained > 1024 * 1024 ? h('span.hero-gain', '+' + fmt.bytes(gained)) : null,
-        healthLabel ? PX.tag(healthLabel, healthTag, 'warn') : null,
-        h('span.hero-caption', `${name}${sys.label ? `（${sys.label}）` : ' 系统盘'}的可用空间，共 ${fmt.bytes(sys.total)}`)),
-      strata(sys, reclaim),
-      h('div.hero-legend',
-        h('span', h('span.dot', { style: { background: usedColor } }), ' 已用', h('b', fmt.bytes(sys.used)),
-          sys.total ? h('span.muted', `（${fmt.pct(sys.used, sys.total)}%）`) : null),
-        reclaim ? h('span', h('span.dot', { style: { background: 'var(--verdigris)' } }), ' 选中的可以释放', h('b', fmt.bytes(reclaim))) : null,
-        h('span', h('span.dot', { style: { background: 'var(--rule-2)', boxShadow: 'inset 0 0 0 1px var(--ink-3)' } }), ' 可用', h('b', fmt.bytes(sys.free))))));
-    if (state.plan && state.status !== 'running') {
-      const choices = box.appendChild(h('details.checkup-next', { open: state.optionsOpen.has('next'),
-        ontoggle: (e) => { if (e.target.isConnected) e.target.open ? state.optionsOpen.add('next') : state.optionsOpen.delete('next'); } },
-        h('summary', '调整下次体检的范围与选项')));
-      checkupChoices(choices, drives);
-    } else checkupChoices(box, drives);
-    const cta = box.appendChild(h('div.hero-cta'));
-    if (state.status === 'running') {
-      cta.appendChild(h('button.btn', { type: 'button', onclick: () => state.jobId && PX.api.cancel(state.jobId) }, '停止体检'));
-    } else if (state.status !== 'executing') {
-      cta.appendChild(h('button.btn.primary.large', { type: 'button', disabled: !!state.savingOption, onclick: checkup }, PX.icon('shield'),
-        state.savingOption ? '正在保存选择…' : state.plan ? '重新体检' : '一键体检'));
-      const init = PX.state.init;
-      const ck = init.settings.checkup || {};
-      const parts = ['垃圾缓存', ck.space_scan !== false ? '空间占用' : null, '个人文件整理', '开机启动',
-        ck.apps_services !== false ? '应用与服务' : null].filter(Boolean);
-      cta.appendChild(h('span.muted.small', `基础检查：${parts.join(' · ')}。只分析，不删除文件，也不修改设置。`));
+    aiDetails.appendChild(h('p', '体检不上传文件内容。摘要可含名称、路径、大小、日期、类别、判断依据、引用统计、版本、发布者和使用情况。',
+      hideUser ? '路径中的用户目录会替换为变量，文件名仍可见。' : '当前会发送原始路径。',
+      '启动连接检测可在设置中单独关闭。'));
+    const names = init.other_accounts || [];
+    const can = !!(init.admin || init.sandbox);
+    const extra = analysis.appendChild(disclosure('scope', names.length ? '常规检查与其他账户' : '每次都会检查哪些内容', 'scope-details'));
+    extra.appendChild(h('p', '每次还会检查缓存和临时文件、个人文件、开机启动项和软件登记。只有另行确认后才会处理。排除目录和系统保护始终生效。'));
+    if (names.length) {
+      extra.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-other_accounts', checked: can && !!ck.other_accounts,
+        disabled: busy || !can, 'aria-describedby': 'checkup-other_accounts-help', onchange: (e) => saveOption('other_accounts', e.target.checked) }),
+      '其他账户的个人文件', h('span.small.muted', names.join('、'))));
+      extra.appendChild(h('p', { id: 'checkup-other_accounts-help' }, can
+        ? '列出并标注所属账户。不会自动勾选或交给 AI，也不查看其他账户的应用数据。' : '需要管理员权限才能查看。'));
+      if (!can) extra.appendChild(h('button.btn.small', { type: 'button', disabled: busy, onclick: PX.restartAsAdmin }, '以管理员身份重启'));
+      if (ck.other_accounts && can) extra.querySelector('summary').appendChild(PX.tag('包含其他账户', 'warn', 'user'));
     }
   }
 
-  // the check-up as one bar: each stage has its share (how long it took here last time, checkup.load_timings, or a
-  // typical split); inside a stage the backend says how far it is (p.part), or the bar creeps on at last time's pace
-  // so that it never stands still -- and never goes back
-  const STAGE_SHARE = { junk: 8, space: 35, insights: 22, dups: 15, apps: 3, ai: 18, plan: 2 };
-  const STAGE_SECONDS = { junk: 6, space: 40, insights: 20, dups: 20, apps: 4, ai: 30, plan: 2 };
+  function checkupHeader(c) {
+    const init = PX.state.init;
+    const drives = init.drives || [];
+    const ck = init.settings.checkup || {};
+    const running = state.status === 'running', executing = state.status === 'executing';
+    const withAI = PX.checkupAIReady(init) && PX.checkupAIEnabled(ck);
+    const title = running ? '正在体检' : executing ? '正在处理' : state.plan ? '体检结果' : '磁盘体检';
+    const sub = running ? '可以切换页面查看其他工具，停止检查不会删除文件。'
+      : executing ? '只处理已确认的项目。请等待当前操作完成。'
+      : state.plan ? [state.plan.created && fmt.datetime(state.plan.created), state.plan.ai?.used ? '含 AI 复核' : '本地检查',
+        '结果与各工具页共用'].filter(Boolean).join(' · ')
+      : '先查清空间用在哪里。体检不会删除文件或更改系统设置。';
+    const actions = h('div.actions.checkup-start');
+    if (running) actions.appendChild(h('button.btn', { type: 'button', disabled: !state.jobId, onclick: () => PX.api.cancel(state.jobId) }, '停止体检'));
+    else if (!executing) {
+      if (withAI) actions.appendChild(h('button.btn.large', { type: 'button', disabled: !!state.savingOption, onclick: () => checkup(true),
+        title: '这次不使用 AI 复核，保留已保存的设置。启动连接检测是独立设置。' }, PX.icon('lock'), '仅本地检查'));
+      actions.appendChild(h('button.btn.large.primary', { type: 'button', disabled: !!state.savingOption, onclick: () => checkup(),
+        title: withAI ? '按当前选项体检，包含 AI 复核' : '按当前选项在本地体检' },
+      PX.icon(state.plan ? 'refresh' : 'scan'), state.savingOption ? '正在保存…' : state.plan ? '重新体检' : '一键体检'));
+    }
+    c.appendChild(h('div.page-head.checkup-head', h('div.grow', h('h1', title), h('div.sub', sub)), actions));
+    if (running || executing) return;
+    const target = state.plan ? c.appendChild(disclosure('next', '调整下次体检的范围与选项', 'checkup-next')) : c;
+    checkupChoices(target, drives);
+  }
+
+  // A time estimate needs a complete local history. Walking an unknown tree gives no real percentage.
   function checkupProgress(p) {
-    const run = state.run;
-    const now = Date.now();
-    if (p.stage && p.stage !== run.stage) { run.stage = p.stage; run.stageAt = now; }
+    const run = state.run, now = Date.now();
+    const elapsed = (now - run.started) / 1000;
+    if (p.stage && p.stage !== run.stage) {
+      run.stage = p.stage;
+      run.stageAt = now;
+      run.left = null;
+    }
     const ids = (p.stages || []).map((s) => s.id);
     const i = ids.indexOf(p.stage);
-    if (i < 0) return { fraction: 0, elapsed: (now - run.started) / 1000, left: null };
     const learned = p.expected || {};
-    const known = ids.every((s) => learned[s]);
-    const share = (s) => (known ? learned[s] : STAGE_SHARE[s] || 5);
-    const total = ids.reduce((a, s) => a + share(s), 0) || 1;
+    const known = i >= 0 && ids.every((id) => Number.isFinite(learned[id]) && learned[id] > 0);
     const inStage = (now - run.stageAt) / 1000;
-    const pace = learned[p.stage] || STAGE_SECONDS[p.stage] || 10;
-    const part = typeof p.part === 'number' ? p.part : 0.9 * (1 - Math.exp(-inStage / (pace / 2)));
-    const before = ids.slice(0, i).reduce((a, s) => a + share(s), 0);
-    run.shown = Math.max(run.shown, Math.min(0.995, (before + share(p.stage) * part) / total));
-    const elapsed = (now - run.started) / 1000;
-    let left = null;
-    if (known) left = ids.slice(i + 1).reduce((a, s) => a + learned[s], 0) + Math.max(learned[p.stage] - inStage, learned[p.stage] * (1 - part), 2);
-    else if (run.shown > 0.15 && elapsed > 8) left = elapsed * (1 - run.shown) / run.shown;
-    if (left !== null) run.left = run.left === null ? left : run.left * 0.85 + left * 0.15;  // steady, not jumpy
-    return { fraction: run.shown, elapsed, left: run.left };
+    if (!known || inStage > learned[p.stage] * 1.25) {
+      return { fraction: Number.isFinite(p.part) ? p.part : null, elapsed, left: null, local: true, known };
+    }
+    const weight = (list) => list.reduce((a, id) => a + learned[id], 0);
+    const part = Number.isFinite(p.part) ? p.part : Math.min(0.92, inStage / learned[p.stage]);
+    const left = weight(ids.slice(i + 1)) + Math.max(learned[p.stage] - inStage, learned[p.stage] * (1 - part), 2);
+    run.left = run.left === null ? left : run.left * 0.85 + left * 0.15;
+    run.shown = Math.max(run.shown, Math.min(0.995, (weight(ids.slice(0, i)) + learned[p.stage] * part) / weight(ids)));
+    return { fraction: run.shown, elapsed, left: run.left, local: false, known };
   }
 
   function stepper(c) {
@@ -414,6 +501,12 @@
       box.appendChild(h('div.cur', p.detail || ''));
       return;
     }
+    const label = p.stage_label || stages[(p.step || 1) - 1]?.label || '准备检查';
+    const prog = checkupProgress(p);
+    box.appendChild(h('div.running-head', h('div', h('h2', label),
+      h('div.small.muted', [PX.checkupDriveRoots(PX.state.init.drives, state.activeOptions || {}).map((r) => PX.displayPath(r).replace(/\\$/, '')).join('、') || '常用位置',
+        stages.some((s) => s.id === 'ai') ? '含 AI 复核' : '仅本地检查'].join(' · '))),
+      h('b.num', !p.stage ? '…' : prog.local ? `第 ${p.step || 1} / ${stages.length} 步` : `约 ${Math.floor(prog.fraction * 100)}%`)));
     const list = box.appendChild(h('ol.steps'));
     const at = p.step || 1;
     stages.forEach((s, i) => {
@@ -421,12 +514,34 @@
       list.appendChild(h('li' + (n < at ? '.done' : n === at ? '.on' : ''), n < at ? PX.icon('check')
         : h('span.n', n === at ? { style: { animationDelay: -(performance.now() % 1600) + 'ms' } } : null, String(n)), s.label));
     });
-    const prog = checkupProgress(p);
+    box.appendChild(h('div.work-legend', prog.local ? '当前步骤进度' : '整体预计进度'));
     box.appendChild(PX.progressBar(p.stage ? prog.fraction : null, 'checkup'));
     box.appendChild(h('div.work-meta',
       h('span.work-count', p.count || (p.stage ? '' : '准备中…')),
-      h('span.work-time', `已用 ${fmt.clock(prog.elapsed)}`, prog.left !== null ? ` · 预计${fmt.left(prog.left)}` : '')));
+      h('span.work-time', `已用 ${fmt.clock(prog.elapsed)}`, prog.left !== null ? ` · 参考上次，预计${fmt.left(prog.left)}`
+        : p.stage ? (prog.known ? ' · 已超出上次用时' : ' · 暂无历史用时') : '')));
     box.appendChild(h('div.cur', p.detail ? PX.displayPath(p.detail) : ''));
+    const meter = p.stage === 'dups' && p.dup_meter;
+    if (meter?.total_files) {
+      const left = Math.max(0, meter.total_files - (meter.completed_files || 0));
+      const isRefs = meter.phase === 'refs';
+      const metric = (key, value) => h('div', h('span.small.muted', key), h('b.num', value));
+      box.appendChild(h('div.work-measures', metric('同大小候选', fmt.count(meter.total_files)),
+        metric(isRefs ? '可在结果页继续比对' : '尚未比对完', fmt.count(left)),
+        metric('已确认内容相同', fmt.count(meter.confirmed || 0) + ' 组'),
+        isRefs ? metric('已检查工程位置', `${fmt.count(meter.done || 0)} / ${fmt.count(meter.total || 0)}`)
+          : metric('已读取内容', fmt.bytes(meter.bytes_done || 0))));
+    }
+    const hints = {
+      junk: '程序占用中的缓存会保留。检查结束后可保存工作、退出程序再复查。',
+      space: '统计文件实际占用。云端占位文件不会主动下载，访问受限的位置会在结果中说明。',
+      insights: '个人文件只给整理建议。以后要跳过的目录，可以在设置中排除。',
+      dups: '首次体检限制读盘量。未查完的候选可以接着比对，工程引用单独核对。只读文件，不会自动处理副本。',
+      apps: '只检查应用占用、使用线索与启动方式。卸载和服务更改都需要单独确认。',
+      ai: '只提交已开启类别的摘要。AI 建议不能绕过文件保护，也不能执行操作。',
+      plan: '即将生成清理方案。先核对已选项，再决定是否处理。',
+    };
+    if (hints[p.stage]) box.appendChild(h('div.running-tip', PX.icon('bulb'), hints[p.stage]));
   }
 
   // the last cleanup at a glance: what was freed now, what waits in the Recycle Bin, what did not work and why
@@ -438,6 +553,8 @@
       PX.recycleSummary(r.bin_result) || '直接删除的文件和缓存']);
     if (r.recycled.count) figures.push(['', fmt.bytes(r.recycled.bytes), '在回收站', `${r.recycled.count} 项，需要时可以还原；清空回收站后才真正释放`]);
     const nuked = r.permanent || {};
+    const uncertain = r.unconfirmed || {};
+    if (uncertain.count) figures.push(['warn', fmt.bytes(uncertain.bytes), '还原状态待核实', `${uncertain.count} 项，不计入释放量`]);
     if (nuked.count) figures.push(['warn', fmt.bytes(nuked.bytes), '已直接删除', `${nuked.count} 项回收站放不下，你在 Windows 的提示里选了直接删除，不能还原`]);
     if (r.disabled.length) figures.push(['', String(r.disabled.length), '个开机启动项已禁用', '随时可以在「开机与服务」里重新启用']);
     if ((r.services || []).length) figures.push(['', String(r.services.length), '个服务改为手动启动', '可以在「开机与服务」或「操作记录」里改回']);
@@ -447,16 +564,22 @@
     const users = [...new Set(skipped.flatMap((s) => s.by || []))];
     const whole = skipped.filter((s) => s.path && !/其余/.test(s.reason || '')).length;   // left exactly as they were
     const ok = Object.values(r.items || {}).filter((x) => x.status === 'done' || x.status === 'partial').length;
-    const card = c.appendChild(h('section.result-card' + (problems.length ? '.has-problems' : ''),
-      h('div.rc-head', PX.icon(problems.length ? 'warn' : 'check'),
-        h('b', problems.length ? `清理完成，${problems.length} 项没有完成` : '清理完成'),
+    const attention = problems.length || uncertain.count;
+    const card = c.appendChild(h('section.result-card' + (attention ? '.has-problems' : ''),
+      h('div.rc-head', PX.icon(attention ? 'warn' : 'check'),
+        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : '清理完成'),
         h('span.muted', ok ? `处理了 ${ok} 项` : ''), h('span.grow'),
-        r.recycled && r.recycled.count ? h('button.btn.small', { type: 'button',
+        r.recycled?.count || uncertain.count ? h('button.btn.small', { type: 'button',
           onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站') : null,
         h('button.btn.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录')),
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))
         : h('div.muted', '没有需要处理的内容')));
+    if (uncertain.count) {
+      card.appendChild(h('div.rc-problems', h('div.dp-label', PX.binCaution),
+        (uncertain.paths || []).slice(0, 3).map((p) => h('div.mono-path.small', PX.displayPath(p))),
+        uncertain.count > 3 ? h('div.small.muted', '其余待核实项可在操作记录中查看。') : null));
+    }
     if (problems.length) {
       card.appendChild(h('div.rc-problems', h('div.dp-label', '没有完成的'),
         problems.slice(0, 5).map((f) => h('div.rc-problem', h('b', f.title || PX.displayPath(f.path || '')), h('span', f.reason))),
@@ -480,6 +603,7 @@
   // how a handled item went, in words, with the size it gave back
   function outcome(it) {
     const size = fmt.bytes(it.freed !== undefined && it.freed !== null ? it.freed : it.size || 0);
+    if (it.unconfirmed) return [it.result || '还原状态待核实，请先检查回收站', 'warn'];
     if (it.permanent) return [`回收站放不下，按你在 Windows 提示里的选择直接删除了（${size}），不能还原`, 'warn'];
     if (it.status === 'done') {
       if (it.result && /^已在|^已处理/.test(it.result)) return [it.result, 'good'];  // handled on a tool page
@@ -518,73 +642,169 @@
     }
   }
 
-  const scrollTo = (id) => { state.planOpen = true; draw(true); PX.flash(document.getElementById(id)); };
-
   function toolCoverage(c) {
-    if (!state.plan) {
-      const opts = PX.state.init.settings.checkup;
-      const apps = opts.apps_services !== false;
-      c.appendChild(h('section.checkup-includes', h('b', '一键体检包含'),
-        h('span', `垃圾清理、我的文件、开机启动项、软件登记${opts.space_scan !== false ? '、空间分析与大文件、软件残留' : ''}`
-          + `${opts.duplicates !== false ? '、重复文件' : ''}${apps ? '、已安装的应用和第三方服务' : ''}。`),
-        apps ? h('span.muted', '体检只读取和分析；卸载程序、修改服务都要你确认。')
-          : [h('span.muted', '应用和服务这次不检查，可以单独查看：'),
-            h('button.btn.quiet.small', { type: 'button', onclick: () => openTool('services') }, '服务'),
-            h('button.btn.quiet.small', { type: 'button', onclick: () => openTool('apps') }, '应用')]));
-      return;
-    }
-    // what this check-up looked at, as one line under the title (it used to be a blue notice of its own)
     const p = state.plan;
-    const space = p.coverage && p.coverage.space;
-    const roots = space ? space.roots || [] : [];
-    const scopeLine = !p.coverage ? '' : (roots.length ? `空间分析已查看 ${roots.map((r) => PX.displayPath(r).replace(/\\$/, '')).join('、')}` : '本次未运行空间分析')
-      + `；个人文件${p.options?.duplicates !== false ? '和重复文件' : ''}按本次范围检查，跳过系统、应用数据和排除位置。`
-      + (space && space.incomplete ? `空间统计有跳过项${space.denied ? `（${fmt.count(space.denied)} 个目录无法读取）` : ''}，显示的是已检查到的占用。` : '');
-    const section = c.appendChild(h('section.checkup-coverage', { 'aria-label': '本次检查情况' },
-      h('h2.section-title', '本次检查了什么', h('span.muted', '结果已同步到各工具页，勾选是同一份')),
-      scopeLine ? h('div.small.muted.coverage-scope', scopeLine) : null));
-    const grid = section.appendChild(h('div.coverage-grid'));
-    for (const row of PX.checkupCoverage(state.plan)) {
+    const coverage = p.coverage || {};
+    const space = coverage.space;
+    const roots = (space?.roots || []).map((r) => PX.displayPath(r).replace(/\\$/, ''));
+    const dups = coverage.duplicates;
+    const limits = PX.duplicateLimits(dups);
+    const pending = dups?.deferred_files || 0;
+    const extra = dups?.supplemental_groups || 0;
+    const inTool = dups?.review_in_tool || 0;
+    const continuing = !!dups?.continuation_id && PX.activeJob?.() === 'dup_continue';
+    const rows = PX.checkupCoverage(p, continuing);
+    const incomplete = rows.filter((row) => row.status !== '已检查' && row.status !== '正在比对');
+    const scan = p.personal_scan || p.extra?.personal_scan;
+    const lines = [];
+    if (space?.denied) lines.push(`空间统计跳过 ${fmt.count(space.denied)} 处`);
+    if (space?.cloud_files) lines.push(`${fmt.count(space.cloud_files)} 个云端占位文件未下载`);
+    if (scan?.truncated) lines.push('个人文件已达数量上限');
+    if (scan?.accounts_denied?.length) lines.push('部分账户目录无法读取');
+    const label = space ? `已统计 ${fmt.count(space.files)} 个文件` : '未检查空间占用';
+    const summary = h('div.coverage-lead', h('div', h('b', '本次检查'), h('span', label),
+      h('span', incomplete.length ? `${incomplete.length} 类有待核对` : continuing ? '正在继续查重' : '已完成各项检查')),
+    lines.length ? h('div.coverage-gaps', lines.join(' · ')) : null);
+    const panel = c.appendChild(h('section.checkup-coverage', { 'aria-label': '检查范围与下一步' }));
+    const disclosureBox = disclosure('coverage', summary, 'coverage-detail');
+    const head = disclosureBox.querySelector('summary');
+    head.appendChild(h('span.coverage-cta', '查看范围'));
+    const grid = disclosureBox.appendChild(h('div.coverage-grid'));
+    for (const row of rows) {
       const kind = row.status === '已检查' ? 'good' : row.status.includes('部分') || row.status === '有跳过项' ? 'warn' : '';
-      grid.appendChild(h('div.coverage-card' + (kind ? '.' + kind : ''),
+      grid.appendChild(h('div.coverage-card',
         h('div.cv-head', h('b', row.name), PX.tag(row.status, kind)),
         h('div.small.muted.cv-note', row.note),
         h('div.cv-actions', h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.page) }, row.action || (row.skipped ? '单独检查' : '查看结果')),
           row.extra ? h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.extra[0]) }, row.extra[1]) : null)));
     }
-    section.appendChild(h('div.small.muted', '未检查的工具可能保留以前的结果。范围和选项只影响下一次首页体检；单项工具使用自己的范围和设置。'));
+    const notes = disclosureBox.appendChild(h('div.coverage-notes.small.muted'));
+    if (roots.length) notes.appendChild(h('div.mono-path', '空间统计范围　' + roots.join('、')));
+    if (scan?.accounts_denied?.length) notes.appendChild(h('div', '无法读取的账户目录　' + scan.accounts_denied.join('、')));
+    if (limits) notes.appendChild(h('div', '内容校验一致的副本才会列入结果。候选文件可能只是大小相同。'));
+    notes.appendChild(h('div', '个人文件与查重会跳过系统、应用数据和排除位置。未启用的工具可能保留之前的结果。'));
+    panel.appendChild(disclosureBox);
+    if (dups?.superseded) {
+      panel.appendChild(h('div.coverage-follow', PX.icon('copy'),
+        h('div.grow', h('b', '重复文件已单独重新查找'), h('span.small.muted', '本页保留原体检记录，清理方案未追加新分组')),
+        h('button.btn.small', { type: 'button', onclick: () => openTool('dups') }, '查看新结果', PX.icon('chev'))));
+    } else if (pending || extra || inTool || dups?.file_limit_reached || dups?.read_errors || dups?.references_complete === false) {
+      const title = continuing ? '正在继续比对候选文件' : pending ? `还有 ${fmt.count(pending)} 个候选文件待比对`
+        : dups.file_limit_reached ? '查重已达到文件数量上限' : extra ? `续查新增 ${fmt.count(extra)} 组相同文件`
+          : `已确认 ${fmt.count(dups.groups)} 组内容相同`;
+      const reason = continuing ? '只读检查' : pending ? (dups.paused ? '已暂停' : dups.timed_out ? '已到时间上限'
+        : dups.hash_limit ? `首轮最多读取 ${fmt.bytes(dups.hash_limit)}` : '部分内容未读完')
+        : dups.file_limit_reached ? '请缩小范围继续检查' : extra ? '新增结果仅在重复文件页展示'
+          : inTool ? `${fmt.count(inTool)} 组程序或工程相关副本只在工具页展示` : '内容相同的副本可能各有用途';
+      const next = continuing ? '可以回到重复文件页查看进度或暂停' : pending && !dups.continuation_id ? '原清单已失效，可重新查找'
+        : pending ? (inTool ? `${fmt.count(inTool)} 组涉及程序或工程，已单独列出` : '大小相同，内容待确认')
+          : extra ? '原方案和勾选保持不变' : '请先确认用途';
+      const checked = Number.isInteger(dups.checked_files) && dups.candidates > 0
+        ? `内容已核对 ${fmt.count(dups.checked_files)} / ${fmt.count(dups.candidates)} 个` : '';
+      const ref = PX.referenceProgress(dups);
+      const status = [checked, pending && inTool ? `${fmt.count(inTool)} 组涉及程序或工程` : '',
+        PX.duplicateSkips(dups),
+        dups.references_complete === false ? PX.activeJob?.() === 'dup_references' ? '正在补查工程引用' : (ref ? `工程引用 ${fmt.count(ref.done)} / ${fmt.count(ref.total)} 个位置${ref.waiting ? ' · 可继续' : ''}`
+          : '工程引用待核实') : ''].filter(Boolean);
+      panel.appendChild(h('div.coverage-follow.has-meter', PX.comparisonDial(dups),
+        h('div.grow', h('div.follow-title', h('b', title), h('span.small.muted', reason)),
+          h('span.small.muted', status.length ? status.join(' · ') : next)),
+        h('button.btn.small', { type: 'button', onclick: () => openTool('dups') },
+          continuing ? '查看比对进度' : dups.continuation_id ? '查看并继续比对' : '查看重复文件', PX.icon('chev'))));
+    }
   }
 
-  // the plan at a glance: three tiles (one per group) and where the space is, by category
+  function showFilter(id, move = false) {
+    state.filter = id;
+    planSearch.query = '';
+    state.open.delete('closed:safe');
+    state.open.delete('closed:review');
+    state.open.delete('closed:info');
+    draw(true);
+    const selected = document.getElementById('filter-' + id);
+    if (move) selected?.scrollIntoView({ block: 'nearest' });
+    selected?.focus({ preventScroll: true });
+  }
   function overview(c) {
-    const p = state.plan;
-    // what is still to decide: handled items are counted in 「已处理」, not here
-    const open = items().filter((it) => it.status === 'pending');
-    const pending = open.filter((it) => it.action !== 'none');
-    const sel = selectedItems();
-    const box = c.appendChild(h('section.overview'));
-    const head = box.appendChild(h('div.ov-head'));
-    const review = pending.filter((it) => it.group === 'review').length;
-    if (pending.length) {
-      head.appendChild(h('div.ov-conclusion',
-        h('b', state.report ? `还有 ${pending.length} 项可以处理` + (sel.length ? `，已选 ${sel.length} 项（${fmt.bytes(selectedSize())}）` : '')
-          : sel.length ? `当前已选 ${sel.length} 项（${fmt.bytes(selectedSize())}）` : '当前没有勾选的项目'),
-        h('span.muted', !state.report && review ? `　另有 ${review} 项建议你看看，不会自动处理。` : '')));
-    } else if (state.report) {
-      head.appendChild(h('div.ov-conclusion', h('b', '方案里能处理的都处理完了'), h('span.muted', '　想再找找，可以「重新体检」。')));
+    const selected = selectedItems();
+    const impact = PX.planImpact(selected);
+    const section = c.appendChild(h('section.impact.result-impact', { 'aria-label': '已选项目的影响' }));
+    const roots = state.plan.coverage?.space?.roots || [];
+    const drives = PX.state.init.drives || [];
+    const checked = new Set(PX.checkupDriveRoots(drives, { selected_drives: roots }));
+    const measured = drives.filter((d) => checked.has(d.root) && d.total > 0 && Number.isFinite(d.free));
+    section.appendChild(h('div.release-total',
+      h('span.small', PX.icon('broom'), '预计直接释放'),
+      h('strong.num', PX.directEstimate(impact)),
+      h('div.small', impact.directCount ? `${impact.directCount} 项永久清理，不能从回收站还原` : '没有选择永久清理项目')));
+    const effects = section.appendChild(h('div.effects-list'));
+    effects.appendChild(h('button.impact-choice', { type: 'button', disabled: !selected.length,
+      onclick: () => showFilter('selected', true) }, PX.icon('shield'), `核对已选 ${selected.length} 项`, PX.icon('arrow')));
+    effects.appendChild(h('span', PX.icon('trash'), '移入回收站', h('b.num', fmt.bytes(impact.bin))));
+    effects.appendChild(h('span', PX.icon('sliders'), '系统设置变更', h('b.num', `${impact.changes} 项`)));
+    effects.appendChild(h('div.small.muted', impact.binCount ? '移入时不释放空间' : '确认后才会执行'));
+    if (measured.length) {
+      const capacity = section.appendChild(h('div.disk-snapshot', h('div.small', '磁盘已用比例', h('span', '可用空间'))));
+      for (const d of measured) {
+        const used = Math.max(0, Math.min(100, 100 * (1 - d.free / d.total)));
+        const detail = `${driveName(d)} 已用 ${Math.round(used)}%，可用 ${fmt.bytes(d.free)}，共 ${fmt.bytes(d.total)}`;
+        capacity.appendChild(h('div.drive-share', { title: detail, role: 'img', 'aria-label': detail },
+          h('b.num', driveName(d)), h('span.capacity-gauge' + (used > 90 ? '.low' : ''),
+            h('i', { style: { width: used + '%' } })), h('span.num', fmt.bytes(d.free))));
+      }
     }
-    const tiles = box.appendChild(h('div.tiles'));
-    for (const g of p.groups) {
-      const rows = open.filter((it) => it.group === g.id);
-      if (!rows.length) continue;
-      const size = rows.reduce((a, it) => a + (it.size || 0), 0);
-      const chosen = rows.filter(isSel);
-      const chosenSize = chosen.reduce((a, it) => a + (it.size || 0), 0);
-      tiles.appendChild(PX.statTile({ cls: GROUP[g.id][0], label: g.name, value: fmt.bytes(size),
-        sub: g.id === 'info' ? `${rows.length} 项，只给说明和入口` : `${rows.length} 项 · 已选 ${chosen.length} 项（${fmt.bytes(chosenSize)}）`,
-        part: g.id === 'info' ? undefined : size ? chosenSize / size : 0, onclick: () => scrollTo('group-' + g.id) }));
+  }
+
+  const filterKey = (it) => PX.planFilter(it, isSel(it));
+  const fitsFilter = (it) => state.filter === 'all' || filterKey(it) === state.filter;
+  function reviewPlan(c) {
+    const pending = items().filter((it) => it.status === 'pending');
+    if (!pending.length) {
+      if (!state.report && !items().length) c.appendChild(PX.empty('未发现待处理项目', '可展开“本次检查”了解本次范围和已跳过的位置。'));
+      handled(c);
+      return;
     }
-    if (!tiles.childNodes.length) tiles.remove();
+    const sel = selectedItems(), q = planSearch.query.trim().toLowerCase();
+    const counts = { selected: 0, review: 0, blocked: 0, info: 0 };
+    for (const it of pending) counts[filterKey(it)]++;
+    const filters = [['all', '全部', pending.length], ['selected', '已选', counts.selected],
+      ['review', '未选', counts.review], ['blocked', '暂不可处理', counts.blocked], ['info', '占用说明', counts.info]];
+    const bar = c.appendChild(h('div.review-head', h('h2', '清理方案'),
+      h('div.plan-filters', { role: 'group', 'aria-label': '筛选方案' },
+        filters.filter(([k, , n]) => n || k === 'all' || k === 'selected' || k === state.filter)
+          .map(([k, label, n]) => h('button', { type: 'button', id: 'filter-' + k, 'aria-pressed': String(state.filter === k),
+            onclick: () => showFilter(k) }, label, h('span', n))))));
+    bar.appendChild(planSearch.box());
+    const details = c.appendChild(h('section', { id: 'checkup-plan-details', 'aria-label': '方案明细' }));
+    const controls = details.appendChild(h('div.review-tools'));
+    const score = disclosure('score', '按分数勾选', 'score-control');
+    if (pending.some(selectable)) {
+      controls.appendChild(score);
+      if (q || state.filter !== 'all') {
+        score.appendChild(h('div.score-bar', '按分数勾选会调整整个方案。请先返回全部项目，以免改动没有显示的勾选。 ',
+          h('button.text-link', { type: 'button', onclick: () => showFilter('all') }, '清除筛选并查看全部')));
+      } else scoreBar(score);
+    }
+    if (pending.length > 1) controls.appendChild(PX.sortBar(PLAN_SORT, state.sort, (s) => { state.sort = s; draw(true); }));
+    if (state.filter === 'review' && counts.review) {
+      details.appendChild(h('p.small.muted', '这里只列出尚未选择的项目。勾选后可在“已选”中核对或取消。'));
+    }
+    let matched = 0;
+    for (const g of state.plan.groups) matched += group(details, g.id, g.name, q);
+    if (!matched) details.appendChild(PX.empty(state.filter === 'selected' && !sel.length ? '还没有勾选项目' : '没有匹配的项目',
+      '筛选和搜索不会取消其他选择。', h('button.btn', { type: 'button', onclick: () => showFilter('all') }, '查看全部')));
+    if (!q && state.filter === 'all') handled(details);
+    if (!sel.length) return;
+    const impact = PX.planImpact(sel);
+    const outside = sel.filter((it) => !fitsFilter(it) || !matchPlanItem(it, q)).length;
+    const facts = [impact.directCount && '预计直接释放 ' + PX.directEstimate(impact),
+      impact.binCount && '移到回收站 ' + fmt.bytes(impact.bin), impact.changes && `设置变更 ${impact.changes} 项`].filter(Boolean);
+    c.appendChild(h('div.actionbar.review-bar',
+      h('div.grow', h('b', `已选 ${sel.length} 项`),
+        PX.hiddenPicks(outside, () => showFilter('selected', true)),
+        h('div.small.muted', facts.join(' · '))),
+      h('button.btn', { type: 'button', onclick: () => selectByScore('none') }, '全部取消'),
+      h('button.btn.primary', { type: 'button', onclick: execute }, `核对并处理 ${sel.length} 项`, PX.icon('arrow'))));
   }
 
   // 按分数勾选 + what the numbers mean
@@ -603,7 +823,7 @@
       } }), '包括我的文件')));
     bar.appendChild(h('div.sb-legend', PX.score(90), h('span', '8–10 建议清理'), PX.score(60), h('span', '5–7 可以考虑'),
       PX.score(30), h('span', '0–4 看你需要')));
-    bar.appendChild(h('div.small.muted', `体检按 ≥ ${used} 分自动勾选（设置里可以改）。存档、正在使用的程序、不能撤销的操作从不按分数勾选。`));
+    bar.appendChild(h('div.small.muted', `分数用于排序和勾选，不代表文件可以放心删除。本次门槛为 ${used} 分。标注为需单独选择的项目、其他账户文件和受保护的副本不会按分数勾选。`));
   }
 
   // 仅供了解: what can be done about it instead of deleting
@@ -648,18 +868,20 @@
     (it.source === 'knowledge' && !/\.[a-z0-9]{2,5}$/i.test(it.location || ''))));
 
   // the line under a row's title: why it is offered; for 仅供了解, what to do about it
-  const rowText = (it) => (it.group === 'info' ? it.advice || it.what || it.why : it.why || it.what);
+  const rowText = (it) => it.kind === 'dup' ? PX.copyPlanNote(it)
+    : it.group === 'info' ? it.advice || it.what || it.why : it.why || it.what;
 
   function itemRow(list, it) {
     const can = selectable(it) && state.status !== 'executing';
     const box = h('input', { type: 'checkbox', checked: isSel(it), disabled: !can,
-      'aria-label': '选择 ' + it.title, onclick: (e) => e.stopPropagation(),
+      id: 'pick-' + it.id, 'aria-label': '选择 ' + it.title, onclick: (e) => e.stopPropagation(),
       onchange: (e) => { setSel(it, e.target.checked); draw(true); } });
     const src = SOURCE[it.source];
     const flags = h('span.inline-tags');
     if (it.account) flags.appendChild(PX.accountTag(it.account));
     if (src) flags.appendChild(h('span.tag' + (src[1] ? '.' + src[1] : ''), { title: src[2] }, src[0]));
-    if (it.status === 'done') flags.appendChild(PX.tag(it.result && it.result !== '已移到回收站' ? it.result : '已完成', 'good', 'check'));
+    if (it.unconfirmed) flags.appendChild(PX.tag('还原状态待核实', 'warn', 'warn'));
+    else if (it.status === 'done') flags.appendChild(PX.tag(it.result && it.result !== '已移到回收站' ? it.result : '已完成', 'good', 'check'));
     else if (it.status !== 'pending') flags.appendChild(PX.tag(it.result || '未完成', 'warn'));
     else if (it.blocked) {
       flags.appendChild(PX.tag(it.blocked, 'warn', 'lock'));
@@ -675,6 +897,9 @@
     const one = it.paths && it.paths.length === 1 ? it.paths[0] : !(it.paths && it.paths.length) && it.location ? it.location : '';
     // every row is built alike: [☐] icon title tags / one line of why · score · size · the same three button slots.
     // What cannot be ticked (a program to uninstall, something only explained) keeps the column, empty.
+    const action = { delete: '永久清理', recycle: '移到回收站', disable: '禁用启动项', service: '改为手动' }[it.action];
+    if (action && !it.blocked && it.status === 'pending') flags.appendChild(h('span.row-effect', action));
+    if (!it.blocked && can && !PX.bulkPlanItem(it)) flags.appendChild(PX.manualSelectionTag(it, isSel(it)));
     const icon = KIND_ICON[it.kind] ? PX.icon(KIND_ICON[it.kind], 'file-ic')
       : one ? PX.fileIcon(one, isFolder(it)) : PX.icon(it.kind === 'dup' ? 'copy' : isFolder(it) ? 'folder' : 'file', 'file-ic');
     const buttons = [];
@@ -700,12 +925,14 @@
       } },
     it.group === 'info' || it.action === 'uninstall' ? h('span.no-box') : box,
     h('div.cell-main',
-      h('div.name-line', icon, h('span.name-text', it.title), flags),
+      h('div.name-line', icon, h('button.item-inspect', { type: 'button', id: 'inspect-' + it.id,
+        'aria-expanded': String(state.open.has(it.id)), title: it.title, 'aria-label': '查看详情 ' + it.title },
+      h('span.name-text', it.title), PX.icon('chev')), flags),
       it.group === 'info' && it.location ? h('div.sub', PX.pathText(it.location)) : null,
-      h('div.why', rowText(it)),
+      h('div.why', it.kind === 'dup' ? { style: { overflowWrap: 'anywhere' } } : null, rowText(it)),
       buttons.length ? h('div.info-actions', buttons) : null),
     PX.score(it.score, (it.basis || []).join('\n')),
-    h('div.size', it.size || it.logical_size > 0 ? fmt.bytes(it.size) : ''),
+    h('div.size', it.rule === 'component_store' ? '无法估算' : it.size || it.logical_size > 0 ? fmt.bytes(it.size) : ''),
     PX.rowActions({ path: one, isDir: isFolder(it) || it.kind === 'rule',
       ask: it.account ? null : () => PX.ask({ type: 'plan_item', id: it.id }, it.title) }));
     list.appendChild(row);
@@ -778,30 +1005,33 @@
   }
 
   function group(c, id, name, q) {
-    const rows = items().filter((it) => it.group === id && it.status === 'pending' && matchPlanItem(it, q));  // handled ones: see handled()
+    const rows = items().filter((it) => it.group === id && it.status === 'pending' && fitsFilter(it) && matchPlanItem(it, q));  // handled ones: see handled()
     if (!rows.length) return 0;
     const closed = !q && state.open.has('closed:' + id);
     const flip = (key) => (open) => { open ? state.open.add(key) : state.open.delete(key); draw(true); };
     const sec = c.appendChild(h('section.group-card.' + GROUP[id][0], { id: 'group-' + id }));
+    const blocked = state.filter === 'blocked';
+    const bytes = rows.reduce((sum, it) => sum + (it.size || 0), 0);
     sec.appendChild(PX.foldHead('div.gc-head', !closed, (open) => flip('closed:' + id)(!open),
-      h('i.sw.' + GROUP[id][0]), h('h2', name), h('span.gc-count', `${rows.length} 项`),
-      h('span.gc-note', GROUP[id][1]), h('span.gc-size', fmt.bytes(rows.reduce((s, it) => s + (it.size || 0), 0)))));
+      h('i.sw.' + GROUP[id][0]), h('h2', blocked ? '暂不可处理' : GROUP[id][2] || name), h('span.gc-count', `${rows.length} 项`),
+      h('span.gc-note', blocked ? '请查看每项的保护、权限或占用提示。' : GROUP[id][1]),
+      bytes ? h('span.gc-size', h('span.small.muted', '涉及 '), fmt.bytes(bytes)) : null));
     if (closed) return rows.length;
     const list = sec.appendChild(h('div.list'));
     const cats = [];
     for (const it of rows) { let cat = cats.find((x) => x.name === it.category); if (!cat) cats.push(cat = { name: it.category, rows: [] }); cat.rows.push(it); }
     for (const cat of cats) {
       cat.rows = PX.sortRows(cat.rows, PLAN_SORT, state.sort, 'size');
-      const can = cat.rows.filter((it) => selectable(it) && state.status !== 'executing');
+      const can = cat.rows.filter((it) => selectable(it) && PX.bulkPlanItem(it) && state.status !== 'executing');
       const personal = cat.rows.some((it) => it.personal) && !CAT_PAGE[cat.name];
       const page = CAT_PAGE[cat.name] || (personal ? ['mine', '我的文件'] : null);
       // programs are uninstalled one at a time: their category has no box to tick them all
-      const tickable = id !== 'info' && cat.rows.some((it) => it.action !== 'uninstall');
+      const tickable = can.length > 0;
       // 仅供了解 has a single category that only repeats the card's title: no sub-heading then
       if (!(id === 'info' && cats.length === 1)) {
         list.appendChild(h('div.cat-head', { id: catAnchor(id, cat.name) },
           tickable ? PX.groupBox(can.length, can.filter(isSel).length, (on) => { for (const it of can) setSel(it, on); draw(true); },
-            '选择「' + cat.name + '」这一组') : h('span.group-box-gap'),
+            '批量勾选「' + cat.name + '」中可批量选择的项目') : h('span.group-box-gap'),
           h('div.cat-title', h('b', cat.name), h('span.muted.small', `${cat.rows.length} 项` + (cat.rows.some((it) => it.size)
             ? ` · ${fmt.bytes(cat.rows.reduce((s, it) => s + (it.size || 0), 0))}` : ''))),
           page && id !== 'info' ? h('button.btn.quiet.small.go', { type: 'button', title: `在「${page[1]}」里看全部细节`, onclick: () => openTool(page[0]) },
@@ -809,8 +1039,11 @@
       }
       const key = 'cat:' + id + cat.name;
       const open = !!q || state.open.has(key);
-      cat.rows.slice(0, PX.foldCount(cat.rows.length, open)).forEach((it) => itemRow(list, it));
-      const more = q ? null : PX.foldButton(cat.rows.length, open, flip(key));
+      const cap = cat.name === '重复文件' ? 40 : cat.rows.length;
+      cat.rows.slice(0, Math.min(cap, PX.foldCount(cat.rows.length, open))).forEach((it) => itemRow(list, it));
+      if (open && cat.rows.length > cap) list.appendChild(h('button.fold', { type: 'button', onclick: () => openTool('dups') },
+        `已显示前 ${cap} 项，在重复文件页筛选完整结果`));
+      const more = q ? null : PX.foldButton(Math.min(cap, cat.rows.length), open, flip(key));
       if (more) list.appendChild(more);
     }
     return rows.length;
@@ -819,89 +1052,50 @@
   function draw(keepScroll) {
     if (!root || !PX.isCurrent('home')) return;
     if (planSearch.composing) return;
+    const focusId = root.contains(document.activeElement) ? document.activeElement.id : '';
     const focusSel = planSearch.captureFocus();
     const main = document.getElementById('main');
     const top = main.scrollTop;
     const c = PX.clear(root);
-    hero(c);
-    if (!state.plan && state.status !== 'running') toolCoverage(c);
+    checkupHeader(c);
     if (state.status === 'running' || state.status === 'executing') stepper(c);
     reportBox(c);
-    if (state.plan && state.status !== 'running') {
+    if (state.plan && state.status === 'done') {
       const p = state.plan;
-      if (p.resumed) c.appendChild(PX.notice('已保留提权前的检查结果和勾选，只补查管理员项目；新发现的项目请手动勾选。空间分析原有的读取缺口仍保留，可按目录重扫。', 'info'));
-      const coverage = p.coverage;
-      if (coverage) {
-        if (coverage.duplicates && coverage.duplicates.truncated) {
-          c.appendChild(PX.notice('重复文件尚未全部比对：已达到本次体检的文件数、内容读取或比对时间上限。已列出的副本均完成内容校验，可到「重复文件」选择目录继续查找。', 'warn',
-            h('button.btn.small', { type: 'button', onclick: () => PX.go('dups') }, '去重复文件')));
-        }
-      }
-      const personalScan = p.personal_scan || (p.extra && p.extra.personal_scan);
-      if (personalScan && (personalScan.accounts_denied || []).length) {
-        c.appendChild(PX.notice(`没能读取这些账户的文件夹：${personalScan.accounts_denied.join('、')}。`, 'warn'));
-      }
-      if (personalScan && personalScan.truncated) {
-        c.appendChild(PX.notice(`我的文件这次没有全部扫完：已到 ${fmt.count(personalScan.limit || personalScan.files)} 个文件上限。可到「我的文件」选择文件夹分批整理。`, 'warn',
-          h('button.btn.small', { type: 'button', onclick: () => PX.go('mine') }, '去我的文件')));
-      }
-      if (p.ai && p.ai.errors && p.ai.errors.length) c.appendChild(PX.notice('AI 复核没有全部完成：' + p.ai.errors[0], 'info'));
-      else if (p.ai && !p.ai.used && p.ai.enabled !== false && p.options?.use_ai !== false && !PX.checkupAIReady(PX.state.init)) {
-        c.appendChild(PX.notice('这次体检没有使用 AI。配置模型后，AI 会帮你判断陌生的大文件夹和你的文件。', 'info',
-          h('button.btn.small', { type: 'button', onclick: () => PX.go('settings') }, '去设置')));
-      }
-      overview(c);
-      c.appendChild(h('button.plan-disclosure', { type: 'button', 'aria-expanded': String(state.planOpen),
-        'aria-controls': 'checkup-plan-details', onclick: () => { state.planOpen = !state.planOpen; draw(true); } },
-        PX.icon('chev', 'gc-chev'),
-        h('b', state.planOpen ? '收起清理方案' : '查看清理方案'),
-        h('span.small.muted', `共 ${items().length} 项 · 逐项查看原因、调整勾选`)));
-      const details = c.appendChild(h('section', { id: 'checkup-plan-details', hidden: !state.planOpen }));
-      if (state.planOpen) {
-        if (items().some(selectable)) scoreBar(details);
-        const pendingCount = items().filter((it) => it.status === 'pending').length;
-        if (pendingCount > 1 || planSearch.query) {
-          details.appendChild(h('div.list-tools',
-            pendingCount > 1 ? PX.sortBar(PLAN_SORT, state.sort, (s) => { state.sort = s; draw(true); }) : h('span'),
-            pendingCount > 3 || planSearch.query ? h('div.list-tools-right', planSearch.box()) : null));
-        }
-        const q = planSearch.query.trim().toLowerCase();
-        let matched = 0;
-        for (const g of p.groups) matched += group(details, g.id, g.name, q);
-        if (q && !matched) details.appendChild(PX.empty('没有匹配的方案项', '换个关键词试试。'));
-        if (!q) handled(details);
-      }
-      toolCoverage(c);  // reference, after the plan: what was looked at, and the way into each tool
-      const n = selectedItems().length;
-      if (n || state.status === 'executing') {
-        c.appendChild(h('div.actionbar', h('div.grow', h('span.fig', fmt.bytes(selectedSize())), h('span.muted', `  已选 ${n} 项`)),
-          state.status !== 'executing' && n ? h('button.btn', { type: 'button', onclick: () => selectByScore('none') }, '取消选择') : null,
-          h('button.btn.primary', { type: 'button', disabled: state.status === 'executing' || !n, onclick: execute },
-            state.status === 'executing' ? '正在清理…' : `执行选中的 ${n} 项`)));
-      }
+      if (p.resumed) c.appendChild(PX.notice('已保留提权前的检查结果，新增或范围变化的项目需要重新勾选。空间统计仍可能有访问受限的位置。', 'info'));
+      const receipt = PX.reviewReceipt(p.ai);
+      if (receipt) c.appendChild(receipt);
+      else if (p.ai?.errors?.length) c.appendChild(PX.notice('部分 AI 复核未完成。' + p.ai.errors[0], 'info'));
+      if (!state.report || selectedItems().length) overview(c);
+      toolCoverage(c);
+      reviewPlan(c);
     }
+    if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
     planSearch.restoreFocus(focusSel);
-    if (keepScroll) main.scrollTop = top;
+    main.scrollTop = keepScroll ? top : 0;
   }
 
-  // a program named in 「请先关闭」 was closed (or opened): take the updated items, tick what became safe —
-  // by the 按分数勾选 choice the user is on, or the check-up's own choice once they ticked by hand
+  // Releasing a process lock changes availability, never the user's permanent-deletion scope.
   async function applyRunning(changed) {
-    if (!changed || !changed.length || !state.plan) return;
+    if (!changed || !changed.length || !state.plan) return 0;
     let fresh;
-    try { fresh = await PX.api.call('plan'); } catch (e) { return; }
-    if (!fresh) return;
-    const now = scoreMatch();
+    try { fresh = await PX.api.call('plan'); } catch (e) { return 0; }
+    if (!fresh || fresh.id !== state.planId) return 0;
     state.plan = fresh;
+    let released = 0;
     for (const it of fresh.items) {
-      if (changed.includes(it.id)) PX.sel.set(it, !!(now === null ? it.selected : PX.scoreTick(it, now, state.withMine)) && selectable(it));
+      if (!changed.includes(it.id)) continue;
+      if (!selectable(it)) PX.sel.set(it, false);
+      else released++;
     }
     PX.junk?.syncRail(fresh);
     draw(true);
+    return released;
   }
   const waitingForPrograms = () => items().some((it) => it.status === 'pending' && it.blocked && it.blocked.startsWith('请先关闭'));
 
-  PX.home = { state, checkup, adopt, applyRunning, waitingForPrograms, reload };
+  PX.home = { state, checkup, adopt, applyRunning, waitingForPrograms, reload,
+    selectedImpact: () => state.plan ? PX.planImpact(selectedItems()) : null };
   // the tool pages may have cleaned something since: always take the plan's current statuses
   PX.pages.home = { render(container) { root = container; draw(); loadExisting(); } };
 })();

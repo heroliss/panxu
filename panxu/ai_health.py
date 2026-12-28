@@ -6,14 +6,15 @@ import json
 import threading
 import time
 
-from .ai_client import AIError, PRESET_BY_ID
+from .ai_client import AIError, PRESET_BY_ID, RequestLimit
 
 NOTICE_SECONDS = 24 * 3600
 
 
 class AIHealth:
-    def __init__(self, settings, probe, clock=time.time):
+    def __init__(self, settings, probe, clock=time.time, accounts=None):
         self.settings, self.probe, self.clock = settings, probe, clock
+        self.accounts = accounts
         self._lock = threading.RLock()
         self._signature = ''
         self._state = {}
@@ -22,18 +23,25 @@ class AIHealth:
         self._active = None
         self._result = None
         self._done = threading.Condition(self._lock)
+        self._read_at = None
 
     def configuration(self):
         ai = self.settings.get()['ai']
-        key = self.settings.get_secret('ai_key:' + ai['preset'])
+        preset = PRESET_BY_ID.get(ai['preset'], {})
+        if preset.get('requires_login'):
+            key = self.accounts.marker(ai.get('chatgpt_account')) if self.accounts else ''
+        else:
+            key = self.settings.get_secret('ai_key:' + ai['preset'], ai=ai)
         signature = self.signature(ai, key)
         missing = []
-        if not str(ai.get('base_url') or '').strip():
+        if not str(ai.get('base_url') or '').strip() and not preset.get('requires_login'):
             missing.append('服务地址')
         if not str(ai.get('model') or '').strip():
             missing.append('模型名称')
-        if PRESET_BY_ID.get(ai['preset'], {}).get('needs_key', True) and not key.strip():
+        if preset.get('needs_key', True) and not key.strip():
             missing.append('API Key')
+        if preset.get('requires_login') and not key:
+            missing.append('ChatGPT 授权')
         return signature, ai, key, missing
 
     @staticmethod
@@ -47,19 +55,36 @@ class AIHealth:
             self._signature = signature
             self._result = None
             self._state = {'state': 'unconfigured' if missing else 'untested', 'checked_at': None,
-                           'message': '请填写 ' + '、'.join(missing) if missing else '当前模型连接尚未验证',
+                           'message': ('请登录 ChatGPT 并授权使用订阅' if 'ChatGPT 授权' in missing else
+                                       '请填写 ' + '、'.join(missing) if missing else '当前模型连接尚未验证'),
                            'help': '基础扫描仍可使用；配置并测试模型后，才能使用 AI 分析和问 AI。',
                            'model': ai.get('model', ''), 'preset': ai['preset'], 'signature': signature}
 
-    def status(self):
-        config = self.configuration()
+    def status(self, *, heartbeat=False):
+        # The activity poll runs every second. Reuse just public status between
+        # polls. Explicit checks, settings refresh and model requests always
+        # read the current credentials. Never cache the secret for this purpose.
+        now = self.clock()
         with self._lock:
-            self._sync(config)
+            refresh = (not heartbeat or self._read_at is None or not self._state
+                       or not 0 <= now - self._read_at < 30)
+        if refresh:
+            config = self.configuration()
+            with self._lock:
+                self._sync(config)
+                self._read_at = now
+        with self._lock:
             s = dict(self._state)
-        notice = self.settings.get().get('ai_status_notice', {})
+        notice = self.settings.get().get('ai_status_notice')
+        if not isinstance(notice, dict):
+            notice = {}
+        try:
+            age = self.clock() - float(notice.get('time') or 0)
+        except (ValueError, TypeError, OverflowError):
+            age = NOTICE_SECONDS
         acknowledged = (notice.get('signature') == s['signature'] and notice.get('state') == s['state']
                         and notice.get('message') == s['message']
-                        and 0 <= self.clock() - float(notice.get('time') or 0) < NOTICE_SECONDS)
+                        and 0 <= age < NOTICE_SECONDS)
         s['notice_due'] = s['state'] in ('unconfigured', 'error') and not acknowledged
         return s
 
@@ -70,9 +95,23 @@ class AIHealth:
         return self.status()
 
     @staticmethod
-    def error_text(exc):
+    def error_text(exc, preset=''):
         # Provider errors sometimes echo credentials. Publish our own explanations, never raw bodies.
         code = getattr(exc, 'status', None)
+        if preset == 'chatgpt':
+            if code == 429:
+                return 'ChatGPT 订阅调用已暂停', '请在「管理用量」中查看订阅或应用限制，恢复后手动测试连接。'
+            if code == 403:
+                return '当前账号或工作区不允许此请求', '请确认 ChatGPT 账号、工作区和订阅权限。'
+            if code == 401 or '授权' in str(exc):
+                return 'ChatGPT 授权需要检查', '在设置中重新登录并授权，再测试连接。'
+            return 'ChatGPT 未返回有效回答', '检查网络和所选模型，稍后再试。'
+        if PRESET_BY_ID.get(preset, {}).get('local'):
+            if code in (401, 403):
+                return '本机模型服务需要授权', '检查服务端访问限制，按需填写本机服务配置的密钥。'
+            if code == 404:
+                return '本机未找到该模型或接口', '请检查接口路径，重新读取本机模型列表。'
+            return '本机模型未就绪', '先启动本机服务、加载模型，核对端口和接口路径，再测试连接。'
         errors = {401: ('API Key 无效或已过期', '在设置中更新 API Key，再测试连接。'),
                   402: ('模型账户余额不足', '检查服务商账户余额或更换模型服务。'),
                   403: ('没有访问该模型的权限', '检查 Key 的权限，以及所选模型是否已开通。'),
@@ -95,11 +134,15 @@ class AIHealth:
             self._sync(config)
             if signature != self._signature:
                 return  # an old request must not certify different settings
-            message, help_text = self.error_text(error) if error else ('模型连接正常', 'AI 分析与问 AI 可以使用。')
-            self._state.update(state='error' if error else 'ready', message=message, help=help_text, checked_at=self.clock())
+            message, help_text = self.error_text(error, config[1]['preset']) if error else ('模型连接正常', 'AI 分析与问 AI 可以使用。')
+            limit = config[1]['preset'] == 'chatgpt' and getattr(error, 'status', None) == 429
+            self._state.update(state='error' if error else 'ready', message=message, help=help_text,
+                               plan_limit=limit, checked_at=self.clock())
 
-    def check(self, force=False):
+    def check(self, force=False, manual=False):
         config = self.configuration()
+        if manual and config[1]['preset'] == 'chatgpt':
+            config[1]['_manual_test'] = True
         with self._lock:
             self._sync(config)
             if config[3] or (not force and self._state['state'] == 'ready'):
@@ -107,7 +150,7 @@ class AIHealth:
             if self._running and self._active == config[0] and self._pending is None:
                 return self.status()
             self._pending = config
-            self._state.update(state='checking', message='正在检测模型连接', help='仅发送固定测试消息，不包含文件名或文件内容。')
+            self._state.update(state='checking', plan_limit=False, message='正在检测模型连接', help='仅发送固定测试消息，不包含文件名或文件内容。')
             if not self._running:
                 self._running = True
                 threading.Thread(target=self._run, daemon=True, name='ai-connection-check').start()
@@ -133,7 +176,7 @@ class AIHealth:
                     return
 
     def test(self):
-        self.check(force=True)
+        self.check(force=True, manual=True)
         signature = self.configuration()[0]
         with self._done:
             if not self._done.wait_for(lambda: not self._running, timeout=45):
@@ -157,6 +200,8 @@ class AIHealth:
                 def call(*args, **kwargs):
                     try:
                         result = attr(*args, **kwargs)
+                    except RequestLimit:
+                        raise
                     except AIError as exc:
                         if '没有要发送的问题' not in str(exc):
                             health.record(signature, exc)

@@ -147,6 +147,38 @@ class FieldCleanupTest(TempDirTest):
         os.unlink(self.path('rust/target/CACHEDIR.TAG'))
         self.assertEqual(devcache.build_kind(self.path('rust/target/debug')), 'external_cargo')
 
+    def test_unity_bee_library_is_managed_even_without_legacy_artifacts(self):
+        from panxu.duplicates import find_duplicates
+        for game in ('One', 'Two'):
+            for rel in ('Assets/Ship.prefab', 'ProjectSettings/ProjectVersion.txt', 'Library/Bee/artifacts/tool.dll',
+                        'Library/ArtifactDB', 'Library/SourceAssetDB', 'Library/DataStore/state.db'):
+                self.make(game + '/' + rel, 160 if '/Library/' in '/' + rel else 10)
+        libraries = [self.path(name + '/Library') for name in ('One', 'Two')]
+        policy = paths.ProtectionPolicy(self.env)
+        self.assertEqual([devcache.build_kind(p) for p in libraries], ['unity', 'unity'])
+        # No need to probe the live DB, even if the user opens its nested output folder.
+        child = self.path('One/Library/DataStore')
+        self.assertTrue(checkup.system_skip(self.env, policy, [child])(child))
+        found = find_duplicates([self.tmp], min_size=100, skip=checkup.system_skip(self.env, policy, [self.tmp]))
+        self.assertEqual(found['stats']['managed_build_counts'], {'unity': 2})
+        self.assertEqual((found['stats']['candidates'], found['stats']['read_errors']), (0, 0))
+        scan = SpaceScan(self.tmp).run()
+        for root in libraries:
+            scan.find(root).size = 200 * 1024 ** 2
+        b = checkup.PlanBuilder(policy, Knowledge(self.env), threshold=0)
+        b.add_developer_info(scan, self.env)
+        self.assertEqual({i['location'] for i in b.items}, set(libraries))
+        self.assertTrue(all(not i['selected'] and i['action'] == 'none' for i in b.items))
+        self.assertFalse(b.add({'paths': [child], 'score': 100, 'eligible': True}))
+        # Assets and a coincidental folder called Library are not build evidence.
+        self.assertFalse(checkup.system_skip(self.env, policy)(self.path('Two/Assets')))
+        os.unlink(self.path('Two/Library/SourceAssetDB'))
+        self.assertEqual(devcache.build_kind(libraries[1]), '')
+        plain = devcache._plain
+        with patch('panxu.devcache._plain', side_effect=lambda path, **kw: not path.endswith('Bee') and plain(path, **kw)) as probe:
+            self.assertEqual(devcache.build_kind(libraries[0]), '')
+            self.assertFalse(any('Bee' + os.sep + 'artifacts' in c.args[0] for c in probe.call_args_list))
+
     def test_uv_is_tool_managed_even_in_aggressive_mode(self):
         cache = self.make(self.home + 'uv/cache/archive-v0/package/a.dll', 18, 60)
         self.make(self.home + 'uv/cache/CACHEDIR.TAG', 20, 60)

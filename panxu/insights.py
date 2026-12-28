@@ -36,6 +36,11 @@ ARCHIVE_EXTS = {'.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.z
 IGNORED_FILES = {'desktop.ini', 'thumbs.db', '.ds_store'}
 DISK_IMAGES = ('.gho', '.ghs', '.tib', '.tibx', '.mrimg', '.vhd', '.vhdx', '.avhdx', '.vmdk', '.vdi', '.qcow2')
 IMAGE_ADVICE = '可能是系统备份或虚拟磁盘。请先核实恢复用途、关联分卷和快照，避免单独删除。'
+DATABASE_SUFFIXES = ('.vscdb', '.db', '.db3', '.sqlite', '.sqlite3', '.mdb', '.accdb', '.mdf', '.ldf')
+SIDECAR_SUFFIXES = tuple(db + suffix for db in ('.vscdb', '.db', '.db3', '.sqlite', '.sqlite3')
+                         for suffix in ('-wal', '-shm', '-journal'))
+SOURCE_FORMATS = ('.prefab', '.unity', '.unitypackage', '.asset', '.uasset', '.umap', '.tscn', '.tres', '.blend',
+                  '.psd', '.psb', '.kra', '.xcf', '.aep', '.prproj', '.fbx', '.tga', '.indd')
 SKIP_DIRS = {'.git', '.svn', '.hg', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages', '$recycle.bin',
              'system volume information', '.idea', '.vs'}
 # Folders that programs fill and manage themselves, even inside Documents: caches, logs, chat
@@ -83,8 +88,45 @@ KIND_SCORE = {'incomplete_download': 90, 'installer_installed': 85, 'installer_o
               'name_versions': 35, 'stale_large': 30, 'old_downloads': 25, 'empty_folders': 30}
 
 
+_STEAM_CONTENT = re.compile(
+    r'(?:^|[\\/])steamapps[\\/](?:common[\\/][^\\/]+|workshop[\\/]content[\\/]\d+[\\/]\d+'
+    r'|(?:downloading|shadercache)[\\/]\d+)(?=[\\/]|$)', re.I)
+
+
+def steam_content_root(directory: str) -> str:
+    """Independent of the library's name, scan root and the presence of a game executable."""
+    if 'steamapps' in directory.lower():
+        match = _STEAM_CONTENT.search(directory)
+        if match:
+            return directory[:match.end()]
+    return ''
+
+
+def file_caution(path: str, *, loose: bool = True) -> str:
+    """A duplicate may be a separate recovery point, app state or a source asset.
+
+    Check a precise installation layout, otherwise only the filename. A folder called "backup" is insufficient.
+    """
+    if loose and steam_content_root(ntpath.dirname(path)):
+        return 'Steam 管理的游戏或创意工坊资源，可能按路径加载。请通过 Steam 管理，保留各位置的副本。'
+    name = ntpath.basename(path).lower().rstrip(' .')
+    if name.endswith(DISK_IMAGES):
+        return IMAGE_ADVICE
+    if name.endswith(('.backup', '.bak')):
+        return '可能是恢复用的备份。即使与当前文件相同，也请先确认是否还需要回退。'
+    if name.endswith(DATABASE_SUFFIXES + SIDECAR_SUFFIXES):
+        return '可能是数据库或配套文件。请保留整套数据，先在所属应用中确认用途和备份。'
+    if name.endswith('.obj'):
+        return 'OBJ 可能是三维模型或编译产物。请先核对配套材质和工程用途。'
+    if name.endswith(SOURCE_FORMATS):
+        return '可能是工程素材或可编辑的源文件。请核对工程引用和原始路径，保留需要的副本。'
+    if loose and name and not ntpath.splitext(name)[1]:
+        return '没有扩展名，无法从名称判断用途。请先确认来源及使用它的程序。'
+    return ''
+
+
 def file_score(kind: str, f: dict) -> int:
-    if f.get('disk_image'):
+    if f.get('disk_image') or f.get('manual_reason'):
         return 10
     if kind == 'incomplete_download':
         return 70 if f.get('age_days', 30) < 30 else 90
@@ -103,11 +145,37 @@ def file_score(kind: str, f: dict) -> int:
     return KIND_SCORE[kind]
 
 
+def review_note(kind: str, f: dict) -> str:
+    """Give the model evidence without naming sibling files, extracted folders or installed programs."""
+    if f.get('disk_image'):
+        return IMAGE_ADVICE
+    if f.get('manual_reason'):
+        return f['manual_reason']
+    if kind == 'name_versions':
+        if f.get('remove'):
+            return '与另一份内容完全相同，处理前须确认另一份仍保留'
+        if f.get('note', '').startswith('最新'):
+            return '最新的一份，建议保留'
+        if f.get('note', '').startswith('与其他副本内容相同'):
+            return '与其他副本内容相同，保留这一份'
+        return '日期较早，可能是独立记录' if f.get('dated') else '较旧的版本，不能确定内容是否被替代'
+    if kind == 'archive_extracted':
+        return '已核对解压文件的大小和 CRC' if f.get('remove') else '旁边有同名文件夹，尚未完整核对内容'
+    if kind == 'installer_installed':
+        relation = {'newer': '安装包比已装版本新', 'older': '已装版本较新', 'same': '与已装版本相同'}
+        return relation.get(f.get('installed_version_comparison'), '已安装，版本关系未确认')
+    if kind in ('incomplete_download', 'installer_old', 'stale_large', 'old_downloads'):
+        return f"{f.get('age_days', 0)} 天未修改"
+    return ''
+
+
 def content_question(kind: str, f: dict) -> str | None:
     """What only a file's content can tell, when an offer rests on it. The model sees names (and 盘序's own
     note), so without the content its 「可以删除」 would only repeat 盘序's guess (see with_ai)."""
     if f.get('disk_image'):
         return '需要先确认备份链和虚拟机是否仍在使用'
+    if f.get('manual_reason'):
+        return f['manual_reason']
     if kind == 'name_versions' and not f.get('remove'):
         return '旧版本里有没有新版本缺少的东西，要看内容才知道'
     if kind == 'archive_extracted' and not f.get('remove'):
@@ -274,6 +342,8 @@ def content_excerpt(path: str, limit: int = 1200) -> str | None:
     """The first ``limit`` characters of a document's text, or None if unsupported.
 
     Cloud placeholders are never read (that would download them)."""
+    if fsops.has_reparse_ancestor(path):
+        return None
     try:
         st = os.stat(fsops.long_path(path))
     except OSError:
@@ -384,14 +454,18 @@ PROJECT_FILES = {'package.json', 'pnpm-workspace.yaml', 'deno.json', 'deno.jsonc
                  'pyproject.toml', 'setup.py', 'requirements.txt', 'cargo.toml', 'go.mod', 'pom.xml',
                  'build.gradle', 'build.gradle.kts', 'cmakelists.txt', 'makefile', 'meson.build',
                  'composer.json', 'gemfile', 'pubspec.yaml', 'project.godot'}
-PROJECT_EXTS = ('.sln', '.csproj', '.vcxproj', '.uproject', '.xcodeproj')
+PROJECT_EXTS = ('.sln', '.slnx', '.csproj', '.vcxproj', '.uproject', '.xcodeproj')
 PROJECT_DOT_DIRS = {'.git', '.svn', '.hg', '.obsidian', '.godot'}
 
 
 def is_project_dir(files, dirs) -> bool:
     """A code project's root: version control or a build file. Its documents are named on purpose
     (treatment.md and cinematic_treatment_v9.md), and its empty folders are often there on purpose too."""
-    return (any(d.name.lower() in PROJECT_DOT_DIRS or d.name.lower().endswith(PROJECT_EXTS) for d in dirs)
+    # Unity's generated solution can be missing in a clean checkout. A lone
+    # folder called Assets (common also in document exports) is not enough.
+    subdirs = {d.name.lower() for d in dirs}
+    return ({'assets', 'projectsettings'} <= subdirs or
+            any(d in PROJECT_DOT_DIRS or d.endswith(PROJECT_EXTS) for d in subdirs)
             or any(e.name.lower() in PROJECT_FILES or e.name.lower().endswith(PROJECT_EXTS) for e in files))
 
 
@@ -561,7 +635,7 @@ class Insights:
                     dir_has_files[dirpath] = True
                     dirs.clear()
                     continue
-                if not container(dirpath) and is_program_dir(files, dirs):
+                if steam_content_root(dirpath) or (not container(dirpath) and is_program_dir(files, dirs)):
                     self.program_dirs.append(dirpath)
                     program_keys.add(k)
                     if any(paths.key(r) != k and paths.key(r) in visited and paths.is_within(r, dirpath)
@@ -705,8 +779,11 @@ class Insights:
         account = self.account_of(rec.path)
         if account:
             out['account'] = account
+        warning = file_caution(rec.name)
+        if warning:
+            out.update(manual_reason=warning, note=warning, remove=False)
         if rec.name.lower().endswith(DISK_IMAGES):
-            out.update(disk_image=True, note=IMAGE_ADVICE, remove=False)
+            out['disk_image'] = True
         return out
 
     def _incomplete(self, claimed):

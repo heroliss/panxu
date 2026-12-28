@@ -40,3 +40,16 @@ assert.strictEqual(workEl.hidden, false, 'show work-status banner when viewing a
 PX.finishJob({ id: 'b', kind: 'junk_scan', status: 'cancelled' });
 assert.strictEqual(PX.workBlocked(), false);
 assert.strictEqual(workEl.hidden, true);
+const message = (...jobs) => PX.exitInfo(jobs).messages.join(' ');
+PX.state = { init: { presets: [{ id: 'local', local: true }], settings: { checkup: { use_ai: true }, ai: { preset: 'chatgpt' } } } };
+assert.match(message({ kind: 'plan_execute', done: 12 }), /已处理 12 项.*操作记录.*不会自动恢复/);
+assert.match(message({ kind: 'chatgpt_login' }), /浏览器授权/);
+assert.match(message({ kind: 'update_download' }), /取消未完成的下载/);
+assert.doesNotMatch(message({ kind: 'checkup' }), /用量/);
+assert.match(message({ kind: 'checkup', reviewing: true }), /用量/);
+assert.match(message({ kind: 'ai_sample_review' }), /用量/);
+PX.state.init.sandbox = true;
+assert.doesNotMatch(message({ kind: 'ai_sample_review' }), /用量/);
+PX.state.init.sandbox = false;
+PX.state.init.settings.ai.preset = 'local';
+assert.doesNotMatch(message({ kind: 'ai_ask' }), /用量/);

@@ -3,16 +3,37 @@
   'use strict';
   const { h } = PX;
   let root = null;
-  let models = [];
+  let selected = 'general';
+  const groups = [
+    ['general', 'gear', '常规与外观', '管理启动权限、快捷方式和显示主题。'],
+    ['scope', 'scan', '体检与文件', '设置自动勾选门槛和个人文件的检查范围。'],
+    ['exclude', 'shield', '排除目录', '保护不希望检查或处理的位置，添加后建议重新体检。'],
+    ['ai', 'spark', 'AI 与隐私', '本地检查无需配置模型。使用 AI 前可调整连接检测、请求次数和隐私选项。'],
+    ['about', 'info', '关于与更新', '查看版本、更新设置和本地数据位置。'],
+  ];
+  function announce(text, failed = false) {
+    const status = document.getElementById('settings-status');
+    if (!status) return;
+    status.textContent = text;
+    status.classList.toggle('failed', failed);
+  }
 
   async function save(changes) {
+    announce('正在保存…');
     try {
       const r = await PX.api.call('settings_save', { changes });
       PX.state.init.settings = r.settings;
       PX.state.init.has_key = r.has_key;
+      PX.state.init.has_login = !!r.has_login;
+      if (changes.excluded_paths) PX.dupReferences?.clear();
+      announce('更改已保存');
       await PX.aiStatus?.refresh();
       return true;
-    } catch (e) { PX.fail(e); return false; }
+    } catch (e) {
+      announce('未能保存，请重试', true);
+      PX.fail(e);
+      return false;
+    }
   }
 
   function field(label, control, help) {
@@ -56,108 +77,73 @@
     const init = PX.state.init;
     const s = init.settings;
     const ai = s.ai;
-    const preset = init.presets.find((p) => p.id === ai.preset) || init.presets[0];
+    const lastStatus = root.querySelector('#settings-status')?.textContent;
     const c = PX.clear(root);
-    c.appendChild(h('div.page-head', h('div.grow', h('h1', '设置'))));
-    const form = c.appendChild(h('div.form'));
+    const description = h('div.sub');
+    const status = h('span.small', { role: 'status', id: 'settings-status' });
+    c.appendChild(h('div.page-head', h('div.grow', h('h1', '设置'), description), status));
+    const nav = c.appendChild(h('div.settings-nav', { role: 'group', 'aria-label': '设置分类' }));
+    const form = c.appendChild(h('div.form.settings-form'));
 
     const launch = form.appendChild(h('section', h('h2', '启动与权限')));
     const adminStart = h('input', { type: 'checkbox', checked: s.admin_on_start !== false,
       'aria-label': '启动时请求管理员权限', onchange: async () => {
         if (!await save({ admin_on_start: adminStart.checked })) adminStart.checked = !adminStart.checked;
       } });
-    launch.appendChild(field('管理员模式', h('label.check', adminStart, '启动时请求管理员权限'),
-      '下次启动时由 Windows 询问是否允许；取消后仍可普通运行。演练环境不请求提权。'));
+    launch.appendChild(field('管理员模式', h('div.inline', h('label.check', adminStart, '启动时请求管理员权限'),
+      PX.tag(init.sandbox ? '当前为演练环境' : init.admin ? '当前为管理员' : '当前为普通权限', 'info')),
+      init.sandbox ? '演练环境不会向系统请求管理员权限。' :
+        '此开关在下次启动时生效。是否弹窗由 Windows 设置决定。取消授权后仍可普通运行。'));
+    const minimize = h('input', { type: 'checkbox', id: 'minimize-to-tray', checked: s.minimize_to_tray,
+      disabled: !PX.trayAvailable?.(), onchange: async () => {
+        if (!await save({ minimize_to_tray: minimize.checked })) minimize.checked = !minimize.checked;
+      } });
+    launch.appendChild(field('系统托盘', h('label.check', minimize, '最小化时收起到系统托盘'),
+      '桌面版可从标题栏单次收起。任务会继续，点击托盘图标或再次打开盘序即可返回。任务中关闭窗口会先询问。'));
+    async function shortcut(where, alternate = false) {
+      const r = await PX.api.call('create_shortcut', { where, alternate });
+      if (!r.exists) { PX.toast(`已生成快捷方式：${PX.displayPath(r.path)}`); return; }
+      const actions = [{ label: '关闭' }];
+      if (r.alternate) actions.push({ label: '另存为「' + r.alternate.replace(/\.lnk$/, '') + '」', kind: 'primary',
+        onClick: () => shortcut(where, true) });
+      PX.modal({ title: '已保留同名文件', body: h('div',
+        h('p', '这个位置已有同名文件。请先核对它指向的程序。'),
+        h('div.inline', h('span.small.mono-path', PX.displayPath(r.path)), PX.revealButton(r.path, '查看位置')),
+        h('p.small.muted', r.alternate ? '可以另外创建一个指向当前程序的快捷方式。' :
+          '两个名称都已被使用。需要新入口时，请先在文件夹里给原有文件改名。')), actions });
+    }
     const mkShortcutBtn = (where, label) => h('button.btn', { type: 'button', onclick: async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
-      try {
-        const r = await PX.api.call('create_shortcut', { where });
-        PX.toast(`已生成快捷方式：${PX.displayPath(r.path)}`);
-      } catch (err) { PX.fail(err); }
-      btn.disabled = false;
+      try { await shortcut(where); }
+      catch (err) { PX.fail(err); }
+      finally { btn.disabled = false; }
     } }, label);
     launch.appendChild(field('快捷方式', h('div.inline',
       mkShortcutBtn('desktop', '发送到桌面快捷方式'),
       mkShortcutBtn('start_menu', '添加到开始菜单')),
-    '绿色免安装版默认不写系统快捷方式；按需生成后可直接从桌面或开始菜单启动，移动程序文件夹后再点一次即可更新指向。'));
+    '创建指向当前程序的入口。已有同名文件时会保留原文件，可选择其他名称。'));
 
     // ---- model
-    const sec1 = form.appendChild(h('section', { id: 'ai-model-settings' }, h('h2', 'AI 模型')));
-    if (PX.aiStatus) sec1.appendChild(PX.aiStatus.panel());
-    sec1.appendChild(field('启动检测', h('label.inline', PX.switchEl(s.ai_check_on_start !== false,
-      (e) => save({ ai_check_on_start: e.target.checked }), false, '启动时检测模型连接并提示问题'), h('span', '启动时检测模型连接并提示问题')),
-    '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量模型额度。'));
-    const presetSel = h('select', { 'aria-label': '模型服务' }, init.presets.map((p) => h('option', { value: p.id }, p.name)));
-    presetSel.value = ai.preset;
-    presetSel.addEventListener('change', async () => {
-      const p = init.presets.find((x) => x.id === presetSel.value);
-      models = [];
-      await save({ ai: { preset: p.id, base_url: p.base_url, protocol: p.protocol, json_mode: p.json_mode, model: (p.models || [])[0] || '' } });
-      try { init.has_key = await PX.api.call('has_api_key', { preset: p.id }); } catch (e) { /* ignore */ }
-      draw();
+    const sec1 = form.appendChild(h('section', { id: 'ai-model-settings' }, h('h2', '模型连接')));
+    const autoProbe = PX.switchEl(s.ai_check_on_start !== false, (e) => save({ ai_check_on_start: e.target.checked }),
+      false, '启动时检测模型连接并提示问题');
+    let autoReview;
+    const contentPermission = PX.switchEl(ai.send_file_content, (e) => save({ ai: { send_file_content: e.target.checked } }),
+      false, '读取文档内容');
+    PX.connections.render(sec1, save, draw, field, () => {
+      const updated = PX.state.init.settings;
+      autoProbe.querySelector('input').checked = updated.ai_check_on_start !== false;
+      contentPermission.querySelector('input').checked = !!updated.ai.send_file_content;
+      if (autoReview) autoReview.checked = updated.checkup.use_ai !== false;
     });
-    sec1.appendChild(field('服务', presetSel, preset.key_url ? h('span', '在服务商的控制台创建 API Key：', h('button.btn.quiet.small', { type: 'button',
-      onclick: () => PX.api.call('open_key_page', { preset: preset.id }).catch(PX.fail) }, '打开网页')) : null));
-    const url = h('input', { type: 'text', value: ai.base_url, 'aria-label': '接口地址', placeholder: 'https://…', spellcheck: 'false' });
-    url.addEventListener('change', async () => { if (await save({ ai: { base_url: url.value.trim() } })) PX.toast('接口地址已保存'); });
-    sec1.appendChild(field('接口地址', url));
-    const model = h('input', { type: 'text', value: ai.model, list: 'model-list', 'aria-label': '模型', spellcheck: 'false' });
-    model.addEventListener('change', async () => { if (await save({ ai: { model: model.value.trim() } })) PX.toast('模型名称已保存'); });
-    const listEl = h('datalist', { id: 'model-list' }, [...new Set([...(preset.models || []), ...models])].map((m) => h('option', { value: m })));
-    const fetchBtn = h('button.btn', { type: 'button', onclick: async () => {
-      fetchBtn.disabled = true;
-      try { models = await PX.api.call('ai_models'); PX.toast(`获取到 ${models.length} 个模型`); draw(); } catch (e) { PX.fail(e); }
-      fetchBtn.disabled = false;
-    } }, '获取模型列表');
-    sec1.appendChild(field('模型', h('div.inline', model, fetchBtn, listEl), models.length ? '可用：' + models.slice(0, 12).join('、') + (models.length > 12 ? ' 等' : '') : null));
-    const key = h('input', { type: 'password', 'aria-label': 'API Key', autocomplete: 'off',
-      placeholder: init.has_key ? '已保存（不显示）。输入新的 Key 可替换' : preset.needs_key === false ? '本地服务通常不需要' : '粘贴 API Key',
-      oninput: () => {
-        const hasInput = !!key.value.trim();
-        keyBtn.textContent = hasInput ? '保存' : init.has_key ? '清除已保存的 Key' : '保存';
-        keyBtn.classList.toggle('primary', hasInput);
-      } });
-    const keyBtn = h('button.btn', { type: 'button', onclick: async () => {
-      const val = key.value.trim();
-      if (!val && !init.has_key) { PX.toast('请先粘贴 API Key'); return; }
-      if (!val && init.has_key) {
-        const ok = await PX.confirm({ title: '清除 API Key', body: h('div', '确定要清除已保存的 API Key 吗？'), ok: '清除' });
-        if (!ok) return;
-      }
-      try {
-        init.has_key = await PX.api.call('set_api_key', { preset: ai.preset, key: val });
-        await PX.aiStatus?.refresh();
-        PX.toast(init.has_key ? 'API Key 已保存' : 'API Key 已清除');
-        draw();
-      } catch (e) { PX.fail(e); }
-    } }, init.has_key ? '清除已保存的 Key' : '保存');
-    sec1.appendChild(field('API Key', h('div.inline', key, keyBtn), '只保存在这台电脑上，用 Windows 账户加密。'));
-    const json = h('input', { type: 'checkbox', checked: !!ai.json_mode, onchange: (e) => save({ ai: { json_mode: e.target.checked } }) });
-    sec1.appendChild(field('JSON 模式', h('label.inline', json, h('span.small.muted', '让模型只输出 JSON。服务不支持时会自动关闭'))));
-    if (preset.thinking_toggle) {
-      sec1.appendChild(field('深度思考', PX.seg([['off', '关闭'], ['low', '低'], ['high', '高']], ai.thinking || 'low',
-        async (v) => { await save({ ai: { thinking: v } }); draw(); }),
-      '用于「问 AI」：「低」想得更周全，只慢一两秒；「高」更慢也更费额度。判断文件夹和文件时总是不思考：那是简短的结构化判断，思考会让一次体检慢很多，还可能被截断。'));
-    }
-    sec1.appendChild(field('读取文档内容', h('label.inline', PX.switchEl(ai.send_file_content, (e) => save({ ai: { send_file_content: e.target.checked } }), false, '读取文档内容'),
+    const privacy = form.appendChild(h('section', h('h2', '连接检测与文档权限')));
+    privacy.appendChild(field('启动检测', h('label.inline', autoProbe, h('span', '启动时检测模型连接并提示问题')),
+    init.sandbox ? '仅演示启动检测，不发送真实请求。更换服务、地址或订阅账号后默认关闭。'
+      : '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量额度。更换服务、地址或订阅账号后默认关闭。'));
+    privacy.appendChild(field('读取文档内容', h('label.inline', contentPermission,
       h('span.small.muted', '允许把文档开头约 800 字发给模型，帮你判断文件是什么')),
-    '打开后每次发送前仍会单独询问，并列出会读取的文档。一键体检从不发送文件内容。'));
-    const testBtn = h('button.btn', { type: 'button', 'data-ai-health-check': '',
-      onclick: async () => {
-        if (!await save({ ai: { base_url: url.value.trim(), model: model.value.trim() } })) return;
-        if (key.value.trim()) {
-          try {
-            init.has_key = await PX.api.call('set_api_key', { preset: ai.preset, key: key.value.trim() });
-            key.value = '';
-            key.placeholder = '已保存（不显示）。输入新的 Key 可替换';
-            keyBtn.textContent = '清除已保存的 Key';
-            keyBtn.classList.remove('primary');
-          } catch (e) { PX.fail(e); return; }
-        }
-        await PX.aiStatus.check();
-      } }, '测试连接');
-    sec1.appendChild(field('', testBtn));
+    '每次读取前会单独询问。更换服务、地址或订阅账号后默认关闭。一键体检从不发送文件内容。'));
 
     // ---- analysis
     const sec2 = form.appendChild(h('section', h('h2', 'AI 分析')));
@@ -166,31 +152,53 @@
     if (!floors.some(([v]) => v === ai.min_dir_mb)) floors.push([ai.min_dir_mb, ai.min_dir_mb >= 1024 ? ai.min_dir_mb / 1024 + ' GB' : ai.min_dir_mb + ' MB']);
     sec2.appendChild(field('最小文件夹', PX.seg(floors, ai.min_dir_mb,
       async (v) => { await save({ ai: { min_dir_mb: v } }); draw(); }), '空间分析发给 AI 的文件夹，从大到小一批批看。「不限」时小文件夹也看；设一个大小可以只看大的。'));
-    sec2.appendChild(field('请求上限', PX.seg([[4, '4 次'], [8, '8 次'], [16, '16 次']], ai.max_requests,
-      async (v) => { await save({ ai: { max_requests: v } }); draw(); }), '每次分析最多向模型发送的请求数，每次请求最多包含 12 个文件夹。'));
+    sec2.appendChild(field('请求上限', PX.seg([[1, '1 次'], [4, '4 次'], [8, '8 次'], [16, '16 次']], ai.max_requests,
+      async (v) => { await save({ ai: { max_requests: v } }); draw(); }),
+    '一次体检的所有类别共用，包含兼容重试。查重最多占 3 次。各工具单独发起的复核重新计数，连接检测和问答另计。'));
     sec2.appendChild(field('隐藏用户名', h('label.inline', PX.switchEl(ai.anonymize_paths, (e) => save({ ai: { anonymize_paths: e.target.checked } })),
       h('span.small.muted', '把 C:\\Users\\你的名字 替换成 %USERPROFILE% 后再发送'))));
-    sec2.appendChild(field('分析缓存', h('button.btn', { type: 'button', onclick: async () => {
-      try { await PX.api.call('ai_clear_cache'); PX.toast('已清除 AI 分析缓存'); } catch (e) { PX.fail(e); }
-    } }, '清除缓存'), '30 天内分析过且大小变化不大的文件夹会直接复用结果，不再消耗额度。'));
+    const cacheInfo = h('span.small', { role: 'status' }, '正在读取用量…');
+    const updateCache = async () => {
+      try {
+        const info = await PX.api.call('ai_cache_info');
+        cacheInfo.textContent = `${info.entries} 条记录 · ${fmtBytes(info.bytes)} / ${fmtBytes(info.limit)}`;
+        clearCache.disabled = !info.entries && info.bytes <= 2;
+      } catch { cacheInfo.textContent = '暂时无法读取用量'; }
+    };
+    const fmtBytes = (n) => PX.fmt.bytes(n);
+    const clearCache = h('button.btn.small', { type: 'button', onclick: async () => {
+      if (!await PX.confirm({ title: '清除分析缓存？', ok: '清除分析缓存',
+        body: h('p', init.sandbox ? '只清除演练缓存。' : '将清除所有模型缓存的判断和问答。已打开的结果、操作记录、登录和密钥会保留。下次复核可能重新消耗额度。') })) return;
+      try {
+        await PX.api.call('ai_clear_cache');
+        await updateCache();
+        PX.toast('已清除 AI 分析缓存');
+      } catch (e) { PX.fail(e); }
+    } }, '清除缓存');
+    sec2.appendChild(field('分析缓存', h('div.inline', cacheInfo, clearCache),
+      '按服务和模型分别复用，最长 30 天。文件夹统计发生变化会重新评估。所有模型合计最多 6,000 条，按时间保留较新的结果。'));
+    updateCache();
 
     // ---- one-click check-up
     const ck = s.checkup || {};
     const secCk = form.appendChild(h('section', h('h2', '一键体检')));
-    secCk.appendChild(h('p.small.muted', '体检磁盘、重复比对方式和 AI 分析内容在首页选择；只影响一键体检。',
-      h('button.btn.quiet.small', { type: 'button', onclick: () => PX.go('home') }, '去首页选择')));
+    secCk.appendChild(h('p.small.muted', '首页可以更改检查的磁盘、查重方式和发送给 AI 的摘要类别。 ',
+      h('button.btn.quiet.small', { type: 'button', onclick: () => {
+        PX.home.state.optionsOpen.add('next');
+        PX.go('home', { top: true });
+      } }, '去首页选择')));
     for (const [key, label, help] of [['space_scan', '分析磁盘空间', '统计体检范围内的磁盘占用，文件越多耗时越长；可随时停止'],
-      ['duplicates', '查找重复文件', '在个人文件夹中比较文件内容'], ['use_ai', '使用 AI 复核', '配置了模型时，让 AI 判断文件夹、文件名和开机启动项']]) {
-      secCk.appendChild(field(label, h('label.inline', PX.switchEl(ck[key] !== false, (e) => save({ checkup: { [key]: e.target.checked } })),
-        h('span.small.muted', help))));
+      ['duplicates', '查找重复文件', '比较所选位置中的文件内容，整盘扫描设有读取上限'], ['use_ai', '使用 AI 复核', '配置模型后，按首页选定的类别复核摘要，不发送文件内容']]) {
+      const toggle = PX.switchEl(ck[key] !== false, (e) => save({ checkup: { [key]: e.target.checked } }), false, label);
+      if (key === 'use_ai') autoReview = toggle.querySelector('input');
+      secCk.appendChild(field(label, h('label.inline', toggle, h('span.small.muted', help))));
     }
     const t = ck.auto_threshold === undefined ? 7 : ck.auto_threshold;
     secCk.appendChild(field('勾选门槛', PX.seg([[8, '稳妥 ≥ 8 分'], [7, '适中 ≥ 7 分'], [5, '积极 ≥ 5 分']], t,
       async (v) => { await save({ checkup: { auto_threshold: v } }); draw(); }),
-    '体检后自动勾选「建议清理度」达到门槛的项目。' + (t >= 8 ? '稳妥：基本只勾默认开启的清理规则和 AI 把握很大的残留。'
-      : t >= 7 ? '适中：再加上可以重建的开发和软件缓存。'
-        : '积极：再加上旧版本和卸载残留。') +
-    '无论门槛多低，都不会自动勾你的文件、存档、正在用的程序和不能撤销的操作；文件夹只进回收站。首页也可以随时「按分数勾选」。'));
+    '只会勾选符合保护规则、且评分达到门槛的项目。' + (t >= 8 ? '适合第一次使用。'
+      : t >= 7 ? '包含部分可以重建的开发和应用缓存。' : '可能包含更多旧版本与应用残留，请仔细核对。') +
+    '个人文件和需单独选择的项目不会自动勾选。勾选后仍需确认，垃圾清理会永久删除文件。'));
 
     // ---- 我的文件
     const ins = s.insights || {};
@@ -238,17 +246,43 @@
     })));
 
     // ---- about
-    const sec5 = form.appendChild(h('section', { style: { borderBottom: 0 } }, h('h2', '关于')));
+    const sec5 = form.appendChild(h('section', h('h2', '关于盘序')));
     sec5.appendChild(field('版本', PX.updater ? PX.updater.panel() : h('span', '盘序 ' + init.version)));
+    if (init.package) sec5.appendChild(field('当前程序', h('div.inline',
+      h('span', init.package.kind === 'setup' ? '安装版' : '免安装版'),
+      PX.revealButton(init.package.guide, '定位离线指南')),
+    '在文件夹中打开 QuickStart.html，查看安装、体检、还原和 AI 连接说明。'));
     sec5.appendChild(field('版本更新', h('label.inline',
       PX.switchEl(s.update_check_on_start !== false, (e) => save({ update_check_on_start: e.target.checked }), false, '启动时自动检查新版本'),
       h('span', '启动时自动检查新版本')),
-    '仅连接 GitHub 查询公开正式版信息（每 12 小时最多一次），不发送本机任何信息。'));
+    '向 GitHub 查询正式版，附带盘序版本号，不发送扫描结果。成功后 12 小时内复用结果，失败后暂停自动重试。'));
+    if (PX.updater?.files) sec5.appendChild(field('已下载更新', PX.updater.files(),
+      '显示盘序内下载的安装程序和压缩包。移除前会重新检查文件内容。'));
     sec5.appendChild(field('数据文件夹', h('div.inline', h('span.mono-path.small', init.data_dir),
       PX.revealButton(init.data_dir, '打开')),
     '设置、操作记录和 AI 缓存保存在这里。'));
     sec5.appendChild(field('许可', h('span.small', 'PolyForm Noncommercial 1.0.0，© 2026 Liss')));
+    const sections = { general: [launch, sec4], scope: [secCk, secMine], exclude: [sec3], ai: [sec1, privacy, sec2], about: [sec5] };
+    function pick(key) {
+      selected = key;
+      description.textContent = groups.find(([id]) => id === key)[3];
+      for (const button of nav.children) button.setAttribute('aria-pressed', String(button.dataset.section === key));
+      for (const [id, nodes] of Object.entries(sections)) {
+        for (const node of nodes) node.hidden = id !== key;
+      }
+    }
+    for (const [id, icon, label] of groups) nav.appendChild(h('button', { type: 'button', dataset: { section: id },
+      onclick: () => {
+        pick(id);
+        document.getElementById('main').scrollTop = 0;
+      } }, PX.icon(icon), label));
+    pick(selected);
+    if (lastStatus) announce(lastStatus, lastStatus.startsWith('未能'));
   }
 
-  PX.pages.settings = { render(container) { root = container; draw(); } };
+  PX.pages.settings = { render(container, opts = {}) {
+    root = container;
+    if (groups.some(([id]) => id === opts.section)) selected = opts.section;
+    draw();
+  } };
 })();

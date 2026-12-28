@@ -91,6 +91,12 @@ class BridgeTest(TempDirTest):
                                                             'min_size_mb': 0.001})['data'])
         self.assertEqual(len(s['result']['groups']), 1)
 
+    def test_duplicate_scope_does_not_silently_drop_a_missing_folder(self):
+        root = os.path.dirname(self.make('area/good/file.bin', 20))
+        rejected = self.bridge.call('dup_scan', {'roots': [root, os.path.join(root, 'missing')]})
+        self.assertFalse(rejected['ok'])
+        self.assertIn('核对查找范围', rejected['error'])
+
     def test_reveal_opens_the_nearest_folder_that_is_still_there(self):
         from unittest import mock
         from panxu import winapi
@@ -121,12 +127,12 @@ class BridgeTest(TempDirTest):
         opened.assert_called_once_with(doc)
         shown.assert_called_once_with(folder)
 
-    def test_flash_window_asks_for_both_titles(self):
+    def test_flash_window_targets_its_own_mode(self):
         from unittest import mock
         from panxu import winapi
         with mock.patch.object(winapi, 'flash_window', return_value=True) as flash:
             self.assertTrue(self.bridge.call('flash_window')['data'])
-        self.assertEqual(flash.call_args[0][0], ('盘序', '盘序（演练环境）'))
+        self.assertEqual(flash.call_args[0][0], ('盘序',))
 
     def test_type_icons_only_for_types(self):
         r = self.bridge.call('type_icons', {'kinds': ['..\\x', 'C:\\a.pdf', '.pdf' + 'x' * 30]})
@@ -140,6 +146,18 @@ class BridgeTest(TempDirTest):
         r = self.bridge.call('ai_analyze')
         self.assertFalse(r['ok'])
         self.assertIn('API Key', r['error'])
+
+    def test_large_file_review_shares_the_recovery_warning_and_is_local_only_by_default(self):
+        big = self.make('x/state.vscdb.backup', 2 * 1024 * 1024)
+        ordinary = self.make('x/collection.png', 2 * 1024 * 1024)
+        wait(self.bridge, self.bridge.call('space_scan', {'root': os.path.join(self.tmp, 'x')})['data'])
+        rows = {f['path']: f for f in self.bridge.call('large_files', {'min_mb': 1})['data']['files']}
+        self.assertIn('恢复', rows[big]['manual_reason'])
+        self.assertFalse(rows[ordinary]['manual_reason'])
+        ai_rows = self.backend.large_files_for_ai([big])
+        self.assertEqual(ai_rows[0]['manual_reason'], rows[big]['manual_reason'])
+        self.assertEqual(ai_rows[0]['note'], rows[big]['manual_reason'])
+        self.assertFalse(self.backend.large_ai)
 
     def test_large_files_ai_review_sends_only_listed_files(self):
         import json
@@ -167,6 +185,12 @@ class BridgeTest(TempDirTest):
         rows = self.bridge.call('large_files', {'min_mb': 1})['data']['files']
         self.assertEqual(rows[0]['ai']['verdict'], 'archive', 'the 大文件 list shows the answer')
         self.assertFalse(self.bridge.call('large_ai_review', {'files': [outside]})['ok'])
+        self.assertNotIn(big, self.backend.file_ai, 'different evidence from personal-file review')
+        previous = self.backend.large_ai
+        wait(self.bridge, self.bridge.call('space_scan', {'root': os.path.join(self.tmp, 'x')})['data'])
+        previous[big] = {'verdict': 'delete'}
+        current = self.bridge.call('large_files', {'min_mb': 1})['data']['files']
+        self.assertIsNone(current[0]['ai'])
 
     def scripted_model(self, answer):
         import json
@@ -207,6 +231,10 @@ class BridgeTest(TempDirTest):
         self.backend.settings.update({'ai': {'max_requests': 1}})
         model = self.scripted_model(lambda r: {'id': r['id'], 'verdict': 'review', 'what': 'x', 'reason': 'y'})
         self.backend._client = lambda purpose='classify': model
+        page = self.bridge.call('large_files', {'min_mb': 1, 'limit': 10})['data']
+        self.assertEqual(len(page['files']), 10)
+        self.assertTrue(page['more'])
+        self.assertFalse(self.bridge.call('large_files', {'min_mb': 1, 'limit': 32})['data']['more'])
         rows = self.bridge.call('large_files', {'min_mb': 1})['data']['files']
         paths_all = [r['path'] for r in rows]
         wait(self.bridge, self.bridge.call('large_ai_review', {'files': paths_all})['data'])
@@ -237,7 +265,13 @@ class BundleTest(unittest.TestCase):
         for name in ('PX.pages.junk', 'PX.pages.space', 'PX.deleteFlow', 'PX.treemap', 'PX.pages.home', 'PX.pages.mine',
                      'PX.pages.apps', 'PX.ask'):
             self.assertIn(name, html)
-        self.assertEqual(len(re.findall(r'<script>', html)), 15)
+        with open(os.path.join(ui_bundle.web_dir(), 'index.html'), encoding='utf-8') as fh:
+            source = fh.read()
+        self.assertEqual(html.count('<script>'), len(re.findall(r'<script\s+src=', source)))
+        self.assertEqual(html.count('<style>'), len(re.findall(r'<link\s+rel="stylesheet"', source)))
+        self.assertIn('PX.guide =', html)
+        self.assertIn('.tool-suggestions', html)
+        self.assertIn('.checkup-config', html)
         self.assertIn('PX.startActivity', html)
 
 

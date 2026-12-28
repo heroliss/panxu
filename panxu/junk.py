@@ -8,6 +8,7 @@ rule goes through the Recycle Bin path instead (see ``fsops.recycle``).
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import ntpath
 import os
 import threading
@@ -181,7 +182,7 @@ def find_chromium_caches(env: dict) -> list[tuple[Target, str, str]]:
         if not base:
             continue
         base = native(base)
-        if _has_reparse_ancestor(base):
+        if fsops.has_reparse_ancestor(base):
             continue
         protected = {paths.key(os.path.join(base, *rel)) for rel in (
             ('Packages',), ('Temp',), ('Programs',), ('Microsoft', 'Windows'), ('Microsoft', 'WindowsApps'),
@@ -256,22 +257,18 @@ RULES: list[Rule] = [
     Rule('windows_temp', 'Windows 临时文件', 'system',
          '只清理超过 24 小时的系统临时文件。跳过识别出的工程、浏览器配置和数据库目录，保留常见文档、密钥及备份。',
          (Target('%SystemRoot%\\Temp', min_age_hours=24, admin=True, guard_workspaces=True),), admin=True),
-    Rule('wu_download', 'Windows 更新下载缓存', 'system',
-         '已下载的更新安装包，安装完成后不再需要。若有未装完的更新，Windows 会重新下载。',
-         (Target('%SystemRoot%\\SoftwareDistribution\\Download', min_age_hours=24, admin=True),), admin=True),
     Rule('delivery_opt', '传递优化缓存', 'system',
-         '用于在局域网内共享更新的缓存。通过系统自带命令清理。',
+         'Windows 用于分发更新的缓存。仅在检测到缓存时提供系统清理命令。',
          (Target('%SystemRoot%\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache', admin=True),),
-         admin=True, mode='command',
+         admin=True, mode='command', default=False,
+         note='系统命令会清除未固定的缓存和相关记录，不能逐个选择。实际释放可能与估算不同。',
          command=('%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-NonInteractive',
                   '-Command', 'Delete-DeliveryOptimizationCache -Force')),
-    Rule('wer', 'Windows 错误报告', 'system',
-         '程序出错时生成的报告，已发送或无需发送。',
-         (Target('%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive'),
-          Target('%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue'),
-          Target('%ProgramData%\\Microsoft\\Windows\\WER\\ReportArchive', admin=True),
-          Target('%ProgramData%\\Microsoft\\Windows\\WER\\ReportQueue', admin=True),
-          Target('%ProgramData%\\Microsoft\\Windows\\WER\\Temp', admin=True))),
+    Rule('wer', '已归档的 Windows 错误报告', 'system',
+         '只匹配归档目录中超过 7 天的 .wer 报告。保留待处理的报告、临时目录和转储附件。',
+         (Target('%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive', pattern='*.wer', min_age_hours=7 * 24),
+          Target('%ProgramData%\\Microsoft\\Windows\\WER\\ReportArchive', pattern='*.wer', min_age_hours=7 * 24, admin=True)),
+         default=False, note='删除后无法查看这些故障记录。正在排查应用崩溃时请保留。'),
     Rule('crash_dumps', '崩溃转储文件', 'system',
          '程序或系统崩溃时保存的内存快照，只在排查故障时有用。',
          (Target('%LOCALAPPDATA%\\CrashDumps', pattern='*.dmp|*.mdmp|*.hdmp', recursive=False),
@@ -281,8 +278,11 @@ RULES: list[Rule] = [
          default=False, note='转储文件可能是排查故障的唯一记录，删除后无法重建。'),
     Rule('cbs_logs', '系统组件旧日志', 'system',
          'Windows 组件服务轮换下来的旧日志（CbsPersist），只删除 7 天前的。',
-         (Target('%SystemRoot%\\Logs\\CBS', pattern='CbsPersist_*', min_age_hours=7 * 24, recursive=False, admin=True),),
-         admin=True),
+         (Target('%SystemRoot%\\Logs\\CBS',
+                 pattern='|'.join('CbsPersist_' + '[0-9]' * 14 + ext for ext in ('.log', '.cab')),
+                 min_age_hours=7 * 24, recursive=False, admin=True),),
+         admin=True, default=False, processes=('TiWorker.exe', 'TrustedInstaller.exe'),
+         note='这些日志可用于排查更新失败和系统修复问题。仍有异常时请保留。'),
     Rule('dism_logs', 'DISM 旧维护日志', 'system',
          '系统映像维护工具轮换下来的旧日志，只列出 7 天前的 dism.log.bak。当前日志保留。',
          (Target('%SystemRoot%\\Logs\\DISM', pattern='dism.log.bak', min_age_hours=7 * 24, recursive=False, admin=True),),
@@ -484,30 +484,10 @@ def unsafe_root_reason(root: str, env: dict, temp_like: bool = False) -> str | N
     return None
 
 
-def _has_reparse_ancestor(path: str) -> bool:
-    """Check parents first. Never probe a descendant of a junction or placeholder."""
-    cur = os.path.abspath(path)
-    chain = []
-    while True:
-        chain.append(cur)
-        up = os.path.dirname(cur)
-        if up == cur or not up:
-            break
-        cur = up
-    for entry in reversed(chain):
-        try:
-            st = os.lstat(fsops.long_path(entry))
-        except (OSError, ValueError):
-            return True
-        if fsops.st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-            return True
-    return False
-
-
 def _profile_directories(pattern: str) -> list[str]:
     """Expand profile components without glob following directory links."""
     if '*' not in pattern and '?' not in pattern:
-        return [pattern] if not _has_reparse_ancestor(pattern) and os.path.isdir(pattern) else []
+        return [pattern] if not fsops.has_reparse_ancestor(pattern) and os.path.isdir(pattern) else []
     parent, part = os.path.split(pattern)
     if not part or parent == pattern:
         return []
@@ -515,7 +495,7 @@ def _profile_directories(pattern: str) -> list[str]:
     for base in _profile_directories(parent):
         if '*' not in part and '?' not in part:
             child = os.path.join(base, part)
-            if not _has_reparse_ancestor(child) and os.path.isdir(child):
+            if not fsops.has_reparse_ancestor(child) and os.path.isdir(child):
                 found.append(child)
             continue
         listing = _listing(base)
@@ -533,7 +513,7 @@ def _real_env(env: dict) -> dict:
         if k in paths.CACHE_ENV_KEYS:
             out[k] = v  # untrusted, do not resolve before checking the volume
             continue
-        if v and not _has_reparse_ancestor(v):
+        if v and not fsops.has_reparse_ancestor(v):
             try:
                 out[k] = paths.strip_extended(os.path.realpath(v))
                 continue
@@ -553,9 +533,9 @@ def resolve_target(target: Target, env: dict, _renv: dict | None = None) -> list
             return []  # wildcards must come from the built-in template, never an environment value
         found = _profile_directories(local)
     elif target.single_file:
-        found = [local] if not _has_reparse_ancestor(local) and os.path.isfile(local) else []
+        found = [local] if not fsops.has_reparse_ancestor(local) and os.path.isfile(local) else []
     else:
-        found = [local] if not _has_reparse_ancestor(local) and os.path.isdir(local) else []
+        found = [local] if not fsops.has_reparse_ancestor(local) and os.path.isdir(local) else []
     if target.layout:
         relocated = devcache.relocated(target.layout, target.path, env)
         if relocated and devcache.local_directory(relocated, env):
@@ -593,7 +573,7 @@ def rule_entries(rule: Rule, env: dict, _renv: dict | None = None, _fixed_keys: 
                     fixed.update(paths.key(root) for root in resolve_target(target, env, renv))
     bases = [native(renv[k]) for k in ('APPDATA', 'LOCALAPPDATA') if renv.get(k)]
     for target, root, app in finder(env):
-        if _has_reparse_ancestor(root):
+        if fsops.has_reparse_ancestor(root):
             continue
         real = paths.strip_extended(os.path.realpath(root)) if winapi.IS_WINDOWS else root
         base = next((b for b in bases if paths.is_within(real, b)), None)
@@ -762,7 +742,7 @@ class JunkEngine:
             for root in roots:
                 for rel in ('index', 'data_0', os.path.join('index-dir', 'the-real-index')):
                     path = os.path.join(root, rel)
-                    if not _has_reparse_ancestor(path) and os.path.isfile(path):
+                    if not fsops.has_reparse_ancestor(path) and os.path.isfile(path):
                         sentinels.append(path)
                 base_name = os.path.basename(root).lower()
                 profile = os.path.dirname(os.path.dirname(root)) if base_name in ('cache_data', *_CODE_CACHE_STORES) else os.path.dirname(root)
@@ -772,7 +752,7 @@ class JunkEngine:
                     for rel in (os.path.join('Network', 'Cookies'), os.path.join('Local Storage', 'leveldb', 'LOCK'),
                                 os.path.join('Session Storage', 'LOCK')):
                         p = os.path.join(profile, rel)
-                        if not _has_reparse_ancestor(p) and os.path.isfile(p):
+                        if not fsops.has_reparse_ancestor(p) and os.path.isfile(p):
                             sentinels.append(p)
             plain = ''.join(c for c in app.split('\\')[-1].lower() if c.isalnum())
             names = []
@@ -833,7 +813,9 @@ class JunkEngine:
                 # the apps a found-by-structure rule covers, biggest first: [{'name', 'size', 'count'}]
                 'apps': [{'name': name, 'size': size, 'count': count} for name, (size, count)
                          in sorted(result.apps.items(), key=lambda kv: -kv[1][0])[:40]],
-                'available': not result.scope_blocked and (result.size is None or result.size > 0 or result.count > 0 or rule.mode in ('command',))}
+                'available': not result.scope_blocked and (
+                    bool(result.review.get('delivery')) if rule.id == 'delivery_opt' else
+                    result.size is None or result.size > 0 or result.count > 0)}
 
     def _scan_rule(self, rule: Rule, cancel, _renv=None, _fixed_keys=None, _skip=None) -> RuleScan:
         result = RuleScan(rule.id)
@@ -863,6 +845,7 @@ class JunkEngine:
             result.error = '部分位置无法读取，显示的是已检查到的大小'
 
         seen = set()
+        delivery_files = []
         for target in rule.targets:
             if target.admin and not self.admin:
                 result.needs_admin = True
@@ -942,6 +925,8 @@ class JunkEngine:
                             continue
                         seen.add(key)
                         used = fsops.file_size(file_path, st)
+                        if rule.id == 'delivery_opt':
+                            delivery_files.append((key, used, st.st_size, st.st_mtime_ns, st.st_ino))
                         result.size += used
                         result.logical_size += st.st_size
                         result.count += 1
@@ -957,6 +942,16 @@ class JunkEngine:
                 known[1] += result.count - before[1]
         if result.busy_files:
             result.size_note = f'{result.busy_files} 个临时文件仍在使用，未计入预计释放。'
+        if rule.id == 'delivery_opt':
+            if result.error or result.needs_admin or result.unreadable:
+                result.scope_blocked = True
+            elif result.size and delivery_files:
+                # The OS command cannot be narrowed to the entries we saw. Fail
+                # closed if their names/metadata have changed, even at equal size.
+                signature = hashlib.sha256()
+                for record in sorted(delivery_files):
+                    signature.update(repr(record).encode('utf8', 'surrogatepass'))
+                result.review = {'delivery': [result.size, result.count, signature.hexdigest()]}
         if rule.id == 'component_store':
             result.size = None  # cannot be estimated cheaply
             result.logical_size = None
@@ -995,7 +990,8 @@ class JunkEngine:
                     with self._lock:
                         last = self.last_scan.get(rule_id)
                     review = last.review if last else None
-                needs_review = rule.finder or rule.mode == 'recycle_bin' or any(t.layout for t in rule.targets)
+                needs_review = (rule.finder or rule.mode == 'recycle_bin' or rule.id == 'delivery_opt'
+                                or any(t.layout for t in rule.targets))
                 if (reviews is not None and rule_id not in reviews) or (needs_review and not review) or (
                         rule.mode == 'files' and review is not None and not review.get('roots')):
                     row['skipped'] = '缺少有效的扫描范围，请重新扫描并确认'
@@ -1071,6 +1067,13 @@ class JunkEngine:
                 row['skipped'] = '回收站未能清空'
             return
         if rule.mode in ('cleanmgr', 'command'):
+            if rule.id == 'delivery_opt':
+                current = self._scan_rule(rule, cancel).review.get('delivery')
+                if not current or not review or current != review.get('delivery'):
+                    row['skipped'] = '传递优化缓存已变化或无法完整核对，请重新扫描'
+                    row['rescan'] = True
+                    return
+                fsops.check_cancel(cancel)
             before = disk_free(self.env)
             if rule.mode == 'cleanmgr':
                 self._run_cleanmgr(rule)

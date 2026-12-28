@@ -30,6 +30,15 @@ module.exports = (async () => {
   f.PX.aiStatus.update({ ...f.state });
   assert.strictEqual(f.prompts.length, 1, 'polling must not reopen the reminder');
 
+  const local = fixture({ withBanner: true });
+  await local.PX.aiStatus.start();
+  local.prompts[0].actions[0].onClick();
+  assert.strictEqual(local.banner.hidden, true, 'keep the status chip but respect a local session');
+  local.PX.aiStatus.render();
+  assert.strictEqual(local.banner.hidden, true, 'switching pages should not bring back the same reminder');
+  local.PX.aiStatus.update({ ...local.state, state: 'error', message: '连接超时' });
+  assert.strictEqual(local.banner.hidden, false, 'a new problem remains visible');
+
   const settings = fixture({ page: 'settings' });
   await settings.PX.aiStatus.start();
   assert.strictEqual(settings.prompts.length, 0, 'let the user finish configuring the model');
@@ -66,6 +75,20 @@ module.exports = (async () => {
   b.PX.aiStatus.update({ ...b.state, state: 'ready', message: '模型连接正常' });
   assert.strictEqual(b.banner.hidden, true);
   assert.strictEqual(b.banner.nodes.length, 0, 'ready state clears stale banner children');
+
+  const stop = fixture({ status: 'error', withBanner: true });
+  const links = [];
+  stop.PX.connections = { usage: (primary) => ({ primary }), openPage: (page) => links.push(page) };
+  Object.assign(stop.state, { preset: 'chatgpt', plan_limit: true });
+  await stop.PX.aiStatus.start();
+  assert.ok(stop.banner.nodes.some((n) => n.primary));
+  const limitAction = stop.prompts[0].actions.find((a) => a.kind === 'primary');
+  assert.strictEqual(limitAction.label, '管理用量');
+  assert.deepStrictEqual(links, []);
+  limitAction.onClick();
+  assert.deepStrictEqual(links, ['usage']);
+  stop.PX.aiStatus.update({ ...stop.state, plan_limit: false, state: 'ready' });
+  assert.strictEqual(stop.banner.nodes.length, 0);
 
   // Release updater: startup opt-out, chip visibility, manual check modal & ignore
   const upChip = { hidden: true, textContent: '', title: '' };

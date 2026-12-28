@@ -9,8 +9,8 @@
   const rules = [
     ['user_temp', '用户临时文件', 'system', '程序运行和安装时留下的临时文件。只删除 24 小时前的文件，正在使用的文件会自动跳过。', true, false, 2.31 * GB],
     ['windows_temp', 'Windows 临时文件', 'system', '系统服务和安装程序留下的临时文件。只删除 24 小时前的文件。', true, true, 0],
-    ['wu_download', 'Windows 更新下载缓存', 'system', '已下载的更新安装包，安装完成后不再需要。若有未装完的更新，Windows 会重新下载。', true, true, 0],
-    ['wer', 'Windows 错误报告', 'system', '程序出错时生成的报告，已发送或无需发送。', true, false, 182 * MB],
+    ['cbs_logs', '系统组件旧日志', 'system', '仅处理超过 7 天的组件归档日志。排查更新失败时请保留。', false, true, 0],
+    ['wer', '已归档的 Windows 错误报告', 'system', '仅处理超过 7 天的归档 .wer 报告。排查崩溃时请保留。', false, false, 182 * MB],
     ['crash_dumps', '崩溃转储文件', 'system', '崩溃快照可能是排查故障的唯一记录，请按需保留。', false, false, 640 * MB],
     ['inetcache', 'Windows 网页缓存', 'system', '系统网络组件（Office、部分旧程序）使用的网页缓存。', true, false, 96 * MB],
     ['thumbcache', '缩略图缓存', 'system', '资源管理器的图片缩略图缓存，删除后会重新生成。', false, false, 310 * MB],
@@ -114,8 +114,23 @@
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
   duplicates: { min_size_mb: 1 }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
-  let hasKey = true;
+  const previewKeys = new Set(['deepseek\nhttps://api.deepseek.com']);
+  const currentKey = () => [settings.ai.preset, settings.ai.base_url].join('\n');
+  const hasKey = () => previewKeys.has(currentKey());
+  const previewAccounts = [];
+  const hasLogin = () => settings.ai.preset === 'chatgpt' && previewAccounts.some((a) => a.id === settings.ai.chatgpt_account && a.enabled);
+  const readyAI = () => settings.ai.model && (settings.ai.preset === 'chatgpt' ? hasLogin()
+    : ['ollama', 'lmstudio', 'local'].includes(settings.ai.preset) || hasKey());
   let mockAIState = 'untested';
+  const profiles = new Map();
+  let cacheSize = 32856;
+  const sampleFiles = () => [
+    ['下载的副本', 10, '%USERPROFILE%\\Documents\\示例教程.pdf', '%USERPROFILE%\\Downloads\\示例教程 (1).pdf'],
+    ['工程素材', 3, 'X:\\SampleProject\\src\\logo.png', 'X:\\SampleProject\\out\\logo.png'],
+    ['程序组件', 5, 'X:\\SampleApp\\helper.dll', 'X:\\Temp\\helper.dll'],
+  ].map(([name, mb, a, b], i) => ({ name, size: mb * MB, files: [
+    { path: a, place: i === 2 ? 'program' : '', refs: i === 1 ? { complete: true, count: 4 } : null },
+    { path: b, refs: i === 1 ? { complete: false, count: 0 } : null }] }));
 
   const startup = [
     ['hkcu_run:OneDrive', 'Microsoft OneDrive', 'Microsoft Corporation', '注册表（当前用户）', '"C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe" /background', true],
@@ -159,6 +174,7 @@
   ].map(([path, size, age, category, category_label, blocked]) => ({ path, name: path.split('\\').pop(), size, mtime: now - age * day, category, category_label, blocked: blocked || null, note: null }))
     .sort((a, b) => b.size - a.size);
   largeFiles.find((f) => f.path.endsWith('docker_data.vhdx')).logical_size = 128 * GB;
+  largeFiles.find((f) => f.path.endsWith('docker_data.vhdx')).manual_reason = '可能是系统备份或虚拟磁盘。请先核实恢复用途、关联分卷和快照，避免单独删除。';
 
   const suggestions = () => [
     { node_id: 12, path: 'C:\\Users\\demo\\AppData\\Local\\Unity', size: 6.2 * GB, files: 18000, verdict: 'clean', verdict_label: '可清理', app: 'Unity 编辑器', reason: 'Unity 的资源导入与着色器缓存，打开项目时会自动重建', effect: '下次打开项目时重新导入，耗时较长', confidence: 0.86, source: 'ai', expanded: false, mtime: now - 200 * day,
@@ -261,6 +277,65 @@
   };
   const planGroups = [{ id: 'safe', name: '放心清理' }, { id: 'review', name: '建议你看看' }, { id: 'info', name: '仅供了解' }];
   let plan = null;
+  let duplicateResult = null;
+  let scanSerial = 0;
+  const sampleSize = (path) => {
+    const group = duplicateResult?.groups.find((g) => g.files.some((f) => f.path === path));
+    if (group) return PX.copySize(group.files.find((f) => f.path === path), group.size);
+    return nodes.find((n) => n.path === path)?.size ?? largeFiles.find((f) => f.path === path)?.size ?? 1.5 * GB;
+  };
+  const sampleTotal = (paths) => paths.reduce((sum, path) => sum + sampleSize(path), 0);
+  const basicDuplicates = () => ({ groups: [
+      { id: 0, content_id: 'sample-0', size: 1.4 * GB, wasted: 1.4 * GB, files: [{ path: 'C:\\Users\\demo\\Downloads\\项目资料-final.zip', mtime: now - 200 * day }, { path: 'C:\\Users\\demo\\Documents\\归档\\项目资料-final (1).zip', mtime: now - 20 * day }] },
+      { id: 1, content_id: 'sample-1', size: 320 * MB, wasted: 640 * MB, files: [{ path: 'C:\\Users\\demo\\Videos\\旅行\\IMG_2041.MOV', mtime: now - 400 * day }, { path: 'C:\\Users\\demo\\Pictures\\手机备份\\IMG_2041.MOV', mtime: now - 300 * day }, { path: 'C:\\Users\\demo\\Desktop\\IMG_2041.MOV', mtime: now - 3 * day }] },
+      { id: 2, content_id: 'sample-2', size: 46 * MB, wasted: 46 * MB, files: [{ path: 'C:\\Users\\demo\\Downloads\\WeChatSetup.exe', mtime: now - 90 * day }, { path: 'C:\\Users\\demo\\Downloads\\WeChatSetup (2).exe', mtime: now - 30 * day }] },
+      // the same font in two projects (each loads its own) and a sound kept in a project plus a loose copy
+      { id: 3, content_id: 'sample-3', size: 9 * MB, wasted: 9 * MB, files: [
+        { path: 'E:\\工程\\萍萍瑜伽故事\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 60 * day, place: 'project', place_root: 'E:\\工程\\萍萍瑜伽故事\\代码工程',
+          refs: { found: ['src\\styles\\fonts.css'], count: 1, searched: 214, complete: true } },
+        { path: 'E:\\工程\\动画短片\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 40 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
+          ref_key: 'demo-ref', refs: { found: [], count: 0, searched: 96, complete: false, issues: ['timeout'] } }] },
+      { id: 4, content_id: 'sample-4', size: 8 * MB, wasted: 8 * MB, files: [
+        { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
+        { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
+      { id: 5, content_id: 'sample-5', size: 16 * MB, wasted: 16 * MB, files: [
+        { path: 'D:\\工作资料\\笔记\\library.sqlite', mtime: now - day,
+          manual_reason: '可能是数据库或配套文件。请保留整套数据，先在所属应用中确认用途和备份。' },
+        { path: 'D:\\工作资料\\笔记\\library.sqlite.backup', mtime: now - 4 * day,
+          manual_reason: '可能是恢复用的备份。即使与当前文件相同，也请先确认是否还需要回退。' }] },
+    ], read_examples: [
+      { stage: 'directory', reason: 'denied', path: 'C:\\示例软件\\受保护目录' },
+      { stage: 'identity', reason: 'mtime', path: 'D:\\演示资料\\编辑中的文件.db' },
+      { stage: 'sample', reason: 'missing', path: 'E:\\临时导出\\预览.tmp' },
+    ], stats: { files: 18233, groups: 6, wasted: Math.round(1.4 * GB + 719 * MB), seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
+      managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1 },
+      scan_id: String(++scanSerial), hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
+      candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
+      read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },
+      deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
+        { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
+      references_complete: false, reference_completed: 1, reference_locations: 2 } });
+
+  function exampleDuplicates() {
+    const result = basicDuplicates();
+    const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 2 : 0;
+    for (let n = 0; n < pairs; n++) {
+      const files = [2 * n, 2 * n + 1].map((index) => {
+        const root = `D:\\示例工程\\工作区-${index + 1}`;
+        const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large']][index] || ['budget'];
+        return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
+          ref_key: 'demo-workspace-' + index,
+          refs: { found: [], count: 0, searched: 12, complete: false, issues, inventory: 'sample',
+            exclusions: index === 0 ? ['excluded_path'] : index === 2 ? ['dot_path', 'managed_path'] : [] } };
+      });
+      result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
+    }
+    result.stats.groups += pairs;
+    result.stats.wasted += 2 * MB * pairs;
+    result.stats.reference_locations += 2 * pairs;
+    return result;
+  }
+
   let startupAI = {};
   const summarize = () => Object.fromEntries(planGroups.map(({ id }) => {
     const rows = plan.items.filter((i) => i.group === id);
@@ -360,54 +435,80 @@
     { id: 'C3D4', original: U + '\\AppData\\Local\\OldGameStudio', name: 'OldGameStudio', size: 1.1 * GB, time: now - 300 },
   ];
 
+  const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.5.0', latest_version: '2.6.0', tag_name: 'v2.6.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.6.0',
-      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.6.0/PanXu-2.6.0-win-x64.zip',
-      asset_name: 'PanXu-2.6.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
-      notes: ['内置清理规则扩充至 62 项，新增常见缓存识别', '全站实时搜索与一键排除文件夹'], message: '发现新版本 v2.6.0（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.5.0', latest_version: '2.5.0', tag_name: 'v2.5.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.6.0', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.7.0',
+      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.7.0/PanXu-2.7.0-win-x64.zip',
+      asset_name: 'PanXu-2.7.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
+      packages: [{ kind: 'setup', name: 'PanXu-2.7.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.7.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['演示更新内容，改进磁盘体检界面', '补充常见缓存的使用说明'], message: '发现新版本 v2.7.0（15.5 MB）' }
+    : { state: 'up_to_date', current_version: '2.6.0', latest_version: '2.6.0', tag_name: 'v2.6.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
-      message: '当前已是最新版本 v2.5.0' };
+      message: '当前已是最新版本 v2.6.0' };
 
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
       .map(([id, j]) => j.snapshot || { id, kind: j.kind, status: 'running', progress: {} }), window: { available: false },
       ai_health: handlers.ai_health(), update: mockUpdate }),
     update_status: () => mockUpdate,
+    update_files: () => [],
+    update_download: ({ kind }) => {
+      const file = mockUpdate.packages.find((p) => p.kind === kind);
+      return job(8, { ...file, simulated: true }, (p) => ({ stage: 'transfer', received: file.size * p, total: file.size }));
+    },
     update_check: () => mockUpdate,
     update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return mockUpdate; },
     open_update_url: ({ kind }) => ({ url: kind === 'download' ? mockUpdate.download_url : mockUpdate.release_url, simulated: true }),
-    create_shortcut: ({ where }) => ({ path: where === 'desktop' ? U + '\\Desktop\\盘序.lnk' : U + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\盘序.lnk', where }),
-    ai_health: () => ({ state: hasKey ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
-      message: !hasKey ? '请填写 API Key' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
-      help: '基础扫描仍可使用；配置并测试模型后，才能使用 AI 分析和问 AI。', notice_due: false }),
+    create_shortcut: ({ where, alternate }) => {
+      const key = where + (alternate ? '-alt' : '');
+      const alt = sandbox ? '盘序（演练版）.lnk' : location.hash.includes('setup') ? '盘序（安装版）.lnk' : '盘序（免安装版）.lnk';
+      const base = where === 'desktop' ? U + '\\Desktop\\' : U + '\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\';
+      const exists = shortcuts.has(key);
+      shortcuts.add(key);
+      return { path: base + (alternate ? alt : '盘序.lnk'), where, exists, alternate: alternate ? '' : alt };
+    },
+    ai_health: () => ({ state: readyAI() ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
+      message: !settings.ai.model ? '请选择模型' : !readyAI() ? '请先配置连接' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
+      help: readyAI() && mockAIState === 'ready' ? '当前为模拟连接，不会请求真实模型。' : '配置并测试模型后，可使用 AI 分析和问 AI。',
+      notice_due: false }),
     ai_health_check: () => { mockAIState = 'ready'; return handlers.ai_health(); },
     ai_health_ack: () => handlers.ai_health(),
-    checkup: () => {
-      const opts = { ...settings.checkup };
+    checkup: ({ options } = {}) => {
+      const opts = { ...settings.checkup, ...options };
       const roots = PX.checkupDriveRoots(handlers.drives(), opts);
       const activeStages = stages.filter((s) => (s.id !== 'space' || opts.space_scan !== false)
         && (s.id !== 'dups' || opts.duplicates !== false) && (s.id !== 'apps' || opts.apps_services !== false)
-        && (s.id !== 'ai' || (PX.checkupAIEnabled(opts) && hasKey)));
+        && (s.id !== 'ai' || (PX.checkupAIEnabled(opts) && readyAI())));
       return job(40, () => {
       const t = settings.checkup.auto_threshold ?? 7;
       const scopeOf = (it) => ({ startup: 'startup', app: 'apps', service: 'services' }[it.kind] || 'space');
       const chosen = planItems.filter((it) => (opts.duplicates !== false || it.kind !== 'dup') && (!it.account || opts.other_accounts)
         && (opts.apps_services !== false || (it.kind !== 'app' && it.kind !== 'service'))
-        && (it.source !== 'ai' || (hasKey && PX.checkupAIEnabled(opts) && opts.ai_scopes?.[scopeOf(it)] !== false))
+        && (it.source !== 'ai' || (readyAI() && PX.checkupAIEnabled(opts) && opts.ai_scopes?.[scopeOf(it)] !== false))
         && !(it.paths || []).some((p) => !it.account && !p.startsWith(U) && !roots.some((r) => p.startsWith(r))));
       plan = { id: 'p' + Date.now(), created: now, threshold: t, options: opts, items: decide(JSON.parse(JSON.stringify(chosen)), t),
-        groups: planGroups, ai: { used: hasKey && PX.checkupAIEnabled(opts), enabled: PX.checkupAIEnabled(opts), errors: [], usage: { requests: 3 } } };
-      plan.ai.scopes = hasKey && PX.checkupAIEnabled(opts) ? PX.checkupAIScopes.filter(([key]) => opts.ai_scopes?.[key] !== false
+        groups: planGroups, ai: { used: !!readyAI() && PX.checkupAIEnabled(opts), enabled: PX.checkupAIEnabled(opts), errors: [], usage: { requests: 3 } } };
+      plan.ai.scopes = readyAI() && PX.checkupAIEnabled(opts) ? PX.checkupAIScopes.filter(([key]) => opts.ai_scopes?.[key] !== false
         && (key !== 'space' || opts.space_scan !== false) && (key !== 'duplicates' || opts.duplicates !== false)).map(([key]) => key === 'duplicates' ? 'dups' : key) : [];
+      plan.ai.limit = settings.ai.max_requests;
+      plan.ai.attempts = Math.min(plan.ai.limit, plan.ai.scopes.length);
+      plan.ai.model = settings.ai.model;
+      plan.ai.preset = settings.ai.preset;
+      plan.ai.breakdown = plan.ai.scopes.map((scope, i) => ({ scope, requests: i < plan.ai.attempts ? 1 : 0,
+        answered: i < plan.ai.attempts ? 6 : 0, cached: 2, remaining: i < plan.ai.attempts ? 0 : 6 }));
       startupAI = plan.ai.scopes.includes('startup') ? Object.fromEntries(startup.filter((item) => item.enabled).map((item) => [item.id,
         { what: item.display_name, suggestion: 'keep', reason: '需要时可以在这里单独复核' }])) : {};
       plan.summary = summarize();
       insights = personalResult(null, 12, !!opts.other_accounts);
       plan.personal_scan = { truncated: insights.stats.truncated, limit: insights.stats.limit, files: insights.stats.files,
         accounts: insights.stats.accounts, accounts_denied: [] };
+      if (opts.duplicates !== false) {
+        duplicateResult = exampleDuplicates();
+        duplicateResult.stats.cross_drives = opts.cross_drive_duplicates !== false;
+      }
       plan.coverage = { whole_drives: roots,
         junk: { rules: rules.length, unavailable: 1 }, startup: { count: startup.length, error: '', ai_count: Object.keys(startupAI).length },
         apps: { residues: opts.space_scan !== false, folders: plan.items.filter((i) => ['软件残留', '旧版本数据'].includes(i.category)).length, registry: 0, truncated: false,
@@ -416,8 +517,7 @@
         services: opts.apps_services !== false ? { count: services.filter((x) => x.kind === 'third_party').length, all: services.length, error: '',
           ai_count: plan.ai.scopes.includes('services') ? 4 : 0, suggested: plan.items.filter((i) => i.kind === 'service').length } : null,
         space: opts.space_scan !== false ? { roots: roots.includes('C:\\') ? roots : [U, ...roots], files: 1500000, incomplete: true, denied: 12 } : null,
-        duplicates: opts.duplicates !== false ? { truncated: true, file_limit: 400000, hash_limit: 16 * GB,
-          references_complete: false, reference_completed: 7, reference_locations: 12, cross_drives: opts.cross_drive_duplicates !== false } : null,
+        duplicates: opts.duplicates !== false ? duplicateResult.stats : null,
         omitted_drives: handlers.drives().map((d) => d.root).filter((r) => !roots.includes(r)) };
       return plan;
     }, (f) => {
@@ -448,10 +548,12 @@
         const junk = pending.filter((i) => i.kind === 'rule');
         out.junk = { size: junk.filter((i) => i.selected).reduce((s, i) => s + (i.size || 0), 0), found: junk.reduce((s, i) => s + (i.size || 0), 0) };
         if (plan.coverage.space) { out.space = { size: 389 * GB }; out.large = {}; }
-        if (plan.coverage.duplicates) out.dups = { size: 3 * MB, count: 1 };
         out.apps = { count: pending.filter((i) => i.kind === 'app').length, size: 0 };
         out.startup = { count: pending.filter((i) => i.kind === 'startup' || i.kind === 'service').length };
       }
+      if (duplicateResult) out.dups = { size: duplicateResult.stats.wasted, count: duplicateResult.groups.length,
+        pending: duplicateResult.stats.deferred_files, can_continue: !!duplicateResult.stats.continuation_id,
+        incomplete: !!duplicateResult.stats.read_errors };
       if (insights) {
         const files = insights.findings.flatMap((f) => f.files);
         out.mine = { size: files.reduce((s, x) => s + x.size, 0), count: files.length };
@@ -466,6 +568,7 @@
       if (edge && edge.blocked) {
         edge.blocked = null;
         decide([edge], plan.threshold);
+        edge.selected = false;
         changed.push(edge.id);
       }
       return { running: { edge: [], chrome: [] }, plan_changed: changed };
@@ -528,9 +631,12 @@
       (f) => ({ files: Math.round(f * (roots ? 120 : 18233)), dirs: Math.round(f * (roots ? 18 : 3061)), current: roots ? roots[0] : U + '\\Documents' })),
     insights_result: () => insights,
     insights_delete: ({ paths_to_delete }) => job(2, { done: paths_to_delete, freed: 1 * GB, failed: 0, failures: [], mode: 'recycle' }),
-    ai_review_preview: () => ({ files: findings.filter((f) => f.kind !== 'empty_folders').flatMap((f) => f.files).map((x) => ({ path: x.path, name: x.name, size: x.size })),
-      content_files: [{ path: U + '\\Documents\\毕业论文.docx', name: '毕业论文.docx' }, { path: U + '\\Documents\\毕业论文(1).docx', name: '毕业论文(1).docx' }],
-      content_allowed: !!settings.ai.send_file_content, anonymize: true }),
+    ai_review_preview: ({ file_paths }) => {
+      const files = findings.filter((f) => f.kind !== 'empty_folders').flatMap((f) => f.files)
+        .filter((f) => !f.account && !f.blocked && file_paths.includes(f.path));
+      return { files, content_files: files.filter((f) => /\.(docx|txt|md)$/i.test(f.name)),
+        content_allowed: !!settings.ai.send_file_content, anonymize: true };
+    },
     ai_review_files: () => job(5, { files: {}, usage: { requests: 1 }, errors: [] }),
     large_ai_review: ({ files }) => job(5, () => { for (const f of largeFiles) if (files.includes(f.path)) f.ai = { verdict: 'archive', verdict_label: '建议归档', what: '很久以前的录像或备份', reason: '一年多没改过，体积大，适合移到移动硬盘' };
       return { files: {}, usage: { requests: 1 }, errors: [], sent: files.length }; }),
@@ -590,22 +696,23 @@
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
     drives: () => handlers.init().drives,
-    init: () => ({ version: '2.5.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey, sandbox,
+    init: () => ({ version: '2.6.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
-      presets: [{ id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com', protocol: 'openai', models: ['deepseek-flash', 'deepseek-v4-pro'], json_mode: true, thinking_toggle: true, key_url: 'x' },
-        { id: 'kimi', name: 'Kimi（月之暗面）', base_url: 'https://api.moonshot.cn/v1', protocol: 'openai', models: [], json_mode: true },
-        { id: 'ollama', name: '本地 Ollama', base_url: 'http://127.0.0.1:11434/v1', protocol: 'openai', models: [], json_mode: true, needs_key: false }],
+      package: sandbox ? null : { kind: location.hash.includes('setup') ? 'setup' : 'portable',
+        guide: 'C:\\PanXu\\QuickStart.html' },
+      presets: /* build_preview:presets */ [],
       drives: [{ root: 'C:\\', label: '', fstype: 'NTFS', total: 476 * GB, used: 389 * GB - freedNow, free: 87 * GB + freedNow, system: true, removable: false, fixed: true },
         { root: 'D:\\', label: '数据', fstype: 'NTFS', total: 931 * GB, used: 512 * GB, free: 419 * GB, system: false, removable: false, fixed: true },
         { root: 'E:\\', label: '工作', fstype: 'NTFS', total: 954 * GB, used: 702 * GB, free: 252 * GB, system: false, removable: false, fixed: true }],
       rules: catalogue, groups: [{ id: 'system', name: '系统垃圾' }, { id: 'browser', name: '浏览器缓存' }, { id: 'app', name: '应用缓存' }, { id: 'dev', name: '开发工具缓存' }, { id: 'advanced', name: '系统深度清理' }],
       start_types: { auto: '自动', delayed: '自动（延迟启动）', manual: '手动', disabled: '禁用' }, home: 'C:\\Users\\demo', system_drive: 'C:\\', data_dir: 'C:\\Users\\demo\\AppData\\Local\\PanXu' }),
     job: ({ job_id }) => status(job_id),
+    job_received: ({ job_id }) => { delete jobs[job_id]; return true; },
     cancel_job: ({ job_id }) => { if (jobs[job_id]) jobs[job_id].cancel = true; return true; },
     junk_result: () => plan ? handlers.junk_rows() : null,
     junk_rows: () => rules.map(([id, , , , , admin, size]) => ({ id, size: admin ? 0 : size,
-      score: SCORES['rule:' + id] || 70, eligible: !['crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
-      selected: !admin && !['edge', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
+      score: SCORES['rule:' + id] || 70, eligible: !['wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
+      selected: !admin && !['edge', 'wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
         && PX.points(SCORES['rule:' + id] || 70) >= settings.checkup.auto_threshold,
       basis: ['按缓存重建成本和最近活动评分'],
       logical_size: id === 'user_temp' ? 510 * GB : admin ? 0 : size, count: size ? Math.round(size / (200 * 1024)) : 0,
@@ -661,34 +768,61 @@
     },
     large_files: ({ min_mb, category, older_days }) => ({ files: largeFiles.filter((f) => f.size >= min_mb * MB
       && (!category || f.category === category) && (!older_days || f.mtime <= now - older_days * day)), scanned_root: 'C:\\', scanned_at: now }),
-    check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, size: (nodes.find((n) => n.path === p) || largeFiles.find((f) => f.path === p) || { size: 1.5 * GB }).size,
+    check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, size: sampleSize(p),
       files: 10, blocked: null, caution: p.includes('Roaming') ? '位于应用配置目录，可能包含应用设置或账号数据' : null, note: null })),
     // a folder named Temp is too large for the Recycle Bin here, and the user says yes to Windows' prompt
     delete_paths: ({ items, mode }) => job(12, () => {
       const permanent = mode === 'recycle' ? items.filter((p) => /\\Temp$/i.test(p)) : [];
-      return { done: items, freed: items.length * 1.5 * GB, failed: 0, failures: [], mode, permanent, permanent_bytes: permanent.length * 1.5 * GB };
+      return { done: items, freed: sampleTotal(items), failed: 0, failures: [], mode, permanent, permanent_bytes: sampleTotal(permanent) };
     }, (f) => ({ total: items.length, done: Math.floor(f * items.length), current: items[Math.min(items.length - 1, Math.floor(f * items.length))], freed: f * items.length * GB })),
     ai_results: () => Object.values(aiResults),
     ai_preview: () => ({ candidates: suggestions().map((s) => ({ id: s.node_id, path: s.path, size: s.size, shown_as: s.path.replace('C:\\Users\\demo\\AppData\\Local', '%LOCALAPPDATA%').replace('C:\\Users\\demo\\AppData\\Roaming', '%APPDATA%'), cached: s.source === 'cache' })), fresh: 4, requests_estimate: 1, remaining: { count: 23, size: 1.6 * GB } }),
     ai_analyze: () => job(8, () => { const s = suggestions(); aiResults = {}; s.forEach((x) => { aiResults[x.node_id] = x; }); return { suggestions: s, usage: { requests: 2, input_tokens: 6230, output_tokens: 1520 }, errors: [], requests: 2, budget: 8, remaining: { count: 23, size: 1.6 * GB } }; },
       (f) => ({ stage: f < 0.4 ? 'summarize' : 'ask', requests: f < 0.6 ? 1 : 2, budget: 8, done: Math.round(f * 5), current: 'C:\\Users\\demo\\AppData\\Local\\Unity' })),
     dup_default_roots: () => ['C:\\', 'D:\\', 'E:\\'],
-    dup_result: () => null,
-    dup_scan: () => job(12, { groups: [
-      { id: 0, size: 1.4 * GB, wasted: 1.4 * GB, files: [{ path: 'C:\\Users\\demo\\Downloads\\项目资料-final.zip', mtime: now - 200 * day }, { path: 'C:\\Users\\demo\\Documents\\归档\\项目资料-final (1).zip', mtime: now - 20 * day }] },
-      { id: 1, size: 320 * MB, wasted: 640 * MB, files: [{ path: 'C:\\Users\\demo\\Videos\\旅行\\IMG_2041.MOV', mtime: now - 400 * day }, { path: 'C:\\Users\\demo\\Pictures\\手机备份\\IMG_2041.MOV', mtime: now - 300 * day }, { path: 'C:\\Users\\demo\\Desktop\\IMG_2041.MOV', mtime: now - 3 * day }] },
-      { id: 2, size: 46 * MB, wasted: 46 * MB, files: [{ path: 'C:\\Users\\demo\\Downloads\\WeChatSetup.exe', mtime: now - 90 * day }, { path: 'C:\\Users\\demo\\Downloads\\WeChatSetup (2).exe', mtime: now - 30 * day }] },
-      // the same font in two projects (each loads its own) and a sound kept in a project plus a loose copy
-      { id: 3, size: 9 * MB, wasted: 9 * MB, files: [
-        { path: 'E:\\工程\\萍萍瑜伽故事\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 60 * day, place: 'project', place_root: 'E:\\工程\\萍萍瑜伽故事\\代码工程',
-          refs: { found: ['src\\styles\\fonts.css'], count: 1, searched: 214, complete: true } },
-        { path: 'E:\\工程\\动画短片\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 40 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
-          refs: { found: [], count: 0, searched: 96, complete: false } }] },
-      { id: 4, size: 8 * MB, wasted: 8 * MB, files: [
-        { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
-        { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
-    ], stats: { files: 18233, groups: 5, wasted: 2.1 * GB, seconds: 18,
-      references_complete: false, reference_completed: 1, reference_locations: 2 } }, (f) => f > 0.7
+    dup_result: () => duplicateResult,
+    dup_references: (p) => job(6, () => {
+      const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
+      const finished = !!(p.large_only || p.resume_id || p.continuous), searched = p.large_only ? 1 : finished ? 312 : 210;
+      for (const file of duplicateResult.groups.flatMap((g) => g.files)) {
+        if (!keys.has(file.ref_key)) continue;
+        const issues = p.large_only ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded'] : [])
+          : finished ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded', 'large'] : []) : ['timeout'];
+        const complete = !issues.length;
+        const found = p.large_only ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
+        reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished, large_only: !!p.large_only,
+          copies: { [file.path]: { found, count: found.length, searched: p.large_only ? 313 : searched, complete, issues,
+            exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
+      }
+      return { reports, complete: Object.values(reports).every((row) => row.complete),
+        skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
+        added_files: (p.resume_id ? 102 : searched) * keys.size, resume_id: finished ? '' : 'resume-example' };
+    }, (f) => {
+      const total = p.ref_keys?.length || 1;
+      const files = Math.floor(f * total * (p.large_only ? 1 : 312));
+      const done = Math.floor(f * total), key = p.ref_keys?.[done] || p.ref_key;
+      const current = duplicateResult.groups.flatMap((g) => g.files).find((file) => file.ref_key === key)?.place_root;
+      return { phase: 'refs', current, searched: files, steps: files + 36,
+        bytes: f * total * 4 * MB, total, done, batch: 1, batches: p.extended ? 160 : p.continuous ? 12 : 1 };
+    }),
+    dup_continue: () => job(12, () => {
+      duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
+        { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
+        { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
+      const stats = duplicateResult.stats;
+      stats.scan_id = String(++scanSerial);
+      Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
+        added_groups: 1, supplemental_groups: 1, groups: duplicateResult.groups.length, wasted: stats.wasted + 24 * MB });
+      delete stats.continuation_id;
+      return duplicateResult;
+    }, (f) => ({ phase: 'full', completed_files: Math.round(1238 * f), total_files: 1238,
+      confirmed: Math.floor(f * 2), bytes_done: f * 11 * GB })),
+    dup_scan: () => job(12, () => {
+      if (plan?.coverage.duplicates) {
+        delete plan.coverage.duplicates.continuation_id;
+        plan.coverage.duplicates.superseded = true;
+      }
+      return duplicateResult = exampleDuplicates(); }, (f) => f > 0.7
       ? { phase: 'refs', searched: Math.round(f * 310), done: 1, total: 2 }
       : { phase: f < 0.3 ? 'listing' : f < 0.55 ? 'quick' : 'full', files: Math.round(f * 18233),
         done: Math.round(f * 300), total: 300, bytes_done: f * 4 * GB, bytes_total: 4 * GB }),
@@ -698,7 +832,7 @@
       'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav': { verdict: 'keep', verdict_label: '建议保留', reason: '放在 public 里，页面可能直接加载' },
       'C:\\Users\\demo\\Downloads\\long_score.wav': { verdict: 'delete', verdict_label: '更推荐删除', reason: '下载文件夹里的零散副本' },
     }, usage: { requests: 1 }, errors: [] }),
-    dup_delete: ({ paths_to_delete }) => job(3, { done: paths_to_delete, freed: 1.4 * GB, failed: 0, failures: [], mode: 'recycle' }),
+    dup_delete: ({ paths_to_delete }) => job(3, { done: paths_to_delete, freed: sampleTotal(paths_to_delete), failed: 0, failures: [], mode: 'recycle' }),
     startup_list: () => startup.map((item) => ({ ...item, ai: startupAI[item.id] || null })),
     startup_set: ({ item_id, enabled }) => { const it = startup.find((x) => x.id === item_id); it.enabled = enabled; return it; },
     services_list: () => services.map((x) => ({ ...x, ai: plan && plan.ai.scopes.includes('services') && x.name === 'AdobeARMservice'
@@ -716,12 +850,29 @@
       'hkcu_run:OneDrive': { what: 'OneDrive 同步', suggestion: 'keep', reason: '禁用后文件不会自动同步' },
       'hklm_run:SecurityHealth': { what: 'Windows 安全中心托盘图标', suggestion: 'keep', reason: '系统安全提醒入口' },
     } : { AdobeARMservice: { what: 'Adobe 自动更新服务', suggestion: 'disable', reason: '设为手动后仍可在应用内更新' } }, usage: {}, errors: [] }; if (kind === 'startup') startupAI = result.items; return result; }),
-    history: () => history,
+    history: () => !location.hash.includes('receipts') ? history : [{
+      id: 'demo-receipt', time: now, kind: 'recycle', title: '移到回收站 1 项，1 项还原状态待核实',
+      items: ['D:\\Example\\draft.zip', 'D:\\Example\\template.zip'], item_count: 2, freed: 80 * MB,
+      details: { unconfirmed: ['D:\\Example\\template.zip'], unconfirmed_count: 1, unconfirmed_bytes: 60 * MB },
+    }, ...history],
     revert: () => true,
     settings_save: ({ changes }) => {
+      if (changes.ai?.preset && changes.ai.preset !== settings.ai.preset) {
+        const { preset, base_url, protocol, model, json_mode } = settings.ai;
+        profiles.set(preset, { base_url, protocol, model, json_mode });
+        const next = handlers.init().presets.find((p) => p.id === changes.ai.preset);
+        changes.ai = { base_url: next.base_url, model: next.models[0] || '', json_mode: next.json_mode, protocol: next.protocol,
+          ...profiles.get(next.id), ...changes.ai };
+      }
+      const changed = changes.ai && ['preset', 'base_url', 'chatgpt_account'].some((k) => k in changes.ai && changes.ai[k] !== settings.ai[k]);
+      if (changed) {
+        settings.ai_check_on_start = false;
+        settings.checkup.use_ai = false;
+        settings.ai.send_file_content = false;
+      }
       if (changes.ai && ['preset', 'model', 'base_url', 'protocol', 'json_mode'].some((k) => k in changes.ai)) mockAIState = 'untested';
       for (const [k, v] of Object.entries(changes)) settings[k] = v && typeof v === 'object' && !Array.isArray(v) ? Object.assign(settings[k] || {}, v) : v;
-      return { settings, has_key: hasKey };
+      return { settings, has_key: hasKey(), has_login: hasLogin() };
     },
     exclude_path: ({ path }) => {
       settings.excluded_paths = [...new Set([...(settings.excluded_paths || []), path])];
@@ -733,11 +884,48 @@
       if (plan) for (const it of plan.items) if ((it.paths || []).includes(path)) it.blocked = null;
       return { settings, path };
     },
-    set_api_key: ({ key }) => { hasKey = !!key; mockAIState = 'untested'; return hasKey; },
-    has_api_key: () => hasKey,
-    ai_models: () => ['deepseek-chat', 'deepseek-reasoner'],
+    set_api_key: ({ key }) => {
+      if (key) previewKeys.add(currentKey());
+      else previewKeys.delete(currentKey());
+      mockAIState = 'untested';
+      return hasKey();
+    },
+    has_api_key: hasKey,
+    save_model_key: ({ key }) => {
+      settings.ai_check_on_start = settings.checkup.use_ai = settings.ai.send_file_content = false;
+      return { settings, has_key: handlers.set_api_key({ key }), has_login: false };
+    },
+    open_ai_page: () => ({ simulated: true }),
+    chatgpt_status: () => ({ accounts: previewAccounts }),
+    chatgpt_login: ({ account }) => job(2, () => {
+      const selected = account || `demo-${previewAccounts.length + 1}`;
+      if (!account) previewAccounts.push({ id: selected, label: '演练账号 ' + (previewAccounts.length + 1) });
+      Object.assign(previewAccounts.find((a) => a.id === selected), { enabled: true, signed_in: true });
+      return { accounts: previewAccounts, selected, welcome: !account && previewAccounts.length === 1 };
+    }),
+    chatgpt_logout: ({ account }) => job(2, () => {
+      Object.assign(previewAccounts.find((a) => a.id === account), { enabled: false, signed_in: false });
+      if (settings.ai.preset === 'chatgpt' && settings.ai.chatgpt_account === account) {
+        settings.ai_check_on_start = settings.checkup.use_ai = settings.ai.send_file_content = false;
+      }
+      return { accounts: previewAccounts, revoked: true };
+    }),
+    ai_models: () => settings.ai.preset === 'chatgpt' ? [{ id: 'demo-1', name: '示例文字模型' }, { id: 'demo-2', name: '示例快速模型' }]
+      : ['ollama', 'lmstudio'].includes(settings.ai.preset) ? ['demo-local', 'demo-small'] : ['deepseek-flash', 'deepseek-v4-pro'],
     ai_test: () => ({ reply: { ok: true }, model: settings.ai.model }),
-    ai_clear_cache: () => true,
+    ai_cache_info: () => ({ entries: cacheSize ? 56 : 0, bytes: cacheSize, days: 30, limit: 8 * MB }),
+    ai_clear_cache: () => { cacheSize = 0; return true; },
+    ai_sample_preview: () => ({ signature: 'mock', model: settings.ai.model, simulated: true, groups: sampleFiles() }),
+    ai_sample_review: () => job(4, () => {
+      mockAIState = 'ready';
+      const groups = sampleFiles();
+      for (const g of groups) {
+        g.files[0].advice = { verdict: 'keep', verdict_label: '建议保留', reason: '请保留原位置的副本' };
+        g.files[1].advice = g.files[1].refs ? { verdict: 'careful', verdict_label: '删前确认', reason: '引用未查完，先确认用途' }
+          : { verdict: 'delete', verdict_label: '更推荐删除', reason: '另一处已有相同副本' };
+      }
+      return { groups, answered: 6, total: 6, errors: [], model: settings.ai.model, requests: 1 };
+    }),
     pick_folder: () => 'D:\\Projects',
     resolve_folder: ({ path }) => ({ path: String(path || '').trim().replace(/^%APPDATA%/i, 'C:\\Users\\demo\\AppData\\Roaming').replace(/^%LOCALAPPDATA%/i, 'C:\\Users\\demo\\AppData\\Local') }),
     reveal: ({ path }) => ({ shown: path, missing: false }),
@@ -748,8 +936,13 @@
     restart_as_admin: () => { throw new Error('预览模式不能重启'); },
   };
 
+  let failedStart = location.hash.includes('retry-init');
   window.pywebview = { api: { call: async (method, params) => {
     await new Promise((r) => setTimeout(r, 40));
+    if (method === 'init' && failedStart) {
+      failedStart = false;
+      return { ok: false, error: '演练中模拟首次连接失败。请点「重新连接」。' };
+    }
     const fn = handlers[method];
     if (!fn) return { ok: false, error: '未知操作：' + method };
     try {

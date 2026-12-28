@@ -4,15 +4,16 @@
   const { h, fmt } = PX;
 
   const state = { status: 'idle', results: {}, selected: PX.sel.rules, progress: {}, expanded: new Set(),
-    openGroups: new Set(), lastClean: null, jobId: null, touched: false, sort: { key: 'size', dir: 'desc' } };
+    openGroups: new Set(), lastClean: null, jobId: null, touched: false, filter: 'all', chartOpen: false, sort: { key: 'size', dir: 'desc' } };
   const search = PX.makeSearch('搜索规则或程序', () => rerender(true));
+  function edited() { state.touched = true; }
 
   const rules = () => PX.state.init.rules;
   const ruleById = (id) => rules().find((r) => r.id === id);
   const matchRule = (r, q) => {
     if (!q) return true;
     const res = state.results[r.id] || {};
-    const hay = [r.name, r.description, ...(r.processes || []), PX.appsText(res.apps), ...(res.locations || [])]
+    const hay = [r.name, r.description, r.note, res.error, res.size_note, res.blocked, ...(r.processes || []), PX.appsText(res.apps), ...(res.locations || [])]
       .filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
   };
@@ -23,46 +24,35 @@
     order: { label: '规则顺序', kind: 'num', dir: 'asc', words: ['和规则列表一样的顺序', '倒序'], get: (r) => rules().indexOf(r) },
   };
 
-  function blockedReason(rule, res) {
-    if (!res) return '';
-    if (res.scope_blocked) return res.error || '已排除';
-    if (rule.admin && !PX.state.init.admin) return '需要管理员权限';
-    if (res.running && res.running.length) return '请先关闭 ' + rule.name;
-    return '';
-  }
-  function visible(rule) {
-    const res = state.results[rule.id];
-    if (!res) return false;
-    if (res.scope_blocked) return true;
-    if (rule.admin && !PX.state.init.admin) return true; // show what elevation would unlock
-    return res.available && (res.size === null || res.size > 0 || res.count > 0 || rule.mode === 'command');
-  }
-  function total() {
-    let sum = 0;
-    for (const r of rules()) {
-      const res = state.results[r.id];
-      if (res && res.size && !blockedReason(r, res).startsWith('需要')) sum += res.size;
+  const status = (rule) => PX.junkStatus(rule, state.results[rule.id], PX.state.init.admin);
+  const visible = (rule) => status(rule).visible;
+  const ready = (rule) => status(rule).ready;
+  const selected = () => rules().filter((r) => state.selected.has(r.id) && ready(r));
+  function estimate(rows) {
+    let direct = 0, unmeasured = 0;
+    for (const rule of rows) {
+      if (!ready(rule)) continue;
+      if (status(rule).unknown) unmeasured++; else direct += state.results[rule.id].size;
     }
-    return sum;
+    return { direct, unmeasured };
   }
-  // what the default selection would free right now (shown on the overview and the rail)
-  function recommended() {
-    let sum = 0;
-    for (const r of rules()) {
-      const res = state.results[r.id];
-      if (res && res.size && res.selected && visible(r) && !blockedReason(r, res)) sum += res.size;
-    }
-    return sum;
+  function fitsFilter(rule) {
+    const s = status(rule);
+    if (state.filter === 'selected') return state.selected.has(rule.id) && s.ready;
+    if (state.filter === 'manual') return s.ready && !s.bulk;
+    if (state.filter === 'blocked') return !!s.reason;
+    return true;
   }
-  function selectedSize() {
-    let sum = 0;
-    for (const id of state.selected) { const res = state.results[id]; if (res && res.size) sum += res.size; }
-    return sum;
+  function showFilter(filter) {
+    state.filter = filter;
+    search.query = '';
+    rerender(true);
+    document.getElementById('junk-filter-' + filter)?.focus();
   }
 
   function syncRail(plan) {
     // Home can restore or change ticks before this tool has loaded any rows.
-    const total = plan ? PX.planRuleBytes(plan, state.selected) : Object.keys(state.results).length ? selectedSize() : null;
+    const total = plan ? PX.planRuleBytes(plan, state.selected) : Object.keys(state.results).length ? estimate(selected()).direct : null;
     if (PX.state.junkTotal === total) return;
     PX.state.junkTotal = total;
     PX.renderRail();
@@ -71,12 +61,11 @@
   function adopt(rows) {
     state.results = Object.fromEntries(rows.map((row) => [row.id, row]));
     if (!state.touched) {
-      PX.sel.replace(state.selected, rules().filter((r) => state.results[r.id]?.selected && visible(r)
-        && !blockedReason(r, state.results[r.id]) && (state.results[r.id].size || 0) > 0).map((r) => r.id));
+      PX.sel.replace(state.selected, rules().filter((r) => state.results[r.id]?.selected && status(r).bulk && (state.results[r.id].size || 0) > 0).map((r) => r.id));
     } else {
       for (const id of [...state.selected]) {
         const rule = ruleById(id);
-        if (!rule || !visible(rule) || blockedReason(rule, state.results[id])) state.selected.delete(id);
+        if (!rule || !ready(rule)) state.selected.delete(id);
       }
     }
     state.status = 'done';
@@ -100,7 +89,13 @@
     try {
       const rows = await PX.api.run('junk_scan', {}, (p) => { state.progress = p; rerender(true); },
         (jobId) => { state.jobId = jobId; });
+      state.filter = 'all';
+      state.lastClean = null;
+      PX.sel.reconcileRules(rows);
       adopt(rows);
+      await PX.home?.reload();
+      const changes = rows.filter((r) => r.reset_pick).length;
+      if (changes) PX.toast(`${changes} 项新增或范围有变化，需要单独核对。其他有效勾选已保留。`);
     } catch (e) {
       state.status = Object.keys(state.results).length ? 'done' : 'idle';
       if (!e.cancelled) PX.fail(e);
@@ -112,7 +107,8 @@
   }
 
   async function clean() {
-    const ids = [...state.selected];
+    if (state.status !== 'done' || PX.workBlocked()) return;
+    const ids = selected().map((r) => r.id);
     if (!ids.length) return;
     const list = h('div.confirm-list');
     const warnings = [];
@@ -126,13 +122,13 @@
       if (r.note && id !== 'recycle_bin') warnings.push(r.name + '：' + r.note);
     }
     const body = h('div',
-      h('div.summary', '约 ' + fmt.bytes(selectedSize())),
+      h('div.summary', '预计直接释放 ' + PX.directEstimate(estimate(selected()))),
       ids.includes('recycle_bin')
         ? PX.notice('将清空所有磁盘的回收站，原有文件无法还原。' + (ids.length > 1 ? '其他选中项也会直接删除。' : ''), 'warn')
         : h('div', '选中的文件会直接删除，不经过回收站。请确认不再需要这些文件。'),
       list,
       warnings.map((w) => PX.notice(w)));
-    const ok = await PX.confirm({ title: `清理 ${ids.length} 项`, body, ok: '开始清理', okKind: 'primary' });
+    const ok = await PX.confirm({ title: `确认永久清理 ${ids.length} 项`, body, ok: '永久清理', okKind: 'destructive' });
     if (!ok) return;
     state.status = 'cleaning';
     state.progress = {};
@@ -143,7 +139,9 @@
         (jobId) => { state.jobId = jobId; });
       state.lastClean = result;
       state.selected.clear();
-      state.touched = false;
+      edited();
+      state.filter = 'all';
+      search.query = '';
     } catch (e) {
       if (!e.cancelled) PX.fail(e);
     }
@@ -171,7 +169,7 @@
     const rows = [];
     for (const g of PX.state.init.groups) {
       let sel = 0, rest = 0;
-      for (const r of rules().filter((x) => x.group === g.id && visible(x))) {
+      for (const r of rules().filter((x) => x.group === g.id && ready(x))) {
         const size = state.results[r.id].size || 0;
         if (state.selected.has(r.id)) sel += size; else rest += size;
       }
@@ -182,28 +180,45 @@
     }
     if (rows.length < 2) return;
     rows.sort((a, b) => b.parts[0].value + b.parts[1].value - a.parts[0].value - a.parts[1].value);
-    container.appendChild(PX.chartCard('垃圾都在哪里', '点一行跳到那一组', PX.barList(rows, [['s-hi', '已选'], ['s-lo', '没选']])));
+    const chart = container.appendChild(h('details.fold-chart',
+      h('summary', PX.icon('chev'), '按类别查看可选大小'),
+      PX.barList(rows, [['s-hi', '已选'], ['s-lo', '未选']])));
+    chart.open = state.chartOpen;
+    chart.ontoggle = () => { if (chart.isConnected) state.chartOpen = chart.open; };
   }
 
   function row(rule, busy) {
     const res = state.results[rule.id];
-    const blocked = blockedReason(rule, res);
+    const { reason: blocked, bulk } = status(rule);
     const checked = state.selected.has(rule.id);
     const flags = h('div.flags');
     if (blocked) flags.appendChild(PX.tag(blocked, blocked.startsWith('需要') ? 'info' : 'warn', blocked.startsWith('需要') ? 'lock' : 'warn'));
-    if (blocked && blocked.startsWith('请先关闭')) flags.appendChild(PX.closedButton());
-    else if (res.needs_admin) flags.appendChild(PX.tag('部分需要管理员', 'info', 'lock'));
+    if (res.running?.length && res.available) flags.appendChild(PX.closedButton());
+    if (!blocked) {
+      if (res.needs_admin) flags.appendChild(PX.tag('部分需要管理员', 'info', 'lock'));
+      if (!bulk) flags.appendChild(PX.manualSelectionTag(res, checked));
+      if (res.held?.length || res.busy_files) flags.appendChild(PX.tag('已扣除占用部分', 'info'));
+      if (res.unreadable || res.error) flags.appendChild(PX.tag('部分未查到', 'warn'));
+    }
     if (rule.slow) flags.appendChild(PX.tag('耗时较长'));
     const box = h('input', { type: 'checkbox', checked, disabled: !!blocked || !!busy, 'aria-label': '选择 ' + rule.name,
       onclick: (e) => e.stopPropagation(),
-      onchange: (e) => { state.touched = true; e.target.checked ? state.selected.add(rule.id) : state.selected.delete(rule.id); syncRail(); rerender(true); } });
-    const sizeText = res.size === null ? '—' : (blocked && blocked.startsWith('需要') && !res.size) ? '—' : fmt.bytes(res.size);
+      onchange: (e) => { edited(); e.target.checked ? state.selected.add(rule.id) : state.selected.delete(rule.id); syncRail(); rerender(true); } });
+    const sizeText = blocked && !res.size ? '—' : res.size == null ? '无法估算' : fmt.bytes(res.size);
     const isOpen = state.expanded.has(rule.id);
+    const toggle = () => {
+      isOpen ? state.expanded.delete(rule.id) : state.expanded.add(rule.id);
+      rerender(true);
+      document.getElementById('junk-detail-' + rule.id)?.focus({ preventScroll: true });
+    };
     const el = h('div.row.junk-row' + (blocked ? '.disabled' : '') + (isOpen ? '.open' : ''), {
-      onclick: () => { isOpen ? state.expanded.delete(rule.id) : state.expanded.add(rule.id); rerender(true); },
-    }, box, h('div.cell-main', h('div.name', rule.name), h('div.desc', rule.description)), flags,
+      onclick: toggle,
+    }, box, h('div.cell-main', h('button.rule-toggle', { id: 'junk-detail-' + rule.id, type: 'button',
+      'aria-expanded': String(isOpen), onclick: (e) => { e.stopPropagation(); toggle(); } }, rule.name),
+    h('div.desc', rule.description), flags.childElementCount ? flags : null),
+    !blocked ? PX.score(res.score) : h('span'),
     h('div.size', sizeText, res.size ? PX.meter(res.size / largest, checked ? 's-hi' : '') : null),
-    h('button.btn.quiet.small', { type: 'button', title: '问 AI', onclick: (e) => { e.stopPropagation(); PX.ask({ type: 'rule', id: rule.id }, rule.name); } },
+    h('button.btn.quiet.small.ask-rule', { type: 'button', title: '问 AI', onclick: (e) => { e.stopPropagation(); PX.ask({ type: 'rule', id: rule.id }, rule.name); } },
       PX.icon('spark'), '问 AI'),
     PX.icon('chev', 'row-chev'));
     const out = [el];
@@ -215,7 +230,11 @@
         score: { score: res.score, basis: res.basis || [] },
         facts: [['有多少', res.count ? `${fmt.count(res.count)} 个文件，共 ${fmt.bytes(res.size || 0)}` : ''],
           ['是哪些程序的', PX.appsText(res.apps)],
-          ['扫描范围', res.error],
+          ['为什么不能选', blocked],
+          ['正在使用', res.running?.join('、')],
+          ['已保留的缓存', (res.held || []).slice(0, 8).map((x) => x.app).join('、')],
+          ['未读取的位置', res.unreadable ? fmt.count(res.unreadable) + ' 处' : ''],
+          ['扫描范围', res.error === blocked ? '' : res.error],
           ['占用空间', PX.sizeDifference(res)],
           ['大小说明', res.size_note],
           ['怎么清理', rule.mode === 'recycle_bin' ? '清空所有磁盘的回收站' : rule.mode === 'command' ? '通过系统命令清理' : locs.length ? '' : '没有找到对应的位置']],
@@ -242,20 +261,22 @@
     const init = PX.state.init;
     const busy = state.status === 'scanning' || state.status === 'cleaning';
     const hasResults = Object.keys(state.results).length > 0;
+    const available = rules().filter(ready), chosen = selected();
+    const summary = estimate(available);
+    const measured = summary.unmeasured ? `已估算 ${fmt.bytes(summary.direct)}，另有 ${summary.unmeasured} 项大小未知`
+      : `合计 ${fmt.bytes(summary.direct)}`;
     const head = h('div.page-head',
       h('div.grow', h('h1', '垃圾清理'),
-        h('div.sub', state.status === 'done' ? `共发现 ${fmt.bytes(total())} 可清理 · 点击任意一项查看位置与评分依据`
-          : state.status === 'cleaning' ? '正在清理' : state.status === 'scanning' ? '正在扫描' : '扫描可重建的系统、浏览器和应用缓存')),
-      hasResults || busy ? h('div.actions', h('button.btn', { type: 'button', disabled: busy, onclick: scan }, PX.icon('refresh'), '重新扫描')) : null);
+        h('div.sub', state.status === 'done'
+          ? `可选 ${available.length} 项 · ${measured}。已排除检测到的占用和受限部分。`
+          : state.status === 'cleaning' ? '正在清理' : state.status === 'scanning' ? '正在扫描' : '查看临时文件和应用缓存，确认后才会永久清理。')),
+      h('div.actions',
+        PX.home?.state.plan ? h('button.btn.quiet', { type: 'button', onclick: () => PX.go('home') }, '回到清理方案') : null,
+        hasResults || busy ? h('button.btn', { type: 'button', disabled: busy, onclick: scan }, PX.icon('refresh'), '重新扫描') : null));
     container.appendChild(head);
-    if (PX.home && PX.home.state.plan) {
-      container.appendChild(PX.notice('这里的勾选和首页「清理方案」里的垃圾文件是同一份：在哪里勾都一样。', 'info',
-        h('button.btn.small', { type: 'button', onclick: () => PX.go('home') }, '回到清理方案')));
-    }
-
     if (!init.admin) {
-      container.appendChild(PX.notice('Windows 临时文件、更新缓存、旧版 Windows 等系统项目需要管理员权限才能扫描和清理。', 'info',
-        h('button.btn.small', { type: 'button', onclick: PX.restartAsAdmin }, '以管理员身份重启')));
+      container.appendChild(PX.notice('普通权限可以检查大部分应用缓存。查看受限的系统临时文件需以管理员身份重启。', 'info',
+        h('button.btn.small', { type: 'button', disabled: busy, onclick: PX.restartAsAdmin }, '以管理员身份重启')));
     }
     if (state.lastClean) {
       const lc = state.lastClean;
@@ -290,34 +311,49 @@
         PX.progressBar(frac, 'junk'), h('div.cur', p.current || '')));
     }
     if (state.status === 'idle' && !Object.keys(state.results).length) {
-      container.appendChild(PX.empty('还没有扫描', '扫描只读取文件信息，不会删除任何东西。',
-        h('button.btn.primary', { type: 'button', onclick: scan }, '开始扫描')));
+      container.appendChild(PX.toolIntro('broom', '先扫描，再决定清理哪些内容',
+        '扫描只读取本机信息。你可以查看每项的路径、评分依据和清理影响。',
+        [['建议先做', '保存正在编辑的文件。浏览器和应用仍在运行时，相关缓存可能会跳过。'],
+          ['需单独选择', '回收站、故障报告和部分开发缓存可能仍有用途。清空回收站会影响所有磁盘。']],
+        [h('button.btn.primary', { type: 'button', onclick: scan }, PX.icon('scan'), '扫描垃圾文件'),
+          PX.helpButton('开发缓存', '缓存可以清吗')]));
       return;
     }
     if (!Object.keys(state.results).length) return;
 
-    largest = Math.max(1, ...rules().filter(visible).map((r) => state.results[r.id].size || 0));
+    const visibleRules = rules().filter(visible);
+    largest = Math.max(1, ...visibleRules.map((r) => state.results[r.id].size || 0));
     const q = search.query.trim().toLowerCase();
-    if (!busy && !q) overview(container);
-    container.appendChild(h('div.list-tools',
-      rules().filter(visible).length > 1 ? PX.sortBar(SORT, state.sort, (s) => { state.sort = s; rerender(true); }) : h('span'),
-      h('div.list-tools-right', search.box())));
+    if (!busy && !q && state.filter === 'all') overview(container);
+    const types = [['all', '全部', visibleRules.length], ['selected', '已选', chosen.length],
+      ['manual', '需单独选择', available.filter((r) => !status(r).bulk).length],
+      ['blocked', '暂不可处理', visibleRules.length - available.length]];
+    const bar = container.appendChild(h('div.review-head.junk-filters',
+      h('div.plan-filters', { role: 'group', 'aria-label': '筛选清理规则' },
+        types.map(([key, label, count]) => h('button', { type: 'button', id: 'junk-filter-' + key,
+          'aria-pressed': String(state.filter === key), onclick: () => showFilter(key) }, label, h('span', count))))));
+    bar.appendChild(search.box());
+    container.appendChild(h('div.list-tools.junk-tools',
+      h('span.small.muted', PX.home?.state.plan ? '与首页共用勾选。点名称看位置和依据。' : '点名称查看清理位置、影响和评分依据。'),
+      visibleRules.length > 1 ? PX.sortBar(SORT, state.sort, (s) => { state.sort = s; rerender(true); }) : null));
     let matchedGroups = 0;
     for (const g of init.groups) {
-      const inGroup = rules().filter((r) => r.group === g.id && matchRule(r, q));
-      if (q && !inGroup.length) continue;
+      const inGroup = rules().filter((r) => r.group === g.id && fitsFilter(r) && matchRule(r, q));
+      if (!inGroup.length) continue;
       matchedGroups += 1;
       const shown = PX.sortRows(inGroup.filter(visible), SORT, state.sort, 'size');
       const hidden = inGroup.length - shown.length;
-      const gsize = shown.reduce((s, r) => s + (state.results[r.id].size || 0), 0);
-      const can = busy ? [] : shown.filter((r) => !blockedReason(r, state.results[r.id]));
+      const gsize = shown.some(ready) ? PX.directEstimate(estimate(shown)) : '';
+      const can = busy ? [] : shown.filter((r) => status(r).bulk);
       const box = PX.groupBox(can.length, can.filter((r) => state.selected.has(r.id)).length, (on) => {
-        state.touched = true;
+        edited();
         for (const r of can) on ? state.selected.add(r.id) : state.selected.delete(r.id);
         syncRail();
         rerender(true);
-      }, '选择「' + g.name + '」这一组');
-      const sec = h('section.group', { id: 'junk-' + g.id }, h('div.group-head.with-box', box, h('h2', g.name), h('span.size', gsize ? fmt.bytes(gsize) : '')));
+      }, '选择「' + g.name + '」中允许批量选择的项目');
+      const sec = h('section.group.junk-group', { id: 'junk-' + g.id }, h('div.group-head.with-box',
+        can.length ? box : h('span.group-box-gap'), h('h2', g.name),
+        can.length ? h('span.small.muted', `可批选 ${can.length} 项`) : null, h('span.size', gsize)));
       const list = sec.appendChild(h('div.list'));
       for (const r of shown) for (const el of row(r, busy)) list.appendChild(el);
       if (hidden) {
@@ -333,32 +369,38 @@
       }
       container.appendChild(sec);
     }
-    if (q && !matchedGroups) container.appendChild(PX.empty('没有匹配的清理规则', '换个关键词试试。'));
-    const n = state.selected.size;
+    if (!matchedGroups) container.appendChild(PX.empty('当前筛选下没有项目', '其他勾选仍然保留。',
+      h('button.btn', { type: 'button', onclick: () => showFilter('all') }, '查看全部')));
+    const n = chosen.length;
+    const outside = chosen.filter((r) => !fitsFilter(r) || !matchRule(r, q)).length;
     if (n || state.status === 'cleaning') {
-      container.appendChild(h('div.actionbar',
-        h('div.grow', h('span.fig', fmt.bytes(selectedSize())), h('span.muted', `  已选 ${n} 项`)),
-        !busy && n ? h('button.btn', { type: 'button', onclick: () => { state.touched = true; state.selected.clear(); syncRail(); rerender(true); } }, '取消选择') : null,
-        h('button.btn.primary', { type: 'button', disabled: !n || busy, onclick: clean }, PX.icon('broom'), state.status === 'cleaning' ? '正在清理…' : '清理选中项')));
+      container.appendChild(h('div.actionbar.review-bar',
+        h('div.grow', h('b', `已选 ${n} 项`),
+          PX.hiddenPicks(outside, () => showFilter('selected')),
+          h('div.small.muted', '预计直接释放 ' + PX.directEstimate(estimate(chosen)) + ' · 不经过回收站')),
+        !busy && n ? h('button.btn', { type: 'button', onclick: () => { edited(); state.selected.clear(); syncRail(); rerender(true); } }, '全部取消') : null,
+        h('button.btn.primary', { type: 'button', disabled: !n || busy, onclick: clean }, PX.icon('broom'),
+          state.status === 'cleaning' ? '正在清理…' : `核对并清理 ${n} 项`)));
     }
   }
 
   // fresh 「请先关闭」 state from the backend (no rescan): unlock rows whose program was closed
   function applyRunning(running) {
-    let changed = false;
+    let changed = false, released = 0;
     for (const [id, procs] of Object.entries(running || {})) {
       const res = state.results[id];
       if (!res || (res.running || []).join() === procs.join()) continue;
       res.running = procs;
+      if (!procs.length && res.blocked?.startsWith('请先关闭')) res.blocked = null;
       changed = true;
-      const rule = ruleById(id);
-      res.selected = !!res.eligible && !procs.length && PX.points(res.score) >= (PX.state.init.settings.checkup.auto_threshold ?? 7);
+      res.selected = false;
       if (procs.length) state.selected.delete(id);
-      else if (res.selected && !state.touched && visible(rule) && !blockedReason(rule, res) && (res.size || 0) > 0) state.selected.add(id);
+      else if (ruleById(id) && ready(ruleById(id)) && (res.size || 0) > 0) released++;
     }
-    if (!changed) return;
+    if (!changed) return 0;
     syncRail();
     rerender(true);
+    return released;
   }
   const waitingForPrograms = () => Object.values(state.results).some((r) => r.running && r.running.length);
   // something was cleaned elsewhere (首页): scan again next time this page is shown
@@ -370,16 +412,17 @@
     PX.renderRail();
   }
 
-  async function reload() {
+  async function reload({ elevated = false } = {}) {
     if (state.status === 'scanning' || state.status === 'cleaning') return;
     try {
       const rows = await PX.api.call('junk_result');
+      if (elevated) PX.sel.reconcileRules(rows || []);
       if (rows !== null) { adopt(rows); rerender(true); return; }
-    } catch (e) { /* ignore */ }
+    } catch (e) { if (elevated) PX.sel.rules.clear(); }
     invalidate();
   }
 
-  PX.junk = { state, scan, total, recommended, syncRail, applyRunning, waitingForPrograms, invalidate, reload };
+  PX.junk = { state, scan, syncRail, applyRunning, waitingForPrograms, invalidate, reload };
   PX.pages.junk = {
     render(container) {
       root = container;

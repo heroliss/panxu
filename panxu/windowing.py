@@ -11,8 +11,12 @@ log = logging.getLogger(__name__)
 
 
 class WindowControls:
-    def __init__(self, provider=None):
+    def __init__(self, provider=None, running=None, minimize_to_tray=None, tray_factory=None):
         self.provider = provider or (lambda: None)
+        self.running = running or (lambda: [])
+        self.minimize_to_tray = minimize_to_tray or (lambda: False)
+        self.tray_factory = tray_factory
+        self.tray = None
         self.maximized = False
         self.custom = True
         self._frame_ready = False
@@ -21,12 +25,34 @@ class WindowControls:
         window.events.maximized += lambda: self._maximized(True)
         window.events.restored += lambda: self._maximized(False)
         window.events.shown += lambda: self._prepare_frame(window)
+        window.events.minimized += self._minimized
+
+    def _minimized(self):
+        if self.tray and self.minimize_to_tray():
+            try:
+                self._to_tray(self.provider(), minimized=True)
+            except UserError:
+                log.warning('keeping the taskbar button because the tray was unavailable')
+
+    def _to_tray(self, window, minimized=False):
+        if not self.tray or not window:
+            raise UserError('系统托盘暂不可用，可以用最小化保留任务')
+        try:
+            from System import Action
+            def hide():
+                if not minimized or str(window.native.WindowState) == 'Minimized':
+                    self.tray.hide(self.maximized)
+            window.native.Invoke(Action(hide))
+        except Exception:
+            log.exception('could not minimize to the system tray')
+            raise UserError('未能收起到托盘，窗口仍在任务栏中') from None
 
     def _maximized(self, value):
         self.maximized = value
 
     def state(self):
-        return {'available': self.provider() is not None, 'maximized': self.maximized, 'custom': self.custom}
+        return {'available': self.provider() is not None, 'maximized': self.maximized, 'custom': self.custom,
+                'tray': self.tray is not None}
 
     def hwnd(self):
         if sys.platform != 'win32':
@@ -64,6 +90,11 @@ class WindowControls:
                     self._preserve_restore_size(native, user)
                     native.Move += lambda s, e: update_max_bounds() if str(native.WindowState) == 'Normal' else None
                     self._frame_ready = True
+                    try:
+                        from .tray import TrayIcon
+                        self.tray = (self.tray_factory or TrayIcon)(native, self.running)
+                    except Exception:
+                        log.exception('system tray unavailable, keeping taskbar controls')
                 update_max_bounds()
             native.Invoke(Action(configure))
         except Exception:
@@ -77,13 +108,15 @@ class WindowControls:
                 log.exception('restoring system frame failed')
 
     def perform(self, action):
-        if action not in ('minimize', 'toggle_maximize', 'close'):
+        if action not in ('minimize', 'toggle_maximize', 'close', 'tray'):
             raise UserError('未知窗口操作')
         window = self.provider()
         if window is None:
             raise UserError('窗口操作只在桌面程序中可用')
         if action == 'minimize':
             window.minimize()
+        elif action == 'tray':
+            self._to_tray(window)
         elif action == 'toggle_maximize':
             target = not self.maximized
             if not target:

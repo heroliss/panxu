@@ -98,6 +98,30 @@ class FindingsTest(TempDirTest):
             self.assertEqual(by_name[name]['score'], 10)
             self.assertIn('恢复', by_name[name]['note'])
 
+    def test_old_app_state_and_sources_have_the_same_manual_guard_in_the_plan(self):
+        from panxu import checkup, paths
+        for name in ('editor.vscdb', 'editor.vscdb.BACKUP', 'shape.obj', 'layers.psd', 'unknown', 'photo.png'):
+            self.write('Offline/' + name, b'x' * (1024 * 1024 + 5), days=480)
+        found = self.run_insights(settings={'insights': {'large_mb': 0.001, 'stale_days': 365}})['stale_large']
+        self.assertEqual(len(found['files']), 6)
+        for f in found['files']:
+            if f['name'] == 'photo.png':
+                self.assertNotIn('manual_reason', f)
+                continue
+            self.assertFalse(f['remove'])
+            self.assertEqual(f['note'], f['manual_reason'])
+            self.assertEqual(f['note'], insights.review_note(found['kind'], f))
+            self.assertEqual(f['score'], 10)
+        builder = checkup.PlanBuilder(paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp]))
+        builder.add_insights([found], {f['path']: {'verdict': 'delete'} for f in found['files']})
+        self.assertEqual(len(builder.items), 6)
+        for item in builder.items:
+            self.assertEqual(item['manual_only'], item['title'] != 'photo.png')
+            self.assertFalse(item['selected'])
+            if item['manual_only']:
+                self.assertEqual(item['score'], 10)
+
+
     def test_versions_and_identical_copies(self):
         v1 = sandbox.docx(['论文 初稿'], pad=4000, seed=1)
         v2 = sandbox.docx(['论文 定稿'], pad=4000, seed=2)

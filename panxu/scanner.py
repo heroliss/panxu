@@ -22,8 +22,19 @@ FLAG_LINKS = 2      # contains junctions/symlinks that were not followed
 FLAG_CLOUD = 4      # contains cloud-only (online) files
 FLAG_PROGRAM = 8    # contains program files (.exe / .dll) somewhere below
 FLAG_EXCLUDED = 16  # part of this subtree was intentionally omitted
+FLAG_OTHER_DATA = 32  # at least one file is not recognisable as cache, log or temporary data
+FLAG_CONTENT_DAT = 64  # ambiguous unless confirmed as a specific old IDE cache
 PROGRAM_EXTS = ('.exe', '.dll')
-ROLLUP = FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_PROGRAM | FLAG_EXCLUDED
+ROLLUP = FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_PROGRAM | FLAG_EXCLUDED | FLAG_OTHER_DATA | FLAG_CONTENT_DAT
+_TEMP_EXTS = frozenset(('.cache', '.tmp', '.temp', '.log', '.dmp', '.etl'))
+
+
+def _cache_candidate(path: str, ext: str) -> bool:
+    """A necessary condition for preselecting a whole folder, never a cleanup rule."""
+    if ext in _TEMP_EXTS:
+        return True
+    # An arbitrary archive may be a backup. Only recognise Unity's registry cache layout.
+    return ext == '.tgz' and '/unity/cache/packages/packages.unity.com/' in path.replace('\\', '/').lower()
 
 
 class Node:
@@ -175,6 +186,10 @@ class SpaceScan:
                 ext = os.path.splitext(entry.name)[1].lower()
                 if ext in PROGRAM_EXTS:
                     node.flags |= FLAG_PROGRAM
+                if ext == '.dat' and entry.name.lower() == 'content.dat':
+                    node.flags |= FLAG_CONTENT_DAT
+                elif not node.flags & FLAG_OTHER_DATA and not _cache_candidate(file_path, ext):
+                    node.flags |= FLAG_OTHER_DATA
                 slot = state.exts.get(ext)
                 if slot is None:
                     state.exts[ext] = [1, fsize]

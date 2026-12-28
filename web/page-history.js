@@ -17,6 +17,7 @@
     if (filter === 'clean') return ['junk', 'recycle', 'delete'].includes(e.kind);
     if (filter === 'boot') return ['startup', 'service', 'system'].includes(e.kind);
     if (filter === 'undo') return isUndoable(e);
+    if (filter === 'pending-bin') return pendingCount(e) > 0;
     return e.kind === filter;
   };
   const itemText = (it) => (typeof it === 'string' ? PX.displayPath(it)
@@ -25,6 +26,7 @@
   const entryInnerHit = (e, q) => {
     if (!q) return false;
     return (e.items || []).some((it) => itemText(it).toLowerCase().includes(q))
+      || (e.details?.unconfirmed || []).some((p) => PX.displayPath(p).toLowerCase().includes(q))
       || (e.failures || []).some((f) => ((f.title || '') + ' ' + PX.displayPath(f.path || '') + ' ' + (f.reason || '')).toLowerCase().includes(q))
       || ((e.details && e.details.content_files) || []).some((p) => PX.displayPath(p).toLowerCase().includes(q));
   };
@@ -72,14 +74,14 @@
     return h('div', JSON.stringify(it));
   }
 
-  const nuked = (e) => (e.details && e.details.permanent_bytes) || 0;
-  const nukedCount = (e) => ((e.details && e.details.permanent) || []).length;
+  const nukedCount = (e) => e.details?.permanent_count || e.details?.permanent?.length || 0;
+  const pendingCount = (e) => e.details?.unconfirmed_count || e.details?.unconfirmed?.length || 0;
 
   // what PanXu has done so far: freed space (and how much of it still sits in the Recycle Bin), what can be undone
   function overview(c) {
     const freed = rows.reduce((s, e) => s + PX.historyReleased(e), 0);
     // what Windows deleted for good during a 「移到回收站」 (too large for the bin) is not in the bin
-    const inBin = rows.filter((e) => e.kind === 'recycle').reduce((s, e) => s + (e.freed || 0) - nuked(e), 0);
+    const inBin = rows.reduce((s, e) => s + PX.historyBinned(e), 0);
     const undo = rows.filter((e) => e.revert && !(e.followup && e.followup.reverted)).length;
     const first = rows.reduce((t, e) => Math.min(t, e.time), Infinity);
     const tiles = c.appendChild(h('div.tiles'));
@@ -112,11 +114,21 @@
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '操作记录'), h('div.sub', '盘序做过的每一次修改都记在这里 · 点击记录查看明细')),
       h('div.actions', h('button.btn', { type: 'button', onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站'))));
     if (rows === null) { c.appendChild(PX.progressBar(null)); return; }
-    if (!rows.length) { c.appendChild(PX.empty('还没有任何操作', '清理、删除或修改开机项目后，会在这里留下记录。')); return; }
+    if (!rows.length) {
+      c.appendChild(PX.toolIntro('history', '还没有操作记录', '清理、移动文件或修改启动设置后，可以在这里核对处理结果和跳过原因。',
+        [['找回文件', '移入回收站的文件可在 Windows 回收站中还原。永久删除或清空回收站后，盘序无法恢复。'],
+          ['撤销设置', '支持撤销的启动项和服务会在记录中提供恢复入口。']],
+        PX.helpButton('误删', '查看恢复建议')));
+      return;
+    }
     const q = histSearch.query.trim().toLowerCase();
     if (!q && !filter) overview(c);
-    c.appendChild(h('div.chips', { style: { marginBottom: '12px' } }, FILTERS.map(([v, label]) =>
-      h('button.chip' + (filter === v ? '.on' : ''), { type: 'button', onclick: () => { filter = v; draw(true); } }, label))));
+    const uncertain = rows.filter((e) => pendingCount(e) > 0).length;
+    const filters = uncertain || filter === 'pending-bin'
+      ? [...FILTERS, ['pending-bin', `还原待核实 ${uncertain}`]] : FILTERS;
+    c.appendChild(h('div.chips', { style: { marginBottom: '12px' } }, filters.map(([v, label]) =>
+      h('button.chip' + (filter === v ? '.on' : ''), { type: 'button', 'aria-pressed': String(filter === v),
+        onclick: () => { filter = v; draw(); } }, label))));
     c.appendChild(h('div.list-tools',
       rows.length > 1 ? PX.sortBar(SORT, sort, (s) => { sort = s; draw(true); }) : h('span'),
       h('div.list-tools-right', histSearch.box())));
@@ -132,8 +144,10 @@
       const [label, kind] = KIND[e.kind] || [e.kind, ''];
       const reverted = e.followup && e.followup.reverted;
       const action = e.revert && !reverted ? h('button.btn.small', { type: 'button', onclick: (ev) => { ev.stopPropagation(); revert(e); } }, '撤销')
-        : reverted ? PX.tag('已撤销') : e.kind === 'recycle' ? (nukedCount(e) ? PX.tag(`${nukedCount(e)} 项已直接删除`, 'warn', 'warn')
-          : h('span.small.muted', '曾移入回收站')) : h('span');
+        : reverted ? PX.tag('已撤销') : e.kind === 'recycle' && !e.state
+          ? pendingCount(e) ? PX.tag(`${pendingCount(e)} 项待核实`, 'warn', 'warn')
+            : nukedCount(e) ? PX.tag(`${nukedCount(e)} 项已直接删除`, 'warn', 'warn')
+              : h('span.small.muted', e.item_count || e.items?.length ? '曾移入回收站' : '未移入回收站') : h('span');
       const u = e.kind === 'ai' && e.details && e.details.usage;
       const usedTokens = u ? (u.input_tokens || 0) + (u.output_tokens || 0) : 0;
       const usage = u ? `${u.requests} 次请求` + (usedTokens ? `，消耗约 ${fmt.count(usedTokens)} 模型额度` : '') : '';
@@ -153,8 +167,18 @@
         PX.icon('chev', 'row-chev')));
       if (isOpen) {
         const d = list.appendChild(h('div.hist-detail'));
+        const listed = new Set(e.details?.unconfirmed || []);
+        if (pendingCount(e)) {
+          d.appendChild(PX.notice(PX.binCaution, 'warn'));
+          const size = fmt.bytes(e.details.unconfirmed_bytes || 0);
+          d.appendChild(h('b', `当时未核实 ${pendingCount(e)} 项 · ${size}`));
+          for (const p of listed) d.appendChild(pathLine(p, '还原状态待核实'));
+          if (pendingCount(e) > listed.size) d.appendChild(h('div.small.muted', '只列出前 200 项。'));
+        }
         if (e.state) d.appendChild(h('div', { style: { fontWeight: 600, color: 'var(--ink)' } }, '原计划处理的：'));
-        for (const it of (e.items || []).slice(0, 200)) d.appendChild(itemLine(it));
+        const rest = (e.items || []).slice(0, 200).filter((it) => !listed.has(it));
+        if (listed.size && rest.length) d.appendChild(h('b', '同次处理的其他项目'));
+        for (const it of rest) d.appendChild(itemLine(it));
         if (e.item_count > 200) d.appendChild(h('div', `另有 ${e.item_count - 200} 项`));
         if ((e.failures || []).length) {
           d.appendChild(h('div', { style: { marginTop: '8px', fontWeight: 600, color: 'var(--ink)' } }, '没有完成的项目'));

@@ -13,7 +13,7 @@
     const [tag, ...classes] = spec.split('.');
     const el = document.createElement(tag || 'div');
     if (classes.length) el.className = classes.join(' ');
-    if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) {
+    if (attrs != null && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) {
       children.unshift(attrs);
       attrs = null;
     }
@@ -48,6 +48,12 @@
 
   // --- icons (static, trusted markup) ---
   const P = {
+    mark: '<rect width="24" height="24" rx="6" fill="#315be0" stroke="none"/><path d="M5.5 6.6h13m-13 5.4H16M5.5 17.4H12" stroke="white" stroke-width="2.6"/>',
+    scan: '<path d="M3 8V5q0-2 2-2h3m8 0h3q2 0 2 2v3m0 8v3q0 2-2 2h-3m-8 0H5q-2 0-2-2v-3M3 12h18"/>',
+    arrow: '<path d="M4 12h16m-6-6 6 6-6 6"/>',
+    sliders: '<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
+    bulb: '<path d="M9 18h6m-5 3h4M9 15c0-2-3.5-3-3.5-6.5a6.5 6.5 0 0 1 13 0C18.5 12 15 13 15 15"/>',
+    windows: '<path fill="currentColor" stroke="none" d="M3 3h8v8H3zm10 0h8v8h-8zM3 13h8v8H3zm10 0h8v8h-8z"/>',
     home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>',
     broom: '<path d="M14 4l6 6M12.5 5.5l6 6-4 4-6-6zM8.5 9.5 4 14c-1 1-1 3 0 4l2 2c1 1 3 1 4 0l4.5-4.5"/><path d="M6 15l3 3"/>',
     map: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18M12 12h9M3 9h9M16 12v9"/>',
@@ -145,6 +151,9 @@
   // or a later recorded empty operation, never both a move and its empty.
   PX.historyReleased = (entry) => entry.kind === 'recycle'
     ? Math.max(0, entry.details?.permanent_bytes || 0) : Math.max(0, entry.freed || 0);
+  PX.historyBinned = (entry) => entry.kind !== 'recycle' || entry.state ? 0
+    : Math.max(0, (entry.freed || 0) - PX.historyReleased(entry) - (entry.details?.unconfirmed_bytes || 0));
+  PX.binCaution = '文件已离开原位置，尚未确认是否进入回收站。请先打开回收站核对，暂勿清空。这部分不计入释放量。';
   PX.recycleSummary = function (bin) {
     if (!bin) return '';
     const head = `回收站原估算 ${PX.fmt.bytes(bin.estimate)}`;
@@ -158,15 +167,461 @@
   };
   // Duplicate groups match by content length; individual copies can occupy different amounts of disk space.
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
+  PX.manualFile = (f) => !!(f.blocked || f.manual_only || f.manual_reason || f.account || f.disk_image
+    || f.place || f.refs?.count || f.refs?.complete === false || (f.dup_files && PX.acrossDrives({ files: f.dup_files })));
+  PX.fileRiskNote = (file) => {
+    if (!file) return '';
+    if (file.blocked) return '此项受保护，请勿自行删除。';
+    if (file.place === 'program') return '程序可能从此路径加载这份文件。内容一样也要保留，建议通过所属程序管理。';
+    if (file.refs?.count) return '已找到同名引用。请保留并在原工程中确认实际依赖。';
+    if (file.refs?.complete === false) return '工程引用未完整核实。请先保留，未发现同名引用也不能排除动态加载。';
+    if (file.manual_reason) return file.manual_reason;
+    if (file.place) return '工程或构建过程可能依赖这份文件，建议先在原工程中确认。';
+    if (file.disk_image || file.account || file.manual_only) return '请单独核对用途和备份，暂时保留。';
+    return '';
+  };
+  // Software updates and project rebuilds can remove managed copies. Keep an independent original.
+  PX.bulkCopies = (copies, keepMode, byAI = false) => {
+    const loose = copies.filter((f) => !PX.manualFile(f) && !['keep', 'careful'].includes(f.ai?.verdict));
+    if (!loose.length || PX.acrossDrives({ files: copies })) return [];
+    const candidates = byAI ? loose.filter((f) => f.ai?.verdict === 'delete') : loose;
+    const proposed = new Set(candidates);
+    const retained = copies.some((f) => !proposed.has(f) && !PX.manualFile(f));
+    if (retained || !candidates.length) return candidates;
+    const keep = candidates.reduce((a, b) => keepMode === 'shortest' ? (b.path.length < a.path.length ? b : a)
+      : keepMode === 'newest' ? (b.mtime > a.mtime ? b : a) : (b.mtime < a.mtime ? b : a));
+    return candidates.filter((f) => f !== keep);
+  };
+  // Skip whole groups with explicit choices so a shortcut never replaces the user's keepers.
+  PX.suggestCopies = (groups, selected, mode, byAI = false) => groups
+    .filter((g) => !g.files.some((f) => selected.has(f.path)))
+    .flatMap((g) => PX.bulkCopies(g.files, mode, byAI));
+  // Notes and AI advice can mention a different filename. Keep the search and review scope tied to the file itself.
+  PX.matchesFilePath = (file, q) => !q || [file.name, PX.displayPath(file.path)]
+    .some((text) => text && text.toLowerCase().includes(q.replaceAll('/', '\\').toLowerCase()));
+  PX.duplicateReviewGroups = (displayed) => displayed.filter((g) => g.files.some((f) => f.place)
+    && g.files.some((f) => !f.ai) && g.files.every((f) => !f.blocked && !f.account));
+  PX.reviewableFindings = (findings) => findings.filter((f) => f.kind !== 'empty_folders')
+    .map((f) => ({ id: f.id, files: f.files.filter((x) => !x.blocked && !x.account) })).filter((f) => f.files.length);
+  // A narrower scan can omit a keeper or reveal a new reason to retain a copy.
+  // Only carry a decision across the same content, members and protection context.
+  PX.reconcileCopies = (before, after, selected) => {
+    if (!before || !after || !selected.size) return 0;
+    const previous = new Map();
+    for (const g of before.groups) for (const f of g.files) if (selected.has(f.path)) previous.set(f.path, g);
+    let cleared = 0;
+    for (const g of after.groups) {
+      const members = new Map(g.files.map((f) => [f.path, f]));
+      const sameContext = (a, b) => !!b && (a.place || '') === (b.place || '')
+        && (a.manual_reason || '') === (b.manual_reason || '') && !!a.blocked === !!b.blocked
+        && !!a.account === !!b.account && !!a.refs?.count === !!b.refs?.count
+        && (a.refs?.complete === false) === (b.refs?.complete === false);
+      const checked = new Map();
+      for (const f of g.files) {
+        const old = previous.get(f.path);
+        if (!old) continue;
+        if (!checked.has(old)) checked.set(old, !!g.content_id && g.content_id === old.content_id
+          && members.size === old.files.length && old.files.every((x) => sameContext(x, members.get(x.path))));
+        if ((f.blocked || !checked.get(old)) && selected.delete(f.path)) cleared++;
+        previous.delete(f.path);
+      }
+    }
+    for (const path of previous.keys()) if (selected.delete(path)) cleared++;
+    return cleared;
+  };
+  PX.actionableFolders = (suggestions, selected) => suggestions.filter((s) =>
+    !s.blocked && !s.expanded && ['clean', 'review'].includes(s.verdict) && selected.has(s.path));
+  PX.hiddenPicks = (n, show) => n ? h('button.text-link.hidden-selection', { type: 'button', onclick: show },
+    `其中 ${n} 项未显示，查看已选`) : null;
+  PX.bulkPlanItem = (it) => !PX.manualFile(it) && !it.review_changed
+    && (!!it.eligible || (it.personal === true && it.action === 'recycle')) && ['delete', 'recycle'].includes(it.action);
+  PX.manualSelectionTag = (item, checked) => {
+    const text = checked ? (item.review_changed ? '范围更新 · 已手选' : '已手选')
+      : item.review_changed ? '范围已变，请核对' : '需单独选择';
+    return PX.tag(text, checked ? 'info' : 'warn');
+  };
+  // An inaccessible location is not an empty one. Only candidates which can be
+  // selected now count towards the estimate, even when other rows have sizes.
+  PX.junkStatus = (rule, result, admin) => {
+    const r = result || {};
+    const locked = rule.admin && !admin;
+    let reason = '';
+    if (r.scope_blocked) reason = r.error || '已排除';
+    else if (locked) reason = '需要管理员权限';
+    else if (r.available && r.running?.length) reason = '请先关闭 ' + rule.name;
+    else if (r.blocked) reason = r.blocked;
+    else if (!r.available) {
+      if (r.held?.length || r.busy_files) reason = '正在使用或无法确认占用';
+      else if (r.needs_admin) reason = '需要管理员权限';
+      else if (r.error || r.unreadable) reason = r.error || '部分位置无法读取';
+    }
+    const visible = !!result && (!!reason || !!r.available);
+    const ready = visible && !reason && !!r.available;
+    return { visible, reason, ready, bulk: ready && !!r.eligible && !r.review_changed,
+      unknown: ready && (rule.id === 'component_store' || !Number.isFinite(r.size)) };
+  };
   PX.duplicateWaste = (group) => group.files.slice(1).reduce((sum, file) => sum + PX.copySize(file, group.size), 0);
+  // The original groups explain a recommendation. The filter bar reflects today's shared selection.
+  PX.planFilter = (it, chosen) => {
+    if (it.status !== 'pending') return null;
+    if (it.blocked) return 'blocked';
+    if (it.group === 'info') return 'info';
+    return chosen && !['none', 'uninstall'].includes(it.action) ? 'selected' : 'review';
+  };
+  PX.planImpact = (items) => {
+    const totals = { direct: 0, directCount: 0, unmeasured: 0, bin: 0, binCount: 0, changes: 0 };
+    for (const it of items || []) {
+      if (it.blocked || (it.status && it.status !== 'pending')) continue;
+      if (it.action === 'delete') {
+        totals.directCount++;
+        if (it.rule === 'component_store' || !Number.isFinite(it.size)) totals.unmeasured++;
+        else totals.direct += it.size;
+      } else if (it.action === 'recycle') {
+        totals.bin += it.size || 0;
+        totals.binCount++;
+      } else if (it.action === 'disable' || it.action === 'service') totals.changes++;
+    }
+    return totals;
+  };
+  PX.directEstimate = (totals) => totals.unmeasured
+    ? totals.direct ? PX.fmt.bytes(totals.direct) + ' + 未知' : '无法估算'
+    : PX.fmt.bytes(totals.direct);
+  PX.completedImpact = (result) => {
+    const freed = (result.deleted?.bytes || 0) + (result.permanent?.bytes || 0);
+    const bin = result.recycled?.bytes || 0;
+    const issues = (result.failures?.length || 0) + (result.skipped?.length || 0);
+    const parts = [issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
+    if (freed) parts.push('直接释放 ' + PX.fmt.bytes(freed));
+    if (bin || result.recycled?.count) parts.push(`移入回收站 ${PX.fmt.bytes(bin)}（尚未释放）`);
+    if (result.unconfirmed?.count) parts.push(`${result.unconfirmed.count} 项还原状态待核实`);
+    return parts.join(' · ');
+  };
+  // Keep classification separate from deletion eligibility. A mixed group can still have two loose copies.
+  PX.duplicateKind = (group) => {
+    const files = group.files;
+    if (files.some((f) => f.blocked || f.account)) return 'caution';
+    if (files.every((f) => f.place === 'build')) return 'build';
+    if (files.some((f) => (!f.place && PX.manualFile(f)) || f.manual_reason)) return 'caution';
+    const managed = files.filter((f) => f.place);
+    if (!managed.length) return 'loose';
+    if (managed.length < files.length) return 'mixed';
+    return managed.every((f) => f.place === 'program') ? 'program' : 'project';
+  };
+  const driveOfCopy = (f) => PX.displayPath(f.path).replaceAll('/', '\\').match(/^(?:[a-z]:|\\\\[^\\]+\\[^\\]+)/i)?.[0].toLowerCase();
+  PX.acrossDrives = (group) => new Set(group.files.map(driveOfCopy).filter(Boolean)).size > 1;
+  // Two duplicates can share a folder or have identical filenames. Use just enough
+  // of each path to distinguish the two sides, leaving full paths in the detail.
+  PX.copyPlanNote = (it) => {
+    const keep = it.keeps || (it.keep ? [it.keep] : []);
+    const move = it.paths || [];
+    if (!keep.length || !move.length || (it.status && it.status !== 'pending')) return it.why || '';
+    const all = [...keep, ...move].map((p) => PX.displayPath(p).replaceAll('/', '\\').split('\\'));
+    const folded = all.map((names) => names.map((part) => part.toLowerCase()));
+    const describe = (i, count) => {
+      const names = all[i];
+      let n = 1;
+      for (let j = 0; j < folded.length; j++) {
+        if (j === i) continue;
+        let depth = 1;
+        while (depth < names.length && folded[i].at(-depth) === folded[j].at(-depth)) depth++;
+        n = Math.max(n, depth);
+      }
+      return '「' + names.slice(-n).join('\\') + '」' + (count > 1 ? `等 ${PX.fmt.count(count)} 份` : '');
+    };
+    const note = `保留${describe(0, keep.length)}，确认后移走${describe(keep.length, move.length)}`;
+    return note.length <= 96 ? note : `保留 ${PX.fmt.count(keep.length)} 份，确认后移走 ${PX.fmt.count(move.length)} 份。展开核对完整路径。`;
+  };
+  // Keep the local evidence beside the exact paths in the final confirmation,
+  // even if the user has changed the search or collapsed the group.
+  PX.copyWarnings = (copies, chosen) => {
+    const reasons = new Map();
+    const across = PX.acrossDrives({ files: copies });
+    const loose = copies.filter((f) => !PX.manualFile(f));
+    const last = loose.length && loose.every((f) => chosen.has(f.path)) && copies.some((f) => !chosen.has(f.path));
+    for (const f of copies) {
+      if (!chosen.has(f.path)) continue;
+      const why = f.manual_reason || (f.refs?.count ? '有工程文件提到这个名称，建议保留。'
+        : f.refs?.complete === false ? '工程引用没有查完，请先保留。'
+          : f.place === 'program' ? '程序可能依赖这个位置的副本。'
+            : f.place === 'build' ? '属于构建输出，建议通过工程工具清理。'
+              : f.place ? '请先核对素材来源和工程依赖。'
+                : last ? '这组将不再保留独立的普通副本。' : '');
+      const message = [why, across ? '同组文件分布在不同磁盘，请确认备份用途。' : ''].filter(Boolean).join(' ');
+      if (message) reasons.set(f.path, message);
+    }
+    return reasons;
+  };
+  PX.duplicateBuckets = (groups, selected) => {
+    const out = { all: groups, loose: [], mixed: [], project: [], program: [], build: [], caution: [],
+      cross: [], continued: [], refs: [], selected: [] };
+    for (const g of groups) {
+      out[PX.duplicateKind(g)].push(g);
+      if (PX.acrossDrives(g)) out.cross.push(g);
+      if (g.continued) out.continued.push(g);
+      if (g.files.some((f) => f.refs?.complete === false)) out.refs.push(g);
+      if (g.files.some((f) => !f.blocked && selected.has(f.path))) out.selected.push(g);
+    }
+    return out;
+  };
+  PX.duplicatePageCopies = (files, query, selected, selectedOnly) => {
+    // Keep search hits and selected copies first. When a long group is collapsed,
+    // show representatives of other drives before more copies on the same drive.
+    const rank = (f) => (query && PX.matchesFilePath(f, query) ? 2 : 0)
+      + (selectedOnly && !f.blocked && selected.has(f.path) ? 1 : 0);
+    const ordered = query || selectedOnly ? [...files].sort((a, b) => rank(b) - rank(a)) : files;
+    if (ordered.length <= PX.duplicatePreviewSize) return ordered;
+    const seen = new Set(), first = [], rest = [];
+    for (const f of ordered) {
+      const key = driveOfCopy(f);
+      if (!seen.has(key) || rank(f)) first.push(f);
+      else rest.push(f);
+      seen.add(key);
+    }
+    return first.concat(rest);
+  };
+  PX.duplicatePreviewSize = 6;
+  // The denominator is the candidate list. Reaching a read limit is not 100%.
+  PX.comparisonRatio = (stats) => {
+    const n = stats?.candidates, done = stats?.checked_files;
+    if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(done) || done < 0 || done > n) return null;
+    const pct = 100 * done / n;
+    return { fraction: done / n, text: pct > 0 && pct < 1 ? '<1%' : `${Math.floor(pct)}%` };
+  };
+  PX.comparisonDial = (stats) => {
+    const value = PX.comparisonRatio(stats);
+    if (!value) return PX.icon('copy');
+    const detail = `已核对 ${PX.fmt.count(stats.checked_files)} / ${PX.fmt.count(stats.candidates)} 个候选文件`;
+    return h('span.check-dial' + (value.fraction === 1 ? '.full' : ''), { title: detail, role: 'img',
+      'aria-label': detail, style: { '--ratio': String(value.fraction) } }, h('b.num', value.text));
+  };
+  const ISSUE_PHASE = { directory: '列出目录', entry: '读取属性', identity: '核对文件信息', sample: '抽样比对', full: '完整比对' };
+  const ISSUE_CAUSE = {
+    denied: ['拒绝访问', '保留目录权限。若为软件的保护目录，无需处理。'],
+    busy: ['正在占用', '先保存工作，正常退出相关应用后再查。'],
+    missing: ['位置已不存在', '文件可能已移动或临时文件已被清理。'],
+    mtime: ['修改时间不一致', '可能仍在写入，或目录记录尚未更新。文件大小相同也会跳过。'],
+    size: ['文件大小变化', '等待写入完成后再查。'],
+    protected: ['受保护或离线', '可能经过链接、未下载到本地或无法确认位置。请保留。'],
+    replaced: ['原文件已被替换', '路径相同，但文件标识变了。下次查找会重新核对。'],
+    unreadable: ['未能读完', '无法确认内容相同，建议先保留。'],
+  };
+  PX.readIssues = (stats) => Object.entries(stats?.read_issue_counts || {}).flatMap(([key, n]) => {
+    const [stage, code] = key.split(':');
+    if (!Object.hasOwn(ISSUE_PHASE, stage) || !Object.hasOwn(ISSUE_CAUSE, code) || !Number.isInteger(n) || n < 1) return [];
+    const [label, help] = ISSUE_CAUSE[code];
+    return [{ stage, phase: ISSUE_PHASE[stage], code, label, help, n, inBatch: ['sample', 'full'].includes(stage) }];
+  }).sort((a, b) => b.n - a.n);
+  PX.readIssueTotals = (stats) => {
+    const rows = PX.readIssues(stats);
+    if (!rows.length || rows.reduce((sum, r) => sum + r.n, 0) !== stats.read_errors) return null;
+    const count = (condition) => rows.reduce((sum, r) => sum + (condition(r) ? r.n : 0), 0);
+    return { before: count((r) => !r.inBatch), during: count((r) => r.inBatch),
+      changed: count((r) => r.inBatch && ['size', 'replaced', 'mtime', 'missing'].includes(r.code)) };
+  };
+  PX.protectedBuildNote = (stats) => {
+    const builds = stats?.managed_build_counts;
+    const count = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
+    const unity = count(builds?.unity), rust = count(builds?.cargo) + count(builds?.external_cargo);
+    return [unity && `${PX.fmt.count(unity)} 个 Unity 工程缓存`, rust && `${PX.fmt.count(rust)} 个 Rust 构建目录`].filter(Boolean).join('、');
+  };
+  PX.reviewLocations = (groups) => {
+    const locations = new Map();
+    for (const group of groups) for (const f of group.files) {
+      if (!f.place_root || f.refs?.complete !== false) continue;
+      const id = f.ref_key || f.place_root.toLowerCase();
+      if (!locations.has(id)) locations.set(id, { root: f.place_root, key: f.ref_key, files: [], issues: new Set(), exclusions: new Set() });
+      const row = locations.get(id);
+      row.files.push(f);
+      if (!row.file && PX.canReviewRefs(f)) row.file = f;
+      if (!row.largeFile && PX.canReviewLarge(f)) row.largeFile = f;
+      for (const reason of f.refs.issues || []) row.issues.add(reason);
+      for (const code of f.refs.exclusions || []) row.exclusions.add(code);
+    }
+    return [...locations.values()].sort((a, b) => Number(!!b.file) - Number(!!a.file) || b.files.length - a.files.length);
+  };
+  // An unfinished report can outlive the only resumable cursor when a different batch starts.
+  PX.referenceAction = (report, resumable) => report?.finished ? 'report' : resumable ? 'resume' : report ? 'restart' : 'start';
+  PX.duplicateSkips = (stats) => {
+    const n = stats?.read_errors, k = stats?.candidate_errors;
+    if (!n) return '';
+    const count = PX.fmt.count;
+    if (n === k) return `查重跳过 ${count(k)} 个候选`;
+    return `查重跳过 ${count(n)} 处` + (k > 0 && k < n ? `（含 ${count(k)} 个候选）` : '');
+  };
+  PX.duplicateCoverage = (stats, showPending = true) => {
+    if (!Number.isFinite(stats?.checked_files)) return '';
+    const count = PX.fmt.count;
+    return [`同大小候选 ${count(stats.candidates)} 个`, `已核对 ${count(stats.checked_files)} 个`,
+      showPending && stats.deferred_files ? `待比对 ${count(stats.deferred_files)} 个` : '',
+      stats.candidate_errors ? `${count(stats.candidate_errors)} 个已变化或无法读取` : ''].filter(Boolean).join(' · ');
+  };
+  PX.duplicateAdditions = (stats) => {
+    if (!Number.isFinite(stats?.added_groups)) return '';
+    const last = stats.added_groups, total = stats.supplemental_groups;
+    return Number.isFinite(total) && total !== last
+      ? `续查累计新增 ${PX.fmt.count(total)} 组，本轮新增 ${PX.fmt.count(last)} 组`
+      : `续查新增 ${PX.fmt.count(last)} 组`;
+  };
+  PX.duplicateLimits = (stats) => {
+    if (!stats) return '';
+    const parts = [];
+    const counted = Number.isFinite(stats.checked_files);
+    if (stats.file_limit_reached) parts.push(`达到 ${PX.fmt.count(stats.file_limit)} 个文件的上限`);
+    if (stats.paused && stats.deferred_files) parts.push('已暂停');
+    else if (stats.timed_out) parts.push('本轮内容比对时间已用完');
+    if (stats.deferred_files) {
+      const cap = stats.hash_limit && !stats.paused && !stats.timed_out ? `首轮读取上限 ${PX.fmt.bytes(stats.hash_limit)}` : '';
+      if (!counted) parts.push(`${cap && cap + '，'}${PX.fmt.count(stats.deferred_files)} 个候选文件暂未完成比对`);
+      else if (cap) parts.push(cap);
+    }
+    if (stats.truncated && !parts.length) parts.push('部分内容未比对');
+    const other = (stats.read_errors || 0) - (counted ? stats.candidate_errors || 0 : 0);
+    if (other > 0) {
+      const rows = PX.readIssues(stats).filter((r) => !counted || !r.inBatch);
+      parts.push(rows.length && rows.reduce((a, r) => a + r.n, 0) === other
+        ? rows.map((r) => `${r.phase}时${r.label} ${PX.fmt.count(r.n)} 处`).join('、')
+        : `${PX.fmt.count(other)} 处无法读取或文件已变化`);
+    }
+    return parts.join(' · ');
+  };
+  PX.referenceProgress = (stats) => {
+    const total = stats?.reference_locations, initial = stats?.reference_completed;
+    if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(initial) || initial < 0 || initial > total) return null;
+    const review = stats.superseded ? null : PX.dupReferences?.progress(stats.scan_id);
+    const done = Math.min(total, initial + (review?.complete || 0));
+    return { done, total, reviewed: !!review, partial: review?.partial || 0, waiting: review?.waiting || 0 };
+  };
   PX.referenceNote = (stats) => {
     if (stats?.references_complete !== false) return '';
-    if (!stats.reference_locations || !Number.isInteger(stats.reference_completed)) return '部分工程引用未核对完';
-    return `工程引用已完整核对 ${PX.fmt.count(stats.reference_completed)} / ${PX.fmt.count(stats.reference_locations)} 个位置`;
+    const current = PX.referenceProgress(stats);
+    if (!current) return '部分工程引用未核对完';
+    const scope = current.reviewed ? '工程引用补查后' : '查重时的工程引用检查';
+    const more = current.waiting ? `，${PX.fmt.count(current.waiting)} 个可继续` : current.partial ? `，${PX.fmt.count(current.partial)} 个有跳过项` : '';
+    return `${scope}完成了 ${PX.fmt.count(current.done)} / ${PX.fmt.count(current.total)} 个位置${more}`;
+  };
+  const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
+    excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
+    offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MiB，未检查较大文本',
+    oversized: '有文件超过 16 MiB，已跳过',
+    location_limit: '达到单个位置的读取上限' };
+  const boundaries = { excluded_path: '排除范围', dot_path: '点号开头的文件或目录', managed_path: '工具或应用管理的位置',
+    protected_path: '系统或账户保护', practice: '演练目录', protected_copy: '受保护的副本' };
+  const boundaryCodes = (refs) => [...new Set(refs?.exclusions || [])].filter((key) => Object.hasOwn(boundaries, key));
+  PX.referenceGaps = (refs) => {
+    const reasons = boundaryCodes(refs);
+    return [...(refs?.issues || [])].map((code) => code === 'excluded' && reasons.length
+      ? '跳过了' + reasons.map((why) => boundaries[why]).join('、') : REF_GAPS[code]).filter(Boolean).join('、');
+  };
+  PX.referenceBoundaryHint = (code) => ({
+    dot_path: '这类文件可能是隐藏配置或本地凭据。补查会继续跳过它们，请在工程工具中核对后再决定。',
+    managed_path: '这些目录由工具或应用管理。重新补查仍会跳过，建议在对应软件中核对用途。',
+    protected_path: '操作系统和账户保护仍然有效。请保留相关副本，管理员权限也不会取消这些限制。',
+    practice: '演练数据不参与正式检查，不必为了这些目录反复补查。',
+    protected_copy: '部分副本受保护，本轮不会读取。请保留这些副本。',
+    excluded_path: '位于排除范围内，重复补查仍会跳过。可在「设置 → 排除目录」查看自己的排除列表。',
+    changed: '请先等下载、编译或同步结束，再重新查找该工程。',
+    offline: '不自动下载云端文件。如需检查，请先在对应服务中确认文件已在本机可用。',
+    link: '不会沿链接进入其他位置。请先确认链接实际指向哪里。',
+    unreadable: '文件可能正被使用，或盘序没有访问权限。请保留副本，等原因消除后再查。',
+    oversized: '超过 16 MiB 的文本不在补查范围内。如有需要，请在工程工具中查找引用。',
+    large: '可单独补查 2 到 16 MiB 的文本。盘序会保留已经找到的线索。',
+  })[code];
+  PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
+    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'changed', 'unreadable'].includes(code)));
+  PX.canReviewLarge = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
+    && f.refs.inventory && f.refs.issues?.includes('large') && !PX.canReviewRefs(f));
+  const gapLabels = { ...boundaries, excluded: '受保护或已排除', large: '超过 2 MiB', oversized: '超过 16 MiB', link: '链接', offline: '云端或特殊文件',
+    unreadable: '读取失败', changed: '文件已变化', unavailable: '位置不可用', unknown: '其他限制' };
+  // Count locations, not copies. Use the last report instead of repeating an old time limit.
+  PX.referenceReview = (rows, reports = new Map(), unavailable = new Set(), resumeKeys = []) => {
+    const ready = [], resuming = [], skipped = [], larger = [], causes = new Map(), cursor = new Set(resumeKeys);
+    let complete = 0;
+    for (const r of rows) {
+      const report = reports.get(r.key);
+      if (report?.complete) { complete++; continue; }
+      const allowed = !unavailable.has(r.key) && (r.file || r.largeFile);
+      if (allowed && cursor.has(r.key) && !report?.finished) {
+        resuming.push(r);
+        continue;
+      }
+      if (allowed && r.file && !report?.finished && !report?.large_only) {
+        ready.push(r);
+        continue;
+      }
+      skipped.push(r);
+      const issues = report ? Object.values(report.copies).flatMap((c) => c.issues || []) : [...r.issues];
+      if (allowed && (report ? report.large_only ? !report.finished : report.finished && issues.includes('large')
+        : r.largeFile)) larger.push(r);
+      if (report?.omitted) issues.push('excluded');
+      const codes = new Set(unavailable.has(r.key) ? ['unavailable'] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
+      if (codes.has('excluded')) {
+        const reasons = report ? [...new Set(Object.values(report.copies).flatMap(boundaryCodes))] : boundaryCodes(r);
+        if (reasons.length) {
+          codes.delete('excluded');
+          for (const code of reasons) codes.add(code);
+        }
+      }
+      if (!codes.size) codes.add('unknown');
+      for (const code of codes) {
+        if (!causes.has(code)) causes.set(code, { code, label: gapLabels[code], rows: [] });
+        causes.get(code).rows.push(r);
+      }
+    }
+    const hint = resuming.length ? `${PX.fmt.count(resuming.length)} 个位置可继续`
+      : ready.length ? `${PX.fmt.count(ready.length)} 个位置可补查`
+        : larger.length ? `${PX.fmt.count(larger.length)} 个位置可另查较大文本`
+          : skipped.length ? `${PX.fmt.count(skipped.length)} 个位置有跳过项 · 查看原因`
+            : complete ? '已补查限定范围 · 查看报告' : '本次没有可补查的位置';
+    return { ready, resuming, skipped, larger, complete, hint, causes: [...causes.values()].sort((a, b) => b.rows.length - a.rows.length) };
+  };
+  PX.referenceBreakdown = (stats, review) => {
+    const listed = review.complete + review.ready.length + review.resuming.length + review.skipped.length;
+    const initial = stats?.reference_completed;
+    const full = Number.isSafeInteger(initial) && initial >= 0 && listed + initial === stats.reference_locations;
+    const counts = [
+      ['checked', '查完', review.complete + (full ? initial : 0)], ['waiting', '可继续', review.resuming.length],
+      ['ready', '待补查', review.ready.length], ['skipped', '有跳过项', review.skipped.length],
+    ].filter(([, , n]) => n);
+    return { counts, total: full ? stats.reference_locations : listed, full };
+  };
+  PX.filterReferenceRows = (rows, ready, query) => {
+    const key = String(query || '').trim().toLowerCase().replaceAll('/', '\\');
+    const shown = key ? rows.filter((r) => r.root.toLowerCase().replaceAll('/', '\\').includes(key)) : rows;
+    const allowed = new Set(ready);
+    return { shown, actionable: shown.filter((row) => allowed.has(row)) };
+  };
+  // A single large project can outlast hundreds of small ones. Show measured
+  // progress for this run, including work on folders with no eligible text.
+  PX.referencePace = (started) => {
+    const history = [];
+    return (p, now) => {
+      const elapsed = Math.max(0, Math.floor((now - started) / 1000));
+      const time = elapsed < 3600 ? PX.fmt.clock(elapsed)
+        : `${Math.floor(elapsed / 3600)}:${PX.fmt.clock(elapsed % 3600).padStart(5, '0')}`;
+      const files = p.searched || 0, steps = p.steps || 0;
+      if (history.length && (files < history.at(-1).files || steps < history.at(-1).steps)) history.length = 0;
+      if (!history.length || elapsed !== history.at(-1).elapsed) history.push({ elapsed, files, steps });
+      while (history.length > 1 && history[1].elapsed <= elapsed - 15) history.shift();
+      const first = history[0], span = elapsed - first.elapsed;
+      let recent = '';
+      if (span >= 2) {
+        if (files > first.files) recent = `近 ${span} 秒新查阅 ${PX.fmt.count(files - first.files)} 个文件`;
+        else if (steps > first.steps) recent = `近 ${span} 秒新检查 ${PX.fmt.count(steps - first.steps)} 个目录或文件`;
+        else if (span >= 15) recent = `近 ${span} 秒暂无新计数，等待本机读取`;
+      }
+      return [`本次用时 ${time}`, recent].filter(Boolean).join(' · ');
+    };
   };
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
-  PX.duplicateProgress = (p, previous = 0) => {
+  PX.duplicateProgress = (p, previous = 0, resuming = false) => {
     const count = PX.fmt.count, part = p.total ? Math.min(1, (p.done || 0) / p.total) : 0;
+    if (resuming && p.phase === 'refs') return { references: true,
+      text: `已核对 ${count(p.done || 0)} / ${count(p.total || 0)} 个位置 · 已查阅 ${count(p.searched || 0)} 个文件`,
+      fraction: p.total ? part : null };
+    if (resuming) return p.total_files ? {
+      text: `本轮已检查 ${count(p.completed_files || 0)} / ${count(p.total_files)} 个候选 · 新确认 ${count(p.confirmed || 0)} 组 · 已读 ${PX.fmt.bytes(p.bytes_done || 0)}`,
+      fraction: Math.min(1, (p.completed_files || 0) / p.total_files) }
+      : { text: '正在核对上次的待比对清单…', fraction: null };
     if (p.phase === 'refs') return { text: `正在核对工程引用，已查阅 ${count(p.searched || 0)} 个文件`,
       fraction: Math.max(previous, 0.95 + 0.05 * part) };
     if (p.phase === 'full') return { text: `正在比对内容，已读 ${PX.fmt.bytes(p.bytes_done || 0)}`,
@@ -243,6 +698,25 @@
     if (ratio < 0.12 || (d.system && d.free < 20 * GB)) return ['tight', '空间紧张', 'warn'];
     return ['', '', ''];
   };
+  PX.runOptions = (settings = {}, localOnly = false, configured = true) => ({
+    ...settings, ...(localOnly || !configured ? { use_ai: false } : {}),
+  });
+  PX.spaceAdvice = (chosen) => {
+    if (!chosen.length) return { title: '只检查常用位置', detail: '要了解整块磁盘的占用，请先勾选磁盘。你也可以单独整理个人文件。',
+      page: 'mine', action: '打开我的文件' };
+    const measured = chosen.filter((d) => d.total > 0 && Number.isFinite(d.free));
+    if (!measured.length) return { title: '暂无可用容量数据', detail: '检查磁盘是否已连接，再到空间分析中选择可访问的目录。',
+      page: 'space', action: '打开空间分析' };
+    const rank = (d) => ({ crit: 0, tight: 1 })[PX.driveHealth(d)[0]] ?? 2;
+    const d = measured.sort((a, b) => rank(a) - rank(b) || a.free / a.total - b.free / b.total)[0];
+    const label = d.letter || PX.displayPath(d.root).replace(/\\$/, '');
+    const [, warning] = PX.driveHealth(d);
+    if (warning) return { title: `${label} ${warning}`, detail: `仅余 ${PX.fmt.bytes(d.free)}。先检查可重建的缓存，再核对下载目录。不要直接删除系统文件。`,
+      page: 'junk', action: '检查垃圾文件' };
+    const pct = PX.fmt.pct(d.total - d.free, d.total);
+    return { title: `${label} 已用 ${pct}%`, detail: (measured.length > 1 ? '它在所选磁盘中的使用率最高。' : '') +
+      '查看占用最大的文件夹，优先整理下载和旧安装包。', page: 'space', action: '打开空间分析' };
+  };
 
   // In the 演练环境 the drives are folders; show 'C:\Users\demo' rather than the folder's real location.
   // Real drives have root === letter + '\', so they pass through unchanged.
@@ -284,6 +758,7 @@
   // null: a guard holds it back (saves, programs in use, no undo; your files unless included), the user decides
   PX.scoreTick = (it, t, withMine) => {
     if (t === 'none') return false;
+    if (PX.manualFile(it) || it.review_changed) return null;
     if (!(it.eligible || (withMine && it.personal))) return null;
     return PX.points(it.score) >= t;
   };
@@ -315,24 +790,33 @@
     apps: ['apps_services', '应用与服务已关'], services: ['apps_services', '应用与服务已关'] };
 
   // A check-up's coverage is tied to that run, never to switches changed afterwards.
-  PX.checkupCoverage = (plan) => {
+  PX.checkupCoverage = (plan, continuing = false) => {
     const opts = plan.options || {}, cov = plan.coverage || {}, ai = plan.ai?.scopes || [];
     const space = cov.space, dup = cov.duplicates, startup = cov.startup;
-    const refNote = PX.referenceNote(dup);
+    const refNote = PX.referenceNote(dup), limits = PX.duplicateLimits(dup);
+    const reference = PX.referenceProgress(dup);
+    const missing = dup?.deferred_files || dup?.candidate_errors || limits || (refNote && (!reference || reference.done < reference.total));
     const personal = plan.personal_scan || {};
     return [
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
-        note: `按缓存和临时文件规则检查${cov.junk ? ` · ${cov.junk.rules} 条规则` : ''}` },
+        note: `按缓存和临时文件规则检查${cov.junk ? ` · ${cov.junk.rules} 条规则` : ''}`
+          + (cov.junk?.refreshed_at ? ' · 单独重扫于 ' + PX.fmt.datetime(cov.junk.refreshed_at) : '') },
       { page: 'space', name: '空间分析 · 大文件', status: !space ? '未检查' : space.incomplete ? '有跳过项' : '已检查',
-        note: space ? '大文件直接复用这次空间扫描，无需重扫' : '本次未启用空间扫描', skipped: !space, extra: ['large', '大文件'] },
-      { page: 'mine', name: '我的文件', status: personal.truncated ? '部分完成' : '已检查',
+        note: space ? [space.files != null && `已统计 ${PX.fmt.count(space.files)} 个文件`,
+          space.denied > 0 && `${PX.fmt.count(space.denied)} 处无法读取`,
+          space.cloud_files > 0 && `跳过 ${PX.fmt.count(space.cloud_files)} 个云端占位文件`,
+          space.incomplete && !space.denied && !space.cloud_files && '部分位置已跳过',
+          '大文件复用本次扫描'].filter(Boolean).join(' · ') : '本次未启用空间扫描', skipped: !space, extra: ['large', '大文件'] },
+      { page: 'mine', name: '我的文件', status: personal.truncated || personal.accounts_denied?.length ? '部分完成' : '已检查',
         note: `已查看 ${PX.fmt.count(personal.files || plan.stats?.insight_files || 0)} 个文件 · 个人文件由你决定`
           + ((personal.accounts || []).length ? ` · 含其他账户：${personal.accounts.join('、')}` : '') },
-      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : dup?.truncated || refNote ? '部分完成' : '已检查',
-        note: opts.duplicates === false ? '本次未启用查重' : [
+      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : continuing ? '正在比对' : missing ? '部分完成' : '已检查',
+        note: opts.duplicates === false ? '本次未启用查重' : continuing
+          ? `本轮开始时有 ${PX.fmt.count(dup.deferred_files)} 个候选文件待比对，完成或暂停后更新统计。` : [
           opts.cross_drive_duplicates === false ? '只比较同一磁盘内的副本' : '包括不同磁盘之间的副本',
-          dup?.truncated && '部分内容未比对', refNote].filter(Boolean).join(' · '),
-        skipped: opts.duplicates === false },
+          PX.duplicateCoverage(dup), limits, refNote, PX.protectedBuildNote(dup) && '另行保护 ' + PX.protectedBuildNote(dup),
+          dup?.superseded ? '以上是体检时的记录，工具页已重新查找' : ''].filter(Boolean).join(' · '),
+        action: continuing ? '查看进度' : dup?.superseded ? '查看新结果' : '', skipped: opts.duplicates === false },
       startupRow(startup, cov.services, ai),
       appsRow(cov.apps, ai),
     ];
@@ -379,8 +863,15 @@
     }
     if (id === 'mine') return size(info.size) ? [size(info.size), `已整理 · ${info.count} 个文件值得看看，共 ${size(info.size)}`, '']
       : [true, info.count ? `已整理 · ${info.count} 项值得看看` : '已整理 · 没有需要注意的文件', ''];
-    if (id === 'dups') return size(info.size) ? [size(info.size), `已查找 · ${info.count} 组重复文件，每组留一份时其余副本约占 ${size(info.size)}`, '']
-      : [true, info.count ? `已查找 · ${info.count} 组重复文件` : '已查找 · 没有发现重复文件', ''];
+    if (id === 'dups') {
+      const label = info.count ? `${PX.fmt.count(info.count)} 组` : '';
+      const tip = label ? `已确认 ${label}重复文件` + (size(info.size) ? `，每组留一份时其余副本约占 ${size(info.size)}` : '')
+        : '已比对的文件中没有发现副本';
+      if (info.pending) return [info.can_continue ? '可续查' : '待复查',
+        `${tip} · ${PX.fmt.count(info.pending)} 个候选文件待比对` + (info.can_continue ? '' : '，需重新查找'), ''];
+      if (info.incomplete) return [label || '有遗漏', tip + ' · 有未检查的位置或文件', ''];
+      return [label || true, tip, ''];
+    }
     if (id === 'apps') return items(info.count) ? [items(info.count), `已检查 · ${info.count} 项可以考虑卸载或清理残留` + (size(info.size) ? `（残留 ${size(info.size)}）` : ''), '']
       : [true, '已检查 · 没有卸载或残留方面的建议', ''];
     if (id === 'startup') return items(info.count) ? [items(info.count), `已检查 · ${info.count} 项建议不必开机自动运行`, '']
@@ -389,7 +880,64 @@
     if (id === 'large') return [true, '已有结果 · 来自空间扫描', ''];
     return [null, '', ''];
   };
-  PX.checkupAIReady = (init) => !!(init.has_key || init.settings.ai.preset === 'ollama') && !!(init.settings.ai.model || '').trim();
+  PX.checkupAIReady = (init) => {
+    const ai = init.settings.ai;
+    const preset = init.presets?.find((p) => p.id === ai.preset);
+    if (!(ai.model || '').trim()) return false;
+    if (preset?.requires_login || ai.preset === 'chatgpt') return !!init.has_login;
+    return !!init.has_key || preset?.needs_key === false || ai.preset === 'ollama';
+  };
+  PX.configureModel = async () => {
+    const ai = PX.state.init.settings.ai;
+    const preset = PX.state.init.presets.find((p) => p.id === ai.preset);
+    const message = preset?.requires_login ? '请先授权使用 ChatGPT 订阅，并选择可用的模型。'
+      : preset?.local ? '请先启动本机模型服务，在设置中读取模型列表并选择模型。'
+        : '可以连接本机模型、授权使用 ChatGPT 订阅，或配置服务商的 API Key。';
+    if (await PX.confirm({ title: '先配置模型', body: h('div', message), ok: '去设置' })) PX.go('settings', { top: true, section: 'ai' });
+  };
+  // A strict allowlist of numeric counters. No paths, user-entered text, provider data or filenames.
+  PX.inquirySummary = (plan, dups, impact) => {
+    const space = plan?.coverage?.space;
+    const original = plan?.coverage?.duplicates;
+    const fresh = dups?.stats && (!plan || original?.superseded || (original?.scan_id && dups.stats.scan_id === original.scan_id));
+    const stats = fresh ? dups.stats : original?.superseded ? null : original;
+    const coverage = PX.referenceProgress(stats);
+    const lines = ['我在 Windows 上用盘序检查磁盘。请帮我判断下一步先核对什么，并解释风险。'];
+    const count = (name, value) => {
+      if (Number.isSafeInteger(value) && value >= 0) lines.push(`${name} ${value}${name.endsWith('组数') ? ' 组' : ''}`);
+    };
+    const bytes = (name, value) => {
+      if (Number.isSafeInteger(value) && value > 0) lines.push(`${name}约 ${PX.fmt.bytes(value)}`);
+    };
+    count('已统计文件数', space?.files);
+    count('空间检查无法读取的位置', space?.denied);
+    if (plan && impact) {
+      count('方案中已选的永久清理项数', impact.directCount);
+      bytes('其中可估算的直接释放量', impact.direct);
+      if (impact.unmeasured) count('另有无法估算的项目数', impact.unmeasured);
+      if (impact.binCount) count('已选移入回收站的项目数（不会立即释放空间）', impact.binCount);
+      bytes('移入回收站的文件合计', impact.bin);
+      if (impact.changes) count('已选的系统设置变更数', impact.changes);
+    }
+    count('已确认内容相同的组数', fresh ? dups.groups?.length ?? stats.groups : stats?.groups);
+    count('同大小候选数', stats?.candidates);
+    count('已核对的候选数', stats?.checked_files);
+    count('待比对候选文件数', stats?.deferred_files);
+    count('查重读取异常数', stats?.read_errors);
+    const issues = PX.readIssueTotals(stats);
+    if (issues?.before) count('其中列入候选前跳过的位置数', issues.before);
+    if (issues?.changed) count('其中已变化或消失的候选数', issues.changed);
+    count('工程引用在限定范围内查完的位置数', coverage?.done ?? stats?.reference_completed);
+    count('工程引用涉及位置数', stats?.reference_locations);
+    if (coverage?.partial) count('补查后仍有跳过项的位置数', coverage.partial);
+    if (coverage?.waiting) count('可继续补查的位置数', coverage.waiting);
+    if (Number.isSafeInteger(stats?.wasted) && stats.wasted > 0) {
+      lines.push(`每组留一份后其他副本合计约 ${PX.fmt.bytes(stats.wasted)}，其中可能包括需要保留的程序和工程文件。`);
+    }
+    if (lines.length === 1) lines.push('暂时没有可用的扫描统计，请先给出检查步骤。');
+    lines.push('请优先给出可撤销的做法。不要假设重复副本可以删除，缺少依据时说明还需核对什么。');
+    return lines.join('\n');
+  };
   PX.checkupAIEnabled = (options = {}) => options.use_ai !== false && PX.checkupAIScopes.some(([key]) =>
     options.ai_scopes?.[key] !== false && (!PX.checkupScopeParent[key] || options[PX.checkupScopeParent[key][0]] !== false));
 
@@ -398,6 +946,12 @@
     export() { return Object.fromEntries(['rules', 'paths', 'items'].map((k) => [k, [...this[k]]])); },
     restore(value) {
       for (const k of ['rules', 'paths', 'items']) this.replace(this[k], (value?.[k] || []).filter((v) => typeof v === 'string'));
+    },
+    reconcileRules(rows) {
+      const stable = new Set(rows.filter((r) => r.available && !r.blocked && !r.scope_blocked
+        && !(r.reset_pick ?? r.review_changed))
+        .map((r) => r.id));
+      for (const id of this.rules) if (!stable.has(id)) this.rules.delete(id);
     },
     keyOf(it) {
       if (it.kind === 'rule') return ['rules', it.rule];
@@ -504,6 +1058,7 @@
         const wasTicked = PX.sel.paths.has(path);
         try {
           const r = await PX.api.call('exclude_path', { path });
+          PX.dupReferences?.clear();
           if (r && r.settings) PX.state.init.settings = r.settings;
           PX.sel.paths.delete(path);
           if (onChanged) await onChanged(r);
@@ -512,6 +1067,7 @@
             onClick: async () => {
               try {
                 const u = await PX.api.call('unexclude_path', { path: (r && r.path) || path });
+                PX.dupReferences?.clear();
                 if (u && u.settings) PX.state.init.settings = u.settings;
                 if (wasTicked) PX.sel.paths.add(path);
                 if (onChanged) await onChanged(u);
@@ -553,8 +1109,8 @@
   function iconImg(url) { return h('img.file-ic', { src: url, alt: '', 'aria-hidden': 'true', draggable: false }); }
   async function loadIcons() {
     iconTimer = null;
-    const keys = [...iconWanted];
-    iconWanted.clear();
+    const keys = [...iconWanted].slice(0, 180);
+    for (const k of keys) iconWanted.delete(k);
     const types = keys.filter((k) => !k.startsWith('file:'));
     const files = keys.filter((k) => k.startsWith('file:')).map((k) => k.slice(5));
     let got = {};
@@ -572,11 +1128,13 @@
     } catch (e) { /* placeholders stay */ }
     for (const k of keys) {
       iconCache.set(k, got[k] || null);
-      if (!got[k]) continue;
-      for (const el of document.querySelectorAll('[data-icon-key]')) {
-        if (el.dataset.iconKey === k) el.replaceWith(iconImg(got[k]));
-      }
+      if (iconCache.size > 768) iconCache.delete(iconCache.keys().next().value);
     }
+    for (const el of document.querySelectorAll('[data-icon-key]')) {
+      const url = got[el.dataset.iconKey];
+      if (url) el.replaceWith(iconImg(url));
+    }
+    if (iconWanted.size && !iconTimer) iconTimer = setTimeout(loadIcons, 30);
   }
   PX.fileIcon = function (path, isDir) {
     const key = iconKey(path, isDir);
@@ -621,40 +1179,108 @@
 
   // --- modal ---
   // locked: a dialog about work in progress -- a click beside it or Esc must not hide it (the work goes on unseen)
-  PX.modal = function ({ title, body, actions, wide, onClose, locked }) {
+  // A fast click can arrive before the bridge returns a job id. Latch it for that job only.
+  PX.cancelOnStart = (line, waiting, cancel = (id) => PX.api.cancel(id)) => {
+    let id, clicked, sent = false;
+    const send = async () => {
+      if (!id || !clicked || sent) return;
+      sent = true;
+      try {
+        if (await cancel(id) === false) line.textContent = '任务已结束，正在读取结果…';
+      } catch (err) {
+        line.textContent = '未能请求停止，请重试。';
+        clicked.disabled = false;
+        sent = false;
+        clicked = null;
+      }
+    };
+    return {
+      started(value) { id = value; return send(); },
+      async stop(button) {
+        if (!clicked) {
+          clicked = button;
+          button.disabled = true;
+          line.textContent = waiting;
+          await send();
+        }
+        return false;
+      },
+    };
+  };
+
+  PX.modal = function ({ title, body, actions, wide, onClose, locked, initialFocus }) {
     const layer = document.getElementById('layer');
-    const appEl = document.getElementById('app');
-    if (appEl) appEl.inert = true;
+    const modalInert = (value) => {
+      // Keep the native caption controls usable during a locked progress dialog.
+      const targets = document.body.classList.contains('native-controls')
+        ? '#main, #rail, #appbar > :not(.window-controls, .appbar-drag)' : '#app';
+      if (value) {
+        for (const el of document.querySelectorAll(targets)) {
+          if (!el.inert) { el.inert = true; el.dataset.modalInert = '1'; }
+        }
+      } else {
+        for (const el of document.querySelectorAll('[data-modal-inert]')) {
+          el.inert = false;
+          delete el.dataset.modalInert;
+        }
+      }
+    };
     const prevFocus = document.activeElement;
+    const under = layer.querySelector('.backdrop:not([inert])');
+    modalInert(true);
+    if (under) under.inert = true;
     const foot = h('div.foot');
-    const box = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    const box = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', tabindex: -1, 'aria-modal': 'true', 'aria-label': title },
       h('h3', title), h('div.body', body), foot);
     const back = h('div.backdrop', box);
+    let closed = false, pending = false;
     function close(value) {
+      if (closed) return;
+      closed = true;
+      const wasActive = !back.inert;
       back.remove();
       document.removeEventListener('keydown', onKey);
-      if (appEl && !layer.querySelector('.backdrop')) appEl.inert = false;
-      if (prevFocus && prevFocus.focus) prevFocus.focus();
+      const remaining = [...layer.querySelectorAll('.backdrop')].pop();
+      if (remaining) remaining.inert = false;
+      else modalInert(false);
+      if (wasActive) {
+        if (prevFocus?.isConnected && !prevFocus.closest('[inert]')) prevFocus.focus({ preventScroll: true });
+        else (remaining?.querySelector('.modal') || document.getElementById('main'))?.focus({ preventScroll: true });
+      }
       if (onClose) onClose(value);
     }
-    function onKey(e) { if (e.key === 'Escape' && !locked) close(false); }
+    function onKey(e) {
+      if (back.inert || closed || e.isComposing || e.defaultPrevented) return;
+      if (e.key === 'Escape' && !locked && !pending) { e.preventDefault(); close(false); return; }
+      if (e.key !== 'Tab') return;
+      const stops = [...box.querySelectorAll('button,input,textarea,select,summary,a[href],[tabindex]')]
+        .filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length && !el.closest('[inert]'));
+      const at = stops.indexOf(document.activeElement);
+      if (at < 0 || (e.shiftKey ? at === 0 : at === stops.length - 1)) {
+        e.preventDefault();
+        (stops[e.shiftKey ? stops.length - 1 : 0] || box).focus();
+      }
+    }
     document.addEventListener('keydown', onKey);
-    back.addEventListener('mousedown', (e) => { if (e.target === back && !locked) close(false); });
+    back.addEventListener('mousedown', (e) => { if (e.target === back && !locked && !pending) close(false); });
     for (const a of actions || []) {
       if (a.spacer) { foot.appendChild(h('div.grow', a.node || null)); continue; }
       const btn = h('button.btn' + (a.kind ? '.' + a.kind : ''), { type: 'button', disabled: !!a.disabled }, a.label);
       btn.addEventListener('click', async () => {
-        if (a.onClick) {
-          const keep = await a.onClick(btn);
-          if (keep === false) return;
-        }
-        close(a.value !== undefined ? a.value : true);
+        if (closed || pending) return;
+        pending = true;
+        foot.setAttribute('aria-busy', 'true');
+        try {
+          if (a.onClick && await a.onClick(btn) === false) return;
+          close(a.value !== undefined ? a.value : true);
+        } catch (err) { PX.fail(err); }
+        finally { pending = false; foot.removeAttribute('aria-busy'); }
       });
       foot.appendChild(btn);
     }
     layer.appendChild(back);
-    const first = foot.querySelector('.btn.primary, .btn.good') || foot.querySelector('.btn');
-    if (first) first.focus();
+    // Start on the safe action. Pressing Enter as a confirmation opens must not execute it.
+    (initialFocus || foot.querySelector('.btn:not(:disabled)') || box).focus({ preventScroll: true });
     return { close, box };
   };
   PX.confirm = function ({ title, body, ok = '确定', okKind = 'primary', cancel = '取消', wide }) {
@@ -662,6 +1288,24 @@
       PX.modal({ title, body, wide, onClose: resolve,
         actions: [{ label: cancel, value: false }, { label: ok, kind: okKind, value: true }] });
     });
+  };
+
+  // The complete list stays available even for a very large selection.
+  PX.reviewList = (items, render, pageSize = 50) => {
+    const list = h('div.confirm-list', { tabIndex: 0, role: 'region', 'aria-label': `待核对明细，共 ${items.length} 项` });
+    let shown = 0;
+    function more() {
+      const end = Math.min(shown + pageSize, items.length);
+      const button = list.querySelector(':scope > .fold');
+      const wasFocused = button && button === document.activeElement;
+      button?.remove();
+      while (shown < end) list.appendChild(render(items[shown++]));
+      if (end < items.length) list.appendChild(h('button.fold', { type: 'button', onclick: more },
+        `显示更多（已显示 ${end} / ${items.length}）`));
+      if (wasFocused) list.focus({ preventScroll: true });
+    }
+    more();
+    return list;
   };
 
   // --- generic pieces ---
@@ -676,7 +1320,7 @@
     if (f.place === 'near') return `「${name}」里的代码工程旁边`;
     return (f.place === 'program' ? '程序文件夹' : '代码工程') + `「${name}」`;
   };
-  const PLACE_HINT = { build: '重新构建时会再生成', near: '可能是旁边那个工程的素材来源，例如脚本从这里读取',
+  const PLACE_HINT = { build: '通常由构建工具生成，请先确认能否重新构建', near: '可能是旁边那个工程的素材来源，例如脚本从这里读取',
     program: '这个程序可能用到自己的这一份，删掉可能让它不能运行', project: '这个工程可能引用自己的这一份，删掉可能让它出问题' };
   PX.placeTag = (f) => (f && f.place ? h('span.tag' + (f.place === 'build' ? '' : '.warn'), { title: PLACE_HINT[f.place] || '' },
     '在' + PX.placeText(f) + (f.place === 'near' ? '' : '里')) : null);
@@ -686,6 +1330,7 @@
   PX.copyFacts = function (f, brief) {
     if (!f) return [];
     const out = [PX.placeTag(f)];
+    if (f.manual_reason) out.push(h('span.small.caution-text', f.manual_reason));
     const size = PX.sizeDifference(f);
     if (size) out.push(h('span.small.muted', size));
     const refs = f.refs;
@@ -693,9 +1338,11 @@
       out.push(h('span.tag.warn', { title: '提到它的文件：\n' + refs.found.join('\n') },
         `被「${refs.found[0]}」${refs.count > 1 ? ` 等 ${refs.count} 个文件` : ''}提到`));
     } else if (refs && refs.complete) {
-      out.push(h('span.small.muted', { title: `按文件名搜索了 ${refs.searched} 个代码和设置文件；运行时拼出来的文件名搜不到` }, '工程里没有文件提到它'));
+      out.push(h('span.small.muted', { title: `按文件名搜索了 ${refs.searched} 个代码和设置文件；运行时拼出来的文件名搜不到` }, '已搜索的代码和设置中未找到同名引用，仍需确认'));
     } else if (refs) {
-      out.push(h('span.small.muted', '工程文件太多，只搜索了一部分'));
+      const reason = PX.referenceGaps(refs);
+      out.push(h('span.small.muted', reason ? `工程引用未查完（${reason}），请先保留`
+        : refs.searched ? '工程引用只核对了一部分，请先保留' : '尚未核对工程引用，请先保留'));
     }
     if (f.ai) {
       out.push(PX.tag('AI：' + f.ai.verdict_label, AI_KIND[f.ai.verdict] || '', 'spark'));
@@ -724,8 +1371,9 @@
       h('div.dp-fact' + (kind ? '.' + kind : ''), h('div.dp-label', kind === 'ai' ? PX.icon('spark') : null, label), h('div.dp-body', text)));
     let card = null;
     if (score && score.score !== null && score.score !== undefined) {
-      const lines = (score.basis || []).slice();
-      const decision = lines.length && DECISION.test(lines[lines.length - 1]) ? lines.pop() : null;
+      const lines = [...new Set((score.basis || []).filter((line) => line !== warn))];
+      let decision = lines.length && DECISION.test(lines[lines.length - 1]) ? lines.pop() : null;
+      if (warn && decision === '没有自动勾选：' + warn) decision = '需单独确认，不会自动勾选';
       const level = PX.scoreLevel(score.score);
       card = h('div.dp-score.lv-' + level,
         h('div.dp-score-head', h('span.dp-label', '建议清理度'), PX.score(score.score),
@@ -766,7 +1414,8 @@
   PX.groupBox = function (total, ticked, onset, label) {
     const all = total > 0 && ticked >= total;
     const box = h('input.group-box', { type: 'checkbox', checked: all, disabled: !total, 'aria-label': label,
-      title: all ? '取消这一组' : ticked ? `已选 ${ticked} / ${total} 项，点一下全选` : '全选这一组',
+      title: !total ? '这一组只能逐项选择' : all ? `取消这组中可批量选择的 ${total} 项`
+        : `批量选择 ${total} 项，已选 ${ticked} 项。需单独决定的项目不受影响。`,
       onclick: (e) => e.stopPropagation(), onchange: (e) => onset(e.target.checked) });
     box.indeterminate = ticked > 0 && !all;
     return box;
@@ -804,7 +1453,7 @@
     children, PX.icon('chev', 'gc-chev'));
   };
   PX.switchEl = function (checked, onchange, disabled, label) {
-    const input = h('input', { type: 'checkbox', checked: !!checked, disabled: !!disabled, 'aria-label': label || null, onchange });
+    const input = h('input', { type: 'checkbox', role: 'switch', checked: !!checked, disabled: !!disabled, 'aria-label': label || null, onchange });
     return h('label.switch', input, h('span'));
   };
   // Pages redraw every few hundred milliseconds while a job runs, so a bar is a new element each time. With a
@@ -813,14 +1462,16 @@
   const lastBar = {};
   const SWEEP_MS = 1400;
   PX.progressBar = function (fraction, key) {
-    const known = fraction !== null && fraction !== undefined;
-    const bar = h('div.progress' + (known ? '' : '.indeterminate'), h('i'));
+    const known = Number.isFinite(fraction);
+    const bar = h('div.progress' + (known ? '' : '.indeterminate'),
+      { role: 'progressbar', 'aria-label': '当前任务进度', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i'));
     const fill = bar.firstChild;
     if (!known) {
       fill.style.animationDelay = -(performance.now() % SWEEP_MS) + 'ms';
       return bar;
     }
     const to = Math.round(Math.max(0, Math.min(1, fraction)) * 1000) / 10;
+    bar.setAttribute('aria-valuenow', String(to));
     const from = key && lastBar[key] !== undefined && lastBar[key] <= to ? lastBar[key] : to;
     fill.style.width = from + '%';
     if (key) {
@@ -899,6 +1550,23 @@
     return list.filter((p, i) => keys[i] && !keys.some((r, j) => j !== i && r && inside(keys[i], r) && (keys[i] !== r || j < i)));
   };
 
+  PX.spaceSelection = (node, search, searching, selected) => {
+    const rows = searching ? (search?.items || []) : [...(node?.children || []), ...(node?.files || [])];
+    const checked = rows.filter((x) => !x.blocked && selected.has(x.path));
+    const paths = checked.map((x) => x.path);
+    // A search can return both a parent and its children. Count and move each subtree once.
+    const targets = searching ? PX.topRoots(paths) : paths;
+    const unique = new Set(targets);
+    const bytes = checked.reduce((n, row) => n + (unique.has(row.path) ? row.size || 0 : 0), 0);
+    return { paths, targets, bytes };
+  };
+
+  PX.toolIntro = (icon, title, text, tips, actions) => h('section.tool-intro',
+    h('div.intro-main', h('div.intro-symbol', PX.icon(icon)),
+      h('h2', title), h('p', text), actions ? h('div.actions', actions) : null),
+    h('div.intro-tips', tips.map(([label, content]) => h('div', h('b', label), h('p', content)))));
+  PX.helpButton = (topic, label) => h('button.btn.quiet', { type: 'button',
+    onclick: () => PX.guide.open(topic) }, PX.icon('bulb'), label);
   PX.empty = (title, text, actions) => h('div.empty', h('h2', title), text ? h('div', text) : null,
     actions ? h('div.actions', actions) : null);
   PX.notice = (text, kind, extra) => h('div.notice' + (kind ? '.' + kind : ''), PX.icon(kind === 'info' ? 'info' : 'warn'),

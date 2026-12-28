@@ -66,6 +66,103 @@ class ScannerTest(TempDirTest):
 
 
 class DuplicatesTest(TempDirTest):
+    def test_game_assets_keep_their_paths_even_in_a_narrow_scan_and_after_resume(self):
+        from panxu import checkup, duplicates, insights, paths
+        root = 'Library_2/StEaMaPpS/common/Game/data/textures'
+        for side in ('left', 'right'):
+            self.make(f'{root}/pad_{side}.png', 801)
+        queue = duplicates.DuplicateBacklog()
+        first = find_duplicates([os.path.join(self.tmp, root)], min_size=1, backlog=queue, max_hash_bytes=0)
+        result, _ = duplicates.continue_duplicates(first, queue)
+        copies = result['groups'][0]['files']
+        self.assertEqual([c['place'] for c in copies], ['program', 'program'])
+        self.assertTrue(all(duplicates.must_stay(c, {'verdict': 'delete'}) for c in copies))
+        self.assertTrue(all(os.path.basename(c['place_root']) == 'Game' for c in copies))
+        builder = checkup.PlanBuilder(paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp]), threshold=0)
+        builder.add_duplicates(result)
+        self.assertEqual(result['stats']['review_in_tool'], 1)
+        self.assertFalse(builder.items)
+        self.assertIn('Steam', insights.file_caution(r'E:\custom\steamapps\workshop\content\42\731\a.png'))
+        self.assertIn('工程', insights.file_caution('plugin.UnityPackage'))
+        for path in ('/common/Game/f.png', '/steamapps/common-pics/game/f.png',
+                     '/mysteamapps/common/D/f.png', '/steamapps/workshop/content/art/123/x.png'):
+            self.assertFalse(insights.file_caution(path))
+
+    def test_app_state_backups_and_ambiguous_assets_need_individual_review_after_resume(self):
+        from panxu import checkup, duplicates, paths
+        for size, names in enumerate((('state.VSCDB', 'state.vscdb.backup'), ('room.obj', 'extra.OBJ'),
+                                      ('app.sqlite-wal', 'copy.DB-shm'), ('blob', 'saved/.settings'),
+                                      ('art.png', 'other.png')), start=301):
+            for name in names:
+                self.make('stored/' + name, size)
+        queue = duplicates.DuplicateBacklog()
+        first = find_duplicates([self.tmp], min_size=100, backlog=queue, max_hash_bytes=0)
+        result, pending = duplicates.continue_duplicates(first, queue)
+        self.assertIsNone(pending)
+        self.assertEqual(len(result['groups']), 5)
+        policy = paths.ProtectionPolicy(paths.environment(), allowed_roots=[self.tmp])
+        builder = checkup.PlanBuilder(policy, threshold=0)
+        builder.add_duplicates(result)
+        self.assertEqual(len(builder.items), 5)
+        for item in builder.items:
+            guarded = item['dup_size'] != 305
+            self.assertEqual(item['manual_only'], guarded)
+            self.assertFalse(item['selected'] or item['eligible'])
+            for f in item['dup_files']:
+                self.assertEqual(bool(f.get('manual_reason')), guarded)
+                if guarded:
+                    self.assertLess(duplicates.removal_score(f, {'verdict': 'delete'})[0], 50)
+                    choice = checkup.dup_choice(item['dup_size'], item['dup_files'], {f['path']})
+                    self.assertTrue(choice['manual_only'])
+                    self.assertLess(choice['score'], 50)
+
+    def test_recovery_suffixes_are_specific_and_backup_does_not_replace_independent_original(self):
+        from panxu import checkup, duplicates
+        for name in ('a.bak', 'a.backup', 'a.vscdb', 'a.sqlite3-journal', 'a.obj', 'a.GHO', 'x/.state'):
+            self.assertTrue(duplicates.copy_caution(name), name)
+        for name in ('backup/photo.png', 'old.bak.txt', 'scene.object', 'sync.db.json', 'example-shm.png'):
+            self.assertFalse(duplicates.copy_caution(name), name)
+        source = self.make('report.txt', 1000)
+        backup = self.make('report.txt.bak', 1000)
+        files = find_duplicates([self.tmp], min_size=50)['groups'][0]['files']
+        for kept in (source, backup):
+            choice = checkup.dup_choice(1000, files, {kept})
+            self.assertTrue(choice['manual_only'])
+            self.assertLessEqual(choice['score'], 40)
+
+    def test_engine_sources_and_backup_chains_need_individual_review(self):
+        from panxu import checkup, duplicates
+        self.make('game/ProjectSettings/ProjectVersion.txt', 9)
+        source = self.make('game/Assets/Ship.prefab', 1100)
+        self.make('game/build/Ship.prefab', 1100)
+        self.make('art/texture.png', 1200)
+        self.make('art/texture.png.meta', 15)
+        self.make('art/texture-copy.png', 1200)
+        self.make('backup/a.gho', 1300)
+        self.make('backup/b.gho', 1300)
+        result = find_duplicates([self.tmp], min_size=100)
+        by_size = {g['size']: g['files'] for g in result['groups']}
+        files = by_size[1100]
+        self.assertEqual({f['place'] for f in files}, {'project', 'build'})
+        self.assertEqual(checkup.default_keepers(files), {source})
+        for size, guarded in ((1100, 2), (1200, 1), (1300, 2)):
+            copies = by_size[size]
+            flagged = [f for f in copies if f.get('manual_reason')]
+            self.assertEqual(len(flagged), guarded)
+            for f in flagged:
+                self.assertLess(duplicates.removal_score(f, {'verdict': 'delete'})[0], 50)
+            chosen = checkup.dup_choice(size, copies, {f['path'] for f in copies if f != flagged[0]})
+            self.assertTrue(chosen['manual_only'])
+            self.assertLess(chosen['score'], 50)
+
+    def test_loose_original_is_never_discarded_in_favour_of_only_build_outputs(self):
+        from panxu import checkup
+        copies = [{'path': 'out/logo.png', 'place': 'build', 'place_root': 'game', 'mtime': 1},
+                  {'path': 'art/logo.png', 'mtime': 2}]
+        keep = checkup.default_keepers(copies)
+        self.assertEqual(keep, {'art/logo.png'})
+        self.assertTrue(checkup.dup_choice(100, copies, keep)['manual_only'])
+
     def test_groups_identical_content_only(self):
         same = b'A' * 300000
         for rel in ('d/one.bin', 'd/sub/two.bin', 'e/three.bin'):
@@ -167,6 +264,28 @@ class DuplicatesTest(TempDirTest):
         self.assertEqual(film['count'], 0)
         self.assertTrue(film['complete'] and film['searched'] >= 1)
         self.assertIn('render.py', refs['w/yoga/audio/mix.wav']['found'], 'the folder holding the project is searched')
+
+    def test_recheck_every_copy_even_when_a_replacement_has_the_original_mtime_and_size(self):
+        from panxu import duplicates
+        for size in (1100, 2 * duplicates.EDGE + 5):
+            self.make(f'{size}/original.dat', size)
+            self.make(f'{size}/copy.dat', size)
+        groups = find_duplicates([self.tmp], min_size=100)['groups']
+        self.assertEqual(len(groups), 2)
+        for group in groups:
+            files, size, digest = group['files'], group['size'], group['content_id']
+            self.assertTrue(duplicates.verify_group(files, size, digest))
+            self.assertFalse(duplicates.verify_group(files, size, None))
+            p = files[0]['path']
+            st = os.stat(p)
+            with open(p, 'r+b') as fh:
+                fh.seek(size // 2)
+                value = fh.read(1)[0]
+                fh.seek(size // 2)
+                fh.write(bytes([value ^ 1]))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertTrue(verify_unchanged(p, size, st.st_mtime))
+            self.assertFalse(duplicates.verify_group(files, size, digest))
 
     def test_verify_unchanged(self):
         p = self.make('f', 10)

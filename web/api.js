@@ -37,7 +37,12 @@
       s.originPage = page;
       if (s.status === 'running') { if (PX.trackJob) PX.trackJob(s); if (onProgress) onProgress(s.progress || {}, s); continue; }
       // Let the initiating page adopt the result before another visible page refreshes.
-      if (PX.finishJob) setTimeout(() => PX.finishJob(s, true));
+      setTimeout(() => {
+        PX.finishJob?.(s, true);
+        // The main view now owns the result. Avoid retaining a second copy for
+        // ten minutes after each large scan, even if the user starts another.
+        call('job_received', { job_id: jobId }).catch(() => {});
+      });
       if (s.status === 'done') {
         // something that took a while: say it is done (the user may be elsewhere by now)
         if (PX.jobDone) setTimeout(() => PX.jobDone(method, s.result, Date.now() - started, page));

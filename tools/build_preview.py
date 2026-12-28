@@ -9,7 +9,17 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from panxu import ui_bundle  # noqa: E402
+from panxu import ai_client, ui_bundle  # noqa: E402
+
+
+def preview_html():
+    # Only the public preset catalogue. Never load the developer's settings.
+    html = ui_bundle.build(extra_scripts=['dev/mock.js'])
+    marker = '/* build_preview:presets */ []'
+    if html.count(marker) != 1:
+        raise ValueError('Missing preview model catalogue')
+    presets = json.dumps(ai_client.PRESETS, ensure_ascii=False).replace('<', r'\u003c')
+    return html.replace(marker, presets)
 
 
 def main():
@@ -20,7 +30,7 @@ def main():
     parser.add_argument('--script', default='', help='extra JS to run after start')
     parser.add_argument('--wide', type=float, default=0, help='simulate a window this many px wide in a narrow panel')
     args = parser.parse_args()
-    html = ui_bundle.build(extra_scripts=['dev/mock.js'])
+    html = preview_html()
     boot = []
     if args.theme:
         t = json.dumps(args.theme)

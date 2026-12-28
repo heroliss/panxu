@@ -153,8 +153,8 @@ class DomainAuditTest(TempDirTest):
 
     def test_mixed_admin_junk_rule_scans_and_cleans_user_part_without_elevation(self):
         env = self.posix_env()
-        user_wer = self.make('Users/alice/AppData/Local/Microsoft/Windows/WER/ReportArchive/r1/a.wer', 4096, age_days=5)
-        sys_wer = self.make('ProgramData/Microsoft/Windows/WER/ReportArchive/s1/b.wer', 8192, age_days=5)
+        user_wer = self.make('Users/alice/AppData/Local/Microsoft/Windows/WER/ReportArchive/r1/a.wer', 4096, age_days=10)
+        sys_wer = self.make('ProgramData/Microsoft/Windows/WER/ReportArchive/s1/b.wer', 8192, age_days=10)
         engine = junk.JunkEngine(env, admin=False, processes=set())
         row = engine.scan(['wer'])[0]
         self.assertEqual(row['count'], 1)
@@ -259,8 +259,13 @@ class ApiAndConcurrencyAuditTest(TempDirTest):
 
             def probe():
                 try:
-                    with sb_off_backend.jobs.submission():
-                        relaunch_called.append(sb_off_backend.changes_running())
+                    # Shutdown is reserved, but the native close handler must
+                    # still be able to inspect jobs immediately without a deadlock.
+                    with self.assertRaisesRegex(UserError, '正在安全退出'):
+                        with sb_off_backend.jobs.submission():
+                            self.fail('A new operation was accepted during hand-off')
+                    relaunch_called.append(sb_off_backend.changes_running())
+                    self.assertTrue(sb_off_backend.window_exit.closing())
                 except Exception as exc:  # noqa: BLE001
                     err.append(exc)
                 finally:
@@ -278,6 +283,21 @@ class ApiAndConcurrencyAuditTest(TempDirTest):
         r = Bridge(sb_off_backend).call('restart_as_admin', {'page': 'home', 'selection': {}})
         self.assertTrue(r['ok'], r)
         self.assertEqual(relaunch_called, [[]])
+
+    def test_partial_cleanup_preserves_multiple_user_chosen_keepers(self):
+        copies = [self.make(f'sb/C/Users/demo/Pictures/twin{i}.png', 1100) for i in range(4)]
+        builder = checkup.PlanBuilder(self.backend.policy())
+        builder.add_duplicates({'groups': [{'size': 1100, 'files': [
+            {'path': p, 'size': 1100, 'mtime': float(i)} for i, p in enumerate(copies)]}]})
+        item = builder.items[0]
+        self.backend.plan = builder.plan()
+        self.backend.m_plan_dup_choose(item['id'], [copies[0], copies[2]])
+        self.backend.forget_paths([copies[2]])
+        self.assertEqual(set(item['keeps']), {copies[1], copies[3]})
+        self.assertEqual(item['paths'], [copies[0]])
+        self.backend.forget_paths([copies[0]])
+        self.assertEqual(item['status'], 'done')
+        self.assertFalse(item['paths'])
 
     def test_forget_paths_updates_multi_copy_dup_plan_item_and_revert_syncs_plan(self):
         c1 = self.make('sb/C/Users/demo/Pictures/d1.png', 2 << 20)

@@ -237,7 +237,7 @@ def recycle_paths(paths: list[str], hwnd=None) -> tuple[int, bool]:
     return rc, bool(op.fAnyOperationsAborted)
 
 
-def _dollar_i_original(path: str) -> str | None:
+def _dollar_i_original(path: str, since: float | None = None) -> str | None:
     """The original path in a Recycle Bin $I record: an 8-byte version, size, deletion time, then the path
     (version 2, Windows 10+: a 4-byte length in characters first; version 1: 260 characters)."""
     try:
@@ -245,6 +245,12 @@ def _dollar_i_original(path: str) -> str | None:
             data = fh.read(4096)
             if len(data) < 24:
                 return None
+            # Deletion time is a UTC FILETIME. File mtime alone can include a
+            # previous deletion of a different file with the same path.
+            if since is not None:
+                deleted = (int.from_bytes(data[16:24], 'little') - 116444736000000000) / 10_000_000
+                if deleted < since - .005:
+                    return None
             ver = int.from_bytes(data[0:8], 'little')
             if ver == 2:
                 if len(data) < 28:
@@ -262,7 +268,12 @@ def _dollar_i_original(path: str) -> str | None:
                 return None
     except OSError:
         return None
-    text = raw.decode('utf-16-le', 'ignore').split('\0', 1)[0]
+    if len(raw) != (2 * n if ver == 2 else 520):
+        return None
+    try:
+        text = raw.decode('utf-16-le').split('\0', 1)[0]
+    except UnicodeDecodeError:
+        return None
     return text or None
 
 
@@ -276,34 +287,74 @@ def volume_root(path: str) -> str:
     return os.path.splitdrive(full)[0] + os.sep
 
 
+def _recycle_owner() -> str | None:
+    """Use the current user's bin even if an elevated process could see other accounts."""
+    if not IS_WINDOWS or _sim is not None:
+        return None
+    adv = ctypes.WinDLL('advapi32', use_last_error=True)
+    query = adv.GetTokenInformation
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    query.restype = wintypes.BOOL
+    # GetCurrentProcessToken() is a pseudo-handle. TOKEN_USER starts with a SID pointer.
+    token, token_user = wintypes.HANDLE(-4), 1
+    length = wintypes.DWORD()
+    query(token, token_user, None, 0, ctypes.byref(length))
+    if not ctypes.sizeof(ctypes.c_void_p) <= length.value <= 65536:
+        return None
+    buf = ctypes.create_string_buffer(length.value)
+    if not query(token, token_user, buf, len(buf), ctypes.byref(length)):
+        return None
+    convert = adv.ConvertSidToStringSidW
+    convert.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    convert.restype = wintypes.BOOL
+    result = wintypes.LPWSTR()
+    if not convert(ctypes.c_void_p.from_buffer(buf), ctypes.byref(result)):
+        return None
+    try:
+        return result.value
+    finally:
+        _kernel32.LocalFree(ctypes.cast(result, ctypes.c_void_p))
+
+
 def recycled_since(root: str, since: float) -> set[str] | None:
-    """Original paths of what went into this drive's Recycle Bin since ``since`` (each item there has a $I record
-    holding it), or None when the bin cannot be read. Something that left its place without such a record was
-    deleted for good -- e.g. too large for the bin, and the user answered Windows' 「直接删除?」 with yes."""
+    """Positive receipts only. Missing metadata can mean a delayed or unreadable record."""
     if _sim is not None:
         return _sim.recycled_since(since)
     if not IS_WINDOWS:
         return None
-    base = os.path.join(root, '$Recycle.Bin')
-    found, readable = set(), False
+    found = set()
     try:
-        with os.scandir(base) as users:
-            for user in users:
+        owner = _recycle_owner()
+        if not owner or not owner.startswith('S-1-') or any(c not in 'S-0123456789' for c in owner):
+            return None
+        base = os.path.join(root, '$Recycle.Bin')
+        account = os.path.join(base, owner)
+        for folder in (base, account):
+            st = os.lstat(folder)
+            if not st.st_file_attributes & FILE_ATTRIBUTE_DIRECTORY or (
+                    st.st_file_attributes & (CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_REPARSE_POINT)):
+                return None
+        with os.scandir(account) as it:
+            for entry in it:
+                if not entry.name.upper().startswith('$I'):
+                    continue
                 try:
-                    with os.scandir(user.path) as it:  # other users' folders are not readable: skipped
-                        readable = True
-                        for entry in it:
-                            if entry.name.upper().startswith('$I') and entry.stat().st_mtime >= since - 2:
-                                original = _dollar_i_original(entry.path)
-                                if original:
-                                    found.add(original)
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_file_attributes & (CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+                        continue
+                    if st.st_mtime < since - 2:
+                        continue
+                    original = _dollar_i_original(entry.path, since)
+                    if original:
+                        # The original-name record can briefly outlive a restore or empty operation.
+                        payload = os.lstat(os.path.join(account, '$R' + entry.name[2:]))
+                        if not payload.st_file_attributes & (CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_REPARSE_POINT):
+                            found.add(original)
                 except OSError:
                     continue
-    except FileNotFoundError:
-        return set()  # drive has no Recycle Bin (USB flash drive, network share): gone means permanently deleted
     except OSError:
         return None
-    return found if readable else None
+    return found
 
 
 def recycle_bin_info(root: str | None = None) -> tuple[int, int] | None:
@@ -667,15 +718,54 @@ def open_uri(uri: str) -> None:
 
 def create_shortcut(lnk_path: str, target: str, working_dir: str = '', arguments: str = '',
                     icon: str = '', description: str = '') -> None:
-    """Create a Windows Shell shortcut (.lnk) on demand; simulated in 演练环境."""
+    """Publish a fresh shortcut. Never load an existing .lnk or reuse its arguments."""
+    from . import fsops
+    import tempfile
+    lnk_path = os.path.abspath(lnk_path)
+    folder = os.path.dirname(lnk_path)
+    if not lnk_path.casefold().endswith('.lnk') or lnk_path.startswith('\\\\'):
+        raise OSError('请选择本机的快捷方式位置')
+    if _sim is not None:
+        from . import paths
+        if not paths.is_within(lnk_path, _sim.root):
+            raise PermissionError('演练环境只能创建演练目录内的快捷方式')
+    ancestor = folder
+    while not os.path.lexists(ancestor):
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            raise OSError('找不到快捷方式位置')
+        ancestor = parent
+    if fsops.has_reparse_ancestor(ancestor) or not os.path.isdir(ancestor):
+        raise OSError('目录包含链接或不可用，请在文件资源管理器中自行创建快捷方式')
+    os.makedirs(folder, exist_ok=True)
+    if fsops.has_reparse_ancestor(folder):
+        raise OSError('快捷方式位置已变化')
+    if os.path.lexists(lnk_path):
+        raise FileExistsError(lnk_path)
     if _sim is not None:
         _sim.create_shortcut(lnk_path, target, working_dir, arguments, icon, description)
         return
-    os.makedirs(os.path.dirname(os.path.abspath(lnk_path)), exist_ok=True)
     if not IS_WINDOWS:
-        with open(lnk_path, 'w', encoding='utf-8') as fh:
+        with open(lnk_path, 'x', encoding='utf-8') as fh:
             fh.write(f'{target}\n')
         return
+    # WScript.Shell loads (and overwrites) a shortcut when the name is taken.
+    # Windows rename fails if another file won the race for the final name.
+    stage = tempfile.mkdtemp(prefix='.panxu-link-', dir=folder)
+    fresh = os.path.join(stage, 'PanXu.lnk')
+    try:
+        _write_shortcut(fresh, target, working_dir, arguments, icon, description)
+        if fsops.has_reparse_ancestor(fresh) or os.lstat(fresh).st_nlink != 1:
+            raise OSError('无法核对新建的快捷方式')
+        os.rename(fresh, lnk_path)
+    finally:
+        if not fsops.has_reparse_ancestor(stage):
+            if os.path.lexists(fresh):
+                fsops.remove_file(fresh, fsops.DeleteStats())
+            fsops.remove_dir(stage)
+
+
+def _write_shortcut(lnk_path, target, working_dir, arguments, icon, description):
     script = (
         '$ErrorActionPreference = "Stop";'
         '$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PX_LNK);'
@@ -688,7 +778,10 @@ def create_shortcut(lnk_path: str, target: str, working_dir: str = '', arguments
     )
     env = {**os.environ, 'PX_LNK': os.path.abspath(lnk_path), 'PX_TARGET': os.path.abspath(target),
            'PX_WORKDIR': working_dir, 'PX_ARGS': arguments, 'PX_ICON': icon, 'PX_DESC': description}
-    proc = run_hidden(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], timeout=15, env=env)
+    try:
+        proc = run_hidden(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], timeout=15, env=env)
+    except subprocess.TimeoutExpired:
+        raise OSError('Windows 创建快捷方式超时，原文件已保留') from None
     if proc.returncode != 0 or not os.path.isfile(lnk_path):
         msg = decode_console(proc.stderr or proc.stdout).strip().splitlines()
         raise OSError(msg[-1] if msg else '无法创建快捷方式')
