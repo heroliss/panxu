@@ -221,12 +221,16 @@
       return;
     }
     state.status = 'executing';
+    state.report = null;
     state.progress = {};
     state.executing = chosen.reduce((s, it) => s + (it.size || 0), 0);
     draw();
     try {
-      state.report = await PX.api.run('plan_execute', { item_ids: chosen.map((it) => it.id) }, (p) => { state.progress = p; draw(true); },
-        (id) => { state.jobId = id; });
+      state.report = await PX.api.run('plan_execute', { item_ids: chosen.map((it) => it.id) }, (p) => {
+        const before = state.progress;
+        state.progress = p;
+        if (before.detail !== p.detail || before.stage !== p.stage || before.freed !== p.freed) draw(true);
+      }, (id) => { state.jobId = id; });
       const fresh = await PX.api.call('plan');
       if (fresh) state.plan = fresh;
       for (const it of items()) if (it.status !== 'pending') PX.sel.set(it, false);
@@ -493,12 +497,14 @@
     const stages = p.stages || PX.state.init.checkup_stages || [];
     const box = c.appendChild(h('section.working'));
     if (state.status === 'executing') {
-      // what has been freed of what was chosen
-      const total = state.executing || 0;
+      // DISM reports no byte total. Earlier cache savings say nothing about its progress.
+      const system = p.stage === 'junk' && PX.componentMaintenance(p.detail);
+      const total = system ? 0 : state.executing || 0;
       box.appendChild(h('div.line', h('span.big', fmt.bytes(p.freed || 0)),
-        h('span.muted', total ? `正在清理，共 ${fmt.bytes(total)}` : '正在清理…')));
+        h('span.muted', system ? '已释放 · 正在维护 Windows 组件' : total ? `正在清理，预计共 ${fmt.bytes(total)}` : '正在清理…')));
       box.appendChild(PX.progressBar(total && p.freed ? Math.min(0.98, p.freed / total) : null, 'execute'));
       box.appendChild(h('div.cur', p.detail || ''));
+      if (system) box.appendChild(h('div.junk-wait', PX.componentWait));
       return;
     }
     const label = p.stage_label || stages[(p.step || 1) - 1]?.label || '准备检查';
@@ -564,17 +570,17 @@
     const users = [...new Set(skipped.flatMap((s) => s.by || []))];
     const whole = skipped.filter((s) => s.path && !/其余/.test(s.reason || '')).length;   // left exactly as they were
     const ok = Object.values(r.items || {}).filter((x) => x.status === 'done' || x.status === 'partial').length;
-    const attention = problems.length || uncertain.count;
+    const attention = problems.length || uncertain.count || r.restart_required || skipped.length;
     const card = c.appendChild(h('section.result-card' + (attention ? '.has-problems' : ''),
       h('div.rc-head', PX.icon(attention ? 'warn' : 'check'),
-        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : '清理完成'),
+        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : r.restart_required ? '清理完成，需重启 Windows' : skipped.length ? '清理结束，有项目已跳过' : '清理完成'),
         h('span.muted', ok ? `处理了 ${ok} 项` : ''), h('span.grow'),
         r.recycled?.count || uncertain.count ? h('button.btn.small', { type: 'button',
           onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站') : null,
         h('button.btn.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录')),
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))
-        : h('div.muted', '没有需要处理的内容')));
+        : !attention ? h('div.muted', '没有需要处理的内容') : null));
     if (uncertain.count) {
       card.appendChild(h('div.rc-problems', h('div.dp-label', PX.binCaution),
         (uncertain.paths || []).slice(0, 3).map((p) => h('div.mono-path.small', PX.displayPath(p))),
@@ -582,7 +588,9 @@
     }
     if (problems.length) {
       card.appendChild(h('div.rc-problems', h('div.dp-label', '没有完成的'),
-        problems.slice(0, 5).map((f) => h('div.rc-problem', h('b', f.title || PX.displayPath(f.path || '')), h('span', f.reason))),
+        problems.slice(0, 5).map((f) => f.rule ? PX.junkIssueLine({ name: f.title },
+          { tone: 'bad', text: f.reason, advice: f.advice })
+          : h('div.rc-problem', h('b', f.title || PX.displayPath(f.path || '')), h('span', f.reason))),
         problems.length > 5 ? h('div.small.muted', `另有 ${problems.length - 5} 项，详见「操作记录」`) : null));
     }
     if (skipped.length) {
@@ -605,7 +613,9 @@
     const size = fmt.bytes(it.freed !== undefined && it.freed !== null ? it.freed : it.size || 0);
     if (it.unconfirmed) return [it.result || '还原状态待核实，请先检查回收站', 'warn'];
     if (it.permanent) return [`回收站放不下，按你在 Windows 提示里的选择直接删除了（${size}），不能还原`, 'warn'];
+    if (it.status === 'failed') return [it.result || '处理失败，请查看操作记录', 'bad'];
     if (it.status === 'done') {
+      if (it.result?.includes('需重启 Windows')) return [it.result, 'warn'];
       if (it.result && /^已在|^已处理/.test(it.result)) return [it.result, 'good'];  // handled on a tool page
       if (it.action === 'delete') return [`已清理，释放 ${size}`, 'good'];
       if (it.action === 'recycle') return [`已移到回收站（${size}），需要时可以还原`, 'good'];
@@ -623,11 +633,12 @@
     const done = items().filter((it) => it.status !== 'pending');
     if (!done.length) return;
     const ok = done.filter((it) => it.status === 'done');
+    const hasIssues = done.some(it => it.status !== 'done' || it.result?.includes('需重启 Windows'));
     const open = state.open.has('handled');
     const sec = c.appendChild(h('section.group-card.g-done', { id: 'group-handled' }));
-    sec.appendChild(h('button.gc-head.gc-toggle', { type: 'button', 'aria-expanded': open ? 'true' : 'false',
+    sec.appendChild(h('button.gc-head.gc-toggle' + (hasIssues ? '.has-issues' : ''), { type: 'button', 'aria-expanded': open ? 'true' : 'false',
       onclick: () => { open ? state.open.delete('handled') : state.open.add('handled'); draw(true); } },
-    PX.icon('check'), h('h2', '已处理'), h('span.gc-count', `${done.length} 项`),
+    PX.icon(hasIssues ? 'warn' : 'check'), h('h2', '已处理'), h('span.gc-count', `${done.length} 项`),
     h('span.gc-note', `${ok.length} 项完成` + (done.length > ok.length ? `，${done.length - ok.length} 项没有完成` : '')),
     h('span.gc-size', fmt.bytes(ok.reduce((s, it) => s + (it.freed !== undefined && it.freed !== null ? it.freed : it.size || 0), 0))),
     PX.icon('chev', 'gc-chev')));

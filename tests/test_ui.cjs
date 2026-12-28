@@ -30,6 +30,7 @@ require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 const advisorDone = require('./test_advisor_ui.cjs');
 const dupPreviewDone = require('./test_dup_preview_ui.cjs');
+const junkDone = require('./test_junk_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
@@ -165,6 +166,36 @@ assert.strictEqual(PX.directEstimate(PX.planImpact([{ action: 'delete', rule: 'c
 assert.match(PX.completedImpact({ deleted: { bytes: 800 }, permanent: { bytes: 50 }, recycled: { bytes: 200 } }),
   /直接释放 850 B.*回收站 200 B.*尚未释放/);
 assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释放'));
+{
+  const sys = { id: 'component_store', name: '组件存储清理（WinSxS）', freed: 0, files: 0 };
+  const denied = { ...sys, error: 'Windows 拒绝访问', error_code: '0x80070005', advice: '请先完成更新' };
+  const legacy = { ...sys, skipped: '清理出错：拒绝访问。' };
+  const done = { id: 'thumbcache', name: '缩略图缓存', freed: 7347640, files: 4 };
+  const held = { name: '缓存', failed: 2, in_use: 2 };
+  assert.strictEqual(PX.junkStatus({ ...sys, admin: true }, { ...cache, size: 0 }, true).unknown, true);
+  assert.strictEqual(PX.junkIssue(null), null);
+  assert.strictEqual(PX.junkIssue(done), null);
+  assert.strictEqual(PX.junkOutcome([done], done.freed).tone, 'good');
+  assert.strictEqual(PX.junkOutcome([denied]).title, '清理未完成');
+  assert.strictEqual(PX.junkOutcome([legacy]).tone, 'bad');
+  assert.match(PX.junkIssue(legacy).advice, /不要手动删除 WinSxS/);
+  assert.strictEqual(PX.junkIssue(legacy).code, '', 'do not invent a code for old records');
+  assert.strictEqual(PX.junkIssue({ skipped: '回收站未能清空' }).tone, 'bad');
+  assert.strictEqual(PX.junkIssue({ skipped: '需要管理员权限' }).tone, 'warn');
+  assert.strictEqual(PX.junkOutcome([{ skipped: '请先关闭' }]).title, '本次未清理');
+  const mix = PX.junkOutcome([done, held, denied], done.freed);
+  assert.strictEqual(mix.title, '部分完成 · 1 项出错');
+  assert.strictEqual(mix.tone, 'warn');
+  assert.strictEqual(mix.issues[0].issue.code, '0x80070005');
+  assert.strictEqual(mix.issues[1].issue.tone, 'warn');
+  assert.match(mix.issues[1].issue.text, /2 个文件正在使用/);
+  assert.match(PX.junkIssue({ ...held, failed: 5 }).text, /3 个文件未能清理/);
+  assert.strictEqual(PX.junkIssue({ ...held, failed: 5 }).tone, 'bad');
+  assert.match(PX.junkIssue({ held: [{ app: '应用' }, '浏览器'] }).text, /应用、浏览器/);
+  assert.strictEqual(PX.junkIssue({ partial_reason: '部分文件保留' }).tone, 'warn');
+  assert.match(PX.junkOutcome([{ ...sys, restart_required: true }]).title, /需重启 Windows/);
+  assert.match(PX.completedImpact({ restart_required: true }), /需重启 Windows/);
+}
 const uncertainReceipt = PX.completedImpact({ unconfirmed: { count: 2, bytes: 300 } });
 assert.match(uncertainReceipt, /2 项还原状态待核实/);
 assert.doesNotMatch(uncertainReceipt, /直接释放|移入回收站/);
@@ -692,6 +723,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([aiStatusDone, advisorDone, dupPreviewDone, earlyCancellation()]).then(() => {
+Promise.all([aiStatusDone, advisorDone, dupPreviewDone, junkDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

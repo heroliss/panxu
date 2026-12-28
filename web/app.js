@@ -196,7 +196,7 @@
     }, 'home'],
     plan_execute: [PX.completedImpact, 'home'],
     junk_scan: [() => '垃圾扫描完成', 'junk'],
-    junk_clean: [(r) => `垃圾清理完成：释放了 ${bytes(r.freed)}`, 'junk'],
+    junk_clean: [(r) => PX.junkOutcome(r.rules, r.freed).title + (r.freed ? ' · 已释放 ' + bytes(r.freed) : ''), 'junk'],
     space_scan: [(r) => `空间分析完成：${PX.displayPath(r.root.path)} 共 ${bytes(r.root.size)}`, 'space'],
     ai_analyze: [(r) => `AI 分析完成：${r.suggestions.filter((s) => !s.expanded).length} 个文件夹有了建议`, 'space'],
     insights_scan: [(r) => (r.findings.length ? `我的文件整理完成：${r.findings.length} 类文件值得看看` : '我的文件整理完成：没有发现需要注意的文件'), 'mine'],
@@ -220,7 +220,9 @@
     if (ms < 4000) return;  // quick ones are visibly done where the user is
     let text;
     try { text = done[0](result || {}); } catch (e) { text = '已完成'; }
-    PX.toast(text, false, page && !PX.isCurrent(page) ? { label: '查看', onClick: () => PX.go(page, { top: true }) } : null);
+    const issue = method === 'junk_clean' ? PX.junkOutcome(result?.rules, result?.freed).errors
+      : method === 'plan_execute' && result?.failures?.length;
+    PX.toast(text, !!issue, page && !PX.isCurrent(page) ? { label: '查看', onClick: () => PX.go(page, { top: true }) } : null);
     if (!document.hasFocus()) PX.api.call('flash_window').catch(() => {});
   };
 
