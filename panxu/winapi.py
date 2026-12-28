@@ -7,6 +7,7 @@ here decides *what* to delete; callers validate paths before calling in.
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import os
 import shutil
 import subprocess
@@ -115,6 +116,11 @@ if IS_WINDOWS:
     _ole32.CoTaskMemFree.restype = None
     _ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     _ole32.CoInitializeEx.restype = ctypes.c_long
+    _ole32.CoUninitialize.argtypes = []
+    _ole32.CoUninitialize.restype = None
+    _ole32.CoCreateInstance.argtypes = [ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(GUID),
+                                       ctypes.POINTER(ctypes.c_void_p)]
+    _ole32.CoCreateInstance.restype = ctypes.c_long
     _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     _kernel32.LocalFree.restype = ctypes.c_void_p
     _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -791,6 +797,53 @@ def open_file(path: str) -> None:
     """Open a document with its default program, like a double-click in Explorer."""
     if IS_WINDOWS:
         os.startfile(path)  # noqa: S606 - callers refuse programs and scripts first
+
+
+def unrestricted_network() -> bool:
+    """Only transfer large packages automatically on a connection Windows marks unrestricted."""
+    if _sim is not None:
+        return _sim.unrestricted_network()
+    if not IS_WINDOWS:
+        return False
+    hr = _ole32.CoInitializeEx(None, 0)
+    if hr < 0 and hr != -2147417850:  # RPC_E_CHANGED_MODE means this thread already has a different apartment.
+        return False
+    try:
+        clsid = GUID.from_string('DCB00C01-570F-4A9B-8D69-199FDBA5723B')
+        iid = GUID.from_string('DCB00008-570F-4A9B-8D69-199FDBA5723B')
+        manager = ctypes.c_void_p()
+        if _ole32.CoCreateInstance(clsid, None, 23, iid, ctypes.byref(manager)) < 0 or not manager:
+            return False
+        vtable = ctypes.cast(manager, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])
+        try:
+            # INetworkCostManager::GetCost with a null destination asks about the default connection.
+            get_cost = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                                           ctypes.c_void_p)(vtable[3])
+            cost = wintypes.DWORD()
+            return get_cost(manager, ctypes.byref(cost), None) >= 0 and cost.value == 1
+        finally:
+            release(manager)
+    except OSError:
+        return False
+    finally:
+        if hr >= 0:
+            _ole32.CoUninitialize()
+
+
+@contextmanager
+def hold_update(path: str):
+    """Keep the installer read-only and in place through verification and ShellExecute."""
+    if not IS_WINDOWS or _sim is not None:
+        raise OSError('Only available for real Windows packages')
+    # GENERIC_READ / FILE_SHARE_READ, OPEN_EXISTING, no following or recalling a link.
+    handle = _kernel32.CreateFileW(path, 0x80000000, 1, None, 3, 0x00300000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def shell_execute(executable: str, params: str = '', verb: str = 'open') -> bool:

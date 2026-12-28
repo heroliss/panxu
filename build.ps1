@@ -156,6 +156,8 @@ if ($VerifyRelease) {
     if ($LASTEXITCODE -ne 0) { throw 'Third-party release audit failed. Review THIRD_PARTY_NOTICES.md.' }
 }
 if ($signer) { Invoke-PanXuSign -Signer $signer -Path $exe }
+Invoke-Python tools\release_files.py manifest $package $version
+if ($LASTEXITCODE -ne 0) { throw 'Cannot index the final application files.' }
 $inventory = Join-Path $build 'payload.nsh'
 Invoke-Python tools\release_files.py inventory $package $inventory
 if ($LASTEXITCODE -ne 0) { throw 'Cannot verify packaged files.' }

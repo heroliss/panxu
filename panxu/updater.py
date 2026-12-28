@@ -28,6 +28,7 @@ MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 AUTO_CHECK_INTERVAL = 12 * 3600
 FAILURE_INTERVAL = 30 * 60
 MANUAL_INTERVAL = 60
+REFRESH_MARKER = re.compile(r'<!-- panxu-refresh-v1 sha256=([0-9a-f]{64}) -->')
 MAX_RESPONSE_BYTES = 512 * 1024
 
 
@@ -135,9 +136,10 @@ def verify_stable(payload: object) -> dict:
 class _VerifiedRelease(dict):
     """Only the in-process verifier can mark a response as ready for mirror downloads."""
 
-    def __init__(self, fields, source):
+    def __init__(self, fields, source, signature=''):
         super().__init__(fields)
         self.source = source
+        self.signature = signature
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -198,7 +200,7 @@ def extract_notes(body: object, limit: int = 6) -> list[str]:
         line = raw.strip()
         if not line or line.startswith(('```', '---', '>')):
             continue
-        if line.startswith('#'):
+        if REFRESH_MARKER.fullmatch(line) or line.startswith('#'):
             continue
         if 'sha256' in line.lower() or line.lower().startswith('checksum'):
             continue
@@ -316,7 +318,7 @@ def _mirror_payload(url: str, source: str, timeout: float, current: str):
         # Snapshot age only controls fallback. The signature covers the release itself.
         if not -300 <= time.time() - _timestamp(data.get('generated_at')) <= 48 * 3600:
             raise UpdateError('备用版本清单已过期')
-    return _VerifiedRelease(verified, source)
+    return _VerifiedRelease(verified, source, data['signature'])
 
 
 def fetch_stable(current_version: str) -> dict:
@@ -347,6 +349,7 @@ class UpdateChecker:
         self._running = False
         self._error = ''
         self._verified = None
+        self._signed = None
         self._limited = 0
         self._done = threading.Condition(self._lock)
 
@@ -427,6 +430,24 @@ class UpdateChecker:
             'message': message,
         }
 
+    def next_check(self, now=None) -> float:
+        """Earliest automatic check. A backward wall-clock change must not freeze checks."""
+        now = self.clock() if now is None else now
+        stored = self._stored()
+        last = _timestamp(stored.get('checked_at'))
+        retry = _timestamp(stored.get('retry_at'))
+        return max(now, last + AUTO_CHECK_INTERVAL if 0 < last <= now else 0,
+                   retry if now < retry <= now + 86400 else 0, self._cooldown(stored, now))
+
+    def signed_release(self):
+        """Only an authenticated, recent, in-memory response can start a background transfer."""
+        with self._lock:
+            if self._signed and not self._running and not self._error:
+                at, document = self._signed
+                if 0 <= self.clock() - at < AUTO_CHECK_INTERVAL:
+                    return dict(document)
+        return None
+
     def check(self, force: bool = False) -> dict:
         stored = self._stored()
         checked_at = _timestamp(stored.get('checked_at'))
@@ -459,6 +480,8 @@ class UpdateChecker:
         if parsed is not None:
             with self._lock:
                 self._verified = (self.clock(), parsed)
+                self._signed = ((self.clock(), dict(payload, signature=payload.signature))
+                                if isinstance(payload, _VerifiedRelease) and payload.signature else None)
                 self._limited = 0
             prev = self._stored()
             ignored_ver = clean_version(prev.get('ignored_version', ''))
@@ -474,7 +497,7 @@ class UpdateChecker:
                     'asset_name': parsed['asset_name'],
                     'asset_size': parsed['asset_size'],
                     'packages': parsed['packages'],
-                    'failed_at': 0, 'retry_at': 0,
+                    'failed_at': 0, 'retry_at': 0, 'failures': 0,
                     'size_label': parsed['size_label'],
                     'published_at': parsed['published_at'],
                     'notes': parsed['notes'],
@@ -485,11 +508,15 @@ class UpdateChecker:
         else:
             with self._lock:
                 self._verified = None
+                self._signed = None
                 self._limited = retry_at
             try:
                 now = self.clock()
-                self.settings.update({'update_state': {'failed_at': now, 'limited_until': retry_at,
-                                                       'retry_at': retry_at or now + FAILURE_INTERVAL}})
+                previous = self._stored().get('failures')
+                count = min(6, previous + 1) if type(previous) is int and previous >= 0 else 1
+                delay = min(AUTO_CHECK_INTERVAL, FAILURE_INTERVAL * 2 ** (count - 1))
+                self.settings.update({'update_state': {'failed_at': now, 'limited_until': retry_at, 'failures': count,
+                                                       'retry_at': retry_at or now + delay}})
             except OSError:
                 pass
         with self._lock:

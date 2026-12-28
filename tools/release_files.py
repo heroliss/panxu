@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -83,6 +85,20 @@ def stage(source: Path, target: Path):
     print(f'Staged {len(paths) - len(omitted)} files, omitted {len(omitted)} platform files.')
 
 
+def manifest(root: Path, version: str):
+    """Index the final, signed payload for local change detection, never as a deletion list."""
+    if not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){2}', version):
+        raise ValueError('Invalid release version.')
+    rows = {}
+    for rel in files(root):
+        with (root / rel).open('rb') as src:
+            digest = hashlib.file_digest(src, 'sha256').hexdigest()
+        rows[rel.as_posix()] = {'size': (root / rel).stat().st_size, 'sha256': digest}
+    doc = {'schema': 1, 'product': 'heroliss.panxu.1', 'version': version, 'files': rows}
+    with (root / 'PanXu.files.json').open('x', encoding='utf-8', newline='\n') as dest:
+        json.dump(doc, dest, sort_keys=True, separators=(',', ':'))
+
+
 def inventory(root: Path, out: Path):
     paths = list(files(root))
     required = {Path(n) for n in ('PanXu.exe', 'PanXu.exe.config', 'QuickStart.html',
@@ -95,7 +111,9 @@ def inventory(root: Path, out: Path):
     for d in [Path('.'), *dirs]:
         path = '' if not d.parts else '\\' + str(d.as_posix()).replace('/', '\\')
         lines.append(f'  SetOutPath "$Stage{path}"')
-        for p in (p for p in paths if p.parent == d):
+        # Put the signed index first, so even an interrupted extraction is identifiable.
+        children = sorted((p for p in paths if p.parent == d), key=lambda p: p.name != 'PanXu.files.json')
+        for p in children:
             lines.append(f'  File "${{PX_PAYLOAD}}{path}\\{p.name}"')
     lines.extend(['!macroend', '', '!macro PXCheckStage'])
     # Reject incomplete or skipped files while the old version is still active.
@@ -111,6 +129,13 @@ def inventory(root: Path, out: Path):
         lines.append('  !insertmacro PXCheckDir "$Work\\' + d.as_posix().replace('/', '\\') + '"')
     for p in paths:
         lines.append('  !insertmacro PXGuardFile "$Work\\' + p.as_posix().replace('/', '\\') + '"')
+    # An unattended replacement may only retire files known to this build.
+    lines.extend(['!macroend', '', '!macro PXCountKnown', '  StrCpy $R5 0', '  StrCpy $R6 0',
+                  '  StrCpy $R7 -1', '  !insertmacro PXCountFolder "$Work"'])
+    for d in dirs:
+        lines.append('  !insertmacro PXCountFolder "$Work\\' + d.as_posix().replace('/', '\\') + '"')
+    for p in paths:
+        lines.append('  !insertmacro PXOwnedFile "$Work\\' + p.as_posix().replace('/', '\\') + '"')
     lines.extend(['!macroend', '', '!macro PXRemove'])
     for p in paths:
         lines.append('  Delete "$Work\\' + p.as_posix().replace('/', '\\') + '"')
@@ -124,11 +149,14 @@ def inventory(root: Path, out: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('stage', 'inventory'))
+    parser.add_argument('action', choices=('stage', 'inventory', 'manifest'))
     parser.add_argument('source', type=Path)
     parser.add_argument('target', type=Path)
     args = parser.parse_args()
-    (stage if args.action == 'stage' else inventory)(args.source, args.target)
+    if args.action == 'manifest':
+        manifest(args.source, str(args.target))
+    else:
+        (stage if args.action == 'stage' else inventory)(args.source, args.target)
 
 
 if __name__ == '__main__':
