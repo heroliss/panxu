@@ -84,7 +84,9 @@ $arguments = @(
     '--copy-metadata', 'pywebview',
     '--copy-metadata', 'psutil'
 )
-foreach ($module in @('tests', 'tools', 'pytest', 'tkinter', 'webview.platforms.qt', 'webview.platforms.gtk', 'webview.platforms.cocoa',
+# cryptography's optional SSH key loader may import bcrypt from the build host.
+# PanXu uses signed ID tokens, never SSH private keys.
+foreach ($module in @('tests', 'tools', 'pytest', 'tkinter', 'bcrypt', 'webview.platforms.qt', 'webview.platforms.gtk', 'webview.platforms.cocoa',
                       'webview.platforms.android', 'webview.platforms.cef', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'gi', 'cefpython3')) {
     $arguments += @('--exclude-module', $module)
 }
