@@ -14,7 +14,7 @@ class ReleaseInventoryTest(unittest.TestCase):
         self.source = root / 'frozen'
         self.package = root / 'out'
         self.out = root / 'payload.nsh'
-        for name in ('PanXu.exe', 'PanXu.exe.config', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md',
+        for name in ('PanXu.exe', 'PanXu.exe.config', 'QuickStart.html', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md',
                      '_internal/pythonnet/runtime/Python.Runtime.dll', '_internal/webview/lib/WebView2Loader.dll',
                      '_internal/pythonnet/runtime/System.Buffers.dll', '_internal/pythonnet/runtime/netstandard.dll',
                      '_internal/pythonnet/runtime/Microsoft.Win32.Primitives.dll', '_internal/VCRUNTIME140.dll',
@@ -34,7 +34,7 @@ class ReleaseInventoryTest(unittest.TestCase):
                      'api-ms-win-test.dll', 'ucrtbase.dll', 'pywebview-android.jar', 'WebBrowserInterop.x86.dll',
                      'x86\\ClrLoader.dll'):
             self.assertNotIn(name, script)
-        for name in ('VCRUNTIME140.dll', 'Python.Runtime.dll', 'WebView2Loader.dll', 'LICENSE.txt'):
+        for name in ('VCRUNTIME140.dll', 'Python.Runtime.dll', 'WebView2Loader.dll', 'LICENSE.txt', 'QuickStart.html'):
             self.assertIn(name, script)
         count = len(list(release.files(self.package)))
         self.assertEqual(script.count('  File "'), count)
@@ -49,6 +49,12 @@ class ReleaseInventoryTest(unittest.TestCase):
                         script.index('RMDir "$Work\\_internal"'))
         with self.assertRaises(ValueError):
             release.stage(self.source, self.package)
+
+    def test_missing_offline_guide_is_incomplete(self):
+        release.stage(self.source, self.package)
+        (self.package / 'QuickStart.html').unlink()
+        with self.assertRaisesRegex(ValueError, 'Incomplete application'):
+            release.inventory(self.package, self.out)
 
     def test_no_data_or_nsis_macros_in_source_names(self):
         for name in ('chatgpt.dpapi', 'settings.json', 'secrets.json', '$INSTDIR', 'a!b.nsi', 'panxu.log'):

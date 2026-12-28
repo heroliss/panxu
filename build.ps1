@@ -128,6 +128,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot stage the application.' }
 foreach ($name in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination $package
 }
+Copy-Item -LiteralPath (Join-Path $root 'docs\QuickStart.html') -Destination $package
 if (Test-Path -LiteralPath (Join-Path $root 'licenses')) {
     Copy-Item -LiteralPath (Join-Path $root 'licenses') -Destination $package -Recurse
 }

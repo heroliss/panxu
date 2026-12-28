@@ -59,11 +59,15 @@ def setup_logging(data_dir: str, debug: bool):
     root.setLevel(logging.DEBUG if debug else logging.INFO)
 
 
-def report_crash(data_dir: str | None = None) -> None:
+def report_crash(data_dir: str | None = None, *, create_log: bool = True) -> None:
     """Call from an except block. Without a console (pythonw, the packaged exe) an error would vanish:
     write it to panxu.log and tell the user in a message box where to find it."""
     data_dir = data_dir or default_data_dir()
-    if not any(isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers):
+    def log_path():
+        return next((h.baseFilename for h in logging.getLogger().handlers
+                     if isinstance(h, logging.FileHandler) and os.path.basename(h.baseFilename) == 'panxu.log'), None)
+
+    if create_log and not log_path():
         try:
             setup_logging(data_dir, False)
         except OSError:
@@ -72,7 +76,13 @@ def report_crash(data_dir: str | None = None) -> None:
     if sys.stderr is not None:
         traceback.print_exc()
     error = sys.exc_info()[1]
-    winapi.message_box(f'盘序遇到问题，没能继续运行：\n{error}\n\n详细信息记在 {os.path.join(data_dir, "panxu.log")}', APP_NAME)
+    filename = log_path()
+    details = f'详细信息记在 {filename}' if filename else '无法写入日志，请检查数据文件夹的写入权限和可用空间。'
+    hint = ''
+    if getattr(sys, 'frozen', False):
+        hint = ('\n\n若窗口无法打开，请检查 Microsoft Edge WebView2 运行时，'
+                '然后按程序旁的 QuickStart.html 指引修复或重新解压。')
+    winapi.message_box(f'盘序遇到问题，没能继续运行。\n{error}{hint}\n\n{details}', APP_NAME)
 
 
 def _self_command() -> tuple[str, list[str]]:
@@ -171,6 +181,10 @@ def main(argv=None):
 
     try:
         return _run_window(args, data_dir, title)
+    except Exception:
+        # Report to the active profile. Never put a failed simulation in the normal log.
+        report_crash(data_dir, create_log=not demo)
+        return 1
     finally:
         instance.release()
 
@@ -193,7 +207,10 @@ def _run_window(args, data_dir, title):
     try:
         import webview
     except ImportError:
-        winapi.message_box('缺少 pywebview 组件。请运行 pip install -r requirements.txt。', APP_NAME)
+        if getattr(sys, 'frozen', False):
+            report_crash(data_dir)
+        else:
+            winapi.message_box('缺少 pywebview 组件。请运行 python -m pip install -r requirements.txt。', APP_NAME)
         return 1
 
     window_ref = {}

@@ -77,6 +77,15 @@ RUNS_CODE = {'.exe', '.com', '.scr', '.pif', '.cpl', '.msi', '.msix', '.msixbund
              '.searchconnector-ms', '.xll', '.xbap'}
 
 
+def distribution(executable: str, local: str, *, is_file=os.path.isfile) -> dict:
+    """Only a UI suggestion for downloads. Never execute a marker or trust it as update metadata."""
+    folder = os.path.dirname(executable)
+    installed = os.path.join(local, 'Programs', 'PanXu', 'app')
+    setup = (bool(local) and os.path.normcase(folder) == os.path.normcase(installed)
+             and is_file(os.path.join(folder, 'PanXu.install')))
+    return {'kind': 'setup' if setup else 'portable', 'guide': os.path.join(folder, 'QuickStart.html')}
+
+
 class Backend:
     def __init__(self, data_dir: str, window_provider=None, relaunch=None, sandbox=None, env: dict | None = None,
                  legacy_key_paths: list[str] | None = None):
@@ -367,8 +376,11 @@ class Backend:
     # ------------------------------------------------------------------ general
     def m_init(self):
         s = self.settings.get()
+        package = (distribution(sys.executable, self.env.get('LOCALAPPDATA', ''))
+                   if self.sandbox is None and getattr(sys, 'frozen', False) else None)
         return {
             'version': __version__, 'admin': self.admin, 'windows': winapi.IS_WINDOWS, 'resume': self.resume,
+            'package': package,
             **self._public_settings(s),
             'presets': ai_client.PRESETS, 'drives': self.m_drives(), 'rules': self.junk.catalogue(),
             'groups': [{'id': g, 'name': n} for g, n in GROUPS], 'start_types': START_TYPES,

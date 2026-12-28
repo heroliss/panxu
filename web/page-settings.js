@@ -236,6 +236,10 @@
     // ---- about
     const sec5 = form.appendChild(h('section', h('h2', '关于盘序')));
     sec5.appendChild(field('版本', PX.updater ? PX.updater.panel() : h('span', '盘序 ' + init.version)));
+    if (init.package) sec5.appendChild(field('当前程序', h('div.inline',
+      h('span', init.package.kind === 'setup' ? '安装版' : '免安装版'),
+      PX.revealButton(init.package.guide, '定位离线指南')),
+    '在文件夹中打开 QuickStart.html，查看安装、体检、还原和 AI 连接说明。'));
     sec5.appendChild(field('版本更新', h('label.inline',
       PX.switchEl(s.update_check_on_start !== false, (e) => save({ update_check_on_start: e.target.checked }), false, '启动时自动检查新版本'),
       h('span', '启动时自动检查新版本')),

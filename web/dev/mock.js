@@ -690,6 +690,8 @@
     drives: () => handlers.init().drives,
     init: () => ({ version: '2.6.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
+      package: sandbox ? null : { kind: location.hash.includes('setup') ? 'setup' : 'portable',
+        guide: 'C:\\PanXu\\QuickStart.html' },
       presets: /* build_preview:presets */ [],
       drives: [{ root: 'C:\\', label: '', fstype: 'NTFS', total: 476 * GB, used: 389 * GB - freedNow, free: 87 * GB + freedNow, system: true, removable: false, fixed: true },
         { root: 'D:\\', label: '数据', fstype: 'NTFS', total: 931 * GB, used: 512 * GB, free: 419 * GB, system: false, removable: false, fixed: true },
@@ -923,8 +925,13 @@
     restart_as_admin: () => { throw new Error('预览模式不能重启'); },
   };
 
+  let failedStart = location.hash.includes('retry-init');
   window.pywebview = { api: { call: async (method, params) => {
     await new Promise((r) => setTimeout(r, 40));
+    if (method === 'init' && failedStart) {
+      failedStart = false;
+      return { ok: false, error: '演练中模拟首次连接失败。请点「重新连接」。' };
+    }
     const fn = handlers[method];
     if (!fn) return { ok: false, error: '未知操作：' + method };
     try {

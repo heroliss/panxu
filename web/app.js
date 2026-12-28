@@ -315,11 +315,28 @@
   };
   PX.refresh = function (id) { if (current === id) PX.go(id); };
 
+  function launchFailed(error, retry) {
+    const launch = document.getElementById('launch');
+    if (!launch) { PX.fail(error); return; }
+    launch.classList.add('failed');
+    document.getElementById('launch-status').textContent = retry ? '暂时连不上盘序' : '工作台未能打开';
+    document.getElementById('launch-detail').textContent = error?.message || '请稍后重试。';
+    const button = document.getElementById('launch-retry');
+    button.hidden = !retry;
+    if (retry) {
+      button.onclick = () => {
+        button.hidden = true;
+        launch.classList.remove('failed');
+        document.getElementById('launch-status').textContent = '正在重新连接…';
+        boot();
+      };
+    }
+  }
   async function start() {
     try {
       PX.state.init = await PX.api.call('init');
     } catch (e) {
-      document.getElementById('main').appendChild(h('div.page', PX.notice('无法连接后台：' + e.message)));
+      launchFailed(e, true);
       return;
     }
     PX.applyTheme(PX.state.init.settings.theme);
@@ -335,7 +352,8 @@
       else await PX.junk.reload();
     }
     await PX.startActivity();
-    PX.go(resume?.restored ? resume.page : 'home');
+    PX.go(resume?.restored && PX.pages[resume.page] ? resume.page : 'home');
+    document.getElementById('launch')?.remove();
     PX.aiStatus?.start();
     PX.updater?.start();
     if (resume) PX.toast(resume.message, !resume.restored);
@@ -351,5 +369,6 @@
       }).catch(PX.fail);
     }
   }
-  document.addEventListener('DOMContentLoaded', start);
+  function boot() { start().catch((err) => launchFailed(err, false)); }
+  document.addEventListener('DOMContentLoaded', boot, { once: true });
 })();

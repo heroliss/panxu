@@ -85,7 +85,8 @@ def stage(source: Path, target: Path):
 
 def inventory(root: Path, out: Path):
     paths = list(files(root))
-    required = {Path(n) for n in ('PanXu.exe', 'PanXu.exe.config', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')}
+    required = {Path(n) for n in ('PanXu.exe', 'PanXu.exe.config', 'QuickStart.html',
+                                 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')}
     if not required <= set(paths) or any(omit(p) for p in paths):
         raise ValueError('Incomplete application or unexpected system runtime files.')
     dirs = sorted({d for p in paths for d in p.parents if d.parts}, key=lambda d: (len(d.parts), d.as_posix()))

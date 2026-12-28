@@ -89,6 +89,15 @@ a { color: var(--cobalt); }
 .mono-path { overflow-wrap: anywhere; }
 [hidden], .hidden { display: none !important; }
 
+/* This remains readable even if the browser engine cannot load the app scripts. */
+#launch { position: fixed; inset: 0; z-index: 2000; overflow: auto; padding: 18vh 24px 20px; background: var(--paper); }
+#launch > div { margin: auto; max-width: 480px; }
+#launch strong { color: var(--cobalt); font-size: 18px; }
+#launch h1 { font-size: 25px; margin: 12px 0 18px; }
+#launch p { color: var(--ink-2); line-height: 1.8; overflow-wrap: anywhere; }
+#launch:not(.failed) #launch-help { animation: launch-help 0s 9s backwards; }
+@keyframes launch-help { from { visibility: hidden; } to { visibility: visible; } }
+
 /* ---------- shell ---------- */
 .shell { display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); grid-template-rows: var(--chrome) minmax(0, 1fr); height: 100vh; }
 .appbar { background: var(--raise); border-bottom: 1px solid var(--rule-2); grid-column: 1 / -1; display: flex; align-items: stretch; min-width: 0; user-select: none; }

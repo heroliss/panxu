@@ -240,13 +240,15 @@
       const s = upState;
       if (!s || !s.has_update) return;
       const options = (s.packages || []).filter((p) => p.sha256);
-      let selected = options[0];
+      const current = PX.state.init.package?.kind;
+      let selected = options.find((p) => p.kind === current) || options[0];
       const picker = h('div.update-picker', { role: 'radiogroup', 'aria-label': '选择要下载的文件' });
       for (const p of options) {
         const setup = p.kind === 'setup';
         picker.append(h('label.update-option', h('input', { type: 'radio', name: 'release-kind', checked: p === selected,
           onchange: () => { selected = p; } }),
-        h('span', h('b', downloadLabel(p)), h('span.small.muted', setup ? '开始菜单启动，可从 Windows 卸载' : '解压即可用，可自行选择放置位置')),
+        h('span', h('b', downloadLabel(p) + (p.kind === current ? ' · 与当前相同' : '')),
+          h('span.small.muted', setup ? '开始菜单启动，可从 Windows 卸载' : '解压即可用，可自行选择放置位置')),
         h('span.small', p.size_label)));
       }
       const actions = [{ label: '关闭' }];

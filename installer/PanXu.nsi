@@ -51,7 +51,10 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${PX_VERSION}"
 !define MUI_FINISHPAGE_RUN_FUNCTION StartApp
 !define MUI_FINISHPAGE_RUN_TEXT "打开盘序（可能出现 Windows 管理员权限提示）"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
-!define MUI_FINISHPAGE_TEXT "以后可从开始菜单打开盘序。$\r$\n$\r$\n首次体检只查看结果。执行清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若系统缺少 Microsoft Edge WebView2 运行时，请从微软官网安装。"
+!define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\app\QuickStart.html"
+!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "阅读离线使用指南"
+!define MUI_FINISHPAGE_TEXT "以后可从开始菜单打开盘序。$\r$\n$\r$\n体检只查看结果。清理前，请核对已选项目和处理方式。$\r$\n$\r$\n若缺少 WebView2 运行时，请参阅离线指南。"
 !insertmacro MUI_PAGE_FINISH
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除盘序程序和本次安装的快捷方式。$\r$\n$\r$\n个人设置、登录、密钥、更新包与操作记录保留在 $LOCALAPPDATA\PanXu。需要退出账号时，请先取消卸载并在盘序设置中退出。"
 !insertmacro MUI_UNPAGE_CONFIRM

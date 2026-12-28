@@ -592,6 +592,34 @@ class SettingsTest(TempDirTest):
 
 
 class CrashReportTest(TempDirTest):
+    def test_distribution_suggests_a_download_only_for_the_known_install(self):
+        from panxu.api import distribution
+        installed = os.path.join(self.tmp, 'Programs', 'PanXu', 'app')
+        target = os.path.join(installed, 'PanXu.exe')
+        marker = os.path.join(installed, 'PanXu.install')
+        package = distribution(target, self.tmp, is_file=lambda p: p == marker)
+        self.assertEqual(package['kind'], 'setup')
+        self.assertEqual(package['guide'], os.path.join(installed, 'QuickStart.html'))
+        self.assertEqual(distribution(target, self.tmp, is_file=lambda p: False)['kind'], 'portable')
+        self.assertEqual(distribution(os.path.join(self.tmp, 'PanXu.exe'), self.tmp,
+                                      is_file=lambda p: True)['kind'], 'portable')
+
+    def test_packaged_failure_gives_a_repair_route_if_it_cannot_log(self):
+        import io
+        from contextlib import redirect_stderr
+        from panxu import app
+        with patch.object(app.sys, 'frozen', True, create=True), patch.object(app.winapi, 'message_box') as box, \
+                patch.object(app, 'setup_logging', side_effect=OSError), redirect_stderr(io.StringIO()):
+            try:
+                raise RuntimeError('缺少组件')
+            except RuntimeError:
+                app.report_crash(self.tmp)
+        message = box.call_args.args[0]
+        self.assertIn('QuickStart.html', message)
+        self.assertIn('WebView2', message)
+        self.assertIn('无法写入日志', message)
+        self.assertNotIn('pip install', message)
+
     def test_an_error_is_logged_and_shown_without_a_console(self):
         import io
         import logging

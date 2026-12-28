@@ -10,6 +10,17 @@
 <link rel="stylesheet" href="connections.css">
 </head>
 <body>
+<div id="launch" role="status" aria-live="polite">
+  <div>
+    <strong>盘序</strong>
+    <h1 id="launch-status">正在打开工作台…</h1>
+    <div id="launch-help">
+      <p id="launch-detail">如果等待很久仍停在这里，可能是窗口未能连接到程序。</p>
+      <p>按 Alt + F4 关闭后重新打开。若仍无法启动，请检查 Microsoft Edge WebView2 运行时，或查看程序旁的 QuickStart.html 离线指南。</p>
+      <button type="button" class="btn primary" id="launch-retry" hidden>重新连接</button>
+    </div>
+  </div>
+</div>
 <div id="app" class="shell">
   <header id="appbar" class="appbar" aria-label="盘序窗口"></header>
   <nav class="rail" id="rail" aria-label="主导航"></nav>

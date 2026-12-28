@@ -16,7 +16,9 @@ def start() -> int:
     try:
         from panxu.app import main, report_crash
     except ImportError as exc:  # a package is missing
-        _say(f'盘序缺少运行所需的组件（{exc.name or exc}）。请在项目文件夹里运行：\npip install -r requirements.txt')
+        fix = ('请重新运行安装程序，或把整个免安装包解压到新文件夹。请保留原来的数据文件夹。'
+               if getattr(sys, 'frozen', False) else '请在项目文件夹里运行 python -m pip install -r requirements.txt')
+        _say(f'盘序缺少运行所需的组件（{exc.name or exc}）。\n\n{fix}')
         return 1
     try:
         return main()
