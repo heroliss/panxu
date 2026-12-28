@@ -32,7 +32,8 @@
     const draft = h('textarea.inquiry-draft', { rows: 8, 'aria-label': '可编辑的咨询摘要', spellcheck: 'false' });
     draft.value = summary;
     const copy = btn('复制这段文字', () => PX.copyText(draft.value, '已复制，粘贴前请再次确认内容'), '.primary');
-    const body = h('div.inquiry', h('p', '可在自己的 Claude 或 ChatGPT 网页里提问，使用对应账号的额度。'),
+    const body = h('div.inquiry', h('p', PX.state.init.sandbox ? '以下数字来自演练数据。网页按钮只演示操作，不打开外部网站。'
+      : '可在自己的 Claude 或 ChatGPT 网页里提问，使用对应账号的额度。'),
       h('div.small.muted', '初稿只包含汇总数字和问题。不会收集文件名、路径或内容，编辑后请自行检查隐私。'),
       draft, h('div.inline', copy, btn('恢复初稿', () => { draft.value = summary; draft.focus(); }, '.quiet')),
       h('div.inquiry-sites', h('b', '打开网页后，手动粘贴并发送'),
@@ -42,6 +43,11 @@
   }
 
   function welcome() {
+    if (PX.state.init.sandbox) {
+      PX.modal({ title: '已连接演练账号', body: h('div', h('p', '登录、模型列表和回答均为模拟，不会连接个人账号或使用订阅额度。'),
+        h('p', '选择一个演练模型，就能试用体检复核和问答。')), actions: [{ label: '知道了', kind: 'primary' }] });
+      return;
+    }
     PX.modal({ title: '已连接 ChatGPT 订阅', body: h('div',
       h('p', '在盘序中测试模型或使用 AI 时，符合条件的请求会计入你的 ChatGPT 套餐或点数。'),
       h('p', '请先选择模型。普通体检可以完全在本机进行，启用 AI 复核才会向模型发送对应摘要。'),
@@ -53,12 +59,13 @@
     const active = () => holder.isConnected && PX.state.init.settings.ai.preset === 'chatgpt';
     async function run(kind, ident) {
       const loggingIn = kind === 'chatgpt_login';
-      if (!loggingIn && !await PX.confirm({ title: '退出这个 ChatGPT 账号', ok: '退出',
-        body: h('p', '盘序会尝试撤销这次授权，并清除本机凭证。保留账号对应关系，下次可重新登录。') })) return;
-      const line = h('p', loggingIn ? '请在系统浏览器里登录，并确认是否允许盘序使用订阅。' : '正在撤销授权并清除凭证…');
+      if (!loggingIn && !await PX.confirm({ title: init.sandbox ? '退出演练账号' : '退出这个 ChatGPT 账号', ok: '退出',
+        body: h('p', init.sandbox ? '只会退出模拟账号。' : '盘序会尝试撤销这次授权，并清除本机凭证。保留账号对应关系，下次可重新登录。') })) return;
+      const line = h('p', init.sandbox ? '只操作演练账号，不会打开浏览器。'
+        : loggingIn ? '请在系统浏览器里登录，并确认是否允许盘序使用订阅。' : '正在撤销授权并清除凭证…');
       let jobId;
-      const modal = PX.modal({ title: loggingIn ? '正在等待 ChatGPT 授权' : '退出 ChatGPT', body: h('div', line,
-        loggingIn ? h('p.small.muted', '每次授权最多等待三分钟。请勿把密码、验证码或令牌粘贴到盘序。') : null),
+      const modal = PX.modal({ title: init.sandbox ? '演练账号' : loggingIn ? '正在等待 ChatGPT 授权' : '退出 ChatGPT', body: h('div', line,
+        loggingIn && !init.sandbox ? h('p.small.muted', '每次授权最多等待三分钟。请勿把密码、验证码或令牌粘贴到盘序。') : null),
       locked: true, actions: loggingIn ? [{ label: '取消登录', onClick: async (button) => {
         if (jobId) {
           button.disabled = true;
@@ -86,7 +93,7 @@
       }
       if (active()) redraw();
       if (result.welcome) welcome();
-      else if (!loggingIn && !result.revoked) {
+      else if (!init.sandbox && !loggingIn && !result.revoked) {
         PX.modal({ title: '本机已退出，远端撤销未确认', body: h('div', h('p', '请到 ChatGPT 设置中断开盘序的访问权限。'), usage()),
           actions: [{ label: '关闭' }] });
       } else PX.toast(loggingIn ? '账号已更新，请选择可用模型' : '已退出账号');
@@ -111,13 +118,14 @@
         { 'data-oai-siwc-button': '', 'aria-label': label });
       const limited = selected?.pause_code === 429;
       const pauseHint = { 401: '授权失效，请重新登录', 403: '请检查订阅和工作区权限', 429: '已暂停调用，检查用量后可手动测试' };
-      const desc = selected?.enabled ? (pauseHint[selected.pause_code] || '使用 ChatGPT 订阅')
+      const desc = init.sandbox ? '模拟操作，不消耗订阅额度' : selected?.enabled ? (pauseHint[selected.pause_code] || '使用 ChatGPT 订阅')
         : selected?.signed_in ? '已登录，尚未授权订阅用量' : '登录后可以读取账号下可用的模型';
       holder.appendChild(h('div.subscription-actions',
         !selected?.enabled || (selected?.paused && !limited)
-          ? login(selected?.id || '', selected?.signed_in && !selected.enabled ? '授权订阅用量' : 'Continue with ChatGPT') : null,
+          ? init.sandbox ? btn('模拟登录 ChatGPT', () => run('chatgpt_login', selected?.id || ''), '.primary')
+            : login(selected?.id || '', selected?.signed_in && !selected.enabled ? '授权订阅用量' : 'Continue with ChatGPT') : null,
         selected ? btn('添加账号或工作区', () => run('chatgpt_login', ''), '.small') : null,
-        h('span.small.muted', desc), usage(limited)));
+        h('span.small.muted', desc), init.sandbox ? null : usage(limited)));
       pane.querySelector('[data-ai-health-check]')?.classList.toggle('primary', !limited);
     }
     if (subscription) show();
@@ -319,7 +327,8 @@
         } finally { fetch.disabled = false; }
       }, !ai.model && !rows.length ? '.primary' : '');
       const modelTip = rows.length ? `读取到 ${rows.length} 个模型。` + (plan ? '请选择要使用的模型。' : '可从列表中选择或直接输入名称。') :
-        local ? '只查询模型清单，无需先填写模型名。' : plan ? '从当前订阅可用的模型中选择，读取列表不会发送文件信息。' : '';
+        init.sandbox ? '可读取演练模型列表，不会连接真实服务。'
+          : local ? '只查询模型清单，无需先填写模型名。' : plan ? '从当前订阅可用的模型中选择，读取列表不会发送文件信息。' : '';
       pane.appendChild(field('模型', h('div.inline', model, fetch, list), h('span.model-select-help', modelTip)));
       if (local && rows.length) {
         const picks = h('div.connection-picks', { role: 'group', 'aria-label': '快速选择本机模型' });

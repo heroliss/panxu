@@ -110,9 +110,10 @@
     if (t.busy) body.appendChild(h('div.msg.assistant.wait', PX.progressBar(null)));
     if (t.error) body.appendChild(PX.notice(t.error));
     const foot = c.appendChild(h('div.drawer-foot'));
-    foot.appendChild(h('div.ask-destination.small', h('span.grow', provider?.requires_login
+    const simulated = PX.state.init.sandbox;
+    foot.appendChild(h('div.ask-destination.small', h('span.grow', simulated ? '演练环境 · 模拟回答' : provider?.requires_login
       ? `使用 ChatGPT 订阅 · ${ai.model}` : `${provider?.name || '模型'} · ${ai.model}`),
-    provider?.requires_login ? PX.connections.usage() : null,
+    provider?.requires_login && !simulated ? PX.connections.usage() : null,
     h('button.btn.small.quiet', { type: 'button', onclick: PX.connections.manual }, '手动咨询')));
     if (canReadDoc(t)) {
       foot.appendChild(h('label.small.muted.inline-check', h('input', { type: 'checkbox', checked: t.content,

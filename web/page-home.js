@@ -396,7 +396,8 @@
     const hideUser = init.settings.ai.anonymize_paths !== false;
     const ai = toggle('use_ai', 'spark', 'AI 复核', aiReady
       ? (ck.use_ai === false || !PX.checkupAIEnabled(ck) ? '本轮不用模型，只做本地检查。'
-        : init.settings.ai.preset === 'chatgpt' ? '发送摘要至 OpenAI，使用 ChatGPT 订阅或点数。'
+        : init.sandbox ? '使用模拟回答，不会向真实模型发送数据。'
+          : init.settings.ai.preset === 'chatgpt' ? '发送摘要至 OpenAI，使用 ChatGPT 订阅或点数。'
           : init.presets?.find((p) => p.id === init.settings.ai.preset)?.local ? '向本机模型服务发送所选类别的摘要。' : '仅向模型发送选中类别的摘要，会消耗额度。')
       : '尚未配置模型，本地检查可正常使用。', !aiReady);
     if (aiReady && !hideUser && PX.checkupAIEnabled(ck)) {

@@ -75,7 +75,8 @@
         if (!s) return openSettings();
         PX.modal({ title: 'AI 连接状态', body: h('div', h('p', s.message), h('p', s.help),
           s.checked_at ? h('p.small.muted', '最近检测：' + new Date(s.checked_at * 1000).toLocaleTimeString()) : null,
-          h('p.small.muted', '连接检测只发送固定测试消息，不含文件名或内容，可能消耗少量模型额度。')),
+          h('p.small.muted', PX.state.init.sandbox ? '演练只模拟检测结果，不会发送真实请求或使用额度。'
+            : '连接检测只发送固定测试消息，不含文件名或内容，可能消耗少量模型额度。')),
         actions: [{ label: '关闭' },
           ...(s.state !== 'unconfigured' ? [{ label: '重新检测', disabled: s.state === 'checking', onClick: () => PX.aiStatus.check() }] : []),
           { label: 'AI 与隐私设置', kind: s.plan_limit ? '' : 'primary', onClick: openSettings },
