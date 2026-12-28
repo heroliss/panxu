@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from helpers import TempDirTest
-from panxu import checkup, paths, winapi
+from panxu import checkup, duplicates, paths, winapi
 from panxu.insights import Insights
 
 
@@ -138,6 +138,18 @@ class PersonalScopeTest(TempDirTest):
                     'C/Users/alice/AppData', 'C/Users/alice/AppData/Local/Cache', 'C/Users/Public/AppData',
                     'D/Users/bob/AppData/Roaming', 'D/OldProfiles/previous/AppData/Local'):
             self.assertTrue(skip(os.path.join(self.tmp, *rel.split('/'))), rel)
+
+    def test_registry_transactions_never_reach_content_comparison(self):
+        policy = self.policy()
+        skip = checkup.system_skip(self.env, policy, [self.home])
+        for name in ('NTUSER.DAT', 'ntuser.dat.LOG2', 'NTUSER.DAT{abc}.TxR.1.regtrans-ms', 'NtUser.ini', 'NTUSER.POL'):
+            path = self.make('C/Users/alice/' + name, 1024)
+            self.assertTrue(policy.reason(path))
+            self.assertTrue(skip(path), name)
+        self.make('C/Users/alice/Documents/real.dat', 1024)
+        with patch('panxu.duplicates._hash_partial', side_effect=AssertionError('read a registry file')):
+            result = duplicates.find_duplicates([self.home], skip=skip, min_size=1)
+        self.assertEqual(result['stats']['files'], 1)
 
     def test_ancestors_remain_scannable_while_excluded_and_panxu_subtrees_are_blocked(self):
         excluded = os.path.join(self.home, 'Documents', 'Keep')

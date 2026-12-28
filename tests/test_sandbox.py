@@ -84,6 +84,15 @@ class PolicyTest(SandboxTestCase):
 
 
 class RecycleTest(SandboxTestCase):
+    def test_bin_queries_and_emptying_obey_the_simulated_drive(self):
+        a = self.make('sb/C/data/one.bin', 12)
+        b = self.make('sb/D/data/two.bin', 54)
+        winapi.recycle_paths([a, b])
+        self.assertEqual(winapi.recycle_bin_info(self.sb.native('C')), (12, 1))
+        self.assertTrue(winapi.empty_recycle_bin(self.sb.native('D')))
+        self.assertEqual(winapi.recycle_bin_info(self.sb.native('D')), (0, 0))
+        self.assertEqual(winapi.recycle_bin_info(), (12, 1))
+
     def test_recycling_on_d_does_not_move_its_usage_to_c(self):
         target = self.make('sb/D/MyFiles/example.bin', 2048)
         before = {d['letter']: d['free'] for d in self.sb.drives()}

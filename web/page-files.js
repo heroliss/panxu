@@ -173,7 +173,7 @@
     [PX.displayPath(f.path), PX.placeText(f), f.ai?.reason].filter(Boolean).join(' ').toLowerCase().includes(q));
   const fileName = (p) => (p || '').split('\\').pop();
   const DUP_SORT = {
-    wasted: { label: '可节省', kind: 'num', get: (g) => g.wasted },
+    wasted: { label: '副本占用', kind: 'num', get: (g) => g.wasted },
     size: { label: '每份大小', kind: 'num', get: (g) => g.size },
     count: { label: '份数', kind: 'num', get: (g) => g.files.length },
     name: { label: '文件名', kind: 'text', get: (g) => (g.files[0] ? fileName(g.files[0].path) : null) },
@@ -255,12 +255,14 @@
   async function scanDups() {
     if (PX.workBlocked()) return;
     dup.status = 'scanning';
-    dup.progress = {};
+    dup.progress = PX.duplicateProgress({});
     dup.result = null;
     drawDups();
     try {
-      dup.result = await PX.api.run('dup_scan', { roots: dup.roots, min_size_mb: dup.min }, (p) => { dup.progress = p; drawDups(true); },
-        (id) => { dup.jobId = id; });
+      dup.result = await PX.api.run('dup_scan', { roots: dup.roots, min_size_mb: dup.min }, (p) => {
+        dup.progress = PX.duplicateProgress(p, dup.progress.fraction);
+        drawDups(true);
+      }, (id) => { dup.jobId = id; });
       // A scan does not select personal files. Keep any explicit choices made on another page.
     } catch (e) { if (!e.cancelled) PX.fail(e); }
     dup.status = 'idle';
@@ -290,7 +292,7 @@
     const c = PX.clear(dupRoot);
     const busy = dup.status === 'scanning';
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '重复文件'),
-      h('div.sub', dup.result ? `找到 ${fmt.count(dup.result.groups.length)} 组内容完全相同的文件，可节省 ${fmt.bytes(dup.result.stats.wasted)}` : '按内容比对，只有每个字节都相同才算重复'))));
+      h('div.sub', dup.result ? `找到 ${fmt.count(dup.result.groups.length)} 组相同文件。按每组保留一份估算，其余副本占 ${fmt.bytes(dup.result.stats.wasted)}` : '按内容比对，只有每个字节都相同才算重复'))));
 
     // where to look: by default the same as the check-up on 首页 (local fixed disks and your own folders)
     const folders = h('div.folder-list');
@@ -318,19 +320,15 @@
       h('button.btn.primary', { type: 'button', disabled: busy || !(dup.roots || []).length, onclick: scanDups }, dup.result ? '重新查找' : '开始查找')));
 
     if (busy) {
-      const p = dup.progress;
-      const phase = p.phase === 'refs' ? `正在查看工程里有没有用到这些文件 ${p.done + 1} / ${p.total}`
-        : p.phase === 'full' ? `正在比对内容 ${fmt.bytes(p.bytes_done || 0)} / ${fmt.bytes(p.bytes_total || 0)}`
-        : p.phase === 'quick' ? `正在快速比对 ${fmt.count(p.done || 0)} / ${fmt.count(p.total || 0)}` : `已找到 ${fmt.count(p.files || 0)} 个文件`;
-      const frac = p.phase === 'full' && p.bytes_total ? p.bytes_done / p.bytes_total
-        : (p.phase === 'quick' || p.phase === 'refs') && p.total ? p.done / p.total : null;
-      c.appendChild(h('div.working', h('div.line', h('span.muted', phase),
-        dup.jobId ? h('button.btn.small', { type: 'button', onclick: () => PX.api.cancel(dup.jobId) }, '停止') : null), PX.progressBar(frac, 'dups')));
+      c.appendChild(h('div.working', h('div.line', h('span.muted', dup.progress.text),
+        dup.jobId ? h('button.btn.small', { type: 'button', onclick: () => PX.api.cancel(dup.jobId) }, '停止') : null),
+      PX.progressBar(dup.progress.fraction, 'dups')));
       return;
     }
     if (!dup.result) return;
     if (dup.result.stats.cross_drives === false) c.appendChild(PX.notice('这份体检结果只比较同一磁盘内的文件。本页重新查找时，会将所选文件夹放在一起比对。', 'info'));
-    if (dup.result.stats.references_complete === false) c.appendChild(PX.notice('部分工程的引用检查没有完成，相关副本已保守评分。不能据此认定工程没有用到它们。', 'info'));
+    const refNote = PX.referenceNote(dup.result.stats);
+    if (refNote) c.appendChild(PX.notice(`${refNote}。其余位置的副本可能仍在使用，请先确认。`, 'info'));
     if (dup.result.stats.truncated) c.appendChild(PX.notice('这次只完成了部分比对，已列出的副本已校验内容。选择一个文件夹可继续完整查找。', 'warn',
       h('button.btn.small', { type: 'button', disabled: busy, onclick: async () => {
         try {
@@ -376,7 +374,7 @@
     if (!filteredGroups.length) list.appendChild(PX.empty('没有匹配的重复文件', '换个关键词试试。'));
     for (const g of PX.sortRows(filteredGroups, DUP_SORT, dup.sort, 'wasted').slice(0, dup.shown)) {
       const grp = list.appendChild(h('div.dup-group', h('div.dup-head', h('b', `${g.files.length} 个相同文件`),
-        h('span.muted.small', `每份标称 ${fmt.bytes(g.size)}`), h('span.size', '可节省 ' + fmt.bytes(g.wasted)))));
+        h('span.muted.small', `每份标称 ${fmt.bytes(g.size)}`), h('span.size', '其余副本占 ' + fmt.bytes(g.wasted)))));
       if (g.files.every((f) => f.place) && g.files.some((f) => f.place !== 'build')) {
         grp.appendChild(h('div.small.muted.dup-note', '每一份都在程序文件夹、代码工程里或工程旁边，可能各自被用到，所以没有自动勾选。'
           + '删掉其中一份前，先确认对应的程序或工程不再需要它。'));

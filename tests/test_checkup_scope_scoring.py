@@ -1,15 +1,43 @@
 import os
+import threading
 import time
 import unittest
 import zipfile
 from unittest.mock import patch
 
 from helpers import TempDirTest, age
-from panxu import checkup, duplicates, insights, junk, paths
+from panxu import checkup, duplicates, fsops, insights, junk, paths
 from panxu.scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, Node, SpaceScan
 
 
 class ScopeTest(TempDirTest):
+    def test_interleaved_hash_progress_explains_work_and_never_rewinds(self):
+        events = []
+        report = checkup.duplicate_reporter(lambda value, **kw: events.append((value, kw['count'])))
+        report({'phase': 'listing', 'files': 200})
+        report({'phase': 'full', 'bytes_done': 3 * 1024**3, 'bytes_total': 4 * 1024**3})
+        report({'phase': 'quick', 'done': 50, 'total': 200})
+        report({'phase': 'refs', 'done': 1, 'total': 2})
+        self.assertIsNone(events[0][0])
+        self.assertIn('3,072 MB', events[1][1])
+        self.assertEqual(events[1][0], events[2][0])
+        self.assertIn('50 / 200', events[2][1])
+        self.assertGreater(events[3][0], events[2][0])
+
+    def test_normalized_ancestor_checks_keep_drive_and_folder_boundaries(self):
+        for base, child, expected in (
+                ('C:\\', r'c:\users\alice', True),
+                (r'D:\work', r'\\?\d:\WORK\build\a.bin', True),
+                (r'D:\work', r'D:\working\a.bin', False),
+                (r'C:\work', r'C:\work\..\public\a', False),
+                (r'C:\work', r'D:\work\a', False),
+                (r'\\host\share', r'\\host\share\dir\path', True),
+                (r'\\host\share', r'\\host\share2\dir', False),
+                ('/home/test', '/home/test/data', True)):
+            with self.subTest(base=base, child=child):
+                self.assertIs(paths.within_any(child, {paths.key(base)}), expected)
+                self.assertIs(paths.key_within_any(paths.key(child), {paths.key(base)}), expected)
+
     def test_multiple_disks_have_one_tree_unique_ids_and_correct_deletion_updates(self):
         a = self.make('C/Data/a.bin', 20)
         b = self.make('D/Stuff/b.bin', 30)
@@ -62,6 +90,92 @@ class ScopeTest(TempDirTest):
 
 
 class DuplicateScopeTest(TempDirTest):
+    def reference_project(self, name, files):
+        duplicate = self.make(name + '/asset.bin', 8)
+        for i in range(files):
+            with open(self.make(f'{name}/ref-{i}.js'), 'wb') as out:
+                out.write(b'ASSET.BIN')
+        return {'path': duplicate, 'place': 'project', 'place_root': os.path.dirname(duplicate)}
+
+    def test_reference_time_is_shared_and_no_skipped_folder_is_reported_as_checked(self):
+        first = self.reference_project('large', 40)
+        second = self.reference_project('small', 1)
+        clock, events = [0], []
+        decode = duplicates._decode_source
+
+        def slow(raw):
+            clock[0] += 0.3
+            return decode(raw)
+
+        with patch('panxu.duplicates.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('panxu.duplicates._decode_source', side_effect=slow):
+            stats = duplicates.check_references([{'files': [first, second]}], progress=events.append, max_seconds=2)
+        self.assertFalse(stats['complete'])
+        self.assertFalse(first['refs']['complete'])
+        self.assertEqual(second['refs']['count'], 1)
+        self.assertTrue(second['refs']['complete'])
+        self.assertEqual(stats['completed'], 1)
+        self.assertEqual(stats['locations'], 2)
+        self.assertGreater(stats['searched'], 1)
+        self.assertTrue(any(p['searched'] > 0 and p['done'] == 0 for p in events))
+        self.assertIn('个文件', checkup.dup_progress(events[-1])[2])
+        self.assertEqual([p['searched'] for p in events], sorted(p['searched'] for p in events))
+        skipped = []
+        stats = duplicates.check_references([{'files': [first, second]}], progress=skipped.append, max_seconds=0)
+        self.assertEqual(stats['searched'], 0)
+        self.assertFalse(any(p['done'] for p in skipped))
+        self.assertFalse(second['refs']['complete'])
+
+    def test_reference_bytes_are_shared_without_reopening_or_exceeding_the_limit(self):
+        first = self.reference_project('one', 20)
+        second = self.reference_project('two', 1)
+        groups = [{'files': [first, second]}]
+        stats = duplicates.check_references(groups, max_bytes=9 * 5)
+        self.assertFalse(stats['complete'])
+        self.assertEqual(stats['bytes'], 9 * 5)
+        self.assertEqual(first['refs']['count'], 4)
+        self.assertEqual(second['refs']['count'], 1)
+        self.assertTrue(second['refs']['complete'])
+        stats = duplicates.check_references(groups, max_bytes=1024)
+        self.assertTrue(stats['complete'])
+        self.assertEqual(stats['bytes'], 9 * 21)
+        self.assertEqual(first['refs']['count'], 20)
+        self.assertEqual(len(set(first['refs']['found'])), 5)
+        unbounded = duplicates.check_references(groups)
+        self.assertEqual(unbounded, stats)
+        self.assertEqual(second['refs']['found'], ['ref-0.js'])
+
+    def test_reference_cancellation_stops_before_reading_the_next_source(self):
+        project = self.reference_project('cancel', 8)
+        stop = threading.Event()
+        decode = duplicates._decode_source
+
+        def cancel_on_read(raw):
+            stop.set()
+            return decode(raw)
+
+        with patch('panxu.duplicates._decode_source', side_effect=cancel_on_read) as reads, \
+                self.assertRaises(fsops.Cancelled):
+            duplicates.check_references([{'files': [project]}], cancel=stop)
+        self.assertEqual(reads.call_count, 1)
+        self.assertNotIn('refs', project)
+
+    def test_reference_report_skips_profile_hives_and_does_not_claim_missing_sources(self):
+        project = self.reference_project('coverage', 1)
+        self.make('coverage/NTUSER.INI', 45)
+        self.make('coverage/generated.json', duplicates.REF_MAX_FILE + 1)
+        copy = self.make('loose/extra.bin', 8)
+        result = duplicates.find_duplicates([project['place_root'], os.path.dirname(copy)], min_size=1)
+        self.assertEqual(result['stats']['groups'], 1)
+        self.assertEqual(result['stats']['reference_locations'], 0)
+        self.make('coverage/package.json', 3)
+        result = duplicates.find_duplicates([project['place_root'], os.path.dirname(copy)], min_size=1,
+                                            container_roots=[self.tmp])
+        self.assertEqual(result['stats']['reference_locations'], 1)
+        self.assertEqual(result['stats']['reference_completed'], 0)
+        self.assertEqual(result['stats']['reference_files'], 2)
+        self.assertFalse(result['stats']['references_complete'])
+
     def test_within_drive_mode_skips_cross_disk_only_candidates_before_hashing(self):
         a = self.make('C/Docs/a.bin', 200000)
         b = self.make('D/Photos/b.bin', 200000)
@@ -325,8 +439,9 @@ class JunkScopeTest(TempDirTest):
             run.assert_not_called()
 
     def test_rule_counts_old_and_recent_allocated_bytes(self):
-        self.make('Users/alice/AppData/Local/pip/cache/old', 80, 100)
-        self.make('Users/alice/AppData/Local/pip/cache/new', 20, 1)
+        base = 'Users/alice/AppData/Local/pip/cache/http-v2/a/b/c/d/e/abcde'
+        self.make(base + '0' * 51, 80, 100)
+        self.make(base + '1' * 51, 20, 2)
         row = junk.JunkEngine(self.env, admin=False, processes=set()).scan(['pip'])[0]
         self.assertEqual((row['size'], row['stale_bytes'], row['recent_bytes']), (100, 80, 20))
 

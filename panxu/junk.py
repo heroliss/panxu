@@ -8,14 +8,13 @@ rule goes through the Recycle Bin path instead (see ``fsops.recycle``).
 from __future__ import annotations
 
 import fnmatch
-import glob
 import ntpath
 import os
 import threading
 import time
 from dataclasses import dataclass, field
 
-from . import fsops, paths, winapi
+from . import devcache, fsops, paths, winapi
 
 HOUR = 3600.0
 DAY = 24 * HOUR
@@ -30,10 +29,21 @@ class Target:
     admin: bool = False       # needs elevation to read/delete
     single_file: bool = False
     skip_dirs: tuple = ()     # lower-case sub-folder names never touched
+    guard_workspaces: bool = False
+    layout: str = ''          # narrow on-disk format for a relocated download cache
 
     def accepts(self, name: str) -> bool:
+        if self.guard_workspaces and _temp_keep(name.lower()):
+            return False
+        if self.pattern == '*':
+            return True
         lowered = name.lower()
         return any(fnmatch.fnmatchcase(lowered, p.strip().lower()) for p in self.pattern.split('|'))
+
+    def accepts_path(self, root: str, directory: str, name: str, age: float) -> bool:
+        if self.guard_workspaces and name.lower().endswith(('.log', '.etl')) and age < 7 * DAY:
+            return False
+        return not self.layout or devcache.accepts(self.layout, root, directory, name)
 
 
 @dataclass(frozen=True)
@@ -83,6 +93,18 @@ def _electron_cache(rule_id, name, folder, exe, extra_targets=()):
     return Rule(rule_id, name, 'app', f'{name} 的网页、代码和图形缓存，关闭程序后可清理，下次启动会重新生成。',
                 tuple(Target(f'%APPDATA%\\{folder}\\{d}') for d in _ELECTRON_CACHE_DIRS) + tuple(extra_targets),
                 processes=(exe,))
+
+
+def _code_editor(rule_id, title, folder, exe):
+    root = f'%APPDATA%\\{folder}'
+    return Rule(rule_id, title, 'app',
+                f'{title} 的界面和字节码缓存、超过 7 天的扩展下载缓存与日志。保留扩展、设置、对话及手动保存的 .vsix 文件。',
+                tuple(Target(f'{root}\\{d}') for d in _ELECTRON_CACHE_DIRS)
+                + (Target(f'{root}\\CachedData'),
+                   Target(f'{root}\\CachedExtensionVSIXs', min_age_hours=7 * 24, recursive=False, layout='vsix'),
+                   Target(f'{root}\\logs', min_age_hours=7 * 24)), processes=(exe,))
+
+
 BLOCKFILE_PATTERN = 'index|data_?|f_??????'
 _CODE_CACHE_STORES = ('js', 'wasm', 'webui_js')
 _PROFILE_FILES = {'local state', 'preferences'}
@@ -104,7 +126,7 @@ def _listing(path: str) -> tuple[dict, set] | None:
         with os.scandir(fsops.long_path(path)) as entries:
             for e in entries:
                 try:
-                    if fsops.is_link(e):
+                    if fsops.is_link(e) or fsops.entry_attrs(e) & winapi.CLOUD_ATTRIBUTES:
                         continue
                     if e.is_dir(follow_symlinks=False):
                         dirs[e.name.lower()] = os.path.join(path, e.name)
@@ -159,6 +181,8 @@ def find_chromium_caches(env: dict) -> list[tuple[Target, str, str]]:
         if not base:
             continue
         base = native(base)
+        if _has_reparse_ancestor(base):
+            continue
         protected = {paths.key(os.path.join(base, *rel)) for rel in (
             ('Packages',), ('Temp',), ('Programs',), ('Microsoft', 'Windows'), ('Microsoft', 'WindowsApps'),
             ('Microsoft', 'Credentials'), ('Microsoft', 'Vault'), ('Microsoft', 'Protect'), ('Microsoft', 'Crypto'))}
@@ -185,14 +209,53 @@ def find_chromium_caches(env: dict) -> list[tuple[Target, str, str]]:
 FINDERS = {'chromium': find_chromium_caches}
 
 
+_DATABASE = ('.db', '.sqlite', '.sqlite3', '.db-wal', '.db-shm', '.db-journal', '.sqlite-wal',
+             '.sqlite-shm', '.sqlite-journal', '.sqlite3-wal', '.sqlite3-shm', '.sqlite3-journal',
+             '.sqlitedb', '.mdb', '.mdf', '.sql')
+_TEMP_KEEP = _DATABASE + (
+    '.key', '.pem', '.pfx', '.p12', '.kdbx', '.bak', '.ovpn', '.env', '.rdp', '.reg',
+    '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pdf', '.csv', '.rtf', '.odt', '.ods',
+    '.psd', '.ai', '.dwg', '.blend', '.aep', '.max', '.sln', '.csproj', '.unity', '.md',
+    '.png', '.jpg', '.jpeg', '.webp', '.heic', '.tiff', '.mp4', '.mov', '.mkv', '.wav', '.mp3',
+    '.zip', '.rar', '.7z', '.tar', '.gz', '.gho', '.vhd', '.vhdx', '.wim', '.iso', '.dmp',
+    '.py', '.cs', '.rs', '.ps1', '.bat', '.cmd', '.cpp', '.h', '.java', '.kt', '.swift',
+    '.txt', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.toml', '.yaml', '.yml', '.ini', '.xml',
+    '.html', '.css', '.go', '.sh', '.ipynb', '.tib', '.tibx', '.ghs', '.vmdk', '.avhdx',
+    '.mrimg', '.vdi', '.qcow2', '.mdmp', '.hdmp', '.vsix', '.odg', '.odp', '.eml', '.pst', '.ost',
+    '.exe', '.dll', '.msi', '.msix', '.msu', '.sys', '.pdb', '.apk', '.tgz', '.bz2', '.xz', '.zst',
+    '.crdownload', '.partial', '.part', '.download', '.ort', '.onnx', '.gguf', '.safetensors', '.pt', '.pth',
+    '.lock', '.lck', '.pid', '.node', '.pak', '.svg', '.gif', '.ico', '.url', '.cpuprofile',
+    '.map', '.rsp', '.dat',
+)
+
+
+def _temp_keep(name: str) -> bool:
+    return (name.endswith(_TEMP_KEEP) or name.startswith(('.env.', 'id_rsa', 'id_ed25519'))
+            or name in ('credentials', 'login data', 'cookies', 'bookmarks', 'preferences', 'local state'))
+
+
+def _workspace(names: set[str], top: bool = False, directory: str = '') -> bool:
+    """Temp can host a project, test browser, tool cache or live database."""
+    # During fixture construction/teardown the marker may not exist yet/any more.
+    if directory.lower().startswith(('panxu-test-', 'panxu-e2e-', 'panxu-check-', 'panxu-package-')):
+        return True
+    return bool(names & {paths.SANDBOX_MARKER, '.git', '.hg', '.svn', 'cargo.toml', '.rustc_info.json', '.cargo-lock',
+                         'cachedir.tag', 'pyvenv.cfg', 'pyproject.toml', 'go.mod', 'pom.xml',
+                         'package.json', 'project.godot', 'settings.gradle', 'settings.gradle.kts',
+                         'local state', 'login data', 'key4.db', '.ssh', '.gnupg', '.env'}
+                or {'assets', 'projectsettings'} <= names
+                or ('preferences' in names and names.intersection(_PROFILE_DIRS))
+                or (not top and any(n.endswith(_DATABASE + ('.exe',)) for n in names)))
+
+
 RULES: list[Rule] = [
     # -- system --------------------------------------------------------------
     Rule('user_temp', '用户临时文件', 'system',
-         '程序运行和安装时留下的临时文件。只删除 24 小时前的文件，正在使用的文件会自动跳过。',
-         (Target('%TEMP%', min_age_hours=24),)),
+         '只清理超过 24 小时的临时文件，日志至少保留 7 天。跳过识别出的工程、编译目录、虚拟环境、浏览器配置和数据库目录，保留常见文档、密钥、程序及备份。',
+         (Target('%TEMP%', min_age_hours=24, guard_workspaces=True),)),
     Rule('windows_temp', 'Windows 临时文件', 'system',
-         '系统服务和安装程序留下的临时文件。只删除 24 小时前的文件。',
-         (Target('%SystemRoot%\\Temp', min_age_hours=24, admin=True),), admin=True),
+         '只清理超过 24 小时的系统临时文件。跳过识别出的工程、浏览器配置和数据库目录，保留常见文档、密钥及备份。',
+         (Target('%SystemRoot%\\Temp', min_age_hours=24, admin=True, guard_workspaces=True),), admin=True),
     Rule('wu_download', 'Windows 更新下载缓存', 'system',
          '已下载的更新安装包，安装完成后不再需要。若有未装完的更新，Windows 会重新下载。',
          (Target('%SystemRoot%\\SoftwareDistribution\\Download', min_age_hours=24, admin=True),), admin=True),
@@ -211,10 +274,11 @@ RULES: list[Rule] = [
           Target('%ProgramData%\\Microsoft\\Windows\\WER\\Temp', admin=True))),
     Rule('crash_dumps', '崩溃转储文件', 'system',
          '程序或系统崩溃时保存的内存快照，只在排查故障时有用。',
-         (Target('%LOCALAPPDATA%\\CrashDumps'),
-          Target('%SystemRoot%\\Minidump', admin=True),
+         (Target('%LOCALAPPDATA%\\CrashDumps', pattern='*.dmp|*.mdmp|*.hdmp', recursive=False),
+          Target('%SystemRoot%\\Minidump', pattern='*.dmp', recursive=False, admin=True),
           Target('%SystemRoot%\\LiveKernelReports', pattern='*.dmp', admin=True),
-          Target('%SystemRoot%\\MEMORY.DMP', admin=True, single_file=True))),
+          Target('%SystemRoot%\\MEMORY.DMP', admin=True, single_file=True)),
+         default=False, note='转储文件可能是排查故障的唯一记录，删除后无法重建。'),
     Rule('cbs_logs', '系统组件旧日志', 'system',
          'Windows 组件服务轮换下来的旧日志（CbsPersist），只删除 7 天前的。',
          (Target('%SystemRoot%\\Logs\\CBS', pattern='CbsPersist_*', min_age_hours=7 * 24, recursive=False, admin=True),),
@@ -270,26 +334,10 @@ RULES: list[Rule] = [
     _electron_cache('vscode_insiders', 'VS Code Insiders', 'Code - Insiders', 'code - insiders.exe'),
     _electron_cache('obsidian', 'Obsidian 界面缓存', 'obsidian', 'obsidian.exe'),
     _electron_cache('notion', 'Notion 界面缓存', 'Notion', 'notion.exe'),
-    Rule('vscode', 'Visual Studio Code', 'app', 'VS Code 的界面缓存、扩展安装包缓存和旧日志。不影响设置和扩展。',
-         tuple(Target(f'%APPDATA%\\Code\\{d}') for d in _ELECTRON_CACHE_DIRS)
-         + (Target('%APPDATA%\\Code\\CachedData'), Target('%APPDATA%\\Code\\CachedExtensionVSIXs'),
-            Target('%APPDATA%\\Code\\logs', min_age_hours=7 * 24)),
-         processes=('code.exe',)),
-    Rule('cursor', 'Cursor', 'app', 'Cursor 的界面缓存、V8 字节码缓存、扩展安装包缓存和旧日志。不影响设置、对话和扩展。',
-         tuple(Target(f'%APPDATA%\\Cursor\\{d}') for d in _ELECTRON_CACHE_DIRS)
-         + (Target('%APPDATA%\\Cursor\\CachedData'), Target('%APPDATA%\\Cursor\\CachedExtensionVSIXs'),
-            Target('%APPDATA%\\Cursor\\logs', min_age_hours=7 * 24)),
-         processes=('cursor.exe',)),
-    Rule('windsurf', 'Windsurf', 'app', 'Windsurf 的界面缓存、字节码缓存、扩展安装包缓存和旧日志。不影响设置、对话和扩展。',
-         tuple(Target(f'%APPDATA%\\Windsurf\\{d}') for d in _ELECTRON_CACHE_DIRS)
-         + (Target('%APPDATA%\\Windsurf\\CachedData'), Target('%APPDATA%\\Windsurf\\CachedExtensionVSIXs'),
-            Target('%APPDATA%\\Windsurf\\logs', min_age_hours=7 * 24)),
-         processes=('windsurf.exe',)),
-    Rule('trae', 'Trae', 'app', 'Trae 的界面缓存、字节码缓存、扩展安装包缓存和旧日志。不影响设置、对话和扩展。',
-         tuple(Target(f'%APPDATA%\\Trae\\{d}') for d in _ELECTRON_CACHE_DIRS)
-         + (Target('%APPDATA%\\Trae\\CachedData'), Target('%APPDATA%\\Trae\\CachedExtensionVSIXs'),
-            Target('%APPDATA%\\Trae\\logs', min_age_hours=7 * 24)),
-         processes=('trae.exe',)),
+    _code_editor('vscode', 'Visual Studio Code', 'Code', 'code.exe'),
+    _code_editor('cursor', 'Cursor', 'Cursor', 'cursor.exe'),
+    _code_editor('windsurf', 'Windsurf', 'Windsurf', 'windsurf.exe'),
+    _code_editor('trae', 'Trae', 'Trae', 'trae.exe'),
     Rule('discord', 'Discord', 'app', 'Discord 的图片和网页缓存。',
          tuple(Target(f'%APPDATA%\\discord\\{d}') for d in _ELECTRON_CACHE_DIRS), processes=('discord.exe',)),
     Rule('teams_classic', 'Microsoft Teams（经典版）', 'app', '经典版 Teams 的缓存。',
@@ -324,8 +372,9 @@ RULES: list[Rule] = [
          default=False),
 
     # -- developer caches -----------------------------------------------------
-    Rule('npm', 'npm 缓存', 'dev', 'Node.js 包下载缓存。删除后再次安装依赖时会重新下载。',
-         (Target('%LOCALAPPDATA%\\npm-cache'),), default=False),
+    Rule('npm', 'npm 下载缓存', 'dev', '只清理超过 24 小时的 _cacache 下载内容和索引，保留 npx 工具、日志和其他文件。再次安装时可能需要联网。',
+         (Target('%LOCALAPPDATA%\\npm-cache\\_cacache', layout='npm', min_age_hours=24),),
+         default=False, processes=('npm.exe', 'npx.exe')),
     Rule('yarn', 'Yarn 缓存', 'dev', 'Yarn 包下载缓存。', (Target('%LOCALAPPDATA%\\Yarn\\Cache'),), default=False),
     Rule('pnpm', 'pnpm 元数据缓存', 'dev', 'pnpm 查询包信息时的缓存（不含已安装包共用的 store）。删除后再次安装时重新获取。',
          (Target('%LOCALAPPDATA%\\pnpm-cache'),), default=False),
@@ -339,9 +388,10 @@ RULES: list[Rule] = [
     Rule('cpptools_ipch', 'VS Code C/C++ 智能感知缓存', 'dev',
          'C/C++ 扩展为加快代码提示生成的预编译头缓存（ipch）。删除后打开工程时会重新生成。',
          (Target('%LOCALAPPDATA%\\Microsoft\\vscode-cpptools\\ipch'),), default=False, processes=('code.exe',)),
-    Rule('pip', 'pip 缓存', 'dev', 'Python 包下载缓存。', (Target('%LOCALAPPDATA%\\pip\\cache'),), default=False),
-    Rule('uv', 'uv 缓存', 'dev', 'Python 包管理器 uv 的下载与构建缓存。删除后再次安装依赖时会重新下载。',
-         (Target('%LOCALAPPDATA%\\uv\\cache'),), default=False, processes=('uv.exe',)),
+    Rule('pip', 'pip 下载缓存', 'dev', '只清理超过 24 小时的 HTTP 响应缓存，保留本地构建的 wheel、配置和已安装的包。再次安装时可能需要联网。',
+         (Target('%LOCALAPPDATA%\\pip\\cache\\http-v2', layout='pip', min_age_hours=24),
+          Target('%LOCALAPPDATA%\\pip\\cache\\http', layout='pip', min_age_hours=24)),
+         processes=('pip.exe', 'pip3.exe'), default=False),
     Rule('poetry', 'Poetry 缓存', 'dev',
          'Python Poetry 下载的包索引与 wheel 缓存（不含虚拟环境目录 virtualenvs）。删除后安装依赖时会重新下载。',
          (Target('%LOCALAPPDATA%\\pypoetry\\Cache\\cache'), Target('%LOCALAPPDATA%\\pypoetry\\Cache\\artifacts')),
@@ -364,15 +414,17 @@ RULES: list[Rule] = [
          (Target('%LOCALAPPDATA%\\electron\\Cache'), Target('%LOCALAPPDATA%\\electron-builder\\Cache')), default=False),
     Rule('jetbrains_logs', 'JetBrains IDE 日志', 'dev', 'IntelliJ IDEA、PyCharm 等 IDE 的旧日志，只删除 7 天前的。',
          (Target('%LOCALAPPDATA%\\JetBrains\\*\\log', min_age_hours=7 * 24),), default=False),
-    Rule('nuget', 'NuGet 下载缓存', 'dev', '.NET 包的 HTTP 下载缓存（不含已解压的全局包）。',
-         (Target('%LOCALAPPDATA%\\NuGet\\v3-cache'), Target('%LOCALAPPDATA%\\NuGet\\plugins-cache')), default=False),
+    Rule('nuget', 'NuGet 下载缓存', 'dev', '只清理超过 24 小时的 NuGet HTTP 缓存文件，保留全局包、插件和配置。再次还原时可能需要联网。',
+         (Target('%LOCALAPPDATA%\\NuGet\\v3-cache', layout='nuget', min_age_hours=24),),
+         processes=('nuget.exe', 'dotnet.exe', 'msbuild.exe'), default=False),
     Rule('gradle', 'Gradle 缓存', 'dev', 'Gradle 构建与依赖缓存。删除后下次构建会重新下载，耗时较长。',
          (Target('%USERPROFILE%\\.gradle\\caches'),), default=False, processes=('java.exe',)),
     Rule('maven', 'Maven 本地仓库', 'dev', 'Maven 依赖下载缓存。删除后构建时会重新下载。',
          (Target('%USERPROFILE%\\.m2\\repository'),), default=False),
     Rule('go_build', 'Go 编译缓存', 'dev', 'Go 的编译缓存。', (Target('%LOCALAPPDATA%\\go-build'),), default=False),
     Rule('cargo', 'Cargo 下载缓存', 'dev', 'Rust crate 压缩包与解压源码缓存，构建时会按需重新生成。',
-         (Target('%USERPROFILE%\\.cargo\\registry\\cache'), Target('%USERPROFILE%\\.cargo\\registry\\src')), default=False),
+         (Target('%USERPROFILE%\\.cargo\\registry\\cache'), Target('%USERPROFILE%\\.cargo\\registry\\src')),
+         default=False, processes=('cargo.exe', 'rustc.exe', 'rust-analyzer.exe')),
 
     # -- advanced -------------------------------------------------------------
     Rule('windows_old', '旧版 Windows 安装', 'advanced',
@@ -433,15 +485,44 @@ def unsafe_root_reason(root: str, env: dict, temp_like: bool = False) -> str | N
 
 
 def _has_reparse_ancestor(path: str) -> bool:
-    """True when ``path`` or any of its parent folders is a junction or symbolic link."""
+    """Check parents first. Never probe a descendant of a junction or placeholder."""
     cur = os.path.abspath(path)
+    chain = []
     while True:
-        if fsops.path_is_link(cur):
-            return True
+        chain.append(cur)
         up = os.path.dirname(cur)
         if up == cur or not up:
-            return False
+            break
         cur = up
+    for entry in reversed(chain):
+        try:
+            st = os.lstat(fsops.long_path(entry))
+        except (OSError, ValueError):
+            return True
+        if fsops.st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            return True
+    return False
+
+
+def _profile_directories(pattern: str) -> list[str]:
+    """Expand profile components without glob following directory links."""
+    if '*' not in pattern and '?' not in pattern:
+        return [pattern] if not _has_reparse_ancestor(pattern) and os.path.isdir(pattern) else []
+    parent, part = os.path.split(pattern)
+    if not part or parent == pattern:
+        return []
+    found = []
+    for base in _profile_directories(parent):
+        if '*' not in part and '?' not in part:
+            child = os.path.join(base, part)
+            if not _has_reparse_ancestor(child) and os.path.isdir(child):
+                found.append(child)
+            continue
+        listing = _listing(base)
+        if listing:
+            found.extend(p for name, p in listing[0].items()
+                         if not name.startswith('.') and fnmatch.fnmatchcase(name, part.lower()))
+    return sorted(found)
 
 
 def _real_env(env: dict) -> dict:
@@ -449,7 +530,10 @@ def _real_env(env: dict) -> dict:
         return env
     out = {}
     for k, v in env.items():
-        if v and os.path.exists(v) and not _has_reparse_ancestor(v):
+        if k in paths.CACHE_ENV_KEYS:
+            out[k] = v  # untrusted, do not resolve before checking the volume
+            continue
+        if v and not _has_reparse_ancestor(v):
             try:
                 out[k] = paths.strip_extended(os.path.realpath(v))
                 continue
@@ -465,11 +549,18 @@ def resolve_target(target: Target, env: dict, _renv: dict | None = None) -> list
         return []
     local = native(expanded)
     if '*' in local or '?' in local:
-        found = sorted(p for p in glob.glob(local) if os.path.isdir(p) and not _has_reparse_ancestor(p))
+        if any(local.count(c) != target.path.count(c) for c in '*?'):
+            return []  # wildcards must come from the built-in template, never an environment value
+        found = _profile_directories(local)
     elif target.single_file:
-        found = [local] if os.path.isfile(local) and not _has_reparse_ancestor(local) else []
+        found = [local] if not _has_reparse_ancestor(local) and os.path.isfile(local) else []
     else:
-        found = [local] if os.path.isdir(local) and not _has_reparse_ancestor(local) else []
+        found = [local] if not _has_reparse_ancestor(local) and os.path.isdir(local) else []
+    if target.layout:
+        relocated = devcache.relocated(target.layout, target.path, env)
+        if relocated and devcache.local_directory(relocated, env):
+            found.append(relocated)
+        found = list({paths.key(p): p for p in found}.values())
     if not found:
         return []
     temp_like = target.path.upper().startswith('%TEMP%')
@@ -526,8 +617,25 @@ def running_process_names() -> set[str]:
     names = set()
     for proc in psutil.process_iter(['name']):
         name = proc.info.get('name')
-        if name:
-            names.add(name.lower())
+        if not name:
+            continue
+        name = name.lower()
+        names.add(name)
+        # npm and pip often run without a corresponding .exe. Only inspect the
+        # launcher arguments of candidate interpreters. Never retain command lines.
+        if name not in ('node.exe', 'python.exe', 'pythonw.exe', 'python3.exe'):
+            continue
+        try:
+            args = [ntpath.basename(a).lower() for a in proc.cmdline()[:6]]
+        except (psutil.Error, OSError):
+            continue
+        if name == 'node.exe' and len(args) > 1:
+            if args[1] == 'npm-cli.js':
+                names.add('npm.exe')
+            elif args[1] == 'npx-cli.js':
+                names.add('npx.exe')
+        elif name != 'node.exe' and any(a == '-m' and b in ('pip', 'pip.__main__') for a, b in zip(args, args[1:])):
+            names.add('pip.exe')
     return names
 
 
@@ -581,6 +689,9 @@ class RuleScan:
     logical_size: int | None = 0
     size_note: str = ''
     apps: dict = field(default_factory=dict)   # found locations: app name -> [bytes, files]
+    held: dict = field(default_factory=dict)   # busy app -> programs, excluded from estimate
+    busy_files: int = 0
+    review: dict = field(default_factory=dict)  # upper bound, never an additional source of paths
     recent_bytes: int = 0  # occupied bytes changed/created within 7 days
     stale_bytes: int = 0   # occupied bytes unchanged for at least 90 days
     unreadable: int = 0
@@ -600,6 +711,8 @@ class JunkEngine:
     def _skip(self):
         values = self._excluded() if callable(self._excluded) else self._excluded
         roots = {paths.key(form) for p in values or [] for form in (p, os.path.realpath(p))}
+        if not roots:
+            return lambda p: False
         return lambda p: paths.within_any(p, roots)
 
     def _command_excluded(self, rule):
@@ -636,7 +749,7 @@ class JunkEngine:
         * Windows says a program has the cache's own bookkeeping files open (index / data_0: Chromium keeps
           them open for as long as it runs). Only those few files are asked about -- asking about every cached
           file took minutes on a real PC, because each open file makes the answer slower.
-        * a running process is named like the app's folder (Cursor.exe for ...\\Cursor)."""
+        * a process matches the app folder or a known companion executable suffix."""
         by_app: dict[str, list[str]] = {}
         for _, root, app in entries:
             by_app.setdefault(app, []).append(root)
@@ -649,7 +762,7 @@ class JunkEngine:
             for root in roots:
                 for rel in ('index', 'data_0', os.path.join('index-dir', 'the-real-index')):
                     path = os.path.join(root, rel)
-                    if os.path.isfile(path):
+                    if not _has_reparse_ancestor(path) and os.path.isfile(path):
                         sentinels.append(path)
                 base_name = os.path.basename(root).lower()
                 profile = os.path.dirname(os.path.dirname(root)) if base_name in ('cache_data', *_CODE_CACHE_STORES) else os.path.dirname(root)
@@ -659,12 +772,19 @@ class JunkEngine:
                     for rel in (os.path.join('Network', 'Cookies'), os.path.join('Local Storage', 'leveldb', 'LOCK'),
                                 os.path.join('Session Storage', 'LOCK')):
                         p = os.path.join(profile, rel)
-                        if os.path.isfile(p):
+                        if not _has_reparse_ancestor(p) and os.path.isfile(p):
                             sentinels.append(p)
-            names = list(winapi.programs_using(sentinels) or []) if sentinels else []
             plain = ''.join(c for c in app.split('\\')[-1].lower() if c.isalnum())
+            names = []
             if len(plain) >= 4:
-                names += [name for key, name in running.items() if key == plain and name not in names]
+                variants = {plain + s for s in ('', 'host', 'service', 'helper', 'guard', 'desktop', 'webhelper')}
+                names = sorted(name for key, name in running.items() if key in variants)
+            if not names and sentinels:
+                owners = winapi.programs_using(sentinels)
+                if owners is None and winapi.IS_WINDOWS:
+                    names = ['无法确认文件占用状态']
+                elif owners:
+                    names = list(owners)
             if names:
                 busy[app] = names
         return busy
@@ -707,6 +827,9 @@ class JunkEngine:
                 'recent_bytes': result.recent_bytes, 'stale_bytes': result.stale_bytes, 'unreadable': result.unreadable,
                 'needs_admin': result.needs_admin, 'running': result.running, 'error': result.error,
                 'scope_blocked': result.scope_blocked,
+                'held': [{'app': app, 'by': procs} for app, procs in sorted(result.held.items())],
+                'busy_files': result.busy_files,
+                'review': result.review,
                 # the apps a found-by-structure rule covers, biggest first: [{'name', 'size', 'count'}]
                 'apps': [{'name': name, 'size': size, 'count': count} for name, (size, count)
                          in sorted(result.apps.items(), key=lambda kv: -kv[1][0])[:40]],
@@ -719,7 +842,13 @@ class JunkEngine:
             result.scope_blocked = True
             return result
         if rule.mode == 'recycle_bin':
-            result.size, result.count = winapi.recycle_bin_info(None)
+            estimate = winapi.recycle_bin_info(None)
+            if estimate is None:
+                result.error = '无法读取回收站，请稍后重新扫描'
+                result.scope_blocked = True
+                return result
+            result.size, result.count = estimate
+            result.review = {'bin': list(estimate)}
             result.logical_size = result.size
             result.size_note = ('Windows 提供的估算大小，可能包含稀疏或压缩文件的标称大小；'
                                 '清空后的已释放按磁盘可用空间变化计算。')
@@ -737,13 +866,26 @@ class JunkEngine:
         for target in rule.targets:
             if target.admin and not self.admin:
                 result.needs_admin = True
-        for target, root, app in rule_entries(rule, self.env, _renv=_renv, _fixed_keys=_fixed_keys):
+        entries = rule_entries(rule, self.env, _renv=_renv, _fixed_keys=_fixed_keys)
+        if rule.mode == 'files':
+            result.review = {'roots': []}
+        if rule.finder:
+            result.held = self.running_apps([e for e in entries if not skip(e[1])], cancel)
+            if result.held:
+                examples = '、'.join(sorted(result.held)[:5])
+                result.size_note = (f'{len(result.held)} 个程序正在运行或无法确认占用，已从预计释放中扣除'
+                                    f'（{examples}）。关闭后可重新扫描。')
+        for target, root, app in entries:
             if target.admin and not self.admin:
                 result.needs_admin = True
                 continue
             if skip(root):
                 continue
             result.locations.append(root)
+            if app in result.held:
+                continue
+            if 'roots' in result.review:
+                result.review['roots'].append(paths.key(root))
             before = (result.size, result.count)
             min_age = target.min_age_hours * HOUR
             if target.single_file:
@@ -771,7 +913,8 @@ class JunkEngine:
                 continue
             try:
                 for dirpath, files, _ in fsops.walk_files(root, cancel, recursive=target.recursive,
-                                                          skip_dirs=frozenset(target.skip_dirs), skip=skip, on_error=unreadable):
+                                                          skip_dirs=frozenset(target.skip_dirs), skip=skip, on_error=unreadable,
+                                                          prune=_workspace if target.guard_workspaces else None):
                     for entry in files:
                         if not target.accepts(entry.name):
                             continue
@@ -782,9 +925,18 @@ class JunkEngine:
                             continue
                         if getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                             continue
-                        if min_age and now - fsops.age_time(st) < min_age:
+                        age = now - fsops.age_time(st)
+                        if age < min_age or not target.accepts_path(root, dirpath, entry.name, age):
                             continue
                         file_path = os.path.join(dirpath, entry.name)
+                        if target.guard_workspaces:
+                            idle = winapi.can_open_exclusive(fsops.long_path(file_path))
+                            if idle is not True:
+                                if idle is False:
+                                    result.busy_files += 1
+                                else:
+                                    unreadable(file_path, None)
+                                continue
                         key = paths.key(file_path)
                         if key in seen:
                             continue
@@ -793,7 +945,6 @@ class JunkEngine:
                         result.size += used
                         result.logical_size += st.st_size
                         result.count += 1
-                        age = now - fsops.age_time(st)
                         if age < 7 * DAY:
                             result.recent_bytes += used
                         elif age >= 90 * DAY:
@@ -804,14 +955,16 @@ class JunkEngine:
                 known = result.apps.setdefault(app, [0, 0])
                 known[0] += result.size - before[0]
                 known[1] += result.count - before[1]
+        if result.busy_files:
+            result.size_note = f'{result.busy_files} 个临时文件仍在使用，未计入预计释放。'
         if rule.id == 'component_store':
             result.size = None  # cannot be estimated cheaply
             result.logical_size = None
         return result
 
     # -- cleaning ------------------------------------------------------------
-    def clean(self, rule_ids: list[str], cancel=None, progress=None) -> dict:
-        running = self.processes()
+    def clean(self, rule_ids: list[str], cancel=None, progress=None, *, reviews=None) -> dict:
+        rule_ids = list(dict.fromkeys(rule_ids))
         outcome = []
         total_freed = 0
         # on record before anything goes (see OperationLog.begin): a PanXu killed half way still left a trace
@@ -833,19 +986,36 @@ class JunkEngine:
                 row = {'id': rule.id, 'name': rule.name, 'freed': 0, 'files': 0, 'failed': 0, 'in_use': 0,
                        'skipped': '', 'failures': [], 'held': []}
                 outcome.append(row)
+                # A long cleanup gives new processes time to start between rules.
+                running = self.processes() if rule.processes else set()
                 blocking = [p for p in rule.processes if p.lower() in running]
-                if blocking:
+                if reviews is not None:
+                    review = reviews.get(rule_id) or {}
+                else:
+                    with self._lock:
+                        last = self.last_scan.get(rule_id)
+                    review = last.review if last else None
+                needs_review = rule.finder or rule.mode == 'recycle_bin' or any(t.layout for t in rule.targets)
+                if (reviews is not None and rule_id not in reviews) or (needs_review and not review) or (
+                        rule.mode == 'files' and review is not None and not review.get('roots')):
+                    row['skipped'] = '缺少有效的扫描范围，请重新扫描并确认'
+                    row['rescan'] = True
+                elif blocking:
                     row['skipped'] = '请先关闭 ' + rule.name
                 elif rule.admin and not self.admin:
                     row['skipped'] = '需要管理员权限'
                 else:
                     base = total_freed
                     try:
-                        self._clean_rule(rule, row, cancel, progress=lambda freed: step(index, rule.name, base + freed))
+                        self._clean_rule(rule, row, cancel, progress=lambda freed: step(index, rule.name, base + freed),
+                                         review=review)
                     except fsops.Cancelled:
                         raise
                     except Exception as exc:  # noqa: BLE001 - report per rule, keep going
                         row['skipped'] = f'清理出错：{exc}'
+                if row.get('held') or row.get('failed') or row.get('partial_admin'):
+                    row['partial_reason'] = ('系统目录需管理员权限' if row.get('partial_admin')
+                                             else '部分文件或程序缓存已保留，请重新扫描')
                 total_freed += row['freed']
         finally:
             # log even when cancelled: whatever was deleted must be on record
@@ -856,7 +1026,9 @@ class JunkEngine:
                                freed=sum(r['freed'] for r in outcome),
                                items=[{'id': r['id'], 'name': r['name'], 'freed': r['freed'], 'files': r['files'],
                                        'failed': r['failed'], 'skipped': r['skipped'],
-                                       'held': [h['app'] for h in r.get('held', [])]} for r in outcome],
+                                       'held': [h['app'] for h in r.get('held', [])],
+                                       'partial_reason': r.get('partial_reason', ''),
+                                       **({'recycle': r['recycle']} if 'recycle' in r else {})} for r in outcome],
                                failures=failures, details={'mode': 'permanent', 'cancelled': cancelled}, replaces=pending)
             elif self.oplog is not None:
                 self.oplog.drop(pending)
@@ -865,15 +1037,36 @@ class JunkEngine:
                     self.last_scan.pop(rule_id, None)
         return {'rules': outcome, 'freed': total_freed}
 
-    def _clean_rule(self, rule: Rule, row: dict, cancel, progress):
+    def _clean_rule(self, rule: Rule, row: dict, cancel, progress, review=None):
         if self._command_excluded(rule):
             row['skipped'] = '与排除目录重叠，未运行系统清理工具'
             return
         if rule.mode == 'recycle_bin':
+            current = winapi.recycle_bin_info(None)
+            if current is None:
+                row['skipped'] = '无法核对回收站，已保留。请重新扫描'
+                row['rescan'] = True
+                return
+            if not review or list(current) != review.get('bin'):
+                row['skipped'] = '回收站的大小或项目数已变化，请重新扫描并确认'
+                row['rescan'] = True
+                return
+            if current == (0, 0):
+                return
             before = free_by_drive()
             if winapi.empty_recycle_bin(None):
                 after = free_by_drive(list(before))
-                row['freed'] = max(0, sum(after[root] - free for root, free in before.items() if root in after))
+                remaining = winapi.recycle_bin_info(None)
+                changes = {root: after[root] - free for root, free in before.items() if root in after}
+                row['freed'] = max(0, sum(changes.values()))
+                row['recycle'] = {'estimate': current[0], 'items': current[1], 'remaining': remaining,
+                                  'free_delta': changes, 'measured': bool(before) and len(changes) == len(before)}
+                if remaining is None:
+                    row['partial_reason'] = '已执行清空，但无法确认结果，请重新扫描'
+                elif remaining != (0, 0):
+                    row['partial_reason'] = f'回收站中仍有 {remaining[1]} 项，请重新扫描'
+                else:
+                    row['files'] = current[1]
             else:
                 row['skipped'] = '回收站未能清空'
             return
@@ -890,6 +1083,15 @@ class JunkEngine:
         entries = [e for e in rule_entries(rule, self.env) if not skip(e[1])]
         has_admin_only = any(t.admin and not self.admin for t in rule.targets)
         runnable = [e for e in entries if not (e[0].admin and not self.admin)]
+        # The reviewed roots may come from a previous process (UAC handoff).
+        # Resolve the live catalogue first. A review can only shrink its scope.
+        if review is not None:
+            roots = set(review.get('roots', ()))
+            runnable = [e for e in runnable if paths.key(e[1]) in roots]
+            if roots and not runnable:
+                row['skipped'] = '扫描过的位置已变化或被排除，请重新扫描'
+                row['rescan'] = True
+                return
         if not runnable and has_admin_only:
             row['skipped'] = '需要管理员权限'
             return
@@ -918,7 +1120,11 @@ class JunkEngine:
                     continue
                 fsops.delete_matching(root, target.accepts, min_age_seconds=target.min_age_hours * HOUR,
                                       recursive=target.recursive, skip_dirs=frozenset(target.skip_dirs),
-                                      cancel=cancel, stats=stats, progress=lambda s: progress(s.bytes), skip=skip)
+                                      cancel=cancel, stats=stats, progress=lambda s: progress(s.bytes), skip=skip,
+                                      prune=_workspace if target.guard_workspaces else None,
+                                      check_busy=target.guard_workspaces,
+                                      remove_empty_dirs=not target.layout,
+                                      accept_path=target.accepts_path if target.layout or target.guard_workspaces else None)
                 progress(stats.bytes)
         finally:  # partial results survive a cancel
             row.update(freed=stats.bytes, files=stats.files, failed=stats.failed, in_use=stats.in_use,
@@ -1000,6 +1206,9 @@ def known_rule_paths(env: dict, include_finders: bool = True) -> list[tuple[str,
     for rule in RULES:
         for target in rule.targets:
             expanded = paths.expand(target.path, env)
+            if target.layout:
+                out.extend((p, rule) for p in resolve_target(target, env))
+                continue
             if expanded and (target.pattern == '*' or target.single_file):
                 out.append((expanded, rule))
         if include_finders and rule.finder:

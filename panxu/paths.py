@@ -16,6 +16,10 @@ ENV_KEYS = ('SystemRoot', 'SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'P
             'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'PUBLIC')
 # Per-user keys that an elevated relaunch carries over from the original user.
 USER_ENV_KEYS = ('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP')
+# These are untrusted hints, never paths to wipe. devcache verifies a fixed
+# local drive, the resolved location and the cache format before using them.
+CACHE_ENV_KEYS = ('PIP_CACHE_DIR', 'NPM_CONFIG_CACHE', 'NUGET_HTTP_CACHE_PATH',
+                  'NUGET_PACKAGES', 'UV_CACHE_DIR', 'UPM_CACHE_ROOT')
 
 _env_override: dict[str, str] = {}
 _sim_env: dict[str, str] = {}
@@ -84,6 +88,8 @@ def environment() -> dict[str, str]:
     if 'LOCALAPPDATA' in env:
         env.setdefault('TEMP', ntpath.join(env['LOCALAPPDATA'], 'Temp'))
         env['LOCALLOW'] = ntpath.join(ntpath.dirname(env['LOCALAPPDATA']), 'LocalLow')
+    if not is_foreign_user():
+        env.update({k: os.environ[k] for k in CACHE_ENV_KEYS if os.environ.get(k)})
     return env
 
 
@@ -124,9 +130,23 @@ def is_within(path: str, base: str) -> bool:
 def within_any(path: str, keys: set[str]) -> bool:
     """Is ``path`` one of ``keys`` (``key()`` values) or inside one of them? Looks up the path's parent folders,
     so it costs the folder depth, not the number of keys (deleting 20 000 files must not take n x n steps)."""
+    return bool(keys) and key_within_any(key(path), keys)
+
+
+def key_within_any(k: str, keys: set[str]) -> bool:
+    """Like within_any, with both arguments already normalized by key()."""
     if not keys:
         return False
-    k = key(path)
+    # Re-normalizing each parent on every file dominates scans on deep trees.
+    # Only slice ordinary absolute drive paths. Preserve dirname's treatment of
+    # UNC shares, POSIX fixtures and drive-relative paths in the fallback.
+    if k[1:3] == ':\\':
+        while k not in keys:
+            i = k.rfind('\\')
+            if i < 0:
+                return False
+            k = k[:i]
+        return True
     while True:
         if k in keys:
             return True
@@ -247,6 +267,7 @@ SYSTEM_PROFILES = {
     'localservice', 'networkservice', 'systemprofile', 'containeradministrator', 'containeruser',
 }
 SYSTEM_PROFILE_PREFIXES = ('defaultuser', 'codexsandbox', '.net v', 'mssql$')
+PROFILE_REGISTRY_PREFIXES = ('ntuser.dat', 'ntuser.ini', 'ntuser.pol')
 
 
 def is_system_profile(name: str) -> bool:
@@ -365,7 +386,7 @@ class ProtectionPolicy:
             if account != own_account and is_system_profile(account):
                 return '这是系统或工具专用账户目录，不能删除'
             second = rel[1].rstrip('. ')
-            if len(rel) == 2 and second.startswith(('ntuser.dat', 'ntuser.ini', 'ntuser.pol')):
+            if len(rel) == 2 and second.startswith(PROFILE_REGISTRY_PREFIXES):
                 return '这是 Windows 账户注册表文件，不能删除'
             if second != 'appdata':
                 continue

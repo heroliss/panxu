@@ -235,22 +235,52 @@ def check_cancel(cancel: threading.Event | None):
 def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
     target = long_path(path)
     try:
+        # DirEntry.stat() doesn't supply a reliable link count on Windows.
+        # Re-read it just before unlinking. Other names may be outside this
+        # cleanup, for example an installed package hard-linked to a cache.
+        st = os.lstat(target)
+        if st_is_link(st) or not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            stats.fail(path, '文件类型或本机可用状态已变化，已保留')
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        stats.fail(path, exc)
+        return False
+    shared = st.st_nlink > 1
+    try:
         os.remove(target)
     except FileNotFoundError:
         return False
     except PermissionError as exc:
-        # Read-only files cannot be removed on Windows until the flag is cleared.
+        # Never change attributes on a file reachable through another name.
+        if shared or not getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_READONLY:
+            stats.fail(path, exc)
+            return False
         try:
+            if not os.path.samestat(st, os.lstat(target)):
+                stats.fail(path, '文件已变化，已保留')
+                return False
             os.chmod(target, stat.S_IWRITE)
+        except OSError:
+            stats.fail(path, exc)
+            return False
+        try:
             os.remove(target)
         except OSError:
+            try:
+                if os.path.samestat(st, os.lstat(target)):
+                    os.chmod(target, stat.S_IREAD)
+            except OSError:
+                pass
             stats.fail(path, exc)
             return False
     except OSError as exc:
         stats.fail(path, exc)
         return False
     stats.files += 1
-    stats.bytes += size
+    if not shared:
+        stats.bytes += size
     return True
 
 
@@ -272,11 +302,14 @@ def remove_link(path: str, stats: DeleteStats) -> bool:
     return True
 
 
-def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = frozenset(), skip=None, on_error=None):
+def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = frozenset(), skip=None, on_error=None,
+               prune=None):
     """Yield (dirpath, files, subdirs) top-down; files/subdirs are DirEntry lists.
 
     Links are reported in neither list, so callers never cross them.
     ``skip_dirs`` holds lower-case folder names that are never entered.
+    prune sees direct child names (even excluded markers), a root flag and the
+    directory's name before anything is yielded. True protects its subtree.
     """
     stack = [root]
     while stack:
@@ -289,8 +322,13 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
             st = os.lstat(long_path(current))
             if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                 continue
+            names = set() if prune else None
             with os.scandir(long_path(current)) as it:
-                for entry in it:
+                for index, entry in enumerate(it):
+                    if index % 512 == 0:
+                        check_cancel(cancel)
+                    if names is not None:
+                        names.add(entry.name.lower())
                     try:
                         entry_path = os.path.join(current, entry.name)
                         if skip and skip(entry_path):
@@ -308,6 +346,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
             if on_error:
                 on_error(current, exc)
             continue
+        if prune and prune(names, current == root, os.path.basename(current)):
+            continue
         yield current, files, dirs
         if recursive:
             stack.extend(os.path.join(current, d.name) for d in dirs)
@@ -315,7 +355,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
 
 def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_empty_dirs: bool = True,
                     recursive: bool = True, skip_dirs: frozenset = frozenset(), cancel=None,
-                    progress=None, stats: DeleteStats | None = None, skip=None) -> DeleteStats:
+                    progress=None, stats: DeleteStats | None = None, skip=None, prune=None, accept_path=None,
+                    check_busy=False) -> DeleteStats:
     """Permanently delete files under ``root`` for which ``accept(name)`` is true.
 
     ``root`` itself is never removed. Empty sub-directories older than the age
@@ -325,10 +366,12 @@ def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_emp
     stats = stats if stats is not None else DeleteStats()
     now = time.time()
     visited_dirs = []
-    for dirpath, files, dirs in walk_files(root, cancel, recursive=recursive, skip_dirs=skip_dirs, skip=skip):
+    for dirpath, files, dirs in walk_files(root, cancel, recursive=recursive, skip_dirs=skip_dirs, skip=skip,
+                                          prune=prune):
         if dirpath != root:
             visited_dirs.append(dirpath)
         for entry in files:
+            check_cancel(cancel)
             if not accept(entry.name):
                 continue
             try:
@@ -337,9 +380,15 @@ def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_emp
                 continue
             if getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                 continue
-            if min_age_seconds and now - age_time(st) < min_age_seconds:
+            age = now - age_time(st)
+            if age < min_age_seconds or (accept_path and not accept_path(root, dirpath, entry.name, age)):
                 continue
             path = os.path.join(dirpath, entry.name)
+            if check_busy:
+                idle = winapi.can_open_exclusive(long_path(path))
+                if idle is not True:
+                    stats.fail(path, '正在被其他程序使用' if idle is False else '无法确认占用，已保留')
+                    continue
             remove_file(path, stats, file_size(path, st))
             if progress and stats.files % 200 == 0:
                 progress(stats)
@@ -369,8 +418,9 @@ def delete_path(path: str, *, cancel=None, progress=None, stats: DeleteStats | N
         except OSError as exc:
             stats.fail(path, exc)
             return stats
+        before = stats.bytes
         if remove_file(path, stats, size):
-            stats.measured[path] = (size, st.st_size, 1)
+            stats.measured[path] = (stats.bytes - before, st.st_size, 1)
         return stats
     dirs = []
     initial_bytes, initial_files = stats.bytes, stats.files

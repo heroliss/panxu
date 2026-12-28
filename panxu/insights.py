@@ -34,6 +34,8 @@ INSTALLER_EXTS = {'.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle'
 INCOMPLETE_EXTS = {'.crdownload', '.part', '.partial', '.download', '.opdownload', '.td', '.!qb', '.bc!', '.xltd', '.!ut'}
 ARCHIVE_EXTS = {'.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.zst'}
 IGNORED_FILES = {'desktop.ini', 'thumbs.db', '.ds_store'}
+DISK_IMAGES = ('.gho', '.ghs', '.tib', '.tibx', '.mrimg', '.vhd', '.vhdx', '.avhdx', '.vmdk', '.vdi', '.qcow2')
+IMAGE_ADVICE = '可能是系统备份或虚拟磁盘。请先核实恢复用途、关联分卷和快照，避免单独删除。'
 SKIP_DIRS = {'.git', '.svn', '.hg', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages', '$recycle.bin',
              'system volume information', '.idea', '.vs'}
 # Folders that programs fill and manage themselves, even inside Documents: caches, logs, chat
@@ -82,6 +84,8 @@ KIND_SCORE = {'incomplete_download': 90, 'installer_installed': 85, 'installer_o
 
 
 def file_score(kind: str, f: dict) -> int:
+    if f.get('disk_image'):
+        return 10
     if kind == 'incomplete_download':
         return 70 if f.get('age_days', 30) < 30 else 90
     if kind == 'installer_installed':
@@ -102,6 +106,8 @@ def file_score(kind: str, f: dict) -> int:
 def content_question(kind: str, f: dict) -> str | None:
     """What only a file's content can tell, when an offer rests on it. The model sees names (and 盘序's own
     note), so without the content its 「可以删除」 would only repeat 盘序's guess (see with_ai)."""
+    if f.get('disk_image'):
+        return '需要先确认备份链和虚拟机是否仍在使用'
     if kind == 'name_versions' and not f.get('remove'):
         return '旧版本里有没有新版本缺少的东西，要看内容才知道'
     if kind == 'archive_extracted' and not f.get('remove'):
@@ -699,6 +705,8 @@ class Insights:
         account = self.account_of(rec.path)
         if account:
             out['account'] = account
+        if rec.name.lower().endswith(DISK_IMAGES):
+            out.update(disk_image=True, note=IMAGE_ADVICE, remove=False)
         return out
 
     def _incomplete(self, claimed):

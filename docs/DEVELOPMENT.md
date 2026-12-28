@@ -25,6 +25,7 @@ panxu/
   paths.py        路径策略：环境变量、匿名化、受保护位置
   fsops.py        遍历和删除（不穿越链接），移到回收站并核对是否真的进了回收站
   junk.py         垃圾清理规则与执行
+  devcache.py     工具缓存位置、文件格式、构建目录识别和只读建议
   scanner.py      空间扫描
   knowledge.py    内置的位置知识（决定哪些不必问 AI）
   duplicates.py   重复文件：位置、工程引用检查、每份副本的风险

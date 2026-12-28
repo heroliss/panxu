@@ -12,7 +12,7 @@ from __future__ import annotations
 import fnmatch
 from dataclasses import dataclass
 
-from . import junk, paths, winapi
+from . import devcache, junk, paths, winapi
 
 
 @dataclass(frozen=True)
@@ -188,7 +188,7 @@ ENTRIES: list[Entry] = [
     Entry('%USERPROFILE%\\Documents\\Virtual Machines', 'vdisk', 'VMware 虚拟机镜像',
           '请在 VMware 中删除不用的虚拟机或使用「清理磁盘」收缩空间。'),
     Entry('*:\\Virtual Machines', 'vdisk', '虚拟机磁盘镜像', '请在虚拟机软件中删除不用的虚拟机或收缩虚拟磁盘。'),
-    Entry('%USERPROFILE%\\.nuget\\packages', 'dev', 'NuGet 全局包', '项目还原时需要。可用 dotnet nuget locals all --clear 清理。'),
+    Entry('%USERPROFILE%\\.nuget\\packages', 'dev', *devcache.DESCRIPTIONS['packages']),
     Entry('%LOCALAPPDATA%\\pnpm\\store', 'dev', 'pnpm 全局包存储',
           '与各工程的 node_modules 共用硬链接，实际多占的空间通常远小于统计值。请用 pnpm store prune 清理未引用的包。'),
     Entry('*:\\.pnpm-store', 'dev', 'pnpm 全局包存储',
@@ -262,6 +262,8 @@ class Knowledge:
                 continue
             if real:
                 compiled.append((_split(real), Entry(real, 'personal', label, '个人文件。')))
+        for kind, root in devcache.managed(self.env):
+            compiled.append((_split(root), Entry(root, 'dev', *devcache.DESCRIPTIONS[kind])))
         for expanded, rule in junk.known_rule_paths(self.env, include_finders=False):
             compiled.append((_split(expanded), Entry(expanded, 'cache', '可清理：' + rule.name,
                                                      rule.description, rule=rule.id)))

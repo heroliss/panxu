@@ -220,6 +220,18 @@ def main():
         ids = [i['id'] for i in plan['items'] if not i['blocked'] and i['action'] not in ('none', 'uninstall')]
         recycle = [p for i in plan['items'] if i['id'] in ids and i['action'] == 'recycle' for p in i['paths']]
         report = run.wait('plan_execute', item_ids=ids)
+        protected = [sb.native(p) for p in (
+            'D/Projects/ExampleRust/target/debug/deps/example.pdb', 'D/Projects/ExampleRust/target/release/app.exe',
+            'D/Projects/ExampleGame/Library/Artifacts/part', 'D/ToolCache/Unity/db/packages.bin',
+            'D/ToolCache/npm/_npx/tool/main.js', 'D/ToolCache/pip/wheels/local-1.0-py3-none-any.whl',
+            'D/ToolCache/NuGet/packages/example/1.0/example.dll')]
+        protected += [os.path.join(sb.env()['TEMP'], *p.split('/')) for p in (
+            'build-session/debug/build/editor/out/editor.pdb', 'work/main.py', 'test-browser/Local State',
+            '{5D1E2C3B-AAAA-4BBB-8CCC-1234567890AB}/setup.exe',
+            'test-browser/Default/Cache/Cache_Data/data_1', 'qa/session.sqlite', 'qa/screenshots/report.png')]
+        run.check(all(os.path.isfile(p) for p in protected), '保留工程、开发工具依赖、测试资料和浏览器配置')
+        run.check(all(not i['selected'] and i['action'] == 'none' for i in plan['items']
+                      if i['category'] == '开发工具'), '开发工具管理的目录只给说明，不自动清理')
         run.note(f'\n执行全部 {len(ids)} 项：永久删除 {gb(report["deleted"]["bytes"])}，回收站 {report["recycled"]["count"]} 项 '
                  f'{gb(report["recycled"]["bytes"])}，禁用 {len(report["disabled"])} 个启动项，失败 {len(report["failures"])}')
         for f in report['failures'][:5]:

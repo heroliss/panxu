@@ -30,7 +30,7 @@
   };
   const SORT = {
     time: { label: '时间', kind: 'date', dir: 'desc', get: (e) => e.time },
-    freed: { label: '释放的空间', kind: 'num', get: (e) => e.freed || null },
+    freed: { label: '处理大小', kind: 'num', get: (e) => e.freed || null },
     kind: { label: '类型', kind: 'text', get: (e) => (KIND[e.kind] || [e.kind])[0] },
   };
 
@@ -59,7 +59,8 @@
   function itemLine(it) {
     if (typeof it === 'string') return isPath(it) ? pathLine(it) : h('div', it);
     if (it.freed !== undefined) {
-      return h('div', `${it.name}：释放 ${fmt.bytes(it.freed)}` + (it.failed ? `，${it.failed} 个文件未能删除` : '') + (it.skipped ? `（${it.skipped}）` : ''));
+      return h('div', it.recycle ? PX.recycleSummary(it.recycle) : `${it.name}，释放 ${fmt.bytes(it.freed)}`,
+        it.failed ? `，${it.failed} 个文件未能删除` : '', it.skipped || it.partial_reason ? `（${it.skipped || it.partial_reason}）` : '');
     }
     if (it.command) return h('div', `${it.name}：${PX.displayText(it.command)}`);
     if (it.from) {
@@ -76,20 +77,24 @@
 
   // what PanXu has done so far: freed space (and how much of it still sits in the Recycle Bin), what can be undone
   function overview(c) {
-    const freed = rows.reduce((s, e) => s + (e.freed || 0), 0);
+    const freed = rows.reduce((s, e) => s + PX.historyReleased(e), 0);
     // what Windows deleted for good during a 「移到回收站」 (too large for the bin) is not in the bin
     const inBin = rows.filter((e) => e.kind === 'recycle').reduce((s, e) => s + (e.freed || 0) - nuked(e), 0);
     const undo = rows.filter((e) => e.revert && !(e.followup && e.followup.reverted)).length;
     const first = rows.reduce((t, e) => Math.min(t, e.time), Infinity);
     const tiles = c.appendChild(h('div.tiles'));
     tiles.appendChild(PX.statTile({ label: '一共释放', value: fmt.bytes(freed),
-      sub: !freed ? '还没有清理或删除过文件' : inBin ? `其中 ${fmt.bytes(inBin)} 移到了回收站，清空回收站后才真正腾出来` : '直接删除的，空间已经腾出来' }));
+      sub: inBin ? `另有 ${fmt.bytes(inBin)} 曾移入回收站，移入时不计入释放量` : !freed ? '还没有记录到释放的空间' : '按清理时记录的释放量累计' }));
     tiles.appendChild(PX.statTile({ label: '操作次数', value: fmt.count(rows.length), sub: '从 ' + fmt.date(first) + ' 开始' }));
     tiles.appendChild(PX.statTile({ label: '可以撤销', value: fmt.count(undo),
       sub: undo ? (filter === 'undo' ? '正在筛选可撤销项 · 再点恢复全部' : '点此只看可撤销的开机项、服务和系统设置') : '没有可以撤销的修改',
       onclick: undo ? () => { filter = filter === 'undo' ? '' : 'undo'; draw(true); } : null }));
     const byKind = new Map();
-    for (const e of rows) if (e.freed) byKind.set(e.kind, (byKind.get(e.kind) || 0) + e.freed);
+    for (const e of rows) {
+      const bytes = PX.historyReleased(e);
+      const kind = e.kind === 'recycle' ? 'delete' : e.kind;
+      if (bytes) byKind.set(kind, (byKind.get(kind) || 0) + bytes);
+    }
     if (byKind.size > 1) {
       const bars = [...byKind.entries()].sort((a, b) => b[1] - a[1])
         .map(([kind, value]) => ({ label: (KIND[kind] || [kind])[0], parts: [{ value, cls: kind === 'recycle' ? 's-mid' : 's-hi' }] }));
@@ -128,7 +133,7 @@
       const reverted = e.followup && e.followup.reverted;
       const action = e.revert && !reverted ? h('button.btn.small', { type: 'button', onclick: (ev) => { ev.stopPropagation(); revert(e); } }, '撤销')
         : reverted ? PX.tag('已撤销') : e.kind === 'recycle' ? (nukedCount(e) ? PX.tag(`${nukedCount(e)} 项已直接删除`, 'warn', 'warn')
-          : h('span.small.muted', '可在回收站恢复')) : h('span');
+          : h('span.small.muted', '曾移入回收站')) : h('span');
       const u = e.kind === 'ai' && e.details && e.details.usage;
       const usedTokens = u ? (u.input_tokens || 0) + (u.output_tokens || 0) : 0;
       const usage = u ? `${u.requests} 次请求` + (usedTokens ? `，消耗约 ${fmt.count(usedTokens)} 模型额度` : '') : '';

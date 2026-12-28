@@ -750,18 +750,24 @@ class Backend:
         by_id = {r['id']: r for r in rule_results}
         for row in self.junk_rows:
             r = by_id.get(row['id'])
+            if r and r.get('rescan'):
+                row.update(selected=False, available=False, scope_blocked=True, review={}, error=r['skipped'])
             if not r or r.get('skipped'):
                 continue
             freed = int(r.get('freed') or 0)
-            if not r.get('failed') and not r.get('held'):
+            if not r.get('failed') and not r.get('held') and not r.get('partial_reason'):
                 row.update(size=0 if row.get('size') is not None else None, logical_size=0,
-                           count=0, available=False, selected=False, locations=[], apps=[])
+                           count=0, available=False, selected=False, locations=[], apps=[], review={})
             else:
-                if row.get('size') is not None:
-                    row['size'] = max(0, row['size'] - freed)
-                if row.get('logical_size') is not None:
-                    row['logical_size'] = max(0, row['logical_size'] - freed)
-                row['selected'] = False
+                remaining = (r.get('recycle') or {}).get('remaining')
+                if remaining is not None:
+                    row.update(size=remaining[0], logical_size=remaining[0], count=remaining[1])
+                elif not r.get('recycle'):
+                    if row.get('size') is not None:
+                        row['size'] = max(0, row['size'] - freed)
+                    row['count'] = max(0, (row.get('count') or 0) - (r.get('files') or 0))
+                row.update(selected=False, available=False, scope_blocked=True, review={},
+                           error=r.get('partial_reason') or '部分文件已保留，请重新扫描')
 
     def m_junk_clean(self, rule_ids: list):
         if not isinstance(rule_ids, list) or not rule_ids:
@@ -770,7 +776,9 @@ class Backend:
         def run(job):
             def progress(i, total, name, freed):
                 job.update(index=i, total=total, current=name, freed=freed)
-            result = self.junk.clean([str(r) for r in rule_ids], cancel=job.cancel, progress=progress)
+            result = self.junk.clean([str(r) for r in rule_ids], cancel=job.cancel, progress=progress,
+                                     reviews={r['id']: r.get('review') for r in self.junk_rows or []
+                                              if r.get('available') and not r.get('scope_blocked')})
             self._update_junk_rows_after_clean(result['rules'])
             if self.scan is not None and self.scan.complete:
                 self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
@@ -778,7 +786,8 @@ class Backend:
             cleaned = {r['id']: r for r in result['rules'] if not r['skipped']}
             for item in (self.plan or {}).get('items', []):
                 if item.get('kind') == 'rule' and item['rule'] in cleaned and item['status'] == 'pending':
-                    item.update(status='done', result='已在「垃圾清理」清理',
+                    partial = cleaned[item['rule']].get('partial_reason')
+                    item.update(status='partial' if partial else 'done', result=partial or '已在「垃圾清理」清理',
                                 freed=cleaned[item['rule']].get('freed', 0), selected=False)
             if self.plan:
                 self.plan['summary'] = checkup.summarize(self.plan)
@@ -1608,22 +1617,12 @@ class Backend:
         plan = self._require_plan()
         if not isinstance(item_ids, list) or not item_ids:
             raise UserError('请选择要执行的项目')
-        chosen_ids = {str(i) for i in item_ids}
-
         def run(job):
             try:
                 return checkup.execute(self, plan, [str(i) for i in item_ids], job)
             except ValueError as exc:
                 raise UserError(str(exc)) from None
             finally:
-                if self.junk_rows is not None:
-                    done_rules = [
-                        {'id': it['rule'], 'skipped': '', 'freed': it.get('freed') or 0,
-                         'failed': 1 if it['status'] == 'partial' else 0}
-                        for it in plan.get('items', [])
-                        if it.get('kind') == 'rule' and it['id'] in chosen_ids and it.get('status') in ('done', 'partial')
-                    ]
-                    self._update_junk_rows_after_clean(done_rules)
                 if self.scan is not None and self.scan.complete:
                     self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
         return self.jobs.start('plan_execute', run, group='modify')

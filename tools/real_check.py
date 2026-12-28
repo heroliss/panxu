@@ -29,8 +29,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from panxu import paths  # noqa: E402
-from panxu.checkup import DEFAULT_THRESHOLD, points  # noqa: E402
-from panxu.insights import managed_dir  # noqa: E402
+from panxu.checkup import DEFAULT_THRESHOLD, NEVER_AUTO_RULES, points  # noqa: E402
+from panxu.insights import DISK_IMAGES, managed_dir  # noqa: E402
 
 GB = 1024 ** 3
 HUGE_ITEM = 20 * GB          # one item bigger than this is suspicious (130 GB of "temp files" was a bug)
@@ -51,11 +51,23 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
     coverage = plan.get('coverage') or {}
     dup_scope = coverage.get('duplicates') or {}
     if dup_scope.get('truncated'):
-        add('warn', '重复文件没有全部比对：已达到本次体检的文件数、内容读取或比对时间上限，可按文件夹继续查找')
+        if dup_scope.get('timed_out'):
+            reason = '已达到本次内容比对的时间上限'
+        elif dup_scope.get('deferred_files'):
+            reason = f'内容读取量受限，尚有 {dup_scope["deferred_files"]:,} 个候选文件未完成比对'
+        else:
+            reason = '已达到本次体检的文件数上限'
+        add('warn', f'重复文件没有全部比对。{reason}，可按文件夹继续查找')
+    if dup_scope.get('references_complete') is False:
+        add('warn', '部分工程引用未核对完。即使文件内容相同，也请先确认工程是否需要这些副本。')
     home = env.get('USERPROFILE', '')
     public = env.get('PUBLIC', '')
     users = os.path.dirname(home.rstrip('\\/')) if home else ''
     for item in plan.get('items', []):
+        if item.get('rule') in NEVER_AUTO_RULES and (item.get('selected') or item.get('eligible')):
+            add('severe', f'仅限手动确认的规则允许自动勾选：{item["title"]}')
+        if item.get('group') == 'info' and (item['action'] != 'none' or item.get('selected')):
+            add('severe', f'仅供了解的项目进入了执行范围：{item["title"]}')
         if item['action'] == 'none':
             continue
         title = item['title']
@@ -90,8 +102,11 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
             add('warn', f'方案里有受保护的位置（规则或 AI 指错了地方？）：{title}——{blocked}')
         # (a big Recycle Bin is just big: emptying it is never pre-ticked)
         if (item.get('size') or 0) > HUGE_ITEM and item.get('rule') != 'recycle_bin':
-            add('warn', f'一项异常大：{title} {item["size"] / GB:.1f} GB——如果不像真的，可能是规则找错了地方'
-                        '（例如临时文件夹里放了别的东西）')
+            if item.get('personal') and title.lower().endswith(DISK_IMAGES):
+                add('warn', f'大型备份或虚拟磁盘：{title} {item["size"] / GB:.1f} GB，请核对备份链和快照，避免单独删除。')
+            else:
+                add('warn', f'一项异常大：{title} {item["size"] / GB:.1f} GB——如果不像真的，可能是规则找错了地方'
+                            '（例如临时文件夹里放了别的东西）')
     counts: dict[str, int] = {}
     for item in plan.get('items', []):
         if item['group'] == 'review':
@@ -162,6 +177,9 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     if dups:
         lines.append(f'重复比对：{dups.get("files", 0):,} 个候选文件，读取 {dups.get("hashed_bytes", 0) / GB:.2f} GB；'
                      + ('已到本次上限，未全部完成。' if dups.get('truncated') else '已完成。'))
+        if dups.get('reference_locations'):
+            lines.append(f'工程引用：查阅 {dups["reference_files"]:,} 个文件，完整核对 '
+                         f'{dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置。')
     titles = {'safe': '会自动勾选（放心清理）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]

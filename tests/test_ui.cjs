@@ -6,6 +6,16 @@ const PX = require('../web/ui.js');
 require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 
+// Moving to the bin and later emptying it must not count the same bytes twice.
+const history = [{ kind: 'recycle', freed: 100 }, { kind: 'junk', freed: 95 },
+  { kind: 'recycle', freed: 80, details: { permanent_bytes: 20 } }];
+assert.strictEqual(history.reduce((n, row) => n + PX.historyReleased(row), 0), 115);
+const bin = { estimate: 8192, free_delta: { C: 4096, D: -1024 }, measured: true, remaining: [0, 0] };
+assert.match(PX.recycleSummary(bin), /8 KB.*增加 3 KB.*复核为空/);
+assert.match(PX.recycleSummary({ ...bin, remaining: null, free_delta: {} }), /未能测得.*未能复核/);
+assert.match(PX.recycleSummary({ ...bin, remaining: [54, 1], measured: false, free_delta: { C: -17 } }),
+  /部分磁盘可用空间减少 17 B.*仍有 1 项/);
+
 // Home-only defaults migrate without changing standalone tools; an empty disk selection stays empty.
 const homeDisks = [{ root: 'C:\\', fixed: true, system: true }, { root: 'D:\\', fixed: true }, { root: 'F:\\', removable: true }];
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks), ['C:\\', 'D:\\']);
@@ -30,6 +40,19 @@ assert.strictEqual(partial.find((r) => r.page === 'space').status, '有跳过项
 assert.strictEqual(partial.find((r) => r.page === 'mine').status, '部分完成');
 assert.strictEqual(partial.find((r) => r.page === 'dups').status, '部分完成');
 assert.match(partial.find((r) => r.page === 'dups').note, /同一磁盘/);
+const refs = { references_complete: false, reference_completed: 7, reference_locations: 12 };
+const refRow = PX.checkupCoverage({ coverage: { duplicates: refs } }).find((r) => r.page === 'dups');
+assert.strictEqual(refRow.status, '部分完成');
+assert.match(refRow.note, /工程引用.*7 \/ 12/);
+assert.match(PX.referenceNote({ references_complete: false }), /未核对完/);
+assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
+const largeDup = PX.duplicateProgress({ phase: 'full', bytes_done: 3 * 1024 ** 3, bytes_total: 4 * 1024 ** 3 });
+const quickDup = PX.duplicateProgress({ phase: 'quick', done: 2, total: 5 }, largeDup.fraction);
+assert.strictEqual(quickDup.fraction, largeDup.fraction);
+const refDup = PX.duplicateProgress({ phase: 'refs', searched: 2405, done: 0, total: 10 }, quickDup.fraction);
+assert.match(refDup.text, /2,405 个文件/);
+assert(refDup.fraction > quickDup.fraction);
+assert.strictEqual(PX.duplicateProgress({ phase: 'listing', files: 123 }).fraction, null);
 const residueCoverage = PX.checkupCoverage({ coverage: { apps: { residues: true, folders: 2, registry: 1 } } });
 assert.strictEqual(residueCoverage.find((r) => r.name === '应用').page, 'residues');
 assert.strictEqual(residueCoverage.find((r) => r.name === '应用').status, '部分覆盖');
@@ -202,6 +225,20 @@ assert.deepStrictEqual(PX.navMark('mine', undefined), [null, '', '']);
 assert.deepStrictEqual(PX.navMark('junk', { size: 3 * 1024 ** 3, found: 5 * 1024 ** 3 }).filter((x, i) => i !== 1), ['3.0 GB', 'gain']);
 assert.strictEqual(PX.navMark('junk', { size: 3 * 1024 ** 3, found: 5 * 1024 ** 3 }, 1024 ** 3)[0], '1.0 GB');
 assert.strictEqual(PX.navMark('junk', { size: 0, found: 0 })[0], true);
+const nav = { size: 4 * 1024 ** 3, found: 16 * 1024 ** 3 };
+const pending = { kind: 'rule', status: 'pending', size: 3 * 1024 ** 3 };
+const restored = { items: [
+  { ...pending, rule: 'temp' }, { ...pending, rule: 'done', status: 'done' },
+  { ...pending, rule: 'locked', blocked: '请关闭' }, { ...pending, kind: 'paths', rule: 'x' },
+  { ...pending, rule: 'new-admin' },
+] };
+const resumedRules = new Set(['done', 'locked', 'x']);
+assert.strictEqual(PX.navMark('junk', nav, PX.planRuleBytes(restored, resumedRules))[0], true);
+resumedRules.add('temp');
+assert.strictEqual(PX.planRuleBytes(restored, resumedRules), pending.size);
+assert.match(PX.navMark('junk', nav, pending.size)[1], /已选 3.0 GB/);
+assert.match(PX.navMark('junk', nav)[1], /建议清理 4.0 GB/);
+assert.match(PX.navMark('junk', nav, 1024)[1], /已选 1 KB/);
 assert.strictEqual(PX.navMark('mine', { size: 2 * 1024 ** 3, count: 4 })[2], '');
 assert.strictEqual(PX.navMark('dups', { size: 10, count: 0 })[0], true);
 assert.strictEqual(PX.navMark('startup', { count: 2 })[0], '2 项');

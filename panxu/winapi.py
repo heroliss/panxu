@@ -55,6 +55,16 @@ if IS_WINDOWS:
     _ole32 = ctypes.WinDLL('ole32', use_last_error=True)
     _user32 = ctypes.WinDLL('user32', use_last_error=True)
 
+    # The DLL caches its ctypes argtypes. Reuse the *same class object* on every call,
+    # including calls made concurrently or after an earlier query returned no holders.
+    class _RmUniqueProcess(ctypes.Structure):
+        _fields_ = [('dwProcessId', wintypes.DWORD), ('ProcessStartTime', wintypes.FILETIME)]
+
+    class _RmProcessInfo(ctypes.Structure):
+        _fields_ = [('Process', _RmUniqueProcess), ('strAppName', wintypes.WCHAR * 256),
+                    ('strServiceShortName', wintypes.WCHAR * 64), ('ApplicationType', ctypes.c_int),
+                    ('AppStatus', wintypes.ULONG), ('TSSessionId', wintypes.DWORD), ('bRestartable', wintypes.BOOL)]
+
     class SHFILEOPSTRUCTW(ctypes.Structure):
         # pshpack1 applies on 32-bit Windows only; x64 uses natural alignment.
         if ctypes.sizeof(ctypes.c_void_p) == 4:
@@ -111,6 +121,9 @@ if IS_WINDOWS:
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
     _kernel32.GetVolumeInformationW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
                                                 ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
                                                 ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD]
@@ -293,24 +306,24 @@ def recycled_since(root: str, since: float) -> set[str] | None:
     return found if readable else None
 
 
-def recycle_bin_info(root: str | None = None) -> tuple[int, int]:
-    """(bytes, item count) in the Recycle Bin of a drive, or all drives."""
+def recycle_bin_info(root: str | None = None) -> tuple[int, int] | None:
+    """(estimated bytes, item count) or None if the query failed. Unknown is not empty."""
     if _sim is not None:
-        return _sim.recycle_bin_info()
+        return _sim.recycle_bin_info(root)
     if not IS_WINDOWS:
-        return 0, 0
+        return None
     co_initialize()
     info = SHQUERYRBINFO()
     info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
     hr = _shell32.SHQueryRecycleBinW(root, ctypes.byref(info))
-    if hr != 0:
-        return 0, 0
+    if hr != 0 or info.i64Size < 0 or info.i64NumItems < 0:
+        return None
     return int(info.i64Size), int(info.i64NumItems)
 
 
 def empty_recycle_bin(root: str | None = None) -> bool:
     if _sim is not None:
-        return _sim.empty_recycle_bin()
+        return _sim.empty_recycle_bin(root)
     if not IS_WINDOWS:
         return False
     co_initialize()
@@ -461,6 +474,24 @@ class SingleInstance:
 _restart_manager = None
 
 
+def can_open_exclusive(path: str) -> bool | None:
+    """Can we briefly open this existing local file without sharing?
+
+    No contents are read. Metadata-only access would miss open WebView files.
+    This is an advisory check, not a lock across a subsequent operation.
+    """
+    if _sim is not None:
+        return not _sim.programs_using([path])
+    if not IS_WINDOWS:
+        return True
+    # FILE_READ_DATA, no sharing, OPEN_EXISTING, OPEN_REPARSE_POINT | OPEN_NO_RECALL
+    handle = _kernel32.CreateFileW(path, 1, 0, None, 3, 0x00300000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return False if ctypes.get_last_error() in (32, 33) else None
+    _kernel32.CloseHandle(handle)
+    return True
+
+
 def programs_using(files: list[str]) -> list[str] | None:
     """Names of the programs that have any of these files open right now (Windows' Restart Manager, the
     service installers use to ask 「which programs must close?」), or None when that cannot be told.
@@ -475,15 +506,6 @@ def programs_using(files: list[str]) -> list[str] | None:
     if not IS_WINDOWS:
         return None
     global _restart_manager
-    from ctypes import wintypes
-
-    class UniqueProcess(ctypes.Structure):
-        _fields_ = [('dwProcessId', wintypes.DWORD), ('ProcessStartTime', wintypes.FILETIME)]
-
-    class ProcessInfo(ctypes.Structure):
-        _fields_ = [('Process', UniqueProcess), ('strAppName', wintypes.WCHAR * 256),
-                    ('strServiceShortName', wintypes.WCHAR * 64), ('ApplicationType', ctypes.c_int),
-                    ('AppStatus', wintypes.ULONG), ('TSSessionId', wintypes.DWORD), ('bRestartable', wintypes.BOOL)]
     try:
         if _restart_manager is None:
             rm = ctypes.WinDLL('rstrtmgr', use_last_error=True)
@@ -493,7 +515,7 @@ def programs_using(files: list[str]) -> list[str] | None:
                                                wintypes.UINT, ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p]
             rm.RmRegisterResources.restype = wintypes.DWORD
             rm.RmGetList.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
-                                     ctypes.POINTER(ProcessInfo), ctypes.POINTER(wintypes.DWORD)]
+                                     ctypes.POINTER(_RmProcessInfo), ctypes.POINTER(wintypes.DWORD)]
             rm.RmGetList.restype = wintypes.DWORD
             rm.RmEndSession.argtypes = [wintypes.DWORD]
             rm.RmEndSession.restype = wintypes.DWORD
@@ -519,7 +541,7 @@ def programs_using(files: list[str]) -> list[str] | None:
             if rc != 234:  # ERROR_MORE_DATA
                 return None
             alloc = max(1, needed.value)
-            infos = (ProcessInfo * alloc)()
+            infos = (_RmProcessInfo * alloc)()
             count = wintypes.UINT(alloc)
             rc = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), infos, ctypes.byref(reasons))
             if rc == 0:

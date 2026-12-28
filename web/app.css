@@ -404,7 +404,8 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
   display: flex; gap: 18px; align-items: center; padding: 16px 18px; border-radius: var(--r-l);
   background: var(--verdigris-tint); margin-bottom: 22px;
 }
-.result .big { font-family: var(--font-num); font-size: 30px; color: var(--verdigris); line-height: 1; }
+.result .big { font-family: var(--font-num); font-size: 30px; color: var(--verdigris); line-height: 1; white-space: nowrap; }
+.result .grow { min-width: 0; overflow-wrap: anywhere; }
 
 .empty { padding: 56px 0; text-align: center; color: var(--ink-2); }
 .empty h2 { color: var(--ink); font-size: 17px; margin: 0 0 6px; }

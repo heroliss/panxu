@@ -60,8 +60,11 @@
     return sum;
   }
 
-  function syncRail() {
-    PX.state.junkTotal = Object.keys(state.results).length ? selectedSize() : null;
+  function syncRail(plan) {
+    // Home can restore or change ticks before this tool has loaded any rows.
+    const total = plan ? PX.planRuleBytes(plan, state.selected) : Object.keys(state.results).length ? selectedSize() : null;
+    if (PX.state.junkTotal === total) return;
+    PX.state.junkTotal = total;
     PX.renderRail();
   }
 
@@ -120,11 +123,13 @@
         PX.sizeDifference(res) ? h('div.small.muted', PX.sizeDifference(res)) : null,
         res.size_note ? h('div.small.muted', res.size_note) : null),
       h('div.size', res.size === null ? '无法预估' : fmt.bytes(res.size))));
-      if (r.note) warnings.push(r.name + '：' + r.note);
+      if (r.note && id !== 'recycle_bin') warnings.push(r.name + '：' + r.note);
     }
     const body = h('div',
       h('div.summary', '约 ' + fmt.bytes(selectedSize())),
-      h('div', '这些是可以重建的缓存和临时文件，会直接删除，不经过回收站。正在使用的文件会自动跳过。'),
+      ids.includes('recycle_bin')
+        ? PX.notice('将清空所有磁盘的回收站，原有文件无法还原。' + (ids.length > 1 ? '其他选中项也会直接删除。' : ''), 'warn')
+        : h('div', '选中的文件会直接删除，不经过回收站。请确认不再需要这些文件。'),
       list,
       warnings.map((w) => PX.notice(w)));
     const ok = await PX.confirm({ title: `清理 ${ids.length} 项`, body, ok: '开始清理', okKind: 'primary' });
@@ -147,10 +152,15 @@
     try {
       const rows = await PX.api.call('junk_result');
       if (rows !== null) adopt(rows);
+      if (PX.state.init.sandbox && ids.includes('recycle_bin')) await PX.sandbox.refresh();
+      PX.state.init.drives = await PX.api.call('drives');
     } catch (e) { /* keep current state */ }
     PX.refreshNav?.();
     if (PX.home) PX.home.reload();
     rerender();
+    if (state.lastClean && PX.isCurrent('junk')) {
+      root?.querySelector('.result')?.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   // the biggest item sets the scale of the size meters
@@ -254,14 +264,20 @@
       const failed = lc.rules.reduce((s, r) => s + (r.failed || 0), 0);
       const notes = [];
       if (inUse) notes.push(`${fmt.count(inUse)} 个文件正在被使用，已跳过`);
-      if (failed - inUse > 0) notes.push(`${fmt.count(failed - inUse)} 个文件没有权限删除`);
+      if (failed - inUse > 0) notes.push(`${fmt.count(failed - inUse)} 个文件未能清理，详见操作记录`);
+      for (const r of lc.rules) {
+        if (r.recycle) notes.push(PX.recycleSummary(r.recycle));
+        if (r.partial_admin) notes.push(`${r.name} 中的系统目录需要管理员权限`);
+      }
       for (const r of skipped) notes.push(`${r.name}：${r.skipped}`);
       // caches found by structure: a running app keeps all of its caches
       for (const r of lc.rules.filter((x) => (x.held || []).length)) {
-        notes.push(`${r.held.length} 个程序正在运行，它们的缓存整个跳过（${r.held.slice(0, 5).map((x) => x.app.split('\\').pop()).join('、')}${r.held.length > 5 ? ' 等' : ''}），关掉后可以再清理`);
+        notes.push(`${r.held.length} 个程序正在运行或无法确认占用，已保留其缓存（${r.held.slice(0, 5).map((x) => x.app.split('\\').pop()).join('、')}${r.held.length > 5 ? ' 等' : ''}）。关闭后可重新扫描`);
       }
+      const noneRan = lc.rules.length && skipped.length === lc.rules.length;
       container.appendChild(h('div.result', h('div.big', fmt.bytes(lc.freed)),
-        h('div.grow', h('b', '已释放'), notes.length ? h('div.small.muted', notes.join('；')) : h('div.small.muted', '全部完成')),
+        h('div.grow', { role: 'status' }, h('b', noneRan ? '本次未清理' : '已释放'),
+          notes.length ? notes.map((note) => h('div.small.muted', note)) : h('div.small.muted', '全部完成')),
         h('button.btn.quiet', { type: 'button', onclick: () => PX.go('history') }, '查看记录')));
     }
     if (busy) {

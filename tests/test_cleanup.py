@@ -119,15 +119,43 @@ class ChromiumCacheFinderTest(TempDirTest):
         _, running = self.profile(self.R + 'NoteFlow/')
         _, idle = self.profile(self.R + 'MusicBox/')
         _, named = self.profile(self.R + 'Vendor Player/')
+        eng = self.engine()
+        eng.scan(['app_web_cache'])
         # Windows says a program has NoteFlow's cache index open; only one of its three caches is touched now
         self.open[os.path.join(self.env['APPDATA'], 'NoteFlow', 'GPUCache', 'index')] = 'NoteFlow Desktop'
-        result = self.engine(processes={'vendorplayer.exe', 'explorer.exe'}).clean(['app_web_cache'])
+        eng._processes = {'vendorplayer.exe', 'explorer.exe'}
+        result = eng.clean(['app_web_cache'])
         row = result['rules'][0]
         self.assertEqual(row['held'], [{'app': 'NoteFlow', 'by': ['NoteFlow Desktop']},
                                        {'app': 'Vendor Player', 'by': ['vendorplayer.exe']}])
         self.assertTrue(all(os.path.exists(p) for p in running + named), 'not one file of a running app goes')
         self.assertFalse(any(os.path.exists(p) for p in idle))
         self.assertEqual(result['freed'], 4350)   # MusicBox's ten cache files
+
+    def test_found_apps_are_rechecked_without_expanding_the_reviewed_scope(self):
+        _, held = self.profile(self.R + 'NoteFlow/')
+        _, live = self.profile(self.R + 'MusicBox/')
+        _, idle = self.profile(self.R + 'Desk Viewer/')
+        eng = self.engine({'note-flow-host.exe'})
+        before = eng.scan(['app_web_cache'])[0]
+        self.assertEqual(before['held'], [{'app': 'NoteFlow', 'by': ['note-flow-host.exe']}])
+        self.assertIn('NoteFlow', before['size_note'])
+        self.assertEqual(before['size'], sum(os.path.getsize(p) for p in live + idle))
+        self.assertEqual({a['name'] for a in before['apps']}, {'MusicBox', 'Desk Viewer'})
+        eng._processes = {'musicboxhelper.exe'}
+        _, new = self.profile(self.R + 'NewApp/')
+        result = eng.clean(['app_web_cache'])
+        self.assertEqual(result['rules'][0]['held'], [{'app': 'MusicBox', 'by': ['musicboxhelper.exe']}])
+        self.assertEqual(result['freed'], 4350)
+        self.assertTrue(all(os.path.exists(p) for p in held + live + new))
+        self.assertFalse(any(os.path.exists(p) for p in idle))
+
+    def test_unknown_occupancy_on_windows_keeps_cached_data(self):
+        _, keep = self.profile(self.R + 'NoteFlow/')
+        with patch.object(winapi, 'programs_using', return_value=None), patch.object(winapi, 'IS_WINDOWS', True):
+            entries = [(junk.Target(''), os.path.dirname(keep[0]), 'NoteFlow')]
+            self.assertIn('NoteFlow', self.engine().running_apps(entries))
+        self.assertTrue(all(os.path.exists(p) for p in keep))
 
     def test_found_locations_are_real_folders_deep_inside_app_data(self):
         self.profile(self.R + 'NoteFlow/')

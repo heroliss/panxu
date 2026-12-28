@@ -127,3 +127,37 @@
 同时新增三条开发缓存规则（都默认不勾）：`pnpm`（`%LOCALAPPDATA%\pnpm-cache`，元数据缓存，不含 store）、`browser_downloads`（Puppeteer 的 `%USERPROFILE%\.cache\puppeteer` 和 Playwright 的 `%LOCALAPPDATA%\ms-playwright`，可重新下载，55 分）、`cpptools_ipch`（VS Code C/C++ 扩展的预编译头缓存）。
 
 排查时看到但**没有**做成规则的：`.cache\codex-runtimes`（2 GB，不确定能否随时重建）、`.cache\huggingface`（模型，重新下载成本高）、各程序的 `logs`（新版 Outlook、微信等，格式和保留需求各不相同）、浏览器的 `Service Worker\CacheStorage`（离线数据）、`.vscode\extensions`、`%ProgramData%\Package Cache`（卸载和修复需要）。
+
+## 2026-12-27 · 多磁盘开发环境和临时目录
+
+### 扫描到的占用与可以清理的内容
+
+同一个临时目录里可以同时出现安装包碎片、编译目录、浏览器会话、截图和测试数据库。静态目录名、文件大小或很久没有修改，都不足以决定是否清理。用下列顺序判断。
+
+1. 先检查环境变量、根目录、重定向、排除项、目录链接和云端属性。通配符只能来自内置模板。对用户指定的开发缓存位置只接收本机固定磁盘上的绝对路径，按层检查父级，遇到无法核对的位置就跳过。
+2. 区分可清理文件与由工具维护的目录。文件规则保存扫描过的根目录。清理前重新解析并取交集，禁止把扫描后新出现的配置目录、迁移后的缓存或提权前没有检查过的位置悄悄加入。用户主动补查后可按新结果选择。
+3. 扫描和清理共用 `Target.accepts`、`Target.accepts_path` 和临时目录保护逻辑。临时文件至少保留 24 小时，`.log` 与 `.etl` 至少保留 7 天。工程标记、虚拟环境标记、浏览器资料、盘序演练标记和子目录内的数据库等会使当前子树整体保留。常见文档、密钥、图片、源文件、备份、程序组件和模型等也有单文件保护。目录标记即使被排除，也仍能保护同级文件。
+4. 临时文件会用 [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) 尝试短暂独占打开，不读取内容。共享冲突和无法确认时保留。按结构发现的 Chromium 缓存结合进程名、索引、会话锁和 [Restart Manager](https://learn.microsoft.com/en-us/windows/win32/rstmgr/restart-manager-portal) 查询结果，按程序跳过并从本次预计释放中扣除。不会关闭程序。探测与清理之间仍可能发生变化。
+5. 不确定的诊断资料留给用户。崩溃转储仅匹配指定路径与转储扩展名，和 Cargo 软件包下载缓存一样，门槛调到 0 也不会自动勾选。磁盘镜像、快照与备份分卷给出恢复风险提示。识别仍有边界，重要的自定义资料应使用排除目录。
+
+### 工具和证据
+
+| 位置 | 处理范围和核对依据 |
+|---|---|
+| [npm](https://docs.npmjs.com/cli/v11/commands/npm-cache/) | 默认位置和 `NPM_CONFIG_CACHE` 下的 `_cacache`。只接受符合长度与分层格式的 `content-v2/sha512` 和 `index-v5` 文件。保留 `_npx`、配置和日志。 |
+| [pip](https://pip.pypa.io/en/stable/topics/caching/) | 默认位置和 `PIP_CACHE_DIR` 下的 `http-v2`、`http`。摘要必须与前五级目录相符。保留本地构建的 wheel、虚拟环境和任意同名目录内的其他文件。 |
+| [NuGet](https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders) | 默认 v3 缓存和 `NUGET_HTTP_CACHE_PATH` 下的特定源目录、已知前缀及 `.dat` 文件。保留插件、配置和全局包。全局包位置通过包版本下的 `.nupkg.metadata` 辅助判断。 |
+| [VS Code 的下载目录](https://github.com/microsoft/vscode/blob/main/src/vs/platform/environment/common/environmentService.ts)与[下载实现](https://github.com/microsoft/vscode/blob/main/src/vs/platform/extensionManagement/node/extensionDownloader.ts) | VS Code、Cursor、Windsurf、Trae 仅在 `CachedExtensionVSIXs` 顶层匹配版本化文件名和点号开头的 UUID 临时文件，保留 7 天。扩展名为 `.vsix` 的手存包、子目录及未知格式保留。兼容编辑器只按相同布局匹配。 |
+| [uv](https://docs.astral.sh/uv/concepts/cache/) | 共享缓存只给说明和 `uv cache dir` 查询命令。用户自行执行 `uv cache prune` 前需了解它还会移除集中式项目环境，后续可能重建。盘序不直接清空。 |
+| [Cargo 构建缓存](https://doc.rust-lang.org/cargo/reference/build-cache.html)与[清理命令](https://doc.rust-lang.org/cargo/commands/cargo-clean.html) | 识别编译元数据、锁和产物子目录。项目根、`target` 与缓存标记齐全时只提供 `cargo clean --profile dev --target-dir target --dry-run --offline -v` 的复制按钮。独立目标目录或缺失标记时仅说明。由 Cargo 校验标记的有效性，拒绝时保留。 |
+| [Unity](https://docs.unity3d.com/cn/2022.3/Manual/upm-config-cache.html) | `UPM_CACHE_ROOT` 结合缓存子目录识别。工程内同时要求 Assets、版本文件与 Library/Artifacts。仅解释用途，不生成删除项。 |
+
+前三类下载缓存都至少保留 24 小时。规则中的具体文件名格式是盘序根据兼容性样本收窄的匹配条件，工具升级后可能变化。不要根据环境变量直接递归清理整棵目录，也不要运行项目中的启动脚本查询配置。只读开发工具卡片复用已完成的空间扫描，达到 100 MiB 才展示，较小的已识别目录仍受保护。
+
+### 操作结果和回归验证
+
+- 用户目录下的 `NTUSER.DAT` 及事务日志即使大小和内容一致也不属于可整理的副本。个人文件扫描在比较内容前就跳过这些文件，删除入口仍由 `ProtectionPolicy` 独立拦截。回归用例见 `tests/test_personal_scope.py`。
+- 查重分开记录两件事。内容校验能确认文件相同，工程引用检查则提供保留副本的依据。整盘检查限制读取量和时间，多工程轮流检查。超出限制、无法读取或遇到排除项时不能说“工程未引用”。即使在检查范围内没有发现文件名，也可能在运行时动态加载。用 `tests/test_checkup_scope_scoring.py` 验证大工程与小工程共享预算、执行中断和未完整覆盖时的评分。
+- 移入回收站时只计入处理量。清空前重新核对总大小与数量，变化或查询失败则保留。清空后单独显示估算、相同磁盘的净变化和复核结果。查询失败、未清空或只有部分磁盘可测都不能当作精确释放量。总量不变无法排除同大小替换，后台写入也会影响净变化。
+- 依据 [Windows 硬链接说明](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions)，删除前重新查询链接数。移除共享文件的一个名称不累计释放量，不修改其他链接可见的只读属性。目录扫描阶段的估算仍可能包含共享字节与文件系统分配差异。
+- 对照 `tests/test_field_cleanup.py`、`tests/test_cleanup.py`、`tests/test_allocated_size.py` 和 `tools/sandbox_e2e.py`。正例和反例都要验证磁盘最终状态。演练中使用合成工程、测试资料、迁移后的缓存和稀疏文件。真实扫描报告保留在本机，禁止把真实账号、路径或测试资料写入规则、提交记录或 PR。
