@@ -435,21 +435,28 @@
   ];
 
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.5.0', latest_version: '2.6.0', tag_name: 'v2.6.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.6.0',
-      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.6.0/PanXu-2.6.0-win-x64.zip',
-      asset_name: 'PanXu-2.6.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
-      notes: ['内置清理规则扩充至 62 项，新增常见缓存识别', '全站实时搜索与一键排除文件夹'], message: '发现新版本 v2.6.0（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.5.0', latest_version: '2.5.0', tag_name: 'v2.5.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.6.0', latest_version: '2.7.0', tag_name: 'v2.7.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.7.0',
+      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.7.0/PanXu-2.7.0-win-x64.zip',
+      asset_name: 'PanXu-2.7.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-11-18',
+      packages: [{ kind: 'setup', name: 'PanXu-2.7.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.7.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['演示更新内容，改进磁盘体检界面', '补充常见缓存的使用说明'], message: '发现新版本 v2.7.0（15.5 MB）' }
+    : { state: 'up_to_date', current_version: '2.6.0', latest_version: '2.6.0', tag_name: 'v2.6.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
-      message: '当前已是最新版本 v2.5.0' };
+      message: '当前已是最新版本 v2.6.0' };
 
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
       .map(([id, j]) => j.snapshot || { id, kind: j.kind, status: 'running', progress: {} }), window: { available: false },
       ai_health: handlers.ai_health(), update: mockUpdate }),
     update_status: () => mockUpdate,
+    update_files: () => [],
+    update_download: ({ kind }) => {
+      const file = mockUpdate.packages.find((p) => p.kind === kind);
+      return job(8, { ...file, simulated: true }, (p) => ({ stage: 'transfer', received: file.size * p, total: file.size }));
+    },
     update_check: () => mockUpdate,
     update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return mockUpdate; },
     open_update_url: ({ kind }) => ({ url: kind === 'download' ? mockUpdate.download_url : mockUpdate.release_url, simulated: true }),
@@ -679,7 +686,7 @@
     sandbox_restore: ({ item_id }) => { const i = recycled.findIndex((r) => r.id === item_id); const [r] = recycled.splice(i, 1); sandbox.recycle_count -= 1; return r.original; },
     sandbox_reset: () => sandbox,
     drives: () => handlers.init().drives,
-    init: () => ({ version: '2.5.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
+    init: () => ({ version: '2.6.0', admin: !!sandbox || location.hash.includes('admin'), other_accounts: ['家人'], windows: true, settings, has_key: hasKey(), has_login: hasLogin(), sandbox,
       plan_groups: planGroups, checkup_stages: stages,
       presets: [{ id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com', protocol: 'openai', models: ['deepseek-flash', 'deepseek-v4-pro'], json_mode: true, thinking_toggle: true, key_url: 'x' },
         { id: 'kimi', name: 'Kimi（月之暗面）', base_url: 'https://api.moonshot.cn/v1', protocol: 'openai', models: [], json_mode: true },

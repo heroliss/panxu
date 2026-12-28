@@ -945,6 +945,15 @@ class Sandbox:
             raise AIError('演练模型连接失败')
         return {'reply': {'ok': True}, 'usage': {'requests': 1}, 'model': ai.get('model') or '演练内置模型'}
 
+    def simulate_download(self, package, job):
+        """No network, executable file, host cache or filesystem side effect."""
+        for step in range(1, 7):
+            if job.cancel.wait(.25):
+                from .fsops import Cancelled
+                raise Cancelled()
+            job.update(stage='transfer', received=package['size'] * step // 6, total=package['size'])
+        return {**package, 'simulated': True}
+
     def update_probe(self, current_version: str) -> dict:
         """Simulated GitHub release payload; the simulation never contacts GitHub."""
         if self.state.get('update_error'):

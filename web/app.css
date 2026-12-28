@@ -110,6 +110,19 @@ a { color: var(--cobalt); }
 .update-notes-wrap { margin: 10px 0; padding: 10px 14px; border-radius: var(--r-m); background: var(--tint); }
 .update-notes { margin: 6px 0 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; }
 .update-notes li + li { margin-top: 4px; }
+.update-time { padding-top: 6px; }
+.update-file { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; padding: 4px 0; }
+.update-file > span { flex: 1 1 180px; overflow-wrap: anywhere; }
+.update-picker { display: grid; gap: 8px; margin: 14px 0; }
+.update-option { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 12px; align-items: center;
+  padding: 12px; border: 1px solid var(--rule); border-radius: var(--r-m); cursor: pointer; }
+.update-option:hover { background: var(--tint); }
+.update-option:has(:checked) { border-color: var(--cobalt); background: var(--cobalt-tint); }
+.update-option:has(:focus-visible) { outline: 2px solid var(--cobalt); outline-offset: 2px; }
+.update-option input { accent-color: var(--cobalt); }
+.update-option b { display: block; margin-bottom: 3px; }
+.update-proof { background: var(--tint); border-radius: var(--r-m); padding: 10px 14px; }
+.update-proof code { display: block; font-size: 12px; overflow-wrap: anywhere; user-select: text; margin: 4px 0; }
 .ai-health-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 16px 36px 0; padding: 12px 16px; border-radius: var(--r-m); background: var(--cobalt-tint); }
 .ai-health-banner[data-state="error"], .ai-health-banner[data-state="unconfigured"] { background: var(--amber-tint); }
 .ai-health-banner .grow { flex: 1 1 260px; }

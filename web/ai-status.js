@@ -129,8 +129,77 @@
     },
   };
 
-  // ---- Non-blocking release update check (GitHub Releases, green portable zip) ----
+  // ---- GitHub Releases. No download until the user confirms a specific package. ----
   let upState = null, upChip = null, upManual = false;
+  const packageHint = (setup) => setup
+    ? '退出盘序后运行安装程序，按提示安装到当前用户。'
+    : '退出旧版，将 ZIP 完整解压到新文件夹，再打开 PanXu.exe。';
+  const downloadLabel = (p) => p.kind === 'setup' ? '安装版' : '免安装版';
+  async function download(s, p) {
+    let id, result, stopped = false;
+    const line = h('p', { role: 'status' }, '正在核对正式版信息…');
+    const progress = h('div', PX.progressBar(null));
+    const modal = PX.modal({ title: `下载${downloadLabel(p)} v${s.latest_version}`, locked: true,
+      body: h('div', line, progress, h('p.small.muted', '文件通过大小与 SHA-256 校验后才会保存。不会自动运行。')),
+      actions: [{ label: '取消下载', onClick: async (button) => {
+        stopped = true;
+        if (id) await PX.api.cancel(id);
+        button.disabled = true;
+        line.textContent = '正在等当前网络请求结束…';
+        return false;
+      } }] });
+    try {
+      result = await PX.api.run('update_download', { version: s.latest_version, kind: p.kind, sha256: p.sha256 },
+        (step) => {
+          if (stopped) return;
+          const moving = step.stage === 'transfer' && step.total > 0;
+          line.textContent = moving ? `已下载 ${PX.fmt.bytes(step.received)} / ${PX.fmt.bytes(step.total)}`
+            : (step.stage_label || '准备下载') + '…';
+          PX.clear(progress).append(PX.progressBar(moving ? step.received / step.total : null, 'update-' + id));
+        }, (jobId) => { id = jobId; if (stopped) PX.api.cancel(id).catch(PX.fail); });
+    } catch (e) {
+      if (e.cancelled) PX.toast('已取消下载，当前版本保持不变');
+      else PX.modal({ title: '没有完成更新下载', body: h('div', h('p', e.message), h('p.small.muted', '当前版本和设置未改变。')),
+        actions: [{ label: '关闭' }, { label: '官方发布页', onClick: () => PX.updater.openUrl('latest') }] });
+    } finally { modal.close(); }
+    if (!result) return;
+    PX.updater.refreshFiles();
+    const actions = [{ label: '完成' }];
+    if (!result.simulated) {
+      actions.push({ label: '在文件夹中显示', kind: 'primary', onClick: () => PX.reveal(result.path) });
+    }
+    PX.modal({ title: result.simulated ? '演练下载完成' : result.reused ? '已有文件已重新校验' : '已下载并通过校验',
+      body: h('div', h('p', h('b', result.name), ' · ' + p.size_label),
+        h('p', result.simulated ? '未连接 GitHub，没有写入或运行文件。' : packageHint(result.kind === 'setup')),
+        !result.simulated ? h('p.small.muted', '稍后可到「设置 → 关于盘序 → 已下载更新」再次找到。') : null,
+        !result.simulated ? h('div.update-proof', h('b', 'SHA-256'), h('code', result.sha256),
+          h('button.btn.quiet.small', { onclick: () => PX.copyText(result.sha256, '已复制 SHA-256') }, '复制校验值')) : null),
+      actions });
+  }
+
+  async function refreshFiles() {
+    const el = document.querySelector('[data-update-files]');
+    if (!el) return;
+    try {
+      const rows = await PX.api.call('update_files');
+      if (!el.isConnected) return;
+      PX.clear(el);
+      if (!rows.length) el.append(h('span.small.muted', '暂无更新包'));
+      for (const row of rows) {
+        el.append(h('div.update-file', h('span.small', row.name, ' · ' + PX.fmt.bytes(row.size)),
+          PX.revealButton(row.path, '显示位置'), h('button.btn.small', { type: 'button', onclick: async () => {
+            if (!await PX.confirm({ title: '移除已下载的更新包？', ok: '永久移除',
+              body: h('div', h('p', row.name, ' · ' + PX.fmt.bytes(row.size)),
+                h('p', '仅移除这份安装文件，不经过回收站。已安装的版本、设置和账号都会保留。')) })) return;
+            try {
+              await PX.api.call('update_discard', { name: row.name, sha256: row.sha256 });
+              PX.toast('已移除更新包');
+              await refreshFiles();
+            } catch (e) { PX.fail(e); }
+          } }, '移除')));
+      }
+    } catch { el.textContent = '暂时无法读取更新文件'; }
+  }
   function renderUpdate() {
     if (!upState) return;
     if (upChip) {
@@ -143,19 +212,19 @@
     }
     for (const el of document.querySelectorAll('[data-update-panel]')) {
       const checking = upState.state === 'checking';
-      const statusText = upState.has_update
-        ? `发现新版本 v${upState.latest_version}` + (upState.size_label ? `（${upState.size_label}）` : '')
-        : upState.state === 'up_to_date' ? '当前已是最新版本'
-          : upState.state === 'checking' ? '正在检查新版本…'
-            : upState.state === 'error' ? upState.message : '';
+      const failed = upState.state === 'error';
+      const statusText = checking ? '正在检查新版本…' : failed ? upState.message : upState.has_update
+        ? `发现新版本 v${upState.latest_version}` : upState.state === 'up_to_date' ? '当前已是最新版本' : '';
       PX.clear(el).append(
         h('div.inline.update-row',
           h('span', '盘序 ' + (PX.state.init?.version || upState.current_version || '')),
-          statusText ? h('span.update-badge' + (upState.has_update ? '.has-update' : upState.state === 'error' ? '.is-error' : ''), statusText) : null,
+          statusText ? h('span.update-badge' + (failed ? '.is-error' : upState.has_update ? '.has-update' : ''), statusText) : null,
           h('button.btn.small', { type: 'button', 'data-update-check': '', disabled: checking,
             onclick: () => PX.updater.check() }, checking ? '检查中…' : '检查更新'),
-          upState.has_update ? h('button.btn.primary.small', { type: 'button',
-            onclick: () => PX.updater.openModal() }, `查看并下载 v${upState.latest_version}`) : null));
+          upState.has_update ? h('button.btn.primary.small', { type: 'button', disabled: checking,
+            onclick: () => PX.updater.openModal() }, (failed ? '上次发现 ' : '查看并下载 ') + 'v' + upState.latest_version) : null,
+          h('button.btn.small.quiet', { type: 'button', onclick: () => PX.updater.openUrl('latest') }, '官方发布页')),
+        upState.checked_at ? h('div.small.muted.update-time', '上次成功检查 ' + new Date(upState.checked_at * 1000).toLocaleString('zh-CN')) : null);
     }
   }
 
@@ -165,23 +234,37 @@
       renderUpdate();
     },
     panel() { const el = h('div.update-panel', { 'data-update-panel': '' }); setTimeout(renderUpdate); return el; },
+    files() { const el = h('div', { 'data-update-files': '' }, '正在检查…'); setTimeout(refreshFiles); return el; },
+    refreshFiles,
     openModal() {
       const s = upState;
       if (!s || !s.has_update) return;
+      const options = (s.packages || []).filter((p) => p.sha256);
+      let selected = options[0];
+      const picker = h('div.update-picker', { role: 'radiogroup', 'aria-label': '选择要下载的文件' });
+      for (const p of options) {
+        const setup = p.kind === 'setup';
+        picker.append(h('label.update-option', h('input', { type: 'radio', name: 'release-kind', checked: p === selected,
+          onchange: () => { selected = p; } }),
+        h('span', h('b', downloadLabel(p)), h('span.small.muted', setup ? '开始菜单启动，可从 Windows 卸载' : '解压即可用，可自行选择放置位置')),
+        h('span.small', p.size_label)));
+      }
+      const actions = [{ label: '关闭' }];
+      if (!s.ignored) actions.push({ label: '忽略此版本', onClick: () => PX.updater.ignore(s.latest_version) });
+      actions.push({ label: '官方发布页', onClick: () => PX.updater.openUrl('release') });
+      if (selected) actions.push({ label: '下载并校验', kind: 'primary', onClick: () => { download(s, selected).catch(PX.fail); } });
       PX.modal({
         title: `发现新版本 v${s.latest_version}`,
         body: h('div',
           h('p', `当前版本 v${s.current_version}，最新正式版 v${s.latest_version}`
-            + (s.published_at ? `（发布于 ${s.published_at}）` : '')
-            + (s.size_label ? ` · 免安装包 ${s.size_label}` : '') + '。'),
-          s.notes?.length ? h('div.update-notes-wrap', h('b.small', '主要更新：'),
+            + (s.published_at ? `（发布于 ${s.published_at}）` : '') + '。'),
+          s.state === 'error' ? h('p.small.muted', '上次检查未成功，此处显示较早的记录。下载前会重新核对。') : null,
+          s.notes?.length ? h('div.update-notes-wrap', h('b.small', '主要更新'),
             h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null,
-          h('p.small.muted', '绿色免安装升级方式：下载新版压缩包并解压后即可直接双击 PanXu.exe 使用；你的设置、API Key、分析缓存和操作记录保存在本机数据目录中，不会丢失。')),
-        actions: [
-          ...(!s.ignored ? [{ label: '忽略此版本', onClick: () => PX.updater.ignore(s.latest_version) }] : [{ label: '关闭' }]),
-          { label: '查看发布页', onClick: () => PX.updater.openUrl('release') },
-          { label: '下载新版压缩包', kind: 'primary', onClick: () => PX.updater.openUrl('download') },
-        ],
+          selected ? picker : null,
+          h('p.small.muted', !selected ? '没有适合在盘序内校验的文件。请查看官方发布页。' : PX.state.init.sandbox
+            ? '仅模拟下载，不联网、不保存文件。' : '从 GitHub 下载并核对 SHA-256。请自行决定何时安装，两种版本共用已有设置和记录。')),
+        actions,
       });
     },
     async openUrl(kind) {
@@ -203,7 +286,7 @@
       if (changed) renderUpdate();
       if (upManual && next.state !== 'checking') {
         upManual = false;
-        if (next.has_update) PX.updater.openModal();
+        if (next.has_update && next.state !== 'error') PX.updater.openModal();
         else PX.toast(next.message, next.state === 'error');
       }
     },

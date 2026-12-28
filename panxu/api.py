@@ -33,7 +33,7 @@ from .review_budget import request_limit
 from . import review_sample
 from .chatgpt_accounts import Accounts, Vault
 from .chatgpt_client import ChatGPTClient
-from .updater import LATEST_RELEASE_URL, UpdateChecker, safe_github_url
+from .updater import LATEST_RELEASE_URL, UpdateChecker, UpdateError, safe_github_url
 from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
@@ -53,7 +53,7 @@ SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_sca
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
-    chatgpt_login chatgpt_logout ai_sample_review'''.split())
+    chatgpt_login chatgpt_logout ai_sample_review update_download update_discard'''.split())
 
 SETTINGS_URIS = {
     'storage': 'ms-settings:storagesense',
@@ -485,10 +485,38 @@ class Backend:
     def m_open_update_url(self, kind: str = 'download'):
         status = self.updater.status()
         raw = status.get('download_url') if kind == 'download' else status.get('release_url')
-        url = safe_github_url(raw) or LATEST_RELEASE_URL
+        url = LATEST_RELEASE_URL if kind == 'latest' else safe_github_url(raw) or LATEST_RELEASE_URL
         if self.sandbox is None:
             winapi.open_uri(url)
         return {'url': url, 'simulated': self.sandbox is not None}
+
+    def m_update_download(self, version: str, kind: str, sha256: str):
+        from . import downloads
+
+        def run(job):
+            job.update(stage='release', stage_label='核对正式版信息')
+            try:
+                package = self.updater.package(version, kind, sha256)
+                fsops.check_cancel(job.cancel)
+                if self.sandbox is not None:
+                    return self.sandbox.simulate_download(package, job)
+                return downloads.download(self.data_dir, package, job)
+            except UpdateError as exc:
+                raise UserError(str(exc)) from None
+        return self.jobs.start('update_download', run, group='update')
+
+    def m_update_files(self):
+        from . import downloads
+        return [] if self.sandbox is not None else downloads.inventory(self.data_dir)
+
+    def m_update_discard(self, sha256: str, name: str):
+        from . import downloads
+        if self.sandbox is not None:
+            raise UserError('演练环境没有实际更新包')
+        try:
+            return downloads.discard(self.data_dir, sha256, name)
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
 
     def m_create_shortcut(self, where: str = 'desktop'):
         if where not in ('desktop', 'start_menu'):
@@ -2361,7 +2389,7 @@ class Backend:
     def m_settings_save(self, changes: dict):
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
-        changes = {k: v for k, v in changes.items() if k != 'model_profiles'}
+        changes = {k: v for k, v in changes.items() if k not in ('model_profiles', 'update_state')}
         if isinstance(changes.get('ai'), dict):
             settings = self.settings.get()
             prior = settings['ai']

@@ -51,7 +51,8 @@
       actions: [{ label: '停止等待', onClick: async (button) => {
         if (jobId) {
           await PX.api.cancel(jobId);
-          line.textContent = '已请求停止。正在等本次请求结束，已发出的请求可能计入用量。';
+          line.textContent = info.simulated || provider?.local ? '已请求停止，正在等待本轮结束。'
+            : '已请求停止。正在等本次请求结束，已发出的请求可能计入用量。';
           button.disabled = true;
         }
         return false;

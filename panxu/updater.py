@@ -13,14 +13,71 @@ REPO = 'heroliss/panxu'
 RELEASES_URL = f'https://github.com/{REPO}/releases'
 LATEST_RELEASE_URL = f'{RELEASES_URL}/latest'
 LATEST_API_URL = f'https://api.github.com/repos/{REPO}/releases/latest'
-ASSET_RE = re.compile(r'^PanXu(?:-v?\d+(?:\.\d+)*)?-(?:Windows|win)-x64\.zip$', re.IGNORECASE)
-VERSION_RE = re.compile(r'^[vV]?(\d+(?:\.\d+){1,3})$')
+NUMBER = r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}'
+ASSET_RE = re.compile(rf'PanXu(?:-v?({NUMBER}))?-(?:Windows|win)-x64\.zip', re.IGNORECASE | re.ASCII)
+VERSION_RE = re.compile(rf'^[vV]?({NUMBER})$')
+RELEASE_PATH = re.compile(rf'/{REPO}/releases(?:/?|/latest|/tag/v?{NUMBER}|/download/v?{NUMBER}/[A-Za-z0-9_.-]+)',
+                          re.IGNORECASE | re.ASCII)
+DIGEST_RE = re.compile(r'[0-9a-f]{64}')
+MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 AUTO_CHECK_INTERVAL = 12 * 3600
+FAILURE_INTERVAL = 30 * 60
 MAX_RESPONSE_BYTES = 512 * 1024
 
 
 class UpdateError(Exception):
     """Localized update check error safe to display in the UI."""
+
+    def __init__(self, message, *, retry_at=0):
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+def _timestamp(value) -> float:
+    return float(value) if type(value) in (int, float) and 0 < value < 10**11 else 0
+
+
+def _clean_package(asset, tag, version):
+    if not isinstance(asset, dict) or asset.get('state') != 'uploaded':
+        return None
+    name, size = asset.get('name'), asset.get('size')
+    if not isinstance(name, str) or type(size) is not int or not 0 < size <= MAX_PACKAGE_BYTES:
+        return None
+    if name == f'PanXu-{version}-setup-x64.exe':
+        kind = 'setup'
+    else:
+        m = ASSET_RE.fullmatch(name)
+        if not m or m.group(1) not in (None, version):
+            return None
+        kind = 'portable'
+    url = f'{RELEASES_URL}/download/{tag}/{name}'
+    if safe_github_url(asset.get('browser_download_url')) != url:
+        return None
+    digest = str(asset.get('digest') or '').lower()
+    sha = digest[7:] if digest.startswith('sha256:') and DIGEST_RE.fullmatch(digest[7:]) else ''
+    return {'kind': kind, 'name': name, 'size': size, 'size_label': format_size(size), 'url': url, 'sha256': sha}
+
+
+def _packages(assets, tag, version):
+    if not isinstance(assets, list) or not version or clean_version(tag) != version:
+        return []
+    found = {}
+    for asset in assets:
+        package = _clean_package(asset, tag, version)
+        if package:
+            kind = package['kind']
+            found[kind] = None if kind in found else package
+    return [found[k] for k in ('setup', 'portable') if found.get(k)]
+
+
+def _cached_packages(rows, tag, version):
+    if not isinstance(rows, list):
+        return []
+    # Cached descriptors can only be used for display. Download authorization
+    # comes from the API in this process, never from settings.json or the UI.
+    return _packages([{'state': 'uploaded', 'name': row.get('name'), 'size': row.get('size'),
+                       'browser_download_url': row.get('url'), 'digest': 'sha256:' + str(row.get('sha256') or '')}
+                      for row in rows[:3] if isinstance(row, dict)], tag, version)
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -61,21 +118,15 @@ def format_size(size: int) -> str:
 
 def safe_github_url(url: object) -> str:
     """Allow only official https://github.com/heroliss/panxu/releases... URLs."""
-    if not isinstance(url, str) or not url.strip():
+    if not isinstance(url, str) or len(url) > 320 or not url.isascii() or not url.isprintable() or '?' in url or '#' in url:
         return ''
     try:
-        parsed = urllib.parse.urlsplit(url.strip())
+        parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return ''
-    if (parsed.scheme != 'https' or parsed.hostname != 'github.com' or parsed.port is not None
-            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+    if parsed.scheme != 'https' or parsed.netloc.lower() != 'github.com' or url.strip() != url:
         return ''
-    path = parsed.path or ''
-    if path.lower() == f'/{REPO}/releases' or path.lower().startswith(f'/{REPO}/releases/'):
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
-            return ''
-        return url.strip()
-    return ''
+    return url if RELEASE_PATH.fullmatch(parsed.path) and '..' not in parsed.path else ''
 
 
 def extract_notes(body: object, limit: int = 6) -> list[str]:
@@ -113,29 +164,10 @@ def parse_release_payload(payload: object, current_version: str) -> dict:
     latest = clean_version(tag_name)
     if not latest:
         raise UpdateError('远端版本号格式无法识别')
-    release_url = (safe_github_url(payload.get('html_url'))
-                   or f'https://github.com/{REPO}/releases/tag/{urllib.parse.quote(tag_name, safe="")}')
-    assets = payload.get('assets') if isinstance(payload.get('assets'), list) else []
-    matches = []
-    expected_prefix = f'/{REPO}/releases/download/{urllib.parse.quote(tag_name, safe="")}/'.lower()
-    for asset in assets:
-        if not isinstance(asset, dict) or asset.get('state') != 'uploaded':
-            continue
-        name = str(asset.get('name') or '')
-        size = asset.get('size')
-        dl = safe_github_url(asset.get('browser_download_url'))
-        if not name or not ASSET_RE.match(name) or not dl:
-            continue
-        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
-            continue
-        parsed_path = urllib.parse.urlsplit(dl).path
-        if not parsed_path.lower().startswith(expected_prefix):
-            continue
-        if urllib.parse.unquote(parsed_path[len(expected_prefix):]) != name:
-            continue
-        matches.append((name, size, dl))
-
-    asset_name, asset_size, download_url = matches[0] if len(matches) == 1 else ('', 0, release_url)
+    release_url = f'{RELEASES_URL}/tag/{tag_name}'
+    packages = _packages(payload.get('assets'), tag_name, latest)
+    portable = next((p for p in packages if p['kind'] == 'portable'), {})
+    asset_size = portable.get('size', 0)
     published_at = str(payload.get('published_at') or '')[:10]
     if not re.match(r'^\d{4}-\d{2}-\d{2}$', published_at):
         published_at = ''
@@ -144,13 +176,20 @@ def parse_release_payload(payload: object, current_version: str) -> dict:
         'tag_name': tag_name,
         'has_update': is_newer(latest, current_version),
         'release_url': release_url,
-        'download_url': download_url,
-        'asset_name': asset_name,
+        'download_url': portable.get('url', release_url),
+        'asset_name': portable.get('name', ''),
+        'packages': packages,
         'asset_size': asset_size,
         'size_label': format_size(asset_size),
         'published_at': published_at,
         'notes': extract_notes(payload.get('body')),
     }
+
+
+class _FixedAPI(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise UpdateError('版本查询地址已改变，请从官方发布页检查')
 
 
 def fetch_latest_payload(current_version: str, timeout: float = 8.0) -> dict:
@@ -164,18 +203,28 @@ def fetch_latest_payload(current_version: str, timeout: float = 8.0) -> dict:
         method='GET',
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https://api.github.com URL
+        with urllib.request.build_opener(_FixedAPI).open(req, timeout=timeout) as resp:
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise UpdateError('版本信息响应过大，已中止读取')
             return json.loads(raw.decode('utf-8'))
     except urllib.error.HTTPError as exc:
+        exc.close()
         if exc.code in (403, 429):
-            raise UpdateError('GitHub 接口访问较频繁，请稍后再试') from None
+            now = time.time()
+            reset = (exc.headers or {}).get('X-RateLimit-Reset') or ''
+            delay = (exc.headers or {}).get('Retry-After') or ''
+            at = int(reset) if re.fullmatch('[0-9]{10}', reset) else 0
+            if re.fullmatch('[0-9]{1,5}', delay):
+                at = max(at, now + int(delay))
+            if now < at <= now + 86400:
+                when = time.strftime('%H:%M:%S', time.localtime(at))
+                raise UpdateError(f'GitHub 暂时限制查询，预计 {when} 后可重试', retry_at=at) from None
+            raise UpdateError('GitHub 暂时限制查询，请稍后再试或查看官方发布页') from None
         if exc.code == 404:
             raise UpdateError('暂未找到公开的正式版发布信息') from None
         raise UpdateError(f'无法获取版本信息（状态码 {exc.code}）') from None
-    except (TimeoutError, socket_timeout_types()) as exc:
+    except TimeoutError as exc:
         raise UpdateError('连接 GitHub 超时，请稍后再试') from exc
     except urllib.error.URLError as exc:
         if isinstance(getattr(exc, 'reason', None), TimeoutError):
@@ -185,11 +234,6 @@ def fetch_latest_payload(current_version: str, timeout: float = 8.0) -> dict:
         raise UpdateError('版本信息格式异常，请稍后再试') from None
     except OSError:
         raise UpdateError('网络暂时不可用，请稍后再试') from None
-
-
-def socket_timeout_types() -> tuple[type[BaseException], ...]:
-    import socket
-    return (socket.timeout,)
 
 
 class UpdateChecker:
@@ -203,6 +247,7 @@ class UpdateChecker:
         self._lock = threading.RLock()
         self._running = False
         self._error = ''
+        self._verified = None
         self._done = threading.Condition(self._lock)
 
     def _stored(self) -> dict:
@@ -215,18 +260,24 @@ class UpdateChecker:
             running = self._running
             error = self._error
         latest = clean_version(stored.get('latest_version', ''))
-        checked_at = float(stored.get('checked_at') or 0)
+        checked_at = _timestamp(stored.get('checked_at'))
+        failed_at = _timestamp(stored.get('failed_at'))
+        retry_at = _timestamp(stored.get('retry_at'))
+        if not error and failed_at > checked_at:
+            error = '上次检查未成功，可手动重试或查看官方发布页'
         has_update = bool(latest and is_newer(latest, self.current_version))
         ignored_ver = clean_version(stored.get('ignored_version', ''))
         ignored = bool(has_update and ignored_ver == latest)
-        release_url = safe_github_url(stored.get('release_url')) or LATEST_RELEASE_URL
-        download_url = safe_github_url(stored.get('download_url')) or release_url
-        asset_name = str(stored.get('asset_name') or '')
-        asset_size = int(stored.get('asset_size') or 0) if isinstance(stored.get('asset_size'), (int, float)) else 0
-        size_label = format_size(asset_size) or str(stored.get('size_label') or '')
+        tag_name = str(stored.get('tag_name') or '')
+        if not latest or clean_version(tag_name) != latest or tag_name != tag_name.strip():
+            tag_name = f'v{latest}' if latest else ''
+        release_url = f'{RELEASES_URL}/tag/{tag_name}' if latest else LATEST_RELEASE_URL
+        packages = _cached_packages(stored.get('packages'), tag_name, latest)
+        portable = next((p for p in packages if p['kind'] == 'portable'), {})
+        asset_size = portable.get('size', 0)
+        size_label = format_size(asset_size)
         published_at = str(stored.get('published_at') or '')[:10]
-        notes = [str(x) for x in (stored.get('notes') or []) if isinstance(x, str)][:6]
-        tag_name = str(stored.get('tag_name') or (f'v{latest}' if latest else ''))
+        notes = [x[:140] for x in stored.get('notes', [])[:6] if isinstance(x, str)] if isinstance(stored.get('notes'), list) else []
 
         if running:
             state = 'checking'
@@ -252,9 +303,11 @@ class UpdateChecker:
             'has_update': has_update,
             'ignored': ignored,
             'checked_at': checked_at if checked_at > 0 else None,
+            'retry_at': retry_at or None,
             'release_url': release_url,
-            'download_url': download_url,
-            'asset_name': asset_name,
+            'download_url': portable.get('url', release_url),
+            'asset_name': portable.get('name', ''),
+            'packages': packages,
             'asset_size': asset_size,
             'size_label': size_label,
             'published_at': published_at,
@@ -264,9 +317,11 @@ class UpdateChecker:
 
     def check(self, force: bool = False) -> dict:
         stored = self._stored()
-        checked_at = float(stored.get('checked_at') or 0)
+        checked_at = _timestamp(stored.get('checked_at'))
+        retry_at = _timestamp(stored.get('retry_at'))
         now = self.clock()
-        if not force and checked_at > 0 and 0 <= now - checked_at < AUTO_CHECK_INTERVAL:
+        if not force and ((checked_at > 0 and 0 <= now - checked_at < AUTO_CHECK_INTERVAL)
+                          or now < retry_at <= now + 86400):
             return self.status()
         with self._lock:
             if self._running:
@@ -279,14 +334,18 @@ class UpdateChecker:
     def _run(self) -> None:
         err = ''
         parsed = None
+        retry_at = 0
         try:
             payload = self.probe(self.current_version)
             parsed = parse_release_payload(payload, self.current_version)
         except UpdateError as exc:
             err = str(exc)
+            retry_at = exc.retry_at
         except Exception:  # noqa: BLE001 - never surface raw network/OS tracebacks
             err = '无法连接 GitHub 检查更新，请稍后再试'
         if parsed is not None:
+            with self._lock:
+                self._verified = (self.clock(), parsed)
             prev = self._stored()
             ignored_ver = clean_version(prev.get('ignored_version', ''))
             if ignored_ver and is_newer(parsed['latest_version'], ignored_ver):
@@ -300,17 +359,45 @@ class UpdateChecker:
                     'download_url': parsed['download_url'],
                     'asset_name': parsed['asset_name'],
                     'asset_size': parsed['asset_size'],
+                    'packages': parsed['packages'],
+                    'failed_at': 0, 'retry_at': 0,
                     'size_label': parsed['size_label'],
                     'published_at': parsed['published_at'],
                     'notes': parsed['notes'],
                     'ignored_version': ignored_ver,
                 }})
             except OSError:
+                err = '查询成功，但无法保存版本信息，请检查数据文件夹权限'
+        else:
+            with self._lock:
+                self._verified = None
+            try:
+                now = self.clock()
+                self.settings.update({'update_state': {'failed_at': now, 'retry_at': retry_at or now + FAILURE_INTERVAL}})
+            except OSError:
                 pass
         with self._lock:
             self._error = err
             self._running = False
             self._done.notify_all()
+
+    def package(self, version, kind, sha256):
+        """Pin a confirmed choice to fresh, in-memory metadata from the official API."""
+        if kind not in ('portable', 'setup') or not isinstance(version, str) or not is_newer(version, self.current_version):
+            raise UpdateError('请选择比现有版本更新的正式版')
+        with self._lock:
+            verified = self._verified
+            if self._running:
+                raise UpdateError('正在检查更新，请稍后再下载')
+        if verified and 0 <= self.clock() - verified[0] <= 15 * 60:
+            parsed = verified[1]
+        else:
+            parsed = parse_release_payload(self.probe(self.current_version), self.current_version)
+        if parsed['latest_version'] == version:
+            for package in parsed['packages']:
+                if package['kind'] == kind and package['sha256'] and package['sha256'] == sha256:
+                    return dict(package)
+        raise UpdateError('正式版信息有变化或缺少校验值，请重新检查更新')
 
     def wait(self, timeout: float = 15.0) -> dict:
         with self._done:

@@ -34,7 +34,7 @@
     plan_execute: ['执行清理方案', 'home', '正在执行清理方案…'],
   };
   const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers',
-    'chatgpt_login', 'chatgpt_logout', 'ai_sample_review']);
+    'chatgpt_login', 'chatgpt_logout', 'ai_sample_review', 'update_download']);
   const PAGES = { admin_refresh: ['home', 'junk', 'apps', 'startup'], checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
     junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups', 'home'], dup_continue: ['dups', 'home'],
     dup_references: ['dups', 'home'], app_residues_scan: ['apps'], ai_analyze: ['space'], ai_review: ['mine', 'large'], ai_review_files: ['mine'], large_ai_review: ['large'],

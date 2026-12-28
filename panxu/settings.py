@@ -26,6 +26,7 @@ DEFAULTS = {
     'update_state': {
         'checked_at': 0, 'latest_version': '', 'tag_name': '', 'release_url': '', 'download_url': '',
         'asset_name': '', 'asset_size': 0, 'size_label': '', 'published_at': '', 'notes': [], 'ignored_version': '',
+        'packages': [], 'failed_at': 0, 'retry_at': 0,
     },
     'ai': {
         'preset': 'deepseek',

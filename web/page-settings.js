@@ -239,7 +239,9 @@
     sec5.appendChild(field('版本更新', h('label.inline',
       PX.switchEl(s.update_check_on_start !== false, (e) => save({ update_check_on_start: e.target.checked }), false, '启动时自动检查新版本'),
       h('span', '启动时自动检查新版本')),
-    '仅连接 GitHub 查询公开正式版信息（每 12 小时最多一次），不发送本机任何信息。'));
+    '向 GitHub 查询正式版，附带盘序版本号，不发送扫描结果。成功后 12 小时内复用结果，失败后暂停自动重试。'));
+    if (PX.updater?.files) sec5.appendChild(field('已下载更新', PX.updater.files(),
+      '显示盘序内下载的安装程序和压缩包。移除前会重新检查文件内容。'));
     sec5.appendChild(field('数据文件夹', h('div.inline', h('span.mono-path.small', init.data_dir),
       PX.revealButton(init.data_dir, '打开')),
     '设置、操作记录和 AI 缓存保存在这里。'));
