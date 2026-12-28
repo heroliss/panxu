@@ -28,6 +28,13 @@ SetDatablockOptimize on
 !endif
 Name "${TITLE} ${PX_VERSION}"
 OutFile "${PX_OUT}"
+!ifdef PX_SIGN_TOOL
+  ; Sign the generated uninstaller before it becomes part of the setup EXE.
+  !ifdef PX_TEST
+    !error "The isolated installer smoke test must never request a production signature."
+  !endif
+  !uninstfinalize '"${PX_SIGN_TOOL}" sign /s My /sha1 ${PX_SIGN_CERT} /fd SHA256 /tr "${PX_TSA}" /td SHA256 "%1" && "${PX_SIGN_TOOL}" verify /pa /all /tw "%1"' = 0
+!endif
 InstallDir "${DEST}"
 BrandingText "盘序  ·  PanXu"
 SetFont "Microsoft YaHei UI" 9
