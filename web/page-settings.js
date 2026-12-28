@@ -121,7 +121,8 @@
     });
     const privacy = form.appendChild(h('section', h('h2', '连接检测与文档权限')));
     privacy.appendChild(field('启动检测', h('label.inline', autoProbe, h('span', '启动时检测模型连接并提示问题')),
-    '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量额度。更换服务、地址或订阅账号后默认关闭。'));
+    init.sandbox ? '仅演示启动检测，不发送真实请求。更换服务、地址或订阅账号后默认关闭。'
+      : '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量额度。更换服务、地址或订阅账号后默认关闭。'));
     privacy.appendChild(field('读取文档内容', h('label.inline', contentPermission,
       h('span.small.muted', '允许把文档开头约 800 字发给模型，帮你判断文件是什么')),
     '每次读取前会单独询问。更换服务、地址或订阅账号后默认关闭。一键体检从不发送文件内容。'));
@@ -139,7 +140,8 @@
       h('span.small.muted', '把 C:\\Users\\你的名字 替换成 %USERPROFILE% 后再发送'))));
     sec2.appendChild(field('分析缓存', h('button.btn', { type: 'button', onclick: async () => {
       try { await PX.api.call('ai_clear_cache'); PX.toast('已清除 AI 分析缓存'); } catch (e) { PX.fail(e); }
-    } }, '清除缓存'), '30 天内分析过且大小变化不大的文件夹会直接复用结果，不再消耗额度。'));
+    } }, '清除缓存'), init.sandbox ? '只清除演练环境中的分析缓存。'
+      : '30 天内分析过且大小变化不大的文件夹会直接复用结果，不再消耗额度。'));
 
     // ---- one-click check-up
     const ck = s.checkup || {};

@@ -44,6 +44,22 @@ assert.strictEqual(PX.bulkPlanItem({ kind: 'paths', action: 'recycle', hold_reas
 assert.strictEqual(PX.bulkPlanItem({ kind: 'paths', action: 'recycle', personal: true }), true);
 assert.strictEqual(PX.bulkPlanItem({ kind: 'dup', action: 'recycle', personal: true, manual_only: true }), false);
 assert.strictEqual(PX.bulkPlanItem({ action: 'disable', eligible: true }), false);
+{
+  const pending = { status: 'pending', action: 'recycle', group: 'review' };
+  assert.strictEqual(PX.planFilter({ ...pending, blocked: '已占用' }, true), 'blocked');
+  assert.strictEqual(PX.planFilter({ ...pending, group: 'info', action: 'none' }, true), 'info');
+  assert.strictEqual(PX.planFilter({ ...pending, action: 'uninstall' }, true), 'review');
+  assert.strictEqual(PX.planFilter({ ...pending, status: 'done' }, false), null);
+  assert.strictEqual(PX.planFilter({ ...pending, group: 'safe' }, false), 'review');
+  assert.strictEqual(PX.planFilter(pending, true), 'selected');
+  const items = Array.from({ length: 95 }, (_, i) => ({ ...pending, group: i < 24 ? 'safe' : i < 82 ? 'review' : 'info',
+    action: i < 82 ? 'recycle' : 'none', blocked: i === 81 ? '已占用' : null }));
+  const count = (selected) => items.reduce((by, it, i) => { by[PX.planFilter(it, selected(i))]++; return by; },
+    { selected: 0, review: 0, blocked: 0, info: 0 });
+  assert.deepStrictEqual(count((i) => i < 24), { selected: 24, review: 57, blocked: 1, info: 13 });
+  assert.deepStrictEqual(count((i) => i < 25), { selected: 25, review: 56, blocked: 1, info: 13 });
+  assert.deepStrictEqual(count(() => false), { selected: 0, review: 81, blocked: 1, info: 13 });
+}
 const cacheRule = { name: '应用缓存' }, cache = { available: true, size: 123, eligible: true };
 const ready = { visible: true, reason: '', ready: true, bulk: true, unknown: false };
 assert.deepStrictEqual(PX.junkStatus(cacheRule, cache, false), ready);
@@ -239,6 +255,10 @@ assert.strictEqual(PX.comparisonRatio({ candidates: 6, checked_files: 9 }), null
 const diagnostic = { read_errors: 8, candidate_errors: 1, checked_files: 10,
   read_issue_counts: { 'identity:mtime': 6, 'directory:denied': 1, 'sample:missing': 1 } };
 assert.strictEqual(PX.readIssues(diagnostic).length, 3);
+assert.strictEqual(PX.duplicateSkips(diagnostic), '查重跳过 8 处（含 1 个候选）');
+assert.strictEqual(PX.duplicateSkips({ read_errors: 7 }), '查重跳过 7 处');
+assert.strictEqual(PX.duplicateSkips({ read_errors: 1, candidate_errors: 1 }), '查重跳过 1 个候选');
+assert.strictEqual(PX.duplicateSkips({ read_errors: 0 }), '');
 assert.deepStrictEqual(PX.readIssueTotals(diagnostic), { before: 7, during: 1, changed: 1 });
 assert.strictEqual(PX.readIssueTotals({ ...diagnostic, read_errors: 9 }), null);
 assert.strictEqual(PX.readIssueTotals({}), null);

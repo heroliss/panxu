@@ -12,7 +12,7 @@
   // what a row is, as an icon in front of its title, when it is not a file or folder with an icon of its own
   const KIND_ICON = { rule: 'broom', startup: 'power', service: 'gear', app: 'apps' };
   const GROUP = {
-    safe: ['g-safe', '符合本次体检的勾选门槛，仍可取消。', '建议清理'],
+    safe: ['g-safe', '符合本次体检的勾选门槛，可自行勾选或取消。', '建议清理'],
     review: ['g-review', '有些文件可能仍在使用，先看原因和位置。', '需要判断'],
     info: ['g-info', '这里显示实际占用，不计入预计释放。', '占用说明'],
   };
@@ -689,10 +689,10 @@
         : pending ? (inTool ? `${fmt.count(inTool)} 组涉及程序或工程，已单独列出` : '大小相同，内容待确认')
           : extra ? '原方案和勾选保持不变' : '请先确认用途';
       const checked = Number.isInteger(dups.checked_files) && dups.candidates > 0
-        ? `已核对 ${fmt.count(dups.checked_files)} / ${fmt.count(dups.candidates)} 个` : '';
+        ? `内容已核对 ${fmt.count(dups.checked_files)} / ${fmt.count(dups.candidates)} 个` : '';
       const ref = PX.referenceProgress(dups);
       const status = [checked, pending && inTool ? `${fmt.count(inTool)} 组涉及程序或工程` : '',
-        dups.read_errors ? `查重跳过 ${fmt.count(dups.read_errors)} 处` : '',
+        PX.duplicateSkips(dups),
         dups.references_complete === false ? PX.activeJob?.() === 'dup_references' ? '正在补查工程引用' : (ref ? `工程引用 ${fmt.count(ref.done)} / ${fmt.count(ref.total)} 个位置${ref.waiting ? ' · 可继续' : ''}`
           : '工程引用待核实') : ''].filter(Boolean);
       panel.appendChild(h('div.coverage-follow.has-meter', PX.comparisonDial(dups),
@@ -744,8 +744,8 @@
     }
   }
 
-  const fitsFilter = (it) => state.filter === 'all' || (state.filter === 'selected' ? isSel(it)
-    : state.filter === 'blocked' ? !!it.blocked : it.group === state.filter);
+  const filterKey = (it) => PX.planFilter(it, isSel(it));
+  const fitsFilter = (it) => state.filter === 'all' || filterKey(it) === state.filter;
   function reviewPlan(c) {
     const pending = items().filter((it) => it.status === 'pending');
     if (!pending.length) {
@@ -754,9 +754,10 @@
       return;
     }
     const sel = selectedItems(), q = planSearch.query.trim().toLowerCase();
-    const filters = [['all', '全部', pending.length], ['selected', '已选', sel.length],
-      ['review', '需要判断', pending.filter((it) => it.group === 'review').length],
-      ['blocked', '暂不可处理', pending.filter((it) => it.blocked).length], ['info', '占用说明', pending.filter((it) => it.group === 'info').length]];
+    const counts = { selected: 0, review: 0, blocked: 0, info: 0 };
+    for (const it of pending) counts[filterKey(it)]++;
+    const filters = [['all', '全部', pending.length], ['selected', '已选', counts.selected],
+      ['review', '未选', counts.review], ['blocked', '暂不可处理', counts.blocked], ['info', '占用说明', counts.info]];
     const bar = c.appendChild(h('div.review-head', h('h2', '清理方案'),
       h('div.plan-filters', { role: 'group', 'aria-label': '筛选方案' },
         filters.filter(([k, , n]) => n || k === 'all' || k === 'selected' || k === state.filter)
@@ -774,6 +775,9 @@
       } else scoreBar(score);
     }
     if (pending.length > 1) controls.appendChild(PX.sortBar(PLAN_SORT, state.sort, (s) => { state.sort = s; draw(true); }));
+    if (state.filter === 'review' && counts.review) {
+      details.appendChild(h('p.small.muted', '这里只列出尚未选择的项目。勾选后可在“已选”中核对或取消。'));
+    }
     let matched = 0;
     for (const g of state.plan.groups) matched += group(details, g.id, g.name, q);
     if (!matched) details.appendChild(PX.empty(state.filter === 'selected' && !sel.length ? '还没有勾选项目' : '没有匹配的项目',
@@ -994,9 +998,12 @@
     const closed = !q && state.open.has('closed:' + id);
     const flip = (key) => (open) => { open ? state.open.add(key) : state.open.delete(key); draw(true); };
     const sec = c.appendChild(h('section.group-card.' + GROUP[id][0], { id: 'group-' + id }));
+    const blocked = state.filter === 'blocked';
+    const bytes = rows.reduce((sum, it) => sum + (it.size || 0), 0);
     sec.appendChild(PX.foldHead('div.gc-head', !closed, (open) => flip('closed:' + id)(!open),
-      h('i.sw.' + GROUP[id][0]), h('h2', GROUP[id][2] || name), h('span.gc-count', `${rows.length} 项`),
-      h('span.gc-note', GROUP[id][1]), h('span.gc-size', fmt.bytes(rows.reduce((s, it) => s + (it.size || 0), 0)))));
+      h('i.sw.' + GROUP[id][0]), h('h2', blocked ? '暂不可处理' : GROUP[id][2] || name), h('span.gc-count', `${rows.length} 项`),
+      h('span.gc-note', blocked ? '请查看每项的保护、权限或占用提示。' : GROUP[id][1]),
+      bytes ? h('span.gc-size', h('span.small.muted', '涉及 '), fmt.bytes(bytes)) : null));
     if (closed) return rows.length;
     const list = sec.appendChild(h('div.list'));
     const cats = [];

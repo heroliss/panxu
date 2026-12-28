@@ -18,7 +18,7 @@
     if (chip) {
       chip.textContent = state.state === 'ready' && PX.state.init.sandbox ? 'AI 演练可用' : LABELS[state.state] || 'AI 待验证';
       chip.dataset.state = state.state;
-      chip.title = `${state.message}。点击查看模型连接状态`;
+      chip.title = PX.state.init.sandbox ? '演练模式，点击查看模拟连接状态' : `${state.message}。点击查看模型连接状态`;
     }
     for (const el of document.querySelectorAll('[data-ai-health-panel]')) {
       PX.clear(el).append(h('b', state.message), h('p', PX.state.init.sandbox

@@ -258,6 +258,13 @@
       unknown: ready && (rule.id === 'component_store' || !Number.isFinite(r.size)) };
   };
   PX.duplicateWaste = (group) => group.files.slice(1).reduce((sum, file) => sum + PX.copySize(file, group.size), 0);
+  // The original groups explain a recommendation. The filter bar reflects today's shared selection.
+  PX.planFilter = (it, chosen) => {
+    if (it.status !== 'pending') return null;
+    if (it.blocked) return 'blocked';
+    if (it.group === 'info') return 'info';
+    return chosen && !['none', 'uninstall'].includes(it.action) ? 'selected' : 'review';
+  };
   PX.planImpact = (items) => {
     const totals = { direct: 0, directCount: 0, unmeasured: 0, bin: 0, binCount: 0, changes: 0 };
     for (const it of items || []) {
@@ -429,6 +436,13 @@
   };
   // An unfinished report can outlive the only resumable cursor when a different batch starts.
   PX.referenceAction = (report, resumable) => report?.finished ? 'report' : resumable ? 'resume' : report ? 'restart' : 'start';
+  PX.duplicateSkips = (stats) => {
+    const n = stats?.read_errors, k = stats?.candidate_errors;
+    if (!n) return '';
+    const count = PX.fmt.count;
+    if (n === k) return `查重跳过 ${count(k)} 个候选`;
+    return `查重跳过 ${count(n)} 处` + (k > 0 && k < n ? `（含 ${count(k)} 个候选）` : '');
+  };
   PX.duplicateCoverage = (stats, showPending = true) => {
     if (!Number.isFinite(stats?.checked_files)) return '';
     const count = PX.fmt.count;
