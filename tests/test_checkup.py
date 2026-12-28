@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from helpers import TempDirTest
 
-from panxu import ai_client, fsops, paths, sandbox
+from panxu import ai_client, fsops, junk, paths, sandbox
 from panxu.api import Backend, Bridge
 
 
@@ -351,6 +351,34 @@ class CheckupTest(TempDirTest):
         self.assertIsNone(second['coverage']['space'])
         self.assertIsNone(second['coverage']['duplicates'])
         self.assertFalse([row for req in self.model.requests if isinstance(req, list) for row in req if 'subdirs' in row])
+
+    def test_component_denial_in_junk_retires_the_stale_selection_on_both_pages(self):
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i.get('rule') == 'component_store')
+        with patch.object(self.backend.junk, '_run_command',
+                          side_effect=junk.CleanupCommandError('component_store', 5, 'denied')) as run:
+            result = self.wait(self.call('junk_clean', rule_ids=['component_store']))
+            self.assertIn('拒绝访问', result['rules'][0]['error'])
+            current = next(i for i in self.call('plan')['items'] if i['id'] == item['id'])
+            self.assertEqual(current['status'], 'failed')
+            self.assertFalse(current['selected'])
+            row = next(r for r in self.call('junk_result') if r['id'] == 'component_store')
+            self.assertFalse(row['available'])
+            self.assertIn('重新扫描', row['error'])
+            self.assertTrue(row['cleanup_failed'])
+            self.wait(self.call('junk_clean', rule_ids=['component_store']))
+            run.assert_called_once()
+
+    def test_home_report_includes_command_failure_code_and_advice(self):
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i.get('rule') == 'component_store')
+        with patch.object(self.backend.junk, '_run_command',
+                          side_effect=junk.CleanupCommandError('component_store', 0x80070005, 'denied')):
+            report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['items'][item['id']]['status'], 'failed')
+        self.assertIn('0x80070005', report['failures'][0]['reason'])
+        self.assertIn('Windows 更新', report['failures'][0]['advice'])
+        self.assertEqual(report['deleted']['bytes'], 0)
 
     def test_junk_tool_uses_the_same_rule_scores_and_threshold_as_home(self):
         plan = self.checkup(use_ai=False)
@@ -735,9 +763,10 @@ class CheckupTest(TempDirTest):
         self.assertEqual(info['虚拟内存页面文件']['actions'][0], {'kind': 'settings', 'arg': 'virtual_memory', 'label': '打开虚拟内存设置'})
         self.assertEqual(info['组件存储（WinSxS）']['actions'][0]['arg'], 'junk')
         self.assertIn('copy', [a['kind'] for a in info['Docker Desktop 数据']['actions']])
-        r = self.bridge.call('open_system_page', {'page': 'virtual_memory'})
-        self.assertFalse(r['ok'], 'the simulation never opens real system settings')
-        self.assertIn('演练环境', r['error'])
+        for page in ('virtual_memory', 'windows_update'):
+            r = self.bridge.call('open_system_page', {'page': page})
+            self.assertFalse(r['ok'], 'the simulation never opens real system settings')
+            self.assertIn('演练环境', r['error'])
 
     def test_hibernation_off_and_undo(self):
         self.checkup(use_ai=False)

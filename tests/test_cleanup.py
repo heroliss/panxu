@@ -1,4 +1,5 @@
 import os
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -175,6 +176,50 @@ class EngineTest(TempDirTest):
 
     def engine(self, admin=False, processes=()):
         return junk.JunkEngine(self.env, admin=admin, processes=set(processes), oplog=self.log)
+
+    def test_component_cleanup_denial_is_an_operation_error_not_a_skipped_or_failed_file(self):
+        for code in (5, 0x80070005, -2147024891):
+            proc = subprocess.CompletedProcess([], code, '拒绝访问。\r\nDISM.log'.encode(), b'')
+            with patch('panxu.junk.winapi.run_hidden', return_value=proc) as run, \
+                    patch('panxu.junk.disk_free', side_effect=[100, 900]):
+                result = self.engine(admin=True).clean(['component_store'])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][1:], ['/Online', '/Cleanup-Image', '/StartComponentCleanup'])
+            row = result['rules'][0]
+            self.assertIn('拒绝访问', row['error'])
+            self.assertEqual(row['error_code'], '5' if code == 5 else '0x80070005')
+            self.assertIn('CBS.log', row['advice'])
+            self.assertTrue(row['rescan'])
+            self.assertFalse(row['skipped'])
+            self.assertEqual((result['freed'], row['failed']), (0, 0))
+            entry = self.log.entries()[0]
+            self.assertEqual(entry['failure_count'], 1)
+            self.assertEqual(entry['items'][0]['error_code'], row['error_code'])
+            self.assertEqual(entry['failures'][0]['rule'], 'component_store')
+
+    def test_component_cleanup_distinguishes_restart_success_and_no_permission(self):
+        with patch('panxu.junk.winapi.run_hidden', return_value=subprocess.CompletedProcess([], 3010)) as run, \
+                patch('panxu.junk.disk_free', side_effect=[100, 300]):
+            skipped = self.engine().clean(['component_store'])['rules'][0]
+            self.assertTrue(skipped['skipped'])
+            self.assertNotIn('error', skipped)
+            self.assertEqual(self.log.entries()[0]['failure_count'], 0)
+            run.assert_not_called()
+            result = self.engine(admin=True).clean(['component_store'])
+            self.assertTrue(result['rules'][0]['restart_required'])
+            self.assertEqual(result['freed'], 200)
+            self.assertEqual(self.log.entries()[0]['failure_count'], 0)
+            run.assert_called_once()
+
+    def test_failed_system_command_preserves_other_results_and_does_not_retry(self):
+        self.make('Users/alice/AppData/Local/Temp/demo.tmp', 1024, age_days=5)
+        with patch('panxu.junk.winapi.run_hidden', side_effect=PermissionError('fixture denied')) as run, \
+                patch('panxu.junk.disk_free', return_value=42):
+            result = self.engine(admin=True).clean(['component_store', 'user_temp', 'component_store'])
+        run.assert_called_once()
+        self.assertIn('fixture denied', result['rules'][0]['error'])
+        self.assertEqual(result['freed'], 1024)
+        self.assertEqual(self.log.entries()[0]['failure_count'], 1)
 
     def test_new_teams_cache_preserves_account_data_and_obeys_running_guard(self):
         base = 'Users/alice/AppData/Local/Packages/MSTeams_8wekyb3d8bbwe/LocalCache/Microsoft/MSTeams/EBWebView/Default/'

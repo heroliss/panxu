@@ -678,6 +678,25 @@ class RuleScan:
     scope_blocked: bool = False
 
 
+class CleanupCommandError(RuntimeError):
+    """A tool started but did not complete. Keep the exit code separate from localized text."""
+
+    def __init__(self, rule_id, returncode, message):
+        code = returncode & 0xFFFFFFFF
+        self.code = f'0x{code:08X}' if code > 0xFFFF else str(code)
+        self.advice = ''
+        if rule_id == 'component_store':
+            if code in (5, 0x80070005):
+                message = 'Windows 拒绝访问，组件清理未完成'
+                self.advice = '请先完成 Windows 更新并重启，再重新扫描。若仍失败，请查看 DISM.log 和 CBS.log。不要手动删除 WinSxS 文件。'
+            elif code in (740, 0x800702E4):
+                message = 'Windows 要求提升权限才能执行此操作'
+                self.advice = '请以管理员身份重新打开盘序，再重新扫描。'
+            else:
+                self.advice = '请查看 Windows 的 DISM.log 和 CBS.log，确认系统维护状态。不要手动删除 WinSxS 文件。'
+        super().__init__(message)
+
+
 class JunkEngine:
     def __init__(self, env: dict | None = None, admin: bool | None = None, processes=None, oplog=None, excluded=None):
         self.env = env or paths.environment()
@@ -1007,8 +1026,15 @@ class JunkEngine:
                                          review=review)
                     except fsops.Cancelled:
                         raise
+                    except CleanupCommandError as exc:
+                        row.update(error=str(exc), error_code=exc.code, advice=exc.advice)
                     except Exception as exc:  # noqa: BLE001 - report per rule, keep going
-                        row['skipped'] = f'清理出错：{exc}'
+                        row['error'] = str(exc) or '清理工具执行失败'
+                if row.get('error'):
+                    # A failed command is not a failed *file*, nor a rule skipped before execution.
+                    row['rescan'] = True
+                    row['failures'].append({'rule': rule.id, 'title': rule.name, 'reason': row['error'],
+                                            'error_code': row.get('error_code', '')})
                 if row.get('held') or row.get('failed') or row.get('partial_admin'):
                     row['partial_reason'] = ('系统目录需管理员权限' if row.get('partial_admin')
                                              else '部分文件或程序缓存已保留，请重新扫描')
@@ -1021,7 +1047,8 @@ class JunkEngine:
                 self.oplog.add('junk', '垃圾清理' + ('（已停止）' if cancelled else ''),
                                freed=sum(r['freed'] for r in outcome),
                                items=[{'id': r['id'], 'name': r['name'], 'freed': r['freed'], 'files': r['files'],
-                                       'failed': r['failed'], 'skipped': r['skipped'],
+                                       'failed': r['failed'], 'skipped': r['skipped'], 'in_use': r.get('in_use', 0),
+                                       **{k: r[k] for k in ('error', 'error_code', 'advice', 'restart_required') if r.get(k)},
                                        'held': [h['app'] for h in r.get('held', [])],
                                        'partial_reason': r.get('partial_reason', ''),
                                        **({'recycle': r['recycle']} if 'recycle' in r else {})} for r in outcome],
@@ -1064,7 +1091,7 @@ class JunkEngine:
                 else:
                     row['files'] = current[1]
             else:
-                row['skipped'] = '回收站未能清空'
+                row['error'] = '回收站未能清空'
             return
         if rule.mode in ('cleanmgr', 'command'):
             if rule.id == 'delivery_opt':
@@ -1077,8 +1104,8 @@ class JunkEngine:
             before = disk_free(self.env)
             if rule.mode == 'cleanmgr':
                 self._run_cleanmgr(rule)
-            else:
-                self._run_command(rule)
+            elif self._run_command(rule) == 3010:
+                row['restart_required'] = True
             row['freed'] = max(0, disk_free(self.env) - before)
             return
         stats = fsops.DeleteStats()
@@ -1143,12 +1170,12 @@ class JunkEngine:
             raise RuntimeError('找不到系统命令')
         proc = winapi.run_hidden(argv, timeout=4 * 3600)  # DISM can take very long; never kill it early
         if proc.returncode == 3010:
-            return  # success, restart required to finish
+            return 3010  # success, restart required to finish
         if proc.returncode != 0:
             lines = [ln.strip() for ln in winapi.decode_console(proc.stdout + proc.stderr).splitlines() if ln.strip()]
             meaningful = [ln for ln in lines if 'dism.log' not in ln.lower() and 'the dism log file' not in ln.lower()]
             msg = (meaningful[-1] if meaningful else lines[-1] if lines else f'返回代码 {proc.returncode}')
-            raise RuntimeError(msg[:200])
+            raise CleanupCommandError(rule.id, proc.returncode, msg[:200])
 
     def _run_cleanmgr(self, rule: Rule, slot: int = 6547):
         """Run Disk Cleanup unattended for the given handlers only.

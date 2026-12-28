@@ -1644,6 +1644,11 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             row = rows.get(item['rule'])
             if row is None:
                 done(item, 'failed', '没有执行')
+            elif row.get('error'):
+                note = row['error'] + (f"（{row['error_code']}）" if row.get('error_code') else '')
+                done(item, 'failed', note)
+                report['failures'].append({'title': item['title'], 'reason': note, 'rule': row['id'],
+                                           'advice': row.get('advice', '')})
             elif row['skipped']:
                 done(item, 'skipped', row['skipped'])
                 report['failures'].append({'title': item['title'], 'reason': row['skipped']})
@@ -1653,7 +1658,10 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                 partial = row.get('partial_reason')
                 if row.get('recycle'):
                     report['bin_result'] = row['recycle']
-                done(item, 'partial' if partial else 'done', partial or '已清理', freed=row['freed'])
+                if row.get('restart_required'):
+                    report['restart_required'] = True
+                note = '清理完成，需重启 Windows' if row.get('restart_required') else '已清理'
+                done(item, 'partial' if partial else 'done', partial or note, freed=row['freed'])
                 if partial and row.get('recycle'):
                     report['failures'].append({'title': item['title'], 'reason': partial})
                 in_use_n = int(row.get('in_use') or 0)
