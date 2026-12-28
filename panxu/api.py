@@ -580,14 +580,22 @@ class Backend:
         if self.sandbox is not None:
             raise UserError('演练环境不会请求真实管理员权限')
         with self.jobs.submission():
-            self.jobs._check_busy()
-            if self.jobs.running():
-                raise UserError('请等 AI 顾问回答完成，再以管理员身份重启')
             from .handoff import ui_state
-            self.restart_ui = ui_state(selection, page)
-        if self._relaunch is None or not self._relaunch():
-            raise UserError('没有获得管理员权限（可能在系统提示中选择了「否」）')
-        return True
+            snapshot = ui_state(selection, page)
+            # Reserve an idle process before saving the snapshot. Do not hold
+            # the submission lock across runas or a native window callback.
+            if not self.jobs.begin_exit():
+                raise UserError('请等 AI 顾问回答完成，再以管理员身份重启')
+            self.restart_ui = snapshot
+        accepted = False
+        try:
+            accepted = self._relaunch is not None and self._relaunch()
+            if not accepted:
+                raise UserError('没有获得管理员权限（可能在系统提示中选择了「否」）')
+            return True
+        finally:
+            if not accepted:
+                self.jobs.abort_exit()
 
     def m_admin_refresh(self):
         """After the one-use hand-off, supplement privileged rules without repeating disk/hash/AI work."""

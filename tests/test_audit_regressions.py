@@ -259,8 +259,13 @@ class ApiAndConcurrencyAuditTest(TempDirTest):
 
             def probe():
                 try:
-                    with sb_off_backend.jobs.submission():
-                        relaunch_called.append(sb_off_backend.changes_running())
+                    # Shutdown is reserved, but the native close handler must
+                    # still be able to inspect jobs immediately without a deadlock.
+                    with self.assertRaisesRegex(UserError, '正在安全退出'):
+                        with sb_off_backend.jobs.submission():
+                            self.fail('A new operation was accepted during hand-off')
+                    relaunch_called.append(sb_off_backend.changes_running())
+                    self.assertTrue(sb_off_backend.window_exit.closing())
                 except Exception as exc:  # noqa: BLE001
                     err.append(exc)
                 finally:

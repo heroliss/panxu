@@ -133,6 +133,36 @@ class HandoffTest(TempDirTest):
         self.assertEqual(self.b.plan, {'id': 'keep'})
         self.assertEqual(self.b.restart_ui['selection']['paths'], ['copy'])
 
+    def test_handoff_freezes_new_work_and_decline_or_error_releases_it(self):
+        from panxu.jobs import UserError
+
+        self.b.admin = False
+        self.b.sandbox = None  # Fake managers. Neither UAC nor a real scan is used.
+        bridge = Bridge(self.b)
+        for outcome in (False, 'error', True):
+            attempts = []
+
+            def fake_relaunch():
+                attempts.append(bridge.call('junk_clean')['ok'])
+                try:
+                    self.b.jobs.start('ai_ask', lambda job: None)
+                except UserError:
+                    attempts.append(False)
+                else:
+                    attempts.append(True)
+                if outcome == 'error':
+                    raise UserError('交接未完成')
+                return outcome
+
+            self.b._relaunch = fake_relaunch
+            with patch.object(self.b, 'm_junk_clean', return_value='never-run') as change:
+                result = bridge.call('restart_as_admin')
+                self.assertEqual(attempts, [False, False])
+                change.assert_not_called()
+                self.assertIs(result['ok'], outcome is True)
+                self.assertIs(bridge.call('junk_clean')['ok'], outcome is not True)
+            self.assertFalse(self.b.changes_running())
+
     def test_supplement_only_checks_privileged_rules_no_ai_or_disk_scan_and_keeps_choices(self):
         self.wait(self.b, self.b.m_checkup({'use_ai': False}))
         self.b.junk_rows[0]['needs_admin'] = True

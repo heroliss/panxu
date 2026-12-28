@@ -89,7 +89,12 @@
       ok: '保留结果并重启',
     });
     if (!ok) return;
-    try { await PX.api.call('restart_as_admin', { page: PX.currentPage(), selection: PX.sel.export() }); } catch (e) { PX.fail(e); }
+    const hold = PX.modal({ title: '正在交接体检结果', locked: true, actions: [],
+      body: h('div', PX.progressBar(null), h('p', '请留意 Windows 权限提示。取消后可以在当前窗口继续操作。')) });
+    try {
+      await PX.api.call('restart_as_admin', { page: PX.currentPage(), selection: PX.sel.export() });
+    } catch (e) { PX.fail(e); }
+    finally { hold.close(); }
   };
 
   // ---- where each page was scrolled to when the user left it: coming back lands there again, like a browser
