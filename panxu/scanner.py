@@ -90,6 +90,7 @@ class SpaceScan:
     def run(self, cancel: threading.Event | None = None, progress=None, preview=None) -> 'SpaceScan':
         started = time.time()
         work: queue.Queue = queue.Queue()
+        stop = cancel if cancel is not None else threading.Event()
         for node in (self.root.children or ()) if self.multiple else [self.root]:
             work.put((node, self.path_of(node)))
         states = [_WorkerState() for _ in range(self.threads)]
@@ -101,8 +102,8 @@ class SpaceScan:
                     work.task_done()
                     return
                 try:
-                    if not (cancel is not None and cancel.is_set()):
-                        self._scan_dir(item[0], item[1], work, state, cancel)
+                    if not stop.is_set():
+                        self._scan_dir(item[0], item[1], work, state, stop)
                 except Exception:  # noqa: BLE001 - one bad directory must not stop the scan
                     item[0].flags |= FLAG_DENIED
                     state.denied += 1
@@ -113,17 +114,22 @@ class SpaceScan:
                    for i, s in enumerate(states)]
         for t in threads:
             t.start()
-        while work.unfinished_tasks:
-            time.sleep(0.15)
-            if preview:
-                preview.space(states)
-            if progress:
-                progress({'dirs': sum(s.dirs for s in states), 'files': sum(s.files for s in states),
-                          'bytes': sum(s.bytes for s in states), 'elapsed': time.time() - started})
-        for _ in threads:
-            work.put(None)
-        for t in threads:
-            t.join()
+        try:
+            while work.unfinished_tasks:
+                time.sleep(0.15)
+                if preview:
+                    preview.space(states)
+                if progress:
+                    progress({'dirs': sum(s.dirs for s in states), 'files': sum(s.files for s in states),
+                              'bytes': sum(s.bytes for s in states), 'elapsed': time.time() - started})
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            for _ in threads:
+                work.put(None)
+            for t in threads:
+                t.join()
         fsops.check_cancel(cancel)
         self._finish(states, started)
         if preview:
@@ -151,8 +157,17 @@ class SpaceScan:
         children = []
         size = logical_size = files = 0
         newest = changed = 0.0
-        with it:
-            for index, entry in enumerate(it):
+
+        def entries(iterator):
+            # A directory can disappear or become unreadable mid-enumeration.
+            # Keep its visible children and bytes, and mark the result incomplete.
+            try:
+                yield from iterator
+            except OSError:
+                node.flags |= FLAG_DENIED
+
+        with it as iterator:
+            for index, entry in enumerate(entries(iterator)):
                 if cancel is not None and index & 1023 == 0 and cancel.is_set():
                     break
                 try:
@@ -176,6 +191,7 @@ class SpaceScan:
                 attrs = getattr(st, 'st_file_attributes', 0)
                 logical_size += st.st_size
                 files += 1
+                state.files += 1
                 if attrs & winapi.CLOUD_ATTRIBUTES:
                     node.flags |= FLAG_CLOUD
                     state.cloud_bytes += st.st_size
@@ -184,6 +200,7 @@ class SpaceScan:
                 file_path = child_path
                 fsize = fsops.file_size(file_path, st)
                 size += fsize
+                state.bytes += fsize
                 if st.st_mtime > newest:
                     newest = st.st_mtime
                 changed = max(changed, fsops.age_time(st))
@@ -210,8 +227,8 @@ class SpaceScan:
         node.files = files
         node.mtime = newest
         node.changed = changed
-        state.files += files
-        state.bytes += size
+        if node.flags & FLAG_DENIED:
+            state.denied += 1
 
     def _finish(self, states, started):
         nodes = self.nodes
@@ -305,9 +322,11 @@ class SpaceScan:
     def own_files(self, node: Node, limit: int = 300) -> tuple[list[dict], int, int]:
         """List a directory's files live: (largest ``limit`` files, total count, rest bytes)."""
         path = self.path_of(node)
-        if not path:
+        if not path or (self.skip and self.skip(path)) or fsops.has_reparse_ancestor(path):
             return [], 0, 0
-        rows = []
+        limit = max(0, int(limit))
+        top = []
+        count = total = 0
         try:
             with os.scandir(fsops.long_path(path)) as it:
                 for entry in it:
@@ -321,15 +340,23 @@ class SpaceScan:
                     if stat.S_ISDIR(st.st_mode) or fsops.st_is_link(st):
                         continue
                     attrs = getattr(st, 'st_file_attributes', 0)
-                    rows.append({'name': entry.name, 'path': file_path,
-                                 'size': 0 if attrs & winapi.CLOUD_ATTRIBUTES else fsops.file_size(file_path, st),
-                                 'logical_size': st.st_size,
-                                 'mtime': st.st_mtime, 'cloud': bool(attrs & winapi.CLOUD_ATTRIBUTES)})
+                    cloud = bool(attrs & winapi.CLOUD_ATTRIBUTES)
+                    size = 0 if cloud else fsops.file_size(file_path, st)
+                    count += 1
+                    total += size
+                    if not limit or (len(top) == limit and size <= top[0][0]):
+                        continue
+                    # Prefer earlier entries on ties, exactly like a stable full sort.
+                    item = (size, -count, {'name': entry.name, 'path': file_path, 'size': size,
+                                           'logical_size': st.st_size, 'mtime': st.st_mtime, 'cloud': cloud})
+                    if len(top) < limit:
+                        heapq.heappush(top, item)
+                    else:
+                        heapq.heapreplace(top, item)
         except OSError:
             return [], 0, 0
-        rows.sort(key=lambda r: r['size'], reverse=True)
-        rest = sum(r['size'] for r in rows[limit:])
-        return rows[:limit], len(rows), rest
+        rows = [item[2] for item in sorted(top, reverse=True)]
+        return rows, count, total - sum(row['size'] for row in rows)
 
     def ext_summary(self) -> list[dict]:
         cats: dict = {}
@@ -352,28 +379,28 @@ class SpaceScan:
         if not q:
             return [], 0
         by_path = '\\' in q or ':' in q
-        matches: list[Node] = []
-        roots = list(self.root.children or ()) if self.multiple else [self.root]
-        if not by_path:
-            stack = roots[:]
+        roots = (self.root.children or ()) if self.multiple else (self.root,)
+        count = 0
+
+        def matches():
+            nonlocal count
+            # Keep one iterator per level, even if a folder has millions of siblings.
+            stack = [(reversed(roots), '')]
             while stack:
-                n = stack.pop()
-                if n is not self.root and q in n.name.lower():
-                    matches.append(n)
-                if n.children:
-                    stack.extend(n.children)
-        else:
-            pstack = [(r, r.name.rstrip('\\').lower()) for r in roots]
-            while pstack:
-                n, cur = pstack.pop()
-                if q in cur:
-                    matches.append(n)
-                if n.children:
-                    prefix = cur + '\\'
-                    for c in n.children:
-                        pstack.append((c, prefix + c.name.lower()))
-        top = heapq.nlargest(max(1, int(limit)), matches, key=lambda n: n.size)
-        return top, len(matches)
+                nodes, prefix = stack[-1]
+                node = next(nodes, None)
+                if node is None:
+                    stack.pop()
+                    continue
+                value = prefix + node.name.lower() if by_path else node.name.lower()
+                if q in value and (by_path or node is not self.root):
+                    count += 1
+                    yield node
+                if node.children:
+                    stack.append((reversed(node.children), value.rstrip('\\') + '\\' if by_path else ''))
+
+        top = heapq.nlargest(max(1, int(limit)), matches(), key=lambda n: n.size)
+        return top, count
 
     def remove_path(self, path: str, removed_bytes: int, removed_files: int, logical_size: int | None = None):
         """Reflect a deletion in the tree without rescanning.

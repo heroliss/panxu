@@ -1076,7 +1076,7 @@ class Backend:
             raise UserError('目录已失效，请重新扫描') from None
         policy = self.policy()
         children = [self._node_row(scan, c) for c in node.children or ()]
-        files, total_files, rest = scan.own_files(node, limit=int(file_limit))
+        files, total_files, rest = scan.own_files(node, limit=min(1000, max(0, int(file_limit))))
         for f in files:
             f['type'] = 'file'
             f['category'] = paths.category_of(f['name'])
