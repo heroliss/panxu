@@ -759,6 +759,7 @@
         detailed ? h('dl.small.muted.cv-note.cv-parts', row.details.map(([key, text]) =>
           h('div', h('dt', key), h('dd', text)))) : h('div.small.muted.cv-note', row.note),
         h('div.cv-actions', h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.page) }, row.action || (row.skipped ? '单独检查' : '查看结果')),
+          row.page === 'space' && space ? h('button.btn.quiet.small', { type: 'button', onclick: () => PX.space.changes() }, '占用变化') : null,
           row.extra ? h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.extra[0]) }, row.extra[1]) : null)));
     }
     const notes = disclosureBox.appendChild(h('div.coverage-notes.small.muted'));

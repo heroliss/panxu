@@ -117,7 +117,7 @@ module.exports = (async () => {
   PX.modal = opts => { modal = opts; return { close: () => { closed = true; } }; };
   PX.confirm = async () => { throw Error('cancelled review reached confirmation'); };
   const slow = PX.deleteFlow({ paths: [path, keep] });
-  await new Promise(resolve => setTimeout(resolve, 280));
+  await new Promise(resolve => setTimeout(resolve, 450));
   assert.equal(modal.title, '核对文件夹内容');
   await modal.actions[0].onClick(new Node('button'));
   end([row(path), row(keep)]);

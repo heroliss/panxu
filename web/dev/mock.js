@@ -547,16 +547,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.12.1', latest_version: '2.13.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.13.0',
+    ? { state: 'available', current_version: '2.13.0', latest_version: '2.14.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.14.0',
       published_at: '2026-12-30',
-      packages: [{ kind: 'setup', name: 'PanXu-2.13.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.13.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['整盘查重遇到大量程序或工程文件时，先核对涉及目录外文件的批次', '可以深入比对剩余候选，确认前先看预计读盘量', '按“含普通位置”筛选副本及工程引用，清楚区分跳过与未查完', '复用嵌套目录的引用检查结果，可选同时读取两份小文本'], message: '发现新版本 v2.13.0' }
-    : { state: 'up_to_date', current_version: '2.13.0', latest_version: '2.13.0', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.14.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.14.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['整目录处理前复查子目录和文件信息，发现变化就保留', '查看相同位置两次扫描间的占用变化，区分目录增减和整盘可用空间', '默认只比较本次运行，按需在本机加密保存记录'], message: '发现新版本 v2.14.0' }
+    : { state: 'up_to_date', current_version: '2.14.0', latest_version: '2.14.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.13.0' };
+      message: '当前已是最新版本 v2.14.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0, failRestart = location.hash.includes('setup-admin-retry');
@@ -575,6 +575,23 @@
       once: !!preparingAt, admin: location.hash.includes('admin'),
       version: mockUpdate.latest_version, next_check: mode === 'manual' ? null : now + (cached ? 300 : 43200),
       received: preparingAt ? Math.min(20000000, Math.round(elapsed * 20000000 / 6)) : 11754620, total: 20000000 } };
+  }
+  // No live paths in the preview. Use real folder node IDs for navigation.
+  let compareCount = location.hash.includes('first-space') ? 1 : 7, keepSpace = false;
+  function sampleSeries() {
+    return Array.from({ length: compareCount }, (_, i) => {
+      const behind = compareCount - i - 1;
+      const diff = [0, 3.5, 5.25, 3, 10, 9.5, 15][behind] ?? 15;
+      return { id: 'scope-' + i, at: now - (behind ? behind * day + 9200 : 0),
+        size: tree.size - diff * GB, files: 1203344 - behind * 130, free: (75 + diff * .8) * GB, gaps: 3, limited: true };
+    });
+  }
+  function sampleHistory() {
+    const all = sampleSeries(), current = all.at(-1);
+    return { allow_disk: true, remember: keepSpace, frames: all.length, stored: keepSpace ? all.length : 0,
+      bytes: keepSpace ? 190200 : 0, days: 30, per_scope: 12, total: 48, max_bytes: 6 * MB, max_nodes: 3072, skipped: 0,
+      scopes: current ? [{ ...current, root: tree.path, fixed: true, saved: keepSpace, prior: all.length - 1,
+        delta: all.length > 1 ? current.size - all.at(-2).size : null }] : [] };
   }
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
@@ -892,8 +909,33 @@
         return { index, total: rows.length, current: rows[index]?.name, freed: f * freed };
       });
     },
-    space_result: () => ({ root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 }, scanned_at: 1 }),
-    space_scan: ({ root }) => job(6, { root: row(tree), scanned_at: 1, stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } },
+    space_history: sampleHistory,
+    space_history_configure: ({ remember }) => {
+      keepSpace = remember;
+      if (!remember) compareCount = 0;
+      return sampleHistory();
+    },
+    space_history_clear: () => { compareCount = 0; return sampleHistory(); },
+    space_history_detail: ({ token, baseline, direction, offset }) => {
+      const trend = sampleSeries();
+      const previous = trend.find(row => row.id === baseline) || trend.at(-2);
+      const delta = trend.at(-1).size - previous.size;
+      const byName = name => nodes.find(row => row.name === name);
+      const results = [['Downloads', delta + 2 * GB, 'own'], ['Temp', -2 * GB, 'own'], ['.gradle', .75 * GB, 'rest'],
+        ['Videos', -.625 * GB, 'absent'], ['Docker', -.125 * GB, 'own']]
+        .map(([name, delta, kind]) => {
+          const node = byName(name), after = kind === 'absent' ? 0 : node.size;
+          return { path: node.path + (kind === 'absent' ? '\\旧项目' : ''), node_id: node.id, delta, kind, before: after - delta, after };
+        }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+      const up = results.filter(row => row.delta > 0), down = results.filter(row => row.delta < 0);
+      const items = { all: results, up, down }[direction];
+      return { id: token, trend, previous, delta, increase: up.reduce((s, r) => s + r.delta, 0),
+        decrease: -down.reduce((s, r) => s + r.delta, 0), items, free_delta: trend.at(-1).free - previous.free,
+        largest: Math.abs(items[0].delta), offset, limit: 50, counts: { all: results.length, up: up.length, down: down.length },
+        unknown: { areas: 4, before: 10, after: 10 } };
+    },
+    space_result: () => ({ history: sampleHistory(), root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 }, scanned_at: 1 }),
+    space_scan: ({ root }) => job(6, () => ({ history: (compareCount = Math.min(12, compareCount + 1), sampleHistory()), root: row(tree), scanned_at: 1, stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } }),
       (f) => ({ dirs: Math.round(f * 186204), files: Math.round(f * 1203344), bytes: f * tree.size, elapsed: f * 74 })),
     space_issues: () => ({ counts: { denied: 400, missing: 9, busy: 3 },
       items: [{ reason: 'denied', path: 'C:\\System Volume Information' }, { reason: 'denied', path: 'C:\\Windows\\Protected' },

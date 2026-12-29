@@ -18,7 +18,7 @@
         body: h('div', h('p', '只检查所选目录的文件信息，不读取正文。核对完再由你确认。'),
           PX.progressBar(null), current, detail),
         actions: [{ label: '停止核对', onClick: btn => { cancelled = true; return stop.stop(btn); } }] });
-    }, 220);
+    }, 350);
     let reviewed;
     try {
       reviewed = await PX.api.run('review_folders', { items: folders.map(c => c.path),
@@ -132,7 +132,7 @@
       cautions.length ? PX.notice(`有 ${cautions.length} 项需要留意，请逐项核对路径下的提示。`, 'warn') : null,
       list,
       blocked.length ? h('details.excluded-folders', h('summary', `另有 ${blocked.length} 项已保留 · 查看原因`), blockedList()) : null,
-      recycleOnly ? h('p.small.muted', '所选位置包含需谨慎处理的目录。本批仅允许移到回收站。') : null,
+      recycleOnly ? h('p.small.muted', '本批仅可选择移到回收站。若 Windows 提示无法回收，建议取消，先确认备份。') : null,
       choices);
     const confirmed = await PX.confirm({ title: blocked.length ? `仅处理已核对的 ${ok.length} 项` : title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
     if (!confirmed || stale()) return null;
@@ -199,6 +199,8 @@
     dlg.close();
     if (PX.sandbox) PX.sandbox.refresh();
     for (const path of result.incomplete || []) PX.sel.paths.delete(path);
+    const failed = new Set((result.failures || []).map(item => item.path));
+    for (const folder of folders) if (failed.has(folder.path)) PX.sel.paths.delete(folder.path);
     PX.deleteResult(result);
     return result;
   };
@@ -225,7 +227,9 @@
       lines.appendChild(h('div.row', h('div', h('b', label)), h('span.num', fmt.bytes(result.freed))));
     }
     const body = h('div',
-      h('div.summary', (result.mode === 'recycle' ? '已处理 ' : result.space_change ? '删除文件占用 ' : '已释放 ') + fmt.bytes(result.freed)),
+      h('div.summary', failures.length && !result.done.length && !partial.length && !result.removed_files && !result.freed
+        ? '未移动或删除文件'
+        : (result.mode === 'recycle' ? '已处理 ' : result.space_change ? '删除文件占用 ' : '已释放 ') + fmt.bytes(result.freed)),
       result.cancelled ? PX.notice('处理已停止。已完成的操作不会自动撤销，请核对下方记录。', 'info') : null,
       partial.length ? PX.notice(`${partial.length} 个文件夹只处理了一部分。请先重新扫描，再决定如何处理剩余内容。`
         + partial.slice(0, 2).map(PX.displayPath).join('、'), 'warn') : null,
@@ -236,8 +240,9 @@
       skipped.length ? h('div', { style: { marginTop: '10px' } }, h('b', '正在被程序使用，已跳过：'),
         h('span.small.muted', ' 它们没有动；关掉相关程序后可以再处理'),
         h('div.confirm-list', skipped.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null,
-      failures.length ? h('div', { style: { marginTop: '10px' } }, h('b', `${result.failed} 项没有完成：`),
-        h('div.confirm-list', failures.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null);
+      failures.length ? h('div.delete-issues', h('b', PX.icon('shield'), `${result.failed} 项没有完成`),
+        PX.reviewList(failures, f => h('div.row', h('div.confirm-item', h('div.mono-path', PX.displayPath(f.path)),
+          h('div.small.caution-text', f.reason))))) : null);
     PX.modal({ title: uncertain.length ? '请核对回收站' : result.cancelled ? '已停止处理'
       : partial.length || failures.length ? '有项目未完成' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
       ...(result.mode === 'recycle' && (binned > 0 || uncertain.length)
@@ -339,13 +344,13 @@
     rerender();
   }
 
-  async function open(nodeId, silent) {
+  async function open(nodeId, silent, historyId) {
     // Walking a very wide directory can finish after a later navigation or scan.
     const seq = ++openSeq;
     const current = state.result;
     try {
-      const [node, tm] = await Promise.all([PX.api.call('space_node', { node_id: nodeId }),
-        PX.api.call('space_treemap', { node_id: nodeId })]);
+      const args = { node_id: nodeId, ...(historyId ? { history_id: historyId } : {}) };
+      const [node, tm] = await Promise.all([PX.api.call('space_node', args), PX.api.call('space_treemap', args)]);
       if (seq !== openSeq || !current || current !== state.result) return false;
       if (nodeId !== state.nodeId || node.unavailable || state.node?.scanned_at !== current.scanned_at) {
         state.focus = null;
@@ -355,6 +360,13 @@
       state.nodeId = nodeId;
       state.node = node;
       state.treemap = node.unavailable ? null : tm;
+      if (historyId) {
+        searchSeq++;
+        clearTimeout(searchTimer);
+        state.search = state.focus = null;
+        dirSearch.query = '';
+        state.tablePage = 0;
+      }
       if (!silent) state.view = 'dirs';
     } catch (e) {
       if (seq !== openSeq || current !== state.result) return false;
@@ -422,6 +434,7 @@
       container.appendChild(PX.toolIntro('map', '选择一个磁盘或文件夹',
         '点击下方位置开始扫描。文件数量多时会花更长时间，可以随时停止。',
         [['不知道从哪里开始', '系统盘空间不足时，先看用户目录内的下载、视频和应用数据。点击方块可逐层查看。'],
+          ['查看占用变化', '完成两次同范围扫描后，可以按目录查看增加和减少。默认只记本次运行。'],
           ['留意占用差异', '稀疏文件、压缩文件和云端占位文件显示的大小可能远超实际占用。大不代表可以删除。']],
         locationBar()));
       return;
@@ -431,17 +444,33 @@
         : '部分小文件按移走时的大小估算，统计可能与实际有差异。';
       container.appendChild(PX.notice(note + '可在上方选取磁盘或文件夹重新扫描。', 'info'));
     }
-    if (stats && stats.denied) {
+    if (stats && stats.denied && state.view !== 'changes') {
       container.appendChild(PX.notice(PX.spaceReadNote(stats, PX.state.init.admin), 'info',
         h('button.btn.small', { type: 'button', onclick: (e) => PX.spaceChart.showIssues(state.result, e.currentTarget) }, '查看未读位置')));
     }
     const aiCount = state.ai.result ? state.ai.result.suggestions.filter((s) => !s.expanded).length : 0;
     const tabs = h('div.tabs', { role: 'tablist' },
-      [['dirs', '文件夹'], ['types', '文件类型'], ['ai', aiCount ? `AI 建议（${aiCount}）` : 'AI 建议']].map(([id, label]) =>
+      [['dirs', '文件夹'], ['changes', '占用变化'], ['types', '文件类型'], ['ai', aiCount ? `AI 建议（${aiCount}）` : 'AI 建议']].map(([id, label]) =>
         h('button' + (state.view === id ? '.on' : ''), { type: 'button', role: 'tab', 'aria-selected': state.view === id ? 'true' : 'false',
           onclick: () => { state.view = id; if (id === 'types') loadTypes(); rerender(); } }, label)));
     container.appendChild(tabs);
-    if (state.view === 'types') drawTypes(container);
+    if (state.view === 'changes') {
+      const result = state.result;
+      const active = () => result === state.result && state.view === 'changes' && PX.isCurrent('space');
+      PX.spaceHistory.mount(container, result, {
+        active, scan: start, redraw: () => rerender(true),
+        reload: async () => {
+          try {
+            const data = await PX.api.call('space_result');
+            if (active()) { state.result = data; PX.go('space', { top: true }); }
+          } catch (err) { PX.fail(err); }
+        },
+        open: async (nodeId, id) => {
+          if (await open(nodeId, false, id)) document.getElementById('main').scrollTop = 0;
+        },
+      });
+    }
+    else if (state.view === 'types') drawTypes(container);
     else if (state.view === 'ai') drawAI(container);
     else drawDirs(container);
   }
@@ -970,7 +999,12 @@
     await open(id);
   }
 
-  PX.space = { state, start };
+  let requestChanges = false;
+  PX.space = { state, start, changes() {
+    requestChanges = true;
+    state.view = 'changes';
+    PX.go('space', { top: true });
+  } };
   PX.pages.space = { async render(container) {
     root = container;
     if (state.status !== 'scanning' && !state.result) state.loading = true;
@@ -992,7 +1026,7 @@
           state.result = found;
           state.target = found.root.path;
           state.status = 'done';
-          if (changedScan) state.view = 'dirs';
+          if (changedScan) state.view = requestChanges ? 'changes' : 'dirs';
           if (state.view === 'types' && !state.types) loadTypes();
           const suggestions = await PX.api.call('ai_results');
           if (root !== container || ticket !== openSeq || state.result !== found) return;
@@ -1000,6 +1034,7 @@
           await open(changedScan ? found.root.id : (state.nodeId || found.root.id), true);
         }
       } catch (e) { PX.fail(e); }
+      if (root === container) requestChanges = false;
       state.loading = false;
       if (root === container) rerender(true);
     }
