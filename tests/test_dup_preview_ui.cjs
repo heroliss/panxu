@@ -1,7 +1,7 @@
 // Run the actual preview scheduler without a real disk or browser.
 'use strict';
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const vm = require('node:vm');
 
@@ -82,7 +82,11 @@ module.exports = (async () => {
     PX, document: { getElementById: name => name === 'main' && root }, window: { IntersectionObserver: Observer },
     IntersectionObserver: Observer, performance: { now: () => now }, setTimeout: delay, clearTimeout: id => timers.delete(id),
   };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/dup-preview.js'), 'utf8'), env);
+  // Use the exact native format policy embedded in the packaged script, without duplicating its values.
+  const script = execFileSync(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    ['-B', '-X', 'utf8', '-c', "from pathlib import Path; from panxu.ui_bundle import preview_script; print(preview_script(Path('web/dup-preview.js').read_text(encoding='utf-8')))"],
+    { cwd: path.join(__dirname, '..'), encoding: 'utf8', windowsHide: true });
+  vm.runInNewContext(script, env);
   const view = PX.dupPreviews, MB = 1024 ** 2;
   const group = (id, ext = 'JPEG', size = MB) => ({ id, content_id: 'cid' + id, size,
     files: ['A', 'B'].map(dir => ({ path: 'D:\\' + dir + '\\' + id + '.' + ext })) });
@@ -94,10 +98,22 @@ module.exports = (async () => {
   const pic = b => b.classList.contains('has-photo');
   const rows = Array.from({ length: 6000 }, (_, i) => group(i));
   const extra = ['zip', 'md', 'exe', 'svg', 'PDF', 'mp3', 'mp4', 'unknown'].map((ext, i) => group(6000 + i, ext));
-  assert.deepEqual(extra.map(g => view.describe(g).action), ['看目录', '读摘录', ...Array(6).fill('看详情')]);
+  assert.deepEqual(extra.map(g => view.describe(g).action), ['看目录', '读摘录', '看详情', '看源码', '看首页', '看信息', '看信息', '看详情']);
   assert.equal(view.filter(rows.concat(extra), 'image', () => {}).filtered.length, 6001);
   assert.equal(view.filter(rows, 'text', () => {}).filtered.length, 0);
-  assert.equal(view.describe(group(6, 'PNG', 24 * MB + 1)).readable, false);
+  assert.equal(view.describe(group(6, 'PNG', 64 * MB + 1)).readable, false);
+  assert.equal(view.describe(group(6, 'PNG', 35 * MB)).readable, true);
+  assert.equal(view.describe(group(7, 'zip', 309 * MB)).action, '看目录');
+  assert.equal(view.describe(group(8, 'pdf', 32 * MB + 1)).action, '看详情');
+  const caption = badge => badge.children[1].children[1].children[0];
+  const [exe, zip, large] = [extra[2], group(8, 'zip', 309 * MB), group(9, 'png', 80 * MB)]
+    .map(view.page('empty', rows, 'manual'));
+  assert.equal(caption(exe), '应用程序');
+  assert.equal(caption(zip), '看目录');
+  assert.equal(caption(large), '图片');
+  assert.ok(!JSON.stringify(large.children).includes('超过'));
+  assert.ok(large.attrs.title.includes('超过 64 MiB'));
+  assert.notEqual(exe.children[0].children[0], zip.children[0].children[0]);
   assert.deepEqual(['DOCX', 'pptx', 'xlsx', 'wav'].map(ext => view.describe(group(9, ext)).action),
     ['读摘录', '读摘录', '看表名', '看波形']);
   const protectedGroup = group(6100);
@@ -106,7 +122,7 @@ module.exports = (async () => {
   protectedGroup.files[1].blocked = true;
   assert.equal(view.describe(protectedGroup).readable, false);
 
-  const page = view.page('A', rows, true);
+  const page = view.page('A', rows, 'images');
   const [a, b, c] = rows.slice(0, 40).map(page);
   [...extra, protectedGroup, group(6200, 'png', 8 * MB + 1)].forEach(page);
   assert.equal(io.watched.size, 41, 'images above the former 8 MiB limit now load automatically');
@@ -142,12 +158,12 @@ module.exports = (async () => {
   await done();
   assert.ok(!pic(c), 'stale response was dropped');
   old.see(true, a);
-  rows.slice(0, 40).map(view.page('B', rows, false));
+  rows.slice(0, 40).map(view.page('B', rows, 'manual'));
   await tick(500);
   assert.equal(calls.length, 2);
   assert.equal(io, old, 'no observer when disabled');
 
-  const fresh = rows.slice(0, 29).map(view.page('C', rows, true));
+  const fresh = rows.slice(0, 29).map(view.page('C', rows, 'images'));
   io.see(true, ...fresh);
   view.release({ querySelector: () => fresh[27] });
   for (let i = 0; i < 28; i++) {
@@ -157,7 +173,7 @@ module.exports = (async () => {
   assert.equal(max, 1);
   assert.equal(calls.at(-1).group_id, 28);
   assert.ok(!pic(fresh[28]), 'no remote image sources');
-  assert.equal(fresh[28].children[1].children[0], '未能预览');
+  assert.equal(caption(fresh[28]), '看详情');
   assert.equal(fresh[28].attrs['aria-busy'], 'false');
   io.see(false, fresh[0], fresh[26]);
   io.see(true, fresh[0], fresh[26]);
@@ -174,12 +190,13 @@ module.exports = (async () => {
   renamed.files[1].path = 'D:\\B\\renamed.heic';
   assert.equal(view.describe(renamed).index, 1);
   assert.equal(view.filter([renamed], 'image', () => {}).filtered.length, 1);
-  assert.equal(view.describe(group(1, 'gif', 5 * MB)).readable, false);
+  assert.equal(view.describe(group(1, 'gif', 8.4 * MB)).readable, true);
+  assert.equal(view.describe(group(1, 'gif', 32 * MB + 1)).readable, false);
   assert.equal(view.describe(group(2, 'tiff')).readable, true);
 
   const mixed = [group(7000, 'png', 13 * MB), group(7001, 'md'), group(7002, 'zip'), ...rows.slice(0, 47)];
   let located;
-  const badges = mixed.slice(0, 40).map(view.page('D', mixed, true, true, (idx, g) => { located = [idx, g.id]; }));
+  const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }));
   io.see(true, badges[1], badges[2]);
   await tick(95);
   assert.equal(calls.at(-1).group_id, 7001);
@@ -197,7 +214,24 @@ module.exports = (async () => {
   assert.ok(calls.at(-1).detail);
   await done();
   assert.equal(stage().children[0].tag, 'img');
+  const zoomButton = () => modal.body.children[2].children[1];
+  const photo = stage().children[0];
+  Object.assign(photo, { naturalWidth: 1200, naturalHeight: 800, style: {} });
+  Object.assign(stage(), { clientWidth: 600, clientHeight: 450 });
+  const beforeZoom = calls.length;
+  zoomButton().attrs.onclick();
+  assert.ok(stage().classList.contains('magnified'));
+  assert.equal(photo.style.width, '1200px');
+  assert.equal(stage().scrollLeft, 300);
+  photo.attrs.onclick({ offsetX: 42, offsetY: 18 });
+  assert.ok(!stage().classList.contains('magnified'));
+  photo.attrs.onclick({ offsetX: 450, offsetY: 225 });
+  assert.equal(stage().scrollLeft, 600);
+  assert.equal(calls.length, beforeZoom, 'zoom never reopens the file');
   arrow();
+  assert.equal(zoomButton().hidden, true);
+  assert.equal(stage().scrollLeft, 0);
+  assert.ok(!stage().classList.contains('magnified'));
   await tick(80);
   assert.equal(calls.at(-1).group_id, 7001);
   assert.equal(calls.at(-1).warm, undefined);
@@ -234,7 +268,7 @@ module.exports = (async () => {
   await tick(300);
   assert.equal(pending.length, 0, 'closing cancels adjacent prefetch');
   view.reset(true);
-  const manual = view.page('E', mixed, false)(mixed[0]);
+  const manual = view.page('E', mixed, 'manual')(mixed[0]);
   manual.attrs.onclick();
   await done();
   arrow();
@@ -243,18 +277,41 @@ module.exports = (async () => {
   assert.equal(stage().children[0].tag, 'div.dup-view-note');
   modal.close();
   view.reset(true);
-  const blocked = view.page('F', rows, true)(rows[0]);
+  const blocked = view.page('F', rows, 'images')(rows[0]);
   io.see(true, blocked);
   await tick(100);
   assert.equal(blocked.attrs['aria-busy'], 'true');
   await finish(new Error('文件或查重结果已变化，请重新扫描后查看。privatedata'));
-  assert.equal(blocked.children[1].children[0], '文件已变化');
+  assert.equal(caption(blocked), '需复查');
   assert.equal(blocked.attrs['aria-busy'], 'false');
   assert.ok(!blocked.title.includes('privatedata'));
   io.see(false, blocked);
   io.see(true, blocked);
   await tick(500);
   assert.equal(pending.length, 0, 'a failed thumbnail must not create a retry loop');
+  view.reset(true);
+  const docs = [group(8500, 'mp4', 800 * MB), group(8501, 'pdf'), group(8502, 'gif', 8.4 * MB)];
+  const samples = docs.map(view.page('G', docs, 'rich'));
+  io.see(true, samples[1], samples[0], samples[2]);
+  await tick(110);
+  assert.equal(calls.at(-1).group_id, 8502, 'do not let a slow PDF block visible photos');
+  await done();
+  await tick(90);
+  assert.equal(calls.at(-1).group_id, 8500);
+  await finish({ kind: 'media', label: 'MP4 影片信息', text: '1920 × 1080', title: '0:33', data: 'https://invalid.example' });
+  assert.ok(!JSON.stringify(samples[0].children).includes('invalid.example'));
+  await tick(90);
+  const pdf = { kind: 'image', pages: 7, data: 'data:image/png;base64,AA==', width: 640, height: 960 };
+  await finish(pdf);
+  assert.ok(samples[1].title.includes('共 7 页'));
+  samples[1].attrs.onclick();
+  await finish(pdf);
+  assert.ok(stage().children[0].tag === 'img');
+  await tick(400);
+  assert.equal(calls.at(-1).group_id, 8502);
+  assert.equal(calls.at(-1).warm, true);
+  await finish({ prepared: true });
+  modal.close();
   view.reset(true);
   assert.ok(cleared >= 3);
   assert.equal(max, 1);

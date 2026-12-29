@@ -51,6 +51,17 @@
   // --- icons (static, trusted markup) ---
   const P = {
     mark: '<rect width="24" height="24" rx="6" fill="#315be0" stroke="none"/><path d="M5.5 6.6h13m-13 5.4H16M5.5 17.4H12" stroke="white" stroke-width="2.6"/>',
+    // Type art for unopened files. Static paths only, never the contents of a file.
+    coverApp: '<rect x="1.5" y="3" width="21" height="18" rx="3.5" fill="currentColor" stroke="none"/><path fill="#fff" opacity=".22" stroke="none" d="M2 8h20v10a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18Z"/><path stroke="white" stroke-width="1.4" d="M4.4 5.6h.1m2.3 0h.1m2.3 0h.1"/><path fill="white" stroke="none" d="M6 11h5v6H6zm7 0h5v2h-5zm0 4h4v2h-4z"/>',
+    coverZip: '<path fill="currentColor" stroke="none" d="M2 6a2 2 0 0 1 2-2h5l2.3 2H20a2 2 0 0 1 2 2v10.5a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18.5Z"/><path fill="white" opacity=".16" stroke="none" d="M2 9h20v9a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"/><path stroke="white" stroke-width="1.4" d="M14 7h1.4m.1 2h1.4M14 11h1.4m.1 2h1.4m-2.5 2h2.4l.5 3h-3.4Z"/>',
+    coverFont: '<rect x="1.5" y="3" width="21" height="18" rx="3.5" fill="currentColor" stroke="none"/><path d="m4 16 4-9 4 9m-7-2.5h6m7.7 2.5v-5m-.2 2.5a2.5 2.5 0 1 0-5 0 2.5 2.5 0 1 0 5 0" stroke-width="1.45" stroke="white"/>',
+    coverDatabase: '<path fill="currentColor" stroke="none" d="M3 6C3 1 21 1 21 6v12c0 5-18 5-18 0Z"/><ellipse cx="12" cy="6" rx="9" ry="3.5" fill="white" opacity=".3" stroke="none"/><path stroke="white" stroke-width="1.25" d="M3.5 7c2 3.5 15 3.5 17 0m-17 6c2 3.5 15 3.5 17 0"/>',
+    coverModel: '<path fill="currentColor" stroke="none" d="M12 1 22 6v12l-10 5-10-5V6Z"/><path stroke="white" stroke-width="1.4" d="m3.5 7 8.5 4.2L20.5 7M12 11.2v10"/><path fill="white" opacity=".28" stroke="none" d="m2 6 10-5 10 5-10 5.2Z"/>',
+    coverDoc: '<path fill="currentColor" stroke="none" d="M4 4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M14 2v4a2 2 0 0 0 2 2h4z" fill="white" opacity=".5" stroke="none"/><path d="M8 12h8m-8 3h8m-8 3h4" stroke="white" stroke-width="1.35"/>',
+    coverText: '<rect x="2" y="3" width="20" height="18" rx="3.5" fill="currentColor" stroke="none"/><path stroke="white" stroke-width="1.6" d="m8.5 9-3 3 3 3m7-6 3 3-3 3m-2-8-3 10"/>',
+    coverPhoto: '<rect x="1.5" y="3" width="21" height="18" rx="3.5" fill="currentColor" stroke="none"/><circle cx="8" cy="8.5" r="2.1" fill="white" stroke="none"/><path fill="white" opacity=".82" stroke="none" d="m3.5 17 4.4-4 3 2.2 5.4-6.1 4.2 5.2V17q0 2-2 2h-13q-2 0-2-2"/>',
+    coverFilm: '<rect x="1.5" y="3" width="21" height="18" rx="3.5" fill="currentColor" stroke="none"/><path fill="white" stroke="none" d="M9.5 8l6.5 4-6.5 4Z"/><path stroke="white" opacity=".75" d="M4.5 7v.3m0 4.5v.3m0 4.5v.3m15-10v.3m0 4.5v.3m0 4.5v.3"/>',
+    coverAudio: '<circle cx="12" cy="12" r="10.5" fill="currentColor" stroke="none"/><path stroke="white" d="M6 11v2m3-5v8m3-10v12m3-9v6m3-4v2"/>',
     photo: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 5-5 3 3 4-5 5 6"/>',
     video: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 9 5 3-5 3z"/>',
     audio: '<path d="M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4"/>',
@@ -293,17 +304,9 @@
   PX.directEstimate = (totals) => totals.unmeasured
     ? totals.direct ? PX.fmt.bytes(totals.direct) + ' + 未知' : '无法估算'
     : PX.fmt.bytes(totals.direct);
-  // Older versions recorded command errors as skips. Preserve the original log and
-  // classify those entries when displaying them, even when failure_count was zero.
   PX.junkIssue = (row) => {
     if (!row || typeof row !== 'object') return null;
-    const legacy = typeof row.skipped === 'string' && /^清理出错[:：]|^回收站未能清空/.test(row.skipped);
-    const problem = row.error || (legacy && row.skipped.replace(/^清理出错[:：]\s*/, ''));
-    if (problem) {
-      const advice = row.advice || (row.id === 'component_store' && /拒绝访问|access.*denied/i.test(problem)
-        ? '请先完成 Windows 更新并重启，再重新扫描。若仍失败，请查看 DISM.log 和 CBS.log。不要手动删除 WinSxS 文件。' : '');
-      return { tone: 'bad', text: problem, code: row.error_code || '', advice };
-    }
+    if (row.error) return { tone: 'bad', text: row.error, code: row.error_code || '', advice: row.advice || '' };
     const notes = [];
     if (row.skipped) notes.push(row.skipped);
     if (row.restart_required) notes.push('清理完成，需重启 Windows');
@@ -653,6 +656,24 @@
     const allowed = new Set(ready);
     return { shown, actionable: shown.filter((row) => allowed.has(row)) };
   };
+  PX.referenceOutcome = (r, largeOnly) => {
+    const count = PX.fmt.count;
+    const covered = Object.keys(r.reports || {}).length;
+    const title = ({
+      paused: '已暂停补查', stalled: '最后一轮没有进展，已停止重试',
+      time_limit: '已到本次时间上限', round_limit: `已到本次 ${count(r.slices)} 轮上限`,
+      unavailable: '所选位置已排除、受保护或无法进入',
+      finished: r.complete ? `本批 ${count(covered)} 个位置已查完限定范围` : '本批可读范围已查完，仍有跳过项',
+    })[r.stop_reason] || '补查结束';
+    const next = r.remaining ? `还有 ${count(r.remaining)} 个位置可继续`
+      : r.complete ? '' : '建议保留相关副本';
+    const detail = [
+      `本次查阅 ${count(r.added_files)} 个${largeOnly ? '较大文本' : '文件'}（${PX.fmt.bytes(r.added_bytes)}）`,
+      r.shared_files ? `嵌套位置累计复用 ${count(r.shared_files)} 次查阅` : '',
+    ].filter(Boolean).join(' · ');
+    return { reason: title, title: [title, next].filter(Boolean).join('，'), detail,
+      warn: ['stalled', 'unavailable'].includes(r.stop_reason) };
+  };
   // A single large project can outlast hundreds of small ones. Show measured
   // progress for this run, including work on folders with no eligible text.
   PX.referencePace = (started) => {
@@ -661,18 +682,19 @@
       const elapsed = Math.max(0, Math.floor((now - started) / 1000));
       const time = elapsed < 3600 ? PX.fmt.clock(elapsed)
         : `${Math.floor(elapsed / 3600)}:${PX.fmt.clock(elapsed % 3600).padStart(5, '0')}`;
-      const files = p.searched || 0, steps = p.steps || 0;
+      const files = p.searched || 0, steps = p.steps || 0, bytes = p.bytes || 0;
       if (history.length && (files < history.at(-1).files || steps < history.at(-1).steps)) history.length = 0;
-      if (!history.length || elapsed !== history.at(-1).elapsed) history.push({ elapsed, files, steps });
+      if (!history.length || elapsed !== history.at(-1).elapsed) history.push({ elapsed, files, steps, bytes });
       while (history.length > 1 && history[1].elapsed <= elapsed - 15) history.shift();
       const first = history[0], span = elapsed - first.elapsed;
       let recent = '';
       if (span >= 2) {
-        if (files > first.files) recent = `近 ${span} 秒新查阅 ${PX.fmt.count(files - first.files)} 个文件`;
+        if (files > first.files) recent = `近 ${span} 秒新查阅 ${PX.fmt.count(files - first.files)} 个文件`
+          + (bytes > first.bytes ? ` · ${PX.fmt.bytes(bytes - first.bytes)}` : '');
         else if (steps > first.steps) recent = `近 ${span} 秒新检查 ${PX.fmt.count(steps - first.steps)} 个目录或文件`;
         else if (span >= 15) recent = `近 ${span} 秒暂无新计数，等待本机读取`;
       }
-      return [`本次用时 ${time}`, recent].filter(Boolean).join(' · ');
+      return { time, recent };
     };
   };
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
@@ -842,8 +864,9 @@
   // own page. Junk rules by id, files/folders/duplicate copies by path, startup items by plan id.
   PX.checkupDriveRoots = (drives, options = {}) => {
     const key = (p) => String(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    const chosen = Array.isArray(options.selected_drives) ? new Set(options.selected_drives.map(key)) : null;
-    return drives.filter((d) => chosen ? chosen.has(key(d.root)) : d.fixed === true && (options.other_drives !== false || d.system))
+    const roots = options.selected_drives;
+    const chosen = roots == null ? null : new Set(Array.isArray(roots) ? roots.filter((p) => typeof p === 'string').map(key) : []);
+    return drives.filter((d) => chosen ? chosen.has(key(d.root)) : d.fixed === true)
       .map((d) => d.root);
   };
   PX.checkupAIScopes = [['space', '陌生目录与残留'], ['files', '个人文件'], ['duplicates', '重复副本'], ['startup', '开机启动项'],

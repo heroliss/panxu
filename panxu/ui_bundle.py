@@ -5,6 +5,7 @@ bundle with a mock backend is used for browser previews during development.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -22,6 +23,12 @@ def web_dir() -> str:
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'web')
 
 
+def preview_script(script):
+    from .preview import client_policy
+    policy = json.dumps(client_policy(), sort_keys=True, separators=(',', ':'))
+    return script.replace('/* build:preview-policy */ {}', policy)
+
+
 def build(directory: str | None = None, extra_scripts: list[str] | None = None, theme: str | None = None) -> str:
     directory = directory or web_dir()
     with open(os.path.join(directory, 'index.html'), encoding='utf-8') as fh:
@@ -31,7 +38,8 @@ def build(directory: str | None = None, extra_scripts: list[str] | None = None, 
 
     def read(name):
         with open(os.path.join(directory, name), encoding='utf-8') as fh:
-            return fh.read()
+            source = fh.read()
+        return preview_script(source) if name == 'dup-preview.js' else source
 
     html = _LINK.sub(lambda m: '<style>\n' + _CLOSE_STYLE.sub(r'<\\/\1', read(m.group(1))) + '\n</style>', html)
     # '</script' inside inlined code would end the tag early (HTML closes <script> case-insensitively)

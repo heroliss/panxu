@@ -19,7 +19,7 @@ STABLE_URL = CLOUD_BASE + 'stable.json'
 SITE_FEED_URL = 'https://heroliss.github.io/liss-works/updates/panxu/stable.json'
 STABLE_PUBLIC_KEY = '8717536da97c38e365edb9da2c73ce17384c49ef23b4fda9078eb23c3e96e30e'
 NUMBER = r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}'
-ASSET_RE = re.compile(rf'PanXu(?:-v?({NUMBER}))?-(?:Windows|win)-x64\.zip', re.IGNORECASE | re.ASCII)
+RELEASE_TAG = re.compile(r'v[0-9]{1,6}(?:\.[0-9]{1,6}){2}')
 VERSION_RE = re.compile(rf'^[vV]?({NUMBER})$')
 RELEASE_PATH = re.compile(rf'/{REPO}/releases(?:/?|/latest|/tag/v?{NUMBER}|/download/v?{NUMBER}/[A-Za-z0-9_.-]+)',
                           re.IGNORECASE | re.ASCII)
@@ -52,11 +52,10 @@ def _clean_package(asset, tag, version):
         return None
     if name == f'PanXu-{version}-setup-x64.exe':
         kind = 'setup'
-    else:
-        m = ASSET_RE.fullmatch(name)
-        if not m or m.group(1) not in (None, version):
-            return None
+    elif name == f'PanXu-{version}-win-x64.zip':
         kind = 'portable'
+    else:
+        return None
     url = f'{RELEASES_URL}/download/{tag}/{name}'
     if safe_github_url(asset.get('browser_download_url')) != url:
         return None
@@ -91,7 +90,7 @@ def stable_fields(release: object) -> dict:
     """Normalize the two Windows artifacts. Only these signed fields ever reach the client."""
     if (not isinstance(release, dict) or release.get('draft') is not False or release.get('prerelease') is not False
             or not isinstance(release.get('tag_name'), str)
-            or not re.fullmatch(r'v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}', release['tag_name'])
+            or not RELEASE_TAG.fullmatch(release['tag_name'])
             or not isinstance(release.get('published_at'), str)
             or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', release['published_at'])
             or not isinstance(release.get('assets'), list)):
@@ -222,28 +221,19 @@ def parse_release_payload(payload: object, current_version: str) -> dict:
         raise UpdateError('版本信息格式异常，请稍后再试')
     if payload.get('draft') is not False or payload.get('prerelease') is not False:
         raise UpdateError('暂未找到公开的正式版发布信息')
-    tag_name = str(payload.get('tag_name') or '').strip()
-    latest = clean_version(tag_name)
-    if not latest:
+    tag_name = payload.get('tag_name')
+    if not isinstance(tag_name, str) or not RELEASE_TAG.fullmatch(tag_name):
         raise UpdateError('远端版本号格式无法识别')
-    release_url = f'{RELEASES_URL}/tag/{tag_name}'
+    latest = tag_name[1:]
     packages = _packages(payload.get('assets'), tag_name, latest)
-    portable = next((p for p in packages if p['kind'] == 'portable'), {})
-    asset_size = portable.get('size', 0)
     published_at = str(payload.get('published_at') or '')[:10]
     if not re.match(r'^\d{4}-\d{2}-\d{2}$', published_at):
         published_at = ''
     return {
         'source': payload.source if isinstance(payload, _VerifiedRelease) else 'github',
         'latest_version': latest,
-        'tag_name': tag_name,
         'has_update': is_newer(latest, current_version),
-        'release_url': release_url,
-        'download_url': portable.get('url', release_url),
-        'asset_name': portable.get('name', ''),
         'packages': packages,
-        'asset_size': asset_size,
-        'size_label': format_size(asset_size),
         'published_at': published_at,
         'notes': extract_notes(payload.get('body')),
     }
@@ -415,14 +405,9 @@ class UpdateChecker:
         has_update = bool(latest and is_newer(latest, self.current_version))
         ignored_ver = clean_version(stored.get('ignored_version', ''))
         ignored = bool(has_update and ignored_ver == latest)
-        tag_name = str(stored.get('tag_name') or '')
-        if not latest or clean_version(tag_name) != latest or tag_name != tag_name.strip():
-            tag_name = f'v{latest}' if latest else ''
+        tag_name = f'v{latest}' if latest else ''
         release_url = f'{RELEASES_URL}/tag/{tag_name}' if latest else LATEST_RELEASE_URL
         packages = _cached_packages(stored.get('packages'), tag_name, latest)
-        portable = next((p for p in packages if p['kind'] == 'portable'), {})
-        asset_size = portable.get('size', 0)
-        size_label = format_size(asset_size)
         published_at = str(stored.get('published_at') or '')[:10]
         notes = [x[:140] for x in stored.get('notes', [])[:6] if isinstance(x, str)] if isinstance(stored.get('notes'), list) else []
 
@@ -434,7 +419,7 @@ class UpdateChecker:
             message = error
         elif has_update:
             state = 'available'
-            message = f'发现新版本 v{latest}' + (f'（{size_label}）' if size_label else '')
+            message = f'发现新版本 v{latest}'
         elif checked_at > 0 and latest:
             state = 'up_to_date'
             message = f'当前已是最新版本 v{self.current_version}'
@@ -446,7 +431,6 @@ class UpdateChecker:
             'state': state,
             'current_version': self.current_version,
             'latest_version': latest,
-            'tag_name': tag_name,
             'has_update': has_update,
             'ignored': ignored,
             'checked_at': checked_at if checked_at > 0 else None,
@@ -454,11 +438,7 @@ class UpdateChecker:
             'limited_until': limited or None,
             'source': source if source in ('cloud', 'site', 'github') else '',
             'release_url': release_url,
-            'download_url': portable.get('url', release_url),
-            'asset_name': portable.get('name', ''),
             'packages': packages,
-            'asset_size': asset_size,
-            'size_label': size_label,
             'published_at': published_at,
             'notes': notes,
             'message': message,
@@ -528,14 +508,8 @@ class UpdateChecker:
                 self.settings.update({'update_state': {
                     'checked_at': self.clock(), 'limited_until': 0, 'source': parsed['source'],
                     'latest_version': parsed['latest_version'],
-                    'tag_name': parsed['tag_name'],
-                    'release_url': parsed['release_url'],
-                    'download_url': parsed['download_url'],
-                    'asset_name': parsed['asset_name'],
-                    'asset_size': parsed['asset_size'],
                     'packages': parsed['packages'],
                     'failed_at': 0, 'retry_at': 0, 'failures': 0,
-                    'size_label': parsed['size_label'],
                     'published_at': parsed['published_at'],
                     'notes': parsed['notes'],
                     'ignored_version': ignored_ver,

@@ -103,17 +103,20 @@
     if (!j) return { status: 'missing' };
     if (j.snapshot && j.snapshot.status !== 'running') return j.snapshot;
     j.i += 1;
+    if (j.cancel && j.kind === 'dup_references') {
+      return j.snapshot = { id, kind: j.kind, status: 'done', result: j.result((j.i - 1) / j.steps) };
+    }
     if (j.cancel) return j.snapshot = { id, kind: j.kind, status: 'cancelled' };
     if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: j.progressFn ? j.progressFn(j.i / j.steps) : {} };
     return j.snapshot = { id, kind: j.kind, status: 'done', result: typeof j.result === 'function' ? j.result() : j.result };
   }
 
-  const settings = { theme: 'system', update_check_on_start: true, ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
+  const settings = { theme: 'system', update_mode: 'default', portable_update_mode: 'default', ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
     json_mode: true, thinking: 'low', anonymize_paths: true, send_file_content: false, max_requests: 8, min_dir_mb: 0, timeout: 120 },
-  checkup: { space_scan: true, other_drives: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, apps_services: true, other_accounts: false,
+  checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
-  duplicates: { min_size_mb: 1 }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
+  duplicates: { min_size_mb: 1, preview_mode: 'images', remember_progress: false }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
   const previewKeys = new Set(['deepseek\nhttps://api.deepseek.com']);
   const currentKey = () => [settings.ai.preset, settings.ai.base_url].join('\n');
   const hasKey = () => previewKeys.has(currentKey());
@@ -472,21 +475,21 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.7.1', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.8.0',
-      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.8.0/PanXu-2.8.0-win-x64.zip',
-      asset_name: 'PanXu-2.8.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-12-29',
-      packages: [{ kind: 'setup', name: 'PanXu-2.8.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.8.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['重复图片自动预览，用方向键连续翻看', '可选加密保存查重进度'], message: '发现新版本 v2.8.0（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.8.0', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.8.0', latest_version: '2.9.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.9.0',
+      published_at: '2026-12-29',
+      packages: [{ kind: 'setup', name: 'PanXu-2.9.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.9.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['工程引用补查显示本次读取量与停止原因', '统一体检、预览与更新设置'], message: '发现新版本 v2.9.0' }
+    : { state: 'up_to_date', current_version: '2.9.0', latest_version: '2.9.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
-      download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
-      message: '当前已是最新版本 v2.8.0' };
+      packages: [], published_at: '', notes: [],
+      message: '当前已是最新版本 v2.9.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   function demoUpdate() {
-    const mode = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'] || (portableUpdate ? 'notify' : 'auto');
+    const pref = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'];
+    const mode = pref === 'default' ? (portableUpdate ? 'notify' : 'auto') : pref;
     const phase = !mockUpdate.has_update || mockUpdate.ignored || mode !== 'auto' ? 'idle'
       : ['preparing', 'metered', 'blocked'].find(x => location.hash.includes(x)) || 'ready';
     const message = ({ preparing: '正在下载新版', metered: '当前网络按流量计费，已暂停下载',
@@ -509,7 +512,7 @@
     update_retry: demoUpdate,
     update_resume: () => { mockUpdate = { ...mockUpdate, ignored: false }; return demoUpdate(); },
     update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return demoUpdate(); },
-    open_update_url: ({ kind }) => ({ url: kind === 'download' ? mockUpdate.download_url : mockUpdate.release_url, simulated: true }),
+    open_update_url: ({ kind }) => ({ url: kind === 'release' ? mockUpdate.release_url : 'https://github.com/heroliss/panxu/releases/latest', simulated: true }),
     create_shortcut: ({ where, alternate }) => {
       const key = where + (alternate ? '-alt' : '');
       const alt = sandbox ? '盘序（演练版）.lnk' : location.hash.includes('setup') ? '盘序（安装版）.lnk' : '盘序（免安装版）.lnk';
@@ -852,6 +855,7 @@
       const path = group?.files[index]?.path;
       if (!path || scan_id !== duplicateResult.stats.scan_id) throw Error('请重新打开本组。');
       if (warm) return { prepared: true };
+      if (/\.mov$/i.test(path)) return { kind: 'media', label: 'MOV 影片信息', title: '2:16', text: '3840 × 2160' };
       if (path.endsWith('.wav')) return { kind: 'wave', seconds: 41, channels: 2, rate: 44100, bits: 16,
         peaks: Array.from({ length: 96 }, (_, i) => Math.round(15 + 76 * Math.abs(Math.sin(0.19 * i) * Math.cos(i * 0.64)))) };
       if (path.endsWith('.md')) return { kind: 'text', truncated: true,
@@ -874,30 +878,42 @@
       a.lineTo(960, 334); a.lineTo(960, 600); a.lineTo(0, 600); a.fill();
       return { kind: 'image', width: 3840, height: 2400, data: c.toDataURL('image/png') };
     },
-    dup_references: (p) => job(6, () => {
-      const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
-      const finished = !!(p.large_only || p.resume_id || p.continuous), searched = p.large_only ? 1 : finished ? 312 : 210;
-      for (const file of duplicateResult.groups.flatMap((g) => g.files)) {
-        if (!keys.has(file.ref_key)) continue;
-        const issues = p.large_only ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded'] : [])
-          : finished ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded', 'large'] : []) : ['timeout'];
-        const complete = !issues.length;
-        const found = p.large_only ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
-        reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished, large_only: !!p.large_only,
-          copies: { [file.path]: { found, count: found.length, searched: p.large_only ? 313 : searched, complete, issues,
-            exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
-      }
-      return { reports, complete: Object.values(reports).every((row) => row.complete),
-        skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
-        added_files: (p.resume_id ? 102 : searched) * keys.size, resume_id: finished ? '' : 'resume-example' };
-    }, (f) => {
-      const total = p.ref_keys?.length || 1;
-      const files = Math.floor(f * total * (p.large_only ? 1 : 312));
-      const done = Math.floor(f * total), key = p.ref_keys?.[done] || p.ref_key;
-      const current = duplicateResult.groups.flatMap((g) => g.files).find((file) => file.ref_key === key)?.place_root;
-      return { phase: 'refs', current, searched: files, steps: files + 36,
-        bytes: f * total * 4 * MB, total, done, batch: 1, batches: p.extended ? 160 : p.continuous ? 12 : 1 };
-    }),
+    dup_references: (p) => {
+      const rows = duplicateResult.groups.flatMap(g => g.files);
+      const keys = p.ref_keys, total = keys.length, perRoot = p.large_only ? 1 : 312;
+      const previous = Number(p.resume_id) || 0;
+      const target = !p.large_only && !p.resume_id && p.mode === 'once' ? 210 * total : perRoot * total;
+      const volume = n => Math.round(n * 4 * MB / perRoot);
+      const current = f => previous + Math.floor(f * (target - previous));
+      return job(location.hash.includes('slowrefs') ? 120 : 8, (fraction = 1) => {
+        const progress = current(fraction), reports = {};
+        const remaining = total - Math.floor(progress / perRoot);
+        const stop = fraction < 1 ? 'paused' : remaining ? 'round_limit' : 'finished';
+        for (const file of rows) {
+          const index = keys.indexOf(file.ref_key);
+          if (index < 0) continue;
+          const searched = Math.min(perRoot, Math.max(0, progress - index * perRoot));
+          const finished = searched === perRoot;
+          const issues = !finished ? [stop === 'paused' ? 'stopped' : 'budget']
+            : /-[0-9]*[02468]$/.test(file.ref_key) ? (p.large_only ? ['excluded'] : ['excluded', 'large']) : [];
+          const complete = !issues.length;
+          const found = p.large_only && finished ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
+          reports[file.ref_key] = { root: file.place_root, searched, bytes: volume(searched), complete, finished,
+            large_only: !!p.large_only, copies: { [file.path]: { found, count: found.length,
+              searched: p.large_only ? 312 + searched : searched, complete, issues,
+              exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
+        }
+        return { reports, complete: Object.values(reports).every(row => row.complete), skipped: [],
+          remaining, stop_reason: stop, slices: 1, added_bytes: volume(progress) - volume(previous),
+          added_files: progress - previous, resume_id: remaining ? String(progress) : '' };
+      }, f => {
+        const done = Math.floor(current(f) / perRoot), files = current(f) - previous;
+        const folder = rows.find(file => file.ref_key === keys[done])?.place_root;
+        return { phase: 'refs', current: folder, searched: files, steps: files + 36,
+          large_only: !!p.large_only, bytes: volume(files), total, done,
+          batch: 1, batches: { extended: 160, continuous: 12, once: 1 }[p.mode] };
+      });
+    },
     dup_continue: () => job(12, () => {
       duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },

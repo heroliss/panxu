@@ -36,6 +36,7 @@ from .junk import RULES_BY_ID, resolve_target, rule_entries
 from .review_budget import ReviewBudget, request_limit
 from .scanner import (FLAG_CLOUD, FLAG_CONTENT_DAT, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, FLAG_OTHER_DATA,
                       FLAG_PROGRAM, SpaceScan)
+from .settings import DEFAULTS, merge_settings
 
 GROUPS = {'safe': '放心清理', 'review': '建议你看看', 'info': '仅供了解'}
 ACTIONS = {'delete': '永久删除', 'recycle': '移到回收站', 'disable': '禁用开机启动', 'service': '改为手动启动',
@@ -47,11 +48,9 @@ STAGES = [('junk', '扫描垃圾文件'), ('space', '分析本机磁盘空间'),
           ('dups', '查找重复文件'), ('apps', '检查应用与服务'), ('ai', 'AI 复核'), ('plan', '生成清理方案')]
 # the switch an AI scope needs: without it there is nothing for that scope to look at
 AI_SCOPE_PARENT = {'space': 'space_scan', 'duplicates': 'duplicates', 'apps': 'apps_services', 'services': 'apps_services'}
-AI_SCOPES = ('space', 'files', 'duplicates', 'startup', 'apps', 'services')
 
 # 勾选门槛 (0-10): eligible items whose 建议清理度 reaches it are pre-ticked. 稳妥 8, 适中 7, 积极 5.
-DEFAULT_THRESHOLD = 7
-THRESHOLDS = {'careful': 8, 'bold': 5}   # older settings / options
+DEFAULT_THRESHOLD = DEFAULTS['checkup']['auto_threshold']
 MIN_AI_CONFIDENCE = 0.7      # below this a 「可清理」 verdict is never pre-ticked, whatever the threshold
 ACTIVE_DAYS = 7             # folders changed more recently are left for the user
 # rules never pre-ticked: no undo (Recycle Bin, rollback to the old Windows), very slow (DISM), or
@@ -183,23 +182,24 @@ def account_containers(accounts: list[str]) -> list[str]:
 
 
 def selected_drives(drives: list[dict], options: dict) -> list[dict]:
-    """Only enumerated drives can be selected; preserve old all/system defaults until the first choice."""
+    """Select fixed disks by default. An explicit list can select only enumerated drives."""
     chosen = options.get('selected_drives')
-    if isinstance(chosen, list):
-        keys = {paths.key(p) for p in chosen if isinstance(p, str) and p}
-        return [d for d in drives if paths.key(d['root']) in keys]
-    return [d for d in drives if d.get('fixed') is True
-            and (options.get('other_drives', True) or d.get('system'))]
+    if chosen is None:
+        return [d for d in drives if d.get('fixed') is True]
+    if not isinstance(chosen, list):
+        return []
+    keys = {paths.key(p) for p in chosen if isinstance(p, str) and p}
+    return [d for d in drives if paths.key(d['root']) in keys]
 
 
-def insights_roots(env: dict, settings: dict, drives: list[dict], *, other_drives: bool = True,
+def insights_roots(env: dict, settings: dict, drives: list[dict], *,
                    whole_drives: list[str] | None = None, accounts: list[str] | tuple = ()) -> list[str]:
     """Broad personal-file scope, using only an explicitly supplied drive list.
 
     Visit the familiar/picked folders first, then their wider containers. Only
     fixed local disks are added automatically; redirected shell folders and
-    explicit extra folders remain usable on other kinds of storage. Turning
-    off other_drives limits whole-disk enumeration, not these personal roots.
+    explicit extra folders remain usable on other kinds of storage even
+    when their containing disks weren't selected for a whole-disk scan.
     """
     candidates = personal_roots(env, settings)
     candidates.extend(env.get(name) for name in ('USERPROFILE', 'PUBLIC'))
@@ -211,7 +211,6 @@ def insights_roots(env: dict, settings: dict, drives: list[dict], *, other_drive
         if system:
             candidates.append(paths.native(system + ('' if system.endswith(('\\', '/')) else '\\')))
         candidates.extend(d.get('root') for d in drives if d.get('fixed') is True
-                          and (other_drives or d.get('system'))
                           and isinstance(d.get('root'), str)
                           and not ntpath.splitdrive(d['root'])[0].startswith('\\\\'))
     out, seen = [], set()
@@ -225,11 +224,11 @@ def insights_roots(env: dict, settings: dict, drives: list[dict], *, other_drive
     return out
 
 
-def space_roots(env: dict, settings: dict, drives: list[dict], *, other_drives: bool = True,
+def space_roots(env: dict, settings: dict, drives: list[dict], *,
                 whole_drives: list[str] | None = None) -> list[str]:
     """Fixed disks plus explicitly known/added personal locations, with overlaps removed."""
     out = []
-    for p in sorted(insights_roots(env, settings, drives, other_drives=other_drives, whole_drives=whole_drives), key=len):
+    for p in sorted(insights_roots(env, settings, drives, whole_drives=whole_drives), key=len):
         if not any(paths.is_within(p, old) for old in out):
             out.append(p)
     return out
@@ -1236,23 +1235,10 @@ def summarize(plan: dict) -> dict:
 
 def run(backend, job, options: dict | None = None) -> dict:
     settings = backend.settings.get()
-    opts = {**settings.get('checkup', {}), **{k: bool(v) for k, v in (options or {}).items()
-                                            if k in ('space_scan', 'other_drives', 'duplicates', 'cross_drive_duplicates',
-                                                     'use_ai', 'apps_services', 'other_accounts')}}
-    if 'selected_drives' in (options or {}) and (options['selected_drives'] is None or isinstance(options['selected_drives'], list)):
-        opts['selected_drives'] = options['selected_drives']
-    with_apps = bool(opts.get('apps_services', True))
-    scopes = {k: True for k in AI_SCOPES}
-    for source in (opts.get('ai_scopes'), (options or {}).get('ai_scopes')):
-        if isinstance(source, dict):
-            scopes.update({k: bool(v) for k, v in source.items() if k in scopes})
-    opts['ai_scopes'] = scopes
-    threshold = opts.get('auto_threshold', DEFAULT_THRESHOLD)
-    if (options or {}).get('auto_select') in THRESHOLDS:
-        threshold = THRESHOLDS[options['auto_select']]
-    if isinstance((options or {}).get('auto_threshold'), int):
-        threshold = options['auto_threshold']
-    opts['auto_threshold'] = threshold = max(0, min(10, int(threshold)))
+    opts = merge_settings(settings['checkup'], options)
+    with_apps = opts['apps_services']
+    scopes = opts['ai_scopes']
+    threshold = opts['auto_threshold']
     ai_enabled = opts.get('use_ai', True) and any(on and opts.get(AI_SCOPE_PARENT.get(key, ''), True)
                                                   for key, on in scopes.items())
     client = backend.client_or_none('classify') if ai_enabled else None

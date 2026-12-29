@@ -9,21 +9,102 @@ import zipfile
 
 from .jobs import UserError
 
-OFFICE = frozenset({'docx', 'pptx', 'xlsx'})
+OFFICE = frozenset({'docx', 'pptx', 'xlsx', 'dotx', 'potx', 'ppsx', 'xltx'})
+LISTING = frozenset('zip cbz jar war ear epub apk aab whl nupkg vsix msix appx xpi 3mf'.split())
 BIDI = re.compile(r'[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
 _XML_LIMIT = 1024 * 1024
 _WAVE_ERROR = '仅支持未压缩的 PCM WAV 波形。未播放音频。'
 
 
+def largest_icon(data: bytes) -> bytes:
+    """Repack one ICO entry. WIC otherwise decodes the first, often a 16px taskbar icon."""
+    count = int.from_bytes(data[4:6], 'little')
+    frames = []
+    if not 1 <= count <= 64:
+        raise UserError('图标目录无法识别。')
+    for i in range(count):
+        at = 6 + i * 16
+        w, h, _, reserved, _, bits, size, start = struct.unpack_from('<4B2H2I', data, at)
+        if reserved or start < 6 + count * 16 or size < 16 or start + size > len(data):
+            continue
+        frames.append(((w or 256) * (h or 256), bits, at, start, size))
+    if not frames:
+        raise UserError('图标缺少可显示的图像。')
+    _, _, at, start, size = max(frames)
+    return b''.join((b'\0\0\1\0\1\0', data[at:at + 12], struct.pack('<I', 22), memoryview(data)[start:start + size]))
+
+
+def first_gif_frame(data: bytes) -> bytes:
+    """Give WIC just one frame, including the palette and transparency it needs."""
+    def palette(flags):
+        return 3 << ((flags & 7) + 1) if flags & 128 else 0
+
+    def dimensions(pos):
+        w, h = struct.unpack_from('<HH', data, pos)
+        if not w or not h or max(w, h) > 32768 or w * h > 36_000_000:
+            raise UserError('图片像素过多，为控制内存占用，未生成预览。')
+
+    dimensions(6)
+    pos = header = 13 + palette(data[10])
+    control = b''
+    blocks = 0
+    while pos < len(data):
+        start = pos
+        if data[pos] == 0x2c:  # image descriptor, local colour table and LZW code size
+            dimensions(pos + 5)
+            pos += 11 + palette(data[pos + 9])
+        elif data[pos] == 0x21:
+            pos += 2
+        else:
+            break
+        while pos < len(data):
+            blocks += 1
+            if blocks > 262144:
+                raise UserError('动图数据过于复杂，未生成预览。')
+            length = data[pos]
+            pos += 1 + length
+            if not length:
+                if data[start] == 0x2c:
+                    return b''.join((data[:header], control, memoryview(data)[start:pos], b'\x3b'))
+                if data[start + 1] == 0xf9 and pos - start == 8:
+                    control = data[start:pos]
+                break
+        else:
+            break
+    raise UserError('未能读取 GIF 的第一帧。')
+
+
+def _directory(tail: bytes, total: int):
+    end = tail.rfind(b'PK\x05\x06', max(0, len(tail) - 65557))
+    if end < 0 or len(tail) < end + 22:
+        raise UserError('无法读取这份文件的目录。')
+    disk, start_disk, count_here, count, size, offset, comment = struct.unpack_from('<4H2LH', tail, end + 4)
+    if (disk or start_disk or count_here != count or count > 4096 or size > 512 * 1024
+            or offset + size != total - len(tail) + end or end + 22 + comment != len(tail)
+            or (end >= 20 and tail[end - 20:end - 16] == b'PK\x06\x07')):
+        raise UserError('分卷、特殊格式或目录过大的文件不展开预览。')
+    return count, offset, size
+
+
+def directory_snapshot(stream, total):
+    """Read only the footer and central directory. Never pass a live handle to the ZIP parser."""
+    length = min(total, 65557 + 20)
+    stream.seek(total - length)
+    tail = stream.read(length)
+    if len(tail) != length:
+        raise UserError('读取目录时文件已变化。')
+    count, offset, size = _directory(tail, total)
+    stream.seek(offset)
+    directory = stream.read(size)
+    if len(directory) != size:
+        raise UserError('读取目录时文件已变化。')
+    # A standalone directory at offset zero, without the original file comment or member data.
+    return directory + struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, count, count, size, 0, 0)
+
+
 def archive(data: bytes, ext='zip') -> dict:
     """Bound the central directory first. ZIP listings never open any member."""
-    end = data.rfind(b'PK\x05\x06', max(0, len(data) - 65557))
-    if end < 0 or len(data) < end + 22:
-        raise UserError('无法读取这份文件的目录。')
-    disk, start_disk, count_here, count, size, offset, comment = struct.unpack_from('<4H2LH', data, end + 4)
-    if (disk or start_disk or count_here != count or count > 2000 or size > 256 * 1024
-            or offset + size != end or end + 22 + comment != len(data) or data[max(0, end - 20):end - 16] == b'PK\x06\x07'):
-        raise UserError('分卷、特殊格式或目录过大的文件不展开预览。')
+    count, _, _ = _directory(data, len(data))
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         if len(zf.filelist) != count:
             raise UserError('文件目录信息不一致，未生成预览。')
@@ -31,7 +112,7 @@ def archive(data: bytes, ext='zip') -> dict:
         if any(i.flag_bits & 1 for i in rows):
             raise UserError('加密文件不展示内容。')
         if ext in OFFICE:
-            return _office(zf, ext)
+            return _office(zf, {'dotx': 'docx', 'potx': 'pptx', 'ppsx': 'pptx', 'xltx': 'xlsx'}.get(ext, ext))
         return {'kind': 'zip', 'count': len(rows), 'entries': [
             {'name': BIDI.sub('', re.sub(r'[\x00-\x1f]', ' ', item.filename))[:180], 'size': item.file_size}
             for item in rows[:12]]}

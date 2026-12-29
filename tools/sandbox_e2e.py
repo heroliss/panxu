@@ -9,7 +9,7 @@ moved to the simulated Recycle Bin -> disable a startup item and undo it ->
 change a service and undo it -> simulated uninstall -> 问 AI -> 操作记录.
 
 With --live the API key is taken from PANXU_AI_KEY, else the key PanXu saved
-(DPAPI, same Windows user), else the one PanXu 0.x saved. Only the simulated
+(DPAPI, same Windows user). Only the simulated
 PC's (fake) folder and file names are sent; the key is never printed.
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 
 from panxu import ai_client, paths, sandbox  # noqa: E402
 from panxu.api import Backend, Bridge  # noqa: E402
-from panxu.app import default_data_dir, legacy_key_paths  # noqa: E402
+from panxu.app import default_data_dir  # noqa: E402
 from panxu.settings import DEFAULTS, Settings  # noqa: E402
 
 
@@ -68,31 +68,23 @@ def gb(n):
 
 
 def live_key() -> tuple[dict, str, str]:
-    real_ai = Settings(default_data_dir()).get()['ai'] if os.path.isdir(default_data_dir()) else dict(DEFAULTS['ai'])
+    folder = default_data_dir()
+    real = Settings(folder) if os.path.isdir(folder) else None
+    real_ai = real.get()['ai'] if real else dict(DEFAULTS['ai'])
     preset = ai_client.PRESET_BY_ID.get(real_ai.get('preset'), {})
     if preset.get('requires_login'):
         raise SystemExit('--live 不读取订阅凭证。请在盘序设置页手动测试订阅连接。')
     if preset.get('local'):
         # A cloud key in the environment does not belong on a local server.
-        key = Settings(default_data_dir()).get_secret('ai_key:' + real_ai['preset'])
+        key = real.get_secret('ai_key:' + real_ai['preset']) if real else ''
         return real_ai, key, '本机模型服务'
     key = os.environ.get('PANXU_AI_KEY', '').strip()
     if key:
         return real_ai, key, 'PANXU_AI_KEY'
-    if os.path.isdir(default_data_dir()):
-        real = Settings(default_data_dir())
-        real_ai = real.get()['ai']
+    if real:
         key = real.get_secret('ai_key:' + real_ai['preset'])
         if key:
             return real_ai, key, '盘序保存的 Key'
-    tmp = tempfile.mkdtemp(prefix='panxu-key-')
-    try:
-        probe = Settings(tmp)
-        if probe.import_legacy_key(legacy_key_paths(default_data_dir())):
-            ai = probe.get()['ai']
-            return ai, probe.get_secret('ai_key:' + ai['preset']), '0.x 保存的 Key'
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
     return real_ai, '', ''
 
 
@@ -114,7 +106,7 @@ def main():
         if args.live:
             real_ai, key, source = live_key()
             if not key and not ai_client.PRESET_BY_ID.get(real_ai.get('preset'), {}).get('local'):
-                raise SystemExit('--live: 没有找到 API Key（PANXU_AI_KEY、盘序设置或 0.x 设置）')
+                raise SystemExit('--live: 没有找到 API Key（PANXU_AI_KEY 或盘序设置）')
             sb.allow_live_model = True
             backend.settings.update({'ai': real_ai})
             backend.settings.set_secret('ai_key:' + real_ai['preset'], key)

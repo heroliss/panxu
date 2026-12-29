@@ -69,7 +69,7 @@ class UpdaterUnitTest(unittest.TestCase):
         parsed = parse_release_payload(_release_payload('v2.6.0'), '2.5.0')
         self.assertTrue(parsed['has_update'])
         self.assertEqual(parsed['latest_version'], '2.6.0')
-        self.assertEqual(parsed['size_label'], '15.5 MB')
+        self.assertEqual(parsed['packages'][0]['size_label'], '15.5 MB')
         self.assertEqual(parsed['published_at'], '2026-11-18')
         self.assertEqual(parsed['notes'], ['清理规则扩充至 62 项', '新增全站实时搜索与 快捷排除'])
 
@@ -78,8 +78,13 @@ class UpdaterUnitTest(unittest.TestCase):
             parse_release_payload(_release_payload(draft=True), '2.5.0')
         with self.assertRaises(UpdateError):
             parse_release_payload(_release_payload(prerelease=True), '2.5.0')
-        fallback = parse_release_payload(_release_payload('v2.6.0', asset_name=''), '2.5.0')
-        self.assertEqual(fallback['download_url'], fallback['release_url'])
+        for tag in ('V2.6.0', 'v2.6', '2.6.0', 'v2.6.0.1', 'v2.6.0 '):
+            with self.assertRaises(UpdateError):
+                parse_release_payload(_release_payload(tag), '2.5.0')
+        for name in ('', 'PanXu-win-x64.zip', 'PanXu-v2.6.0-win-x64.zip', 'PanXu-2.6.0-Windows-x64.zip',
+                     'PanXu-2.6.1-win-x64.zip', 'PanXu-2.6.1-setup-x64.exe'):
+            parsed = parse_release_payload(_release_payload('v2.6.0', asset_name=name), '2.5.0')
+            self.assertEqual(parsed['packages'], [], name)
         self.assertEqual(extract_notes(''), [])
 
     def test_checker_cooldown_ignore_and_upgrade_reset(self):
@@ -99,6 +104,10 @@ class UpdaterUnitTest(unittest.TestCase):
             self.assertEqual(state['state'], 'available')
             self.assertTrue(state['has_update'])
             self.assertFalse(state['ignored'])
+            self.assertEqual(state['message'], '发现新版本 v2.6.0')
+            self.assertEqual(state['packages'][0]['size_label'], '15.5 MB')
+            self.assertFalse({'tag_name', 'asset_size', 'asset_name', 'size_label', 'download_url', 'release_url'}
+                             .intersection(settings.get()['update_state']))
 
             # Within 12 hours, non-forced startup check reuses stored state without calling probe
             now[0] += AUTO_CHECK_INTERVAL - 10
@@ -163,6 +172,9 @@ class UpdaterUnitTest(unittest.TestCase):
                 opened = bridge.call('open_update_url', {'kind': 'release'})
                 self.assertTrue(opened['ok'])
                 self.assertTrue(opened['data']['simulated'])
+                self.assertIn('/releases/tag/v', opened['data']['url'])
+                self.assertTrue(bridge.call('open_update_url', {})['data']['url'].endswith('/releases/latest'))
+                self.assertFalse(bridge.call('open_update_url', {'kind': 'download'})['ok'])
             finally:
                 sandbox.deactivate()
 

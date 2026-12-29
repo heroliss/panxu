@@ -363,7 +363,7 @@
   }
 
   function gallery() {
-    return dup.layout === 'grid' || (!dup.layout && dup.media === 'image' && (dup.savingThumbs ? dup.savingThumbs !== 'manual' : thumbnails()));
+    return dup.layout === 'grid' || (!dup.layout && dup.media === 'image' && (dup.pendingPreview || previewMode()) !== 'manual');
   }
 
   function groupFilters(c, groups, q) {
@@ -386,7 +386,7 @@
     });
     layout.setAttribute('aria-label', '结果视图');
     c.appendChild(h('div.dup-media-tools', select, layout,
-      h('span.small.muted', PX.icon('shield'), dup.savingThumbs ? '正在保存预览偏好…' : thumbnails()
+      h('span.small.muted', PX.icon('shield'), dup.pendingPreview ? '正在保存预览偏好…' : previewMode() !== 'manual'
         ? '点开后用 ← → 连续浏览，预览仅在本机显示。'
         : '手动预览已开启，点图标仅查看这一组。')));
     const buckets = PX.duplicateBuckets(matches, dup.selected);
@@ -432,32 +432,27 @@
       total > PAGE_SIZE ? h('button.btn.quiet.small', { type: 'button', disabled: end >= total, onclick: () => changePage(dup.page + 1) }, '下一页') : null);
   }
 
-  const thumbnails = () => PX.state.init.settings.duplicates?.thumbnails !== false;
-  const excerpts = () => thumbnails() && PX.state.init.settings.duplicates?.list_excerpts === true;
-  function thumbnailToggle() {
-    const mode = dup.savingThumbs || (!thumbnails() ? 'manual' : excerpts() ? 'rich' : 'images');
+  const previewMode = () => PX.state.init.settings.duplicates.preview_mode;
+  function previewModeControl() {
+    const mode = dup.pendingPreview || previewMode();
     return h('label.small.dup-thumbnail-toggle',
-      { title: '可包含文档摘录、ZIP 目录和 WAV 波形。只在内存中缓存。选“仅手动”可停止自动加载并清空缓存。' },
-      '列表预览', h('select', { 'aria-label': '列表预览', disabled: !!dup.savingThumbs,
+      { title: '“图片和其他内容”还显示 PDF 首页、文档摘录、压缩包目录、音视频信息和封面。只在本机内存中缓存。选“仅手动”可停止自动加载并清空缓存。' },
+      '列表预览', h('select', { 'aria-label': '列表预览', disabled: !!dup.pendingPreview,
         onchange: async event => {
           const choice = event.currentTarget.value;
-          const prefs = { thumbnails: choice !== 'manual', list_excerpts: choice === 'rich' };
-          const set = values => {
-            const s = PX.state.init.settings;
-            s.duplicates = { ...s.duplicates, ...values };
-          };
-          dup.savingThumbs = choice;
+          const prefs = PX.state.init.settings.duplicates;
+          dup.pendingPreview = choice;
           // Never show private excerpts while a change is pending or when saving fails.
-          set({ thumbnails: false, list_excerpts: false });
+          prefs.preview_mode = 'manual';
           PX.dupPreviews.reset(true);
           drawDups(true);
           try {
-            await PX.api.call('settings_save', { changes: { duplicates: prefs } });
-            set(prefs);
+            const saved = await PX.api.call('settings_save', { changes: { duplicates: { preview_mode: choice } } });
+            PX.state.init.settings.duplicates.preview_mode = saved.settings.duplicates.preview_mode;
           } catch {
             PX.toast('未能保存设置，当前已切换为手动预览。', true);
           } finally {
-            dup.savingThumbs = false;
+            dup.pendingPreview = false;
             drawDups(true);
             dupRoot?.querySelector('.dup-thumbnail-toggle select')?.focus({ preventScroll: true });
           }
@@ -479,7 +474,7 @@
     c.appendChild(h('div.page-head.dup-title', h('div.grow', h('h1', '重复文件'),
       h('div.sub', dup.result ? `已确认 ${fmt.count(dup.result.groups.length)} 组内容相同。副本占用不等于能释放的空间。`
         : '按文件内容比对，文件名不同也可以找到相同副本。')),
-    !busy ? h('div.dup-display', thumbnailToggle(), dup.result?.groups.length ? [
+    !busy ? h('div.dup-display', previewModeControl(), dup.result?.groups.length ? [
       !gallery() && h('label.small', h('input', { type: 'checkbox', checked: dup.fullPaths, onchange: (e) => {
         dup.fullPaths = e.target.checked;
         c.querySelector('.copy-groups')?.classList.toggle('show-paths', dup.fullPaths);
@@ -570,7 +565,7 @@
       badge?.focus({ preventScroll: true });
       badge?.closest('.dup-group')?.scrollIntoView({ block: 'center' });
     }
-    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, thumbnails(), excerpts(), locate);
+    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, previewMode(), locate);
     const visible = new Set();
     const limit = (g) => dup.expanded.get(g.id) || PX.duplicatePreviewSize;
     const complete = displayed.filter((g) => g.files.length <= limit(g));

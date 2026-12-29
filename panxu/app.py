@@ -24,17 +24,7 @@ def default_data_dir() -> str:
     return os.path.join(base, 'PanXu')
 
 
-def legacy_key_paths(data_dir: str) -> list[str]:
-    """Where PanXu 0.x kept model_settings.json (its API key is imported once)."""
-    exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else ''
-    project = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    out = [os.path.join(exe_dir, 'userdata', 'model_settings.json')] if exe_dir else []
-    out += [os.path.join(project, 'dist', 'PanXu', 'userdata', 'model_settings.json'),
-            os.path.join(data_dir, 'model_settings.json')]
-    return out
-
-
-def prepare_sandbox(root: str, real_data_dir: str):
+def prepare_sandbox(root: str):
     """A fresh demo works offline. Never import credentials or identifiers from the real profile."""
     from . import sandbox
     from .settings import Settings
@@ -198,7 +188,7 @@ def _run_window(args, data_dir, title):
     sb = None
     if args.sandbox is not None:
         try:
-            sb, data_dir = prepare_sandbox(args.sandbox or os.path.join(default_data_dir(), 'sandbox'), data_dir)
+            sb, data_dir = prepare_sandbox(args.sandbox or os.path.join(default_data_dir(), 'sandbox'))
         except (RuntimeError, OSError, ValueError) as exc:
             winapi.message_box(f'无法打开演练环境。{exc}', title)
             return 1
@@ -256,7 +246,7 @@ def _run_window(args, data_dir, title):
         return True
 
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
-                      legacy_key_paths=None if sb else legacy_key_paths(data_dir), refresh_store=store)
+                      refresh_store=store)
     if sb is None:
         from . import handoff
         handoff.sweep_stale(data_dir)

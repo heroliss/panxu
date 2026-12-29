@@ -135,8 +135,8 @@ class CheckupTest(TempDirTest):
         self.assertGreaterEqual(initial['stats']['reference_cut_short'], 2)
         self.assertEqual(by_path[wall]['refs']['issues'], ['budget'])
         before = json.dumps([self.call('plan'), initial], sort_keys=True)
-        self.assertFalse(self.bridge.call('dup_references', {'ref_key': roots[0]})['ok'])
-        report = self.wait(self.call('dup_references', ref_key=key))
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': [roots[0]]})['ok'])
+        report = self.wait(self.call('dup_references', ref_keys=[key]))['reports'][key]
         self.assertTrue(report['complete'])
         self.assertEqual(report['root'], roots[0])
         self.assertEqual(set(report['copies']), {wall, os.path.join(roots[0], 'tiles.bin')})
@@ -146,7 +146,11 @@ class CheckupTest(TempDirTest):
         self.assertEqual(json.dumps([self.call('plan'), self.call('dup_result')], sort_keys=True), before)
         self.assertFalse(self.model.requests)
         self.call('exclude_path', path=roots[0])
-        self.assertFalse(self.bridge.call('dup_references', {'ref_key': key})['ok'])
+        blocked = self.wait(self.call('dup_references', ref_keys=[key]))
+        self.assertEqual(blocked['skipped'], [key])
+        self.assertEqual(blocked['stop_reason'], 'unavailable')
+        self.assertFalse(blocked['complete'])
+        self.assertFalse(blocked['reports'])
         self.backend._forget_dup_backlog()
         self.assertNotIn('ref_key', json.dumps(self.call('dup_result')))
 
@@ -163,10 +167,10 @@ class CheckupTest(TempDirTest):
                 'refs': {'count': 0, 'found': [], 'complete': False, 'issues': ['timeout']}}
         self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
         original = json.dumps(self.backend.dups)
-        params = {'ref_key': 'key', 'large_only': True}
-        for bad in (params, {**params, 'large_only': 'yes'}, {**params, 'ref_key': root}):
+        params = {'ref_keys': ['key'], 'large_only': True}
+        for bad in (params, {**params, 'large_only': 'yes'}, {**params, 'ref_keys': [root]}):
             self.assertFalse(self.bridge.call('dup_references', bad)['ok'])
-        small = self.wait(self.call('dup_references', ref_key='key'))
+        small = self.wait(self.call('dup_references', ref_keys=['key']))['reports']['key']
         self.assertEqual(small['searched'], 1)
         self.assertEqual(small['copies'][path]['issues'], ['large'])
         self.assertEqual(small['copies'][path]['found'], ['main.js'])
@@ -179,19 +183,21 @@ class CheckupTest(TempDirTest):
             partial = self.wait(self.call('dup_references', **params))
             token = partial['resume_id']
             self.assertTrue(token)
-            self.assertFalse(self.bridge.call('dup_references', {'ref_key': 'key', 'resume_id': token})['ok'])
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': ['key'], 'resume_id': token})['ok'])
             done = self.wait(self.call('dup_references', **params, resume_id=token))
         self.assertEqual(sorted(opened), ['assets.json', 'levels.asset'])
         self.assertEqual(done['added_files'], 1)
         self.assertTrue(done['complete'])
         self.assertEqual(done['searched'], 2)
-        self.assertEqual(done['copies'][path]['count'], 3)
-        self.assertEqual(set(done['copies'][path]['found']), {'main.js', 'assets.json', 'levels.asset'})
+        self.assertEqual(done['reports']['key']['copies'][path]['count'], 3)
+        self.assertEqual(set(done['reports']['key']['copies'][path]['found']), {'main.js', 'assets.json', 'levels.asset'})
         self.assertNotIn('secret marker', json.dumps(done))
         self.assertEqual(json.dumps(self.backend.dups), original)
         self.assertFalse(self.model.requests)
         self.call('exclude_path', path=root)
-        self.assertFalse(self.bridge.call('dup_references', params)['ok'])
+        blocked = self.wait(self.call('dup_references', **params))
+        self.assertEqual(blocked['skipped'], ['key'])
+        self.assertFalse(blocked['reports'])
 
     def test_large_reference_review_does_not_claim_coverage_after_change_or_over_limit(self):
         from panxu import references
@@ -205,11 +211,11 @@ class CheckupTest(TempDirTest):
         target = os.path.join(root, 'wall.bin')
         copy = {'ref_key': 'changed', 'place': 'project', 'place_root': root, 'path': target, 'refs': {'complete': False}}
         self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
-        small = self.wait(self.call('dup_references', ref_key='changed'))
+        small = self.wait(self.call('dup_references', ref_keys=['changed']))['reports']['changed']
         self.assertEqual(set(small['copies'][target]['issues']), {'large', 'oversized'})
         with open(large, 'wb') as out:
             out.write(b'wall.bin')
-        done = self.wait(self.call('dup_references', ref_key='changed', large_only=True))
+        done = self.wait(self.call('dup_references', ref_keys=['changed'], large_only=True))['reports']['changed']
         self.assertEqual(done['searched'], 0)
         self.assertFalse(done['complete'])
         self.assertEqual(set(done['copies'][target]['issues']), {'changed', 'oversized'})
@@ -254,7 +260,7 @@ class CheckupTest(TempDirTest):
             first = self.wait(self.call('dup_references', ref_keys=keys))
         self.assertEqual(first['added_files'], 2)
         self.assertTrue(first['resume_id'])
-        self.assertFalse(self.bridge.call('dup_references', {'ref_key': '0', 'resume_id': first['resume_id']})['ok'])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': ['0'], 'resume_id': first['resume_id']})['ok'])
         last = self.wait(self.call('dup_references', ref_keys=keys, resume_id=first['resume_id']))
         self.assertEqual(last['added_files'], 4)
         self.assertEqual(last['searched'], 6)
@@ -265,39 +271,42 @@ class CheckupTest(TempDirTest):
         self.assertEqual(before, json.dumps(self.backend.dups))
         self.assertFalse(self.model.requests)
         with patch('panxu.api.REF_MAX_FILES', 1), patch('panxu.api.REF_CONTINUOUS_SLICES', 3):
-            batch = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+            batch = self.wait(self.call('dup_references', ref_keys=keys, mode='continuous'))
             self.assertEqual((batch['slices'], batch['added_files']), (3, 3))
             self.assertTrue(batch['resume_id'])
         with patch('panxu.api.REF_MAX_FILES', 1):
-            finish = self.wait(self.call('dup_references', ref_keys=keys, continuous=True, resume_id=batch['resume_id']))
+            finish = self.wait(self.call('dup_references', ref_keys=keys, mode='continuous', resume_id=batch['resume_id']))
         self.assertEqual(finish['added_files'], 3)
         self.assertEqual(finish['searched'], 6)
         self.assertTrue(finish['complete'])
         self.assertEqual(before, json.dumps(self.backend.dups))
         with patch('panxu.api.REF_MAX_FILES', 0):
-            stalled = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
-        self.assertEqual((stalled['slices'], stalled['added_steps']), (1, 0))
+            stalled = self.wait(self.call('dup_references', ref_keys=keys, mode='continuous'))
+        self.assertEqual((stalled['slices'], stalled['stop_reason']), (1, 'stalled'))
+        self.assertEqual(first['stop_reason'], 'round_limit')
+        self.assertEqual(last['stop_reason'], 'finished')
+        self.assertEqual(last['bytes'], first['added_bytes'] + last['added_bytes'])
         own = files[0]
         foreign = dict(own, account='Another profile', path=os.path.join(roots[0], 'private.bin'))
         files.append(foreign)
-        scoped = self.wait(self.call('dup_references', ref_keys=keys, continuous=True))
+        scoped = self.wait(self.call('dup_references', ref_keys=keys, mode='continuous'))
         self.assertEqual(scoped['completed'], 1)
         self.assertEqual(scoped['reports']['0']['omitted'], 1)
         self.assertNotIn(foreign['path'], repr(scoped))
         self.assertFalse(scoped['reports']['0']['complete'])
         files.pop()
-        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': 'yes'})['ok'])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'mode': 'yes'})['ok'])
         for cap in (0, True, '1', 1.5, 13):
-            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'continuous': True,
+            self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, 'mode': 'continuous',
                                                                   'slice_limit': cap})['ok'])
-        for params in ({'extended': True}, {'continuous': True, 'extended': 1},
-                       {'continuous': True, 'extended': True, 'slice_limit': 161}):
+        for params in ({'mode': []}, {'mode': True}, {'mode': 'once', 'slice_limit': 2},
+                       {'mode': 'extended', 'slice_limit': 161}):
             self.assertFalse(self.bridge.call('dup_references', {'ref_keys': keys, **params})['ok'])
         with patch('panxu.api.REF_MAX_FILES', 1), patch('panxu.api.REF_EXTENDED_SLICES', 4):
-            longer = self.wait(self.call('dup_references', ref_keys=keys, continuous=True, extended=True))
+            longer = self.wait(self.call('dup_references', ref_keys=keys, mode='extended'))
             self.assertEqual((longer['slices'], longer['added_files']), (4, 4))
             finish = self.wait(self.call('dup_references', ref_keys=keys, resume_id=longer['resume_id'],
-                                         continuous=True, extended=True))
+                                         mode='extended'))
             self.assertTrue(finish['complete'])
             self.assertEqual((finish['slices'], finish['shared_files']), (2, 0))
         with patch('panxu.api.REF_MAX_FILES', 1):
@@ -309,7 +318,7 @@ class CheckupTest(TempDirTest):
         self.assertNotIn('0', current['reports'])
 
     def test_careful_selection(self):
-        plan = self.checkup(auto_select='careful')
+        plan = self.checkup(auto_threshold=8)
         selected = [i for i in plan['items'] if i['selected']]
         self.assertTrue(selected)
         for item in selected:
@@ -441,10 +450,10 @@ class CheckupTest(TempDirTest):
         self.assertEqual(self.call('junk_result'), original)
 
     def test_home_options_scope_all_scan_stages_and_do_not_reuse_previous_ai(self):
-        self.call('settings_save', changes={'checkup': {'other_drives': False, 'use_ai': False}})
+        c, d = self.sb.drive_roots
+        self.call('settings_save', changes={'checkup': {'selected_drives': [c], 'use_ai': False}})
         self.backend.dup_ai = {'old-path': {'verdict': 'delete', 'reason': 'previous run'}}
         plan = self.checkup()
-        c, d = self.sb.drive_roots
         self.assertEqual([paths.key(p) for p in plan['coverage']['space']['roots']], [paths.key(c)])
         self.assertNotIn(paths.key(d), {paths.key(p) for p in plan['coverage']['personal_roots']})
         self.assertNotIn(paths.key(d), {paths.key(p) for p in plan['coverage']['duplicates']['roots']})
@@ -454,11 +463,12 @@ class CheckupTest(TempDirTest):
         self.assertEqual(self.backend.dup_ai, {})
         # A home choice must not narrow the standalone personal-file tool.
         self.assertIn(paths.key(d), {paths.key(p) for p in self.call('insights_roots')})
-        broad = self.checkup(other_drives=True, duplicates=False)
+        broad = self.checkup(selected_drives=None, duplicates=False)
         self.assertEqual({paths.key(p) for p in broad['coverage']['space']['roots']},
                          {paths.key(c), paths.key(d)})
         self.assertIsNone(broad['coverage']['duplicates'])
-        self.assertFalse(self.backend.settings.get()['checkup']['other_drives'], 'per-run overrides do not overwrite saved choices')
+        self.assertEqual(self.backend.settings.get()['checkup']['selected_drives'], [c],
+                         'per-run overrides do not overwrite saved choices')
 
     def test_drive_choices_are_per_checkup_and_personal_locations_stay_in_scope(self):
         c, d = self.sb.drive_roots
@@ -988,7 +998,7 @@ class CheckupTest(TempDirTest):
         self.assertEqual(plan({film['path']: said('delete')})['Noto.woff']['score'], 70, 'a little higher, at most 7')
 
     def test_without_ai_heuristics_fill_in(self):
-        plan = self.checkup(use_ai=False, auto_select='careful')
+        plan = self.checkup(use_ai=False, auto_threshold=8)
         self.assertEqual(self.model.requests, [])
         self.assertFalse(plan['ai']['used'])
         guessed = {i['title']: i for i in plan['items'] if i['source'] == 'heuristic'}

@@ -49,6 +49,35 @@ DRIVES = {'C': ('演练系统盘', 256 * GB, 168 * GB), 'D': ('演练数据盘',
 # small document builders (real content, so content previews can be tested)
 # ---------------------------------------------------------------------------
 
+def _sample_invoice(size):
+    """A real, self-contained one-page receipt for the Windows PDF preview."""
+    content = b'\n'.join((
+        b'0.945 0.962 0.99 rg 0 0 360 480 re f 1 1 1 rg 22 24 316 432 re f',
+        b'0.14 0.34 0.75 rg 22 372 316 84 re f',
+        b'1 1 1 rg BT /F1 22 Tf 44 412 Td (INVOICE) Tj ET',
+        b'BT /F1 9 Tf 44 391 Td (PANXU    /    LOCAL DEMO) Tj ET',
+        b'0.12 0.20 0.31 rg BT /F1 12 Tf 44 322 Td (STUDIO) Tj 189 0 Td (2026) Tj ET',
+        b'0.84 0.89 0.96 rg 44 298 272 2 re f 44 148 272 2 re f',
+        *(b'44 %d %d 7 re f 260 %d 56 7 re f' % (270 - i * 26, 118 - 13 * i, 270 - i * 26) for i in range(4)),
+        b'0.05 0.50 0.46 rg BT /F1 16 Tf 44 112 Td (TOTAL) Tj 180 0 Td (168.00) Tj ET',
+        b'0.30 0.38 0.54 rg BT /F1 9 Tf 44 56 Td (SAMPLE  /  NOT FOR PAYMENT) Tj ET\n'))
+    parts = [
+        b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 480] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+        b'<< /Length %d >>\nstream\n' % len(content) + content + b'endstream',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+    out, refs = io.BytesIO(), []
+    out.write(b'%PDF-1.4\n')
+    for number, part in enumerate(parts, 1):
+        refs.append(out.tell())
+        out.write(b'%d 0 obj\n' % number + part + b'\nendobj\n')
+    table = (b'xref\n0 6\n0000000000 65535 f \n' + b''.join(b'%010d 00000 n \n' % p for p in refs)
+             + b'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n')
+    trailer = b'0000000000\n%%EOF\n'
+    xref = size - len(table) - len(trailer)
+    return out.getvalue() + b' ' * (xref - out.tell()) + table + b'%010d\n%%%%EOF\n' % xref
+
+
 def _sample_screen(size, *, landscape=False):
     """A small, real PNG so the duplicate preview exercises the platform codec even offline."""
     import struct
@@ -473,7 +502,7 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
     add(F(f'{u}/Downloads/Snipaste-2.11.3-x64/Qt6Core.dll', 5 * MB, age=200))
     add(F(f'{u}/Downloads/Snipaste-2.11.3-x64/platforms/qwindows.dll', 1 * MB, age=200))
     add(F(f'{u}/Downloads/Snipaste-2.11.3-x64/config.ini', data=b'[General]\nlanguage=zh\n', age=5))
-    invoice = _blob(41, 2 * MB + 555, b'%PDF-1.7\n')
+    invoice = _sample_invoice(2 * MB + 555)
     add(F(f'{u}/Downloads/发票.pdf', data=invoice, age=100))
     add(F(f'{u}/Downloads/发票(1).pdf', data=invoice, age=99))
     camera_shot = _sample_screen(2 * MB + 333, landscape=True)

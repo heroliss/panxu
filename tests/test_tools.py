@@ -196,6 +196,19 @@ class SandboxRunTest(TempDirTest):
             with patch('panxu.api.REF_MAX_FILES', 1), redirect_stderr(io.StringIO()):
                 short = real_check.follow_references(Bridge(backend), backend.dups['groups'], max_passes=2)
             self.assertEqual((short['passes'], short['files'], short['pending']), (2, 2, 1))
+            self.assertEqual(short['stop_reason'], 'round_limit')
+            # A productive first round must not hide a later stall or trigger another job.
+            from panxu.references import ReferenceScan
+            advance = ReferenceScan.advance
+
+            def stall_after_one(scan, **kw):
+                kw['max_files'] = 0 if scan.passes else 1
+                return advance(scan, **kw)
+
+            with patch.object(ReferenceScan, 'advance', stall_after_one), redirect_stderr(io.StringIO()):
+                stalled = real_check.follow_references(Bridge(backend), backend.dups['groups'])
+            self.assertEqual(stalled['stop_reason'], 'stalled')
+            self.assertEqual((stalled['passes'], stalled['files'], stalled['pending']), (2, 1, 1))
             for limit in (0, False, -1, 241):
                 with self.assertRaises(ValueError):
                     real_check.follow_references(Bridge(backend), backend.dups['groups'], max_passes=limit)

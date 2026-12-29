@@ -33,19 +33,16 @@ class BuildTest(SandboxTestCase):
         from panxu.api import Backend
         from panxu.app import prepare_sandbox
         from panxu.settings import Settings
-        real = os.path.join(self.tmp, 'private')
-        os.makedirs(real)
         read = Settings._read
 
         def guard(path):
-            self.assertFalse(paths.is_within(path, real))
+            self.assertTrue(paths.is_within(path, self.sb.root))
             return read(path)
 
         with patch.object(Settings, '_read', staticmethod(guard)), \
-                patch('panxu.ai_client.send', side_effect=AssertionError), \
-                patch.object(Settings, 'import_legacy_key', side_effect=AssertionError):
-            sb, data = prepare_sandbox(self.sb.root, real)
-            demo = Backend(data, sandbox=sb, legacy_key_paths=[os.path.join(real, 'older')])
+                patch('panxu.ai_client.send', side_effect=AssertionError):
+            sb, data = prepare_sandbox(self.sb.root)
+            demo = Backend(data, sandbox=sb)
             self.addCleanup(demo.jobs.stop)
             self.assertEqual(demo.settings.get()['ai']['model'], 'demo-local')
             self.assertIn('演练', demo._client().chat('system', []))

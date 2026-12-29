@@ -470,9 +470,9 @@ class SettingsTest(TempDirTest):
 
     def test_home_checkup_choices_default_to_full_scope_and_persist(self):
         s = Settings(self.tmp)
-        self.assertTrue(s.get()['checkup']['other_drives'])
+        self.assertIsNone(s.get()['checkup']['selected_drives'])
         self.assertTrue(s.get()['checkup']['apps_services'])
-        choices = {'other_drives': False, 'selected_drives': [], 'duplicates': False,
+        choices = {'selected_drives': [], 'duplicates': False,
                    'cross_drive_duplicates': False, 'use_ai': False, 'apps_services': False}
         s.update({'checkup': choices})
         s.update({'checkup': {'ai_scopes': {'files': False, 'startup': False, 'services': False}}})
@@ -485,6 +485,22 @@ class SettingsTest(TempDirTest):
         s.update({'checkup': {'selected_drives': ['D:\\']}})
         self.assertEqual(Settings(self.tmp).get()['checkup']['selected_drives'], ['D:\\'])
 
+    def test_invalid_drive_choices_never_expand_and_partial_edits_keep_opt_outs(self):
+        from panxu.settings import merge_settings
+        s = Settings(self.tmp)
+        s.update({'checkup': {'selected_drives': ['D:\\'], 'auto_threshold': 8, 'use_ai': False}})
+        for malformed in ('C:', 1, {}, [False, 7, '']):
+            opts = {'selected_drives': malformed, 'auto_threshold': False, 'use_ai': 'true'}
+            transient = merge_settings(s.get()['checkup'], opts)
+            self.assertEqual(transient['selected_drives'], [])
+            self.assertEqual(transient['auto_threshold'], 8)
+            self.assertFalse(transient['use_ai'])
+        self.assertEqual(s.get()['checkup']['selected_drives'], ['D:\\'])
+        s.update({'checkup': {'selected_drives': 'C:'}})
+        self.assertEqual(Settings(self.tmp).get()['checkup']['selected_drives'], [])
+        s.update({'checkup': {'selected_drives': None}})
+        self.assertIsNone(Settings(self.tmp).get()['checkup']['selected_drives'])
+
     def test_merge_ignores_unknown_keys_and_persists(self):
         s = Settings(self.tmp)
         s.update({'ai': {'model': 'm1'}, 'bogus': 1})
@@ -493,67 +509,21 @@ class SettingsTest(TempDirTest):
         self.assertNotIn('bogus', again)
         self.assertEqual(again['ai']['preset'], 'deepseek')
 
-    def test_thinking_defaults_to_low_once(self):
-        with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
-            json.dump({'ai': {'thinking': 'off'}}, fh)  # written by an earlier build, where off was the default
-        s = Settings(self.tmp)
-        self.assertEqual(s.get()['ai']['thinking'], 'low')
-        s.update({'ai': {'thinking': 'off'}})  # now a real choice: kept
-        self.assertEqual(Settings(self.tmp).get()['ai']['thinking'], 'off')
-
-    def test_old_default_min_folder_size_is_lifted_once(self):
-        # the default of the build that wrote the file is lifted; a value the user picked there is kept
-        for version, old, now in ((2, 500, 0), (3, 200, 0), (3, 500, 500), (2, 200, 200), (3, 2048, 2048)):
-            with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
-                json.dump({'version': version, 'ai': {'min_dir_mb': old, 'thinking': 'off'}}, fh)
-            s = Settings(self.tmp)
-            self.assertEqual(s.get()['ai']['min_dir_mb'], now, (version, old))
-            self.assertEqual(s.get()['ai']['thinking'], 'off', 'chosen after version 2: kept')
-        s.update({'ai': {'min_dir_mb': 200}})
-        self.assertEqual(Settings(self.tmp).get()['ai']['min_dir_mb'], 200, 'a later choice is kept')
-        with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
-            json.dump({'version': 3, 'ai': {'min_dir_mb': 1024}}, fh)
-        self.assertEqual(Settings(self.tmp).get()['ai']['min_dir_mb'], 1024)
-
-    def test_old_auto_select_becomes_a_threshold(self):
-        with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
-            json.dump({'checkup': {'auto_select': 'careful'}}, fh)
-        self.assertEqual(Settings(self.tmp).get()['checkup']['auto_threshold'], 8)
-        self.assertEqual(Settings(os.path.join(self.tmp, 'fresh')).get()['checkup']['auto_threshold'], 7)
-        Settings(self.tmp).update({'checkup': {'auto_threshold': 5}})
-        self.assertEqual(Settings(self.tmp).get()['checkup']['auto_threshold'], 5, 'an existing explicit choice is kept')
-
-    def test_retired_models_are_renamed(self):
-        with open(os.path.join(self.tmp, 'settings.json'), 'w', encoding='utf-8') as fh:
-            json.dump({'ai': {'preset': 'deepseek', 'model': 'deepseek-chat'}}, fh)
-        self.assertEqual(Settings(self.tmp).get()['ai']['model'], 'deepseek-flash')
-
-    @unittest.skipUnless(os.name == 'nt', 'the 0.x key is protected with DPAPI')
-    def test_import_legacy_key(self):
-        import base64
-        from panxu import winapi
-        blob, _ = winapi.protect_secret(b'sk-legacy')
-        old = os.path.join(self.tmp, 'old', 'model_settings.json')
-        os.makedirs(os.path.dirname(old))
-        with open(old, 'w', encoding='utf-8') as fh:
-            json.dump({'provider': 'deepseek', 'model': 'deepseek-reasoner', 'base_url': 'https://api.deepseek.com',
-                       'key_dpapi': base64.b64encode(blob).decode('ascii')}, fh)
-        s = Settings(os.path.join(self.tmp, 'new'))
-        self.assertEqual(s.import_legacy_key([os.path.join(self.tmp, 'missing.json'), old]), 'deepseek')
-        self.assertEqual(s.get_secret('ai_key:deepseek'), 'sk-legacy')
-        self.assertEqual(s.get()['ai']['model'], 'deepseek-flash')
-        self.assertIsNone(s.import_legacy_key([old]), 'only when no key is configured yet')
-        self.assertFalse(s.get()['ai_check_on_start'])
-        self.assertFalse(s.get()['checkup']['use_ai'])
-        s.set_secret('ai_key:deepseek', '')
-        reopened = Settings(os.path.dirname(s.path))
-        self.assertIsNone(reopened.import_legacy_key([old]))
-        self.assertFalse(reopened.has_secret('ai_key:deepseek'))
-        existing = Settings(os.path.join(self.tmp, 'existing'))
-        existing.update({'ai': {'preset': 'local', 'base_url': 'http://127.0.0.1:8080/v1'}})
-        self.assertIsNone(existing.import_legacy_key([old]))
-        self.assertEqual(existing.get()['ai']['preset'], 'local')
-        self.assertFalse(existing.has_secret('ai_key:deepseek'))
+    def test_loading_keeps_explicit_choices_and_does_not_probe_credentials_or_rewrite_files(self):
+        path = os.path.join(self.tmp, 'settings.json')
+        for minimum in (200, 500):
+            ai = {'model': 'deepseek-chat', 'thinking': 'off', 'min_dir_mb': minimum,
+                  'base_url': 'https://models.invalid/v1'}
+            with open(path, 'w', encoding='utf-8') as fh:
+                json.dump({'ai': ai, 'checkup': {'use_ai': False, 'auto_threshold': 8}}, fh)
+            with patch.object(Settings, '_read', wraps=Settings._read) as read, \
+                    patch.object(Settings, '_write', side_effect=AssertionError):
+                loaded = Settings(self.tmp).get()
+                read.assert_called_once_with(path)
+            self.assertEqual({k: loaded['ai'][k] for k in ai}, ai)
+            self.assertFalse(loaded['ai']['send_file_content'])
+            self.assertFalse(loaded['checkup']['use_ai'])
+            self.assertEqual(loaded['checkup']['auto_threshold'], 8)
 
     def test_failed_writes_do_not_change_active_credentials_or_settings(self):
         s = Settings(self.tmp)
@@ -576,19 +546,19 @@ class SettingsTest(TempDirTest):
         s.set_secret('ai_key:deepseek', '')
         self.assertFalse(s.has_secret('ai_key:deepseek'))
 
-    def test_existing_custom_endpoint_keeps_its_encrypted_key_only_at_that_address(self):
+    def test_changing_address_never_rebinds_an_existing_key(self):
         s = Settings(self.tmp)
-        url = 'https://configured.invalid/v1'
-        s.set_secret('ai_key:deepseek', 'example')
-        s._write(s.path, {'version': 4, 'ai': {'preset': 'deepseek', 'base_url': url}})
+        s.set_secret('ai_key:deepseek', 'official')
         previous = Settings._read(s.secret_path)
-        upgraded = Settings(self.tmp)
-        self.assertEqual(upgraded.get_secret('ai_key:deepseek'), 'example')
-        self.assertEqual(list(Settings._read(s.secret_path).values()), list(previous.values()))
-        upgraded.update({'ai': {'base_url': 'https://api.deepseek.com'}})
-        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), '')
-        upgraded.update({'ai': {'base_url': url}})
-        self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), 'example')
+        s.update({'ai': {'base_url': 'https://configured.invalid/v1'}})
+        custom = Settings(self.tmp)
+        self.assertEqual(custom.get_secret('ai_key:deepseek'), '')
+        self.assertEqual(Settings._read(s.secret_path), previous)
+        custom.set_secret('ai_key:deepseek', 'custom')
+        for base, expected in (('https://api.deepseek.com', 'official'), ('https://configured.invalid:8443/v1', ''),
+                               ('https://configured.invalid/v2', ''), ('https://configured.invalid/v1', 'custom')):
+            custom.update({'ai': {'base_url': base}})
+            self.assertEqual(Settings(self.tmp).get_secret('ai_key:deepseek'), expected)
 
 
 class CrashReportTest(TempDirTest):

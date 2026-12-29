@@ -31,7 +31,7 @@ class PreviewTests(unittest.TestCase):
         self.policy.reason.return_value = None
         self.server = SimpleNamespace(local_preview_drive=Mock(return_value=True), policy=lambda: self.policy,
                                       _other_account_file=Mock(return_value=False),
-                                      settings=Mock(get=Mock(return_value={'duplicates': {'thumbnails': True}})))
+                                      settings=Mock(get=Mock(return_value={'duplicates': {'preview_mode': 'images'}})))
         self.codec = Mock(return_value={'kind': 'image', 'data': 'bounded'})
 
     def pair(self, ext='png', data=None, *, filename='copy'):
@@ -186,10 +186,10 @@ class PreviewTests(unittest.TestCase):
         opts = self.server.settings.get.return_value['duplicates']
         with self.assertRaises(UserError):
             self.read()
-        opts['list_excerpts'] = True
+        opts['preview_mode'] = 'rich'
         self.assertEqual(self.read()['text'], 'A' * 240)
         self.assertEqual(self.read(detail=True)['text'], 'A' * 1500)
-        opts['thumbnails'] = False
+        opts['preview_mode'] = 'manual'
         with self.assertRaises(UserError):
             self.read()
         with self.assertRaises(UserError):
@@ -202,7 +202,7 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(UserError):
             self.read()
         self.assertEqual(self.read(detail=True)['text'], '一段文字\n这 <不是> 标记')
-        self.server.settings.get.return_value['duplicates']['list_excerpts'] = True
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
         self.assertEqual(self.read()['label'], '文档摘录')
         self.pair('pptx', sandbox.pptx(['第一页', '第二页', '第三页', '第四页', '第五页']))
         slide = self.read(detail=True)
@@ -244,8 +244,176 @@ class PreviewTests(unittest.TestCase):
             with self.assertRaises(UserError):
                 self.read(detail=True)
 
+    def test_indexed_zip_and_text_use_only_a_bounded_snapshot(self):
+        from panxu.duplicate_index import DuplicateIndex
+        for ext in ('zip', 'txt'):
+            with self.subTest(ext=ext):
+                data = b'a' * (p.MB + 180)
+                if ext == 'zip':
+                    data = sandbox._zip_bytes({'now.bin': data, '第二份.txt': b'sample'})
+                self.pair(ext, data)
+                index = self.server.dup_index = DuplicateIndex(self.root, allow_disk=False)
+                memo = index.begin([str(self.root)], 1, True, [str(self.root)])
+                duplicates.find_duplicates([str(self.root)], min_size=1, memo=memo)
+                self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
+                # Stand in for a file beyond the full preview budget without allocating one.
+                with patch.object(p, 'SOURCE_LIMIT', 256 * 1024):
+                    with patch.object(p, '_archive', wraps=p._archive) as listing:
+                        result = self.read(detail=True)
+                    if ext == 'zip':
+                        self.assertEqual([row['name'] for row in result['entries']], ['now.bin', '第二份.txt'])
+                        self.assertLess(len(listing.call_args.args[0]), 1024)
+                    else:
+                        self.assertEqual(result['text'], 'a' * 3000)
+                    with patch.object(p.winapi, 'file_revision', return_value=None), self.assertRaises(UserError):
+                        self.read(detail=True)
+                    original = self.path.stat()
+                    time.sleep(.02)
+                    with self.path.open('r+b') as file:
+                        file.seek(80000)
+                        file.write(b'!')
+                    os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    with self.assertRaisesRegex(UserError, '重新查重'):
+                        self.read(detail=True)
+                    index.clear()
+                    with self.assertRaises(UserError):
+                        self.read(index=1)
+
+    def test_zip_families_and_svg_are_passive_and_never_execute_markup(self):
+        data = sandbox._zip_bytes({'<title>.txt': b'data'})
+        for ext in ('jar', 'epub', 'cbz', 'apk', 'whl', '3mf'):
+            self.pair(ext, data)
+            with self.assertRaises(UserError):
+                self.read()
+            self.assertEqual(self.read(detail=True)['entries'][0]['name'], '<title>.txt')
+        self.pair('svg', b'<svg xmlns="urn:example"><script>alert(1)</script></svg>')
+        with self.assertRaises(UserError):
+            self.read()
+        result = self.read(detail=True)
+        self.assertEqual((result['kind'], result['label']), ('text', 'SVG 源码'))
+        self.assertFalse(self.codec.called)
+        for ext in ('sh', 'ps1', 'dart', 'mjs', 'diff', 'hlsl', 'lua'):
+            self.pair(ext, b'// example')
+            self.assertEqual(self.read(detail=True)['text'], '// example')
+        self.pair('json', b'{}', filename='api_key')
+        with self.assertRaises(UserError):
+            self.read(detail=True)
+
+    def test_media_headers_are_bounded_and_cover_art_is_reencoded_only(self):
+        from panxu.preview_media import metadata
+        def box(tag, raw):
+            return struct.pack('>I4s', len(raw) + 8, tag) + raw
+        def meta(tag, raw):
+            return struct.pack('>4sIH', tag, len(raw), 0) + raw
+        header = b'\0' * 12 + struct.pack('>II', 100, 7130) + b'\0' * 12
+        track = b'\0' * 40 + struct.pack('>II', 0, 65536) + b'\0' * 28 + struct.pack('>II', 1920 << 16, 1080 << 16)
+        movie = (box(b'ftyp', b'isom') + box(b'mdat', b'\0' * 500000) +
+                 box(b'moov', box(b'mvhd', header) + box(b'trak', box(b'tkhd', track))))
+        class Meter(io.BytesIO):
+            total = 0
+            def read(self, n=-1):
+                self.total += n
+                return super().read(n)
+        stream = Meter(movie)
+        info, art = metadata(stream, len(movie), 'mp4')
+        self.assertIsNone(art)
+        self.assertLess(stream.total, 256)
+        self.assertEqual((info['title'], info['text']), ('1:11', '1080 × 1920'))
+        self.pair('mov', movie)
+        with self.assertRaises(UserError):
+            self.read()
+        self.assertEqual(self.read(detail=True)['kind'], 'media')
+        payload = (meta(b'TIT2', b'\3<title>\xe2\x80\xae') + meta(b'TPE1', b'\3Artist')
+                   + meta(b'APIC', b'\0image/png\0\3\0' + png()))
+        size = bytes((len(payload) >> n) & 127 for n in (21, 14, 7, 0))
+        self.pair('mp3', b'ID3\3\0\0' + size + payload)
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
+        result = self.read()
+        self.assertEqual((result['title'], result['text'], result['data']), ('<title>', 'Artist', 'bounded'))
+        self.codec.assert_called_once_with(png(), False)
+        self.codec.side_effect = RuntimeError('private')
+        self.assertNotIn('data', self.read(detail=True))
+        raw = b'fLaC\x80\0\0"\0' + b'\0' * 9 + struct.pack('>Q', (48000 << 44) | (1 << 41) | (23 << 36) | 96000)
+        self.pair('flac', raw + b'\0' * 16)
+        info = self.read()
+        self.assertEqual((info['title'], info['text']), ('0:02', '48 kHz · 24 位\n2 声道'))
+
+    def test_malformed_media_is_not_played_or_forwarded(self):
+        for ext, raw in [('mov', b'\0\0\0\1moov'), ('m4a', b'\0\0\0\7mdat'),
+                         ('flac', b'fLaC' + b'\xff' * 600), ('mp3', b'ID3\3\0\0\xff\xff\xff\xff')]:
+            self.pair(ext, raw)
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+        self.assertFalse(self.codec.called)
+
+    def test_ico_uses_the_largest_valid_frame_without_passing_other_entries(self):
+        sizes = (16, 256, 32)
+        rows, images = [], b''
+        for edge in sizes:
+            image = icons.encode_png(edge, edge, b'\x33\x88\xcc\xff' * edge * edge)
+            rows.append(struct.pack('<4B2H2I', edge % 256, edge % 256, 0, 0, 1, 32, len(image),
+                                    6 + 16 * len(sizes) + len(images)))
+            images += image
+        self.pair('ico', b'\0\0\1\0\3\0' + b''.join(rows) + images)
+        self.read()
+        single = self.codec.call_args.args[0]
+        self.assertEqual(struct.unpack_from('<H', single, 4)[0], 1)
+        self.assertEqual(struct.unpack_from('>II', single, 22 + 16), (256, 256))
+        self.assertEqual(single.count(b'IHDR'), 1)
+        if os.name == 'nt':
+            result = p.preview(self.server, **self.args)
+            self.assertEqual(result['width'], 256)
+
+    def test_gif_only_first_frame_reaches_the_native_decoder(self):
+        header = b'GIF89a\1\0\1\0\x80\0\0\0\0\0\xff\xff\xff'
+        frame = b',\0\0\0\0\1\0\1\0\0\2\2\x44\1\0'
+        note = b'!\xfe' + (b'\xff' + b'x' * 255) * 34400 + b'\0'
+        self.pair('gif', header + note + frame * 5 + b';')
+        self.assertEqual(self.read()['kind'], 'image')
+        self.codec.assert_called_once_with(header + frame + b';', False)
+        for broken in [header + frame[:-2], header + b'!', header + frame.replace(b'\1\0\1\0', b'\xff' * 4)]:
+            self.pair('gif', broken)
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+        self.assertEqual(self.codec.call_count, 1)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows PDF renderer')
+    def test_pdf_first_page_isolated_renderer_and_validated_shared_cache(self):
+        data = sandbox._sample_invoice(2 * p.MB + 555)
+        self.assertEqual(len(data), 2 * p.MB + 555)
+        self.pair('pdf', data)
+        self.server.preview_cache = cache = p.PreviewCache()
+        with self.assertRaises(UserError):
+            self.read()
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
+        with self.assertRaises(UserError):
+            self.read(detail=True, warm=True)
+        with patch.object(p, 'first_page', wraps=p.first_page) as render:
+            small = self.read()
+            large = self.read(detail=True)
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual((small['height'], large['height'], large['pages']), (192, 1200, 1))
+        for view in (small, large):
+            self.assertEqual(view['kind'], 'image')
+            self.assertNotIn('thumb', view)
+            self.assertTrue(view['data'].startswith('data:image/png;base64,'))
+        self.assertGreater(cache.size, len(small['data']) + len(large['data']))
+        self.path.write_bytes(b'changed')
+        with self.assertRaises(UserError):
+            self.read(detail=True)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows PDF renderer')
+    def test_pdf_worker_failure_timeout_and_corrupt_reply_are_safe(self):
+        import subprocess
+        self.pair('pdf', sandbox._sample_invoice(4096))
+        for cause in [subprocess.TimeoutExpired('private', 8), OSError('private'),
+                      subprocess.CompletedProcess([], 0, stdout=b'private')]:
+            with patch('panxu.pdf_preview.subprocess.run', side_effect=[cause]), self.assertRaises(UserError) as ctx:
+                self.read(detail=True)
+            self.assertNotIn('private', str(ctx.exception))
+
     def test_larger_raster_uses_the_list_but_never_prefetches_big_source(self):
-        self.pair('png', png() + b'\0' * (9 * p.MB))
+        self.pair('png', png() + b'\0' * (p.PREFETCH_LIMIT + 1))
         self.assertEqual(self.read()['kind'], 'image')
         with self.assertRaises(UserError):
             self.read(detail=True, warm=True)
@@ -256,15 +424,14 @@ class PreviewTests(unittest.TestCase):
 
     def test_preview_switch_large_files_invalid_signatures_and_limits(self):
         self.pair()
-        self.server.settings.get.return_value['duplicates']['thumbnails'] = False
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'manual'
         with self.assertRaises(UserError):
             self.read()
         self.read(detail=True)
-        self.server.settings.get.return_value['duplicates']['thumbnails'] = True
-        self.g['size'] = p.THUMB_LIMIT + 1
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'images'
+        self.g['size'] = p.SOURCE_LIMIT + 1
         with self.assertRaisesRegex(UserError, '点开'):
             self.read()
-        self.g['size'] = p.DETAIL_LIMIT + 1
         with self.assertRaisesRegex(UserError, '上限'):
             self.read(detail=True)
         for ext in ('svg', 'exe', 'db', 'mp4', 'jpg', 'bmp', 'pdf', 'gif', 'webp'):
@@ -314,7 +481,7 @@ class PreviewTests(unittest.TestCase):
         p.preview(self.server, **self.args)
         saved = p._SCRATCH
         self.assertGreaterEqual(len(saved), 9 * p.MB)
-        self.assertLessEqual(len(saved), 24 * p.MB)
+        self.assertLessEqual(len(saved), p.SCRATCH_LIMIT)
         self.assertFalse(any(saved[i] for i in (*range(16), *range(9 * p.MB - 24, 9 * p.MB))))
         p.preview(self.server, **self.args, detail=True)
         self.assertIs(saved, p._SCRATCH)
@@ -324,7 +491,7 @@ class PreviewTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows WIC')
     def test_real_windows_raster_size_metadata_and_decoder_failure(self):
         self.pair()
-        for detail, width in ((False, 144), (True, 250)):
+        for detail, width in ((False, 192), (True, 250)):
             view = p.preview(self.server, **self.args, detail=detail)
             self.assertEqual((view['width'], view['height']), (250, 150))
             self.assertTrue(view['data'].startswith('data:image/png;base64,'))
