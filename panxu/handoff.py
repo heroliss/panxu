@@ -15,7 +15,7 @@ import time
 import uuid
 
 from . import __version__, file_review, fsops, paths
-from .scanner import Node, SpaceScan
+from .scanner import ISSUE_SAMPLES, Node, SpaceScan
 
 MAX_BYTES = 256 * 1024 ** 2
 TTL = 600
@@ -41,6 +41,8 @@ def scan_data(scan):
     if scan is None or not scan.complete:
         return None
     return {**{k: getattr(scan, k) for k in ('multiple', 'roots', 'root_path', 'top_files', 'exts', 'stats', 'finished_at')},
+            # Only carry IDs of existing folder nodes, not the names of unread files.
+            'read_folders': {k: [n.id for n, _ in v] for k, v in scan._read_samples.items()},
             # Keep explicit child lists: removed directories remain in nodes for stable IDs.
             'nodes': [[*[getattr(n, k) for k in VALUES], n.parent.id if n.parent else None,
                        [c.id for c in n.children or ()]] for n in scan.nodes]}
@@ -68,6 +70,10 @@ def restore_scan(data, backend):
     scan.root = scan.nodes[0]
     for k in ('top_files', 'exts', 'stats', 'finished_at'):
         setattr(scan, k, data[k])
+    for reason, ids in data.get('read_folders', {}).items():
+        if reason not in scan.stats['read_issues'] or len(ids) > ISSUE_SAMPLES:
+            raise ValueError('invalid space issue references')
+        scan._read_samples[reason] = [(scan.node(i), None) for i in ids]
     from .checkup import space_skip
     scan.skip = space_skip(backend.env, backend.policy(), backend.app_dirs)
     scan.complete = True

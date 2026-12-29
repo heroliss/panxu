@@ -211,6 +211,51 @@ class ScannerAllocationTest(TempDirTest):
         self.assertTrue(cancel.is_set())
         self.assertFalse(scan.complete)
 
+    def test_top_file_uses_scanned_size_even_if_live_size_has_changed(self):
+        scan, _ = self.build()
+        scan.remove_path(os.path.join(scan.root_path, 'top.iso'), 100000, 1, logical_size=120000)
+        self.assertEqual((scan.root.size, scan.root.logical_size, scan.root.files), (2016, 12000, 2))
+        self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2016)
+        self.assertNotIn('.iso', scan.exts)
+        self.assertNotIn('types_stale', scan.stats)
+
+    def test_post_scan_file_cannot_shrink_siblings_or_invent_negative_direct_files(self):
+        scan, _ = self.build()
+        scan.remove_path(os.path.join(scan.root_path, 'added.iso'), 100, 1, logical_size=100)
+        scan.remove_path(os.path.join(scan.root_path, 'sparse', 'added.txt'), 100000, 1)
+        self.assertEqual((scan.root.size, scan.root.logical_size, scan.root.files), (2316, 12300, 3))
+        self.assertTrue(scan.stats['needs_rescan'])
+        self.assertEqual(sum(t['size'] for t in scan.treemap(scan.root, lambda n: '')['children']), 2316)
+        self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2316)
+
+    def test_overlapping_batch_deducts_each_item_once_and_refreshes_types(self):
+        scan, _ = self.build()
+        keep = os.path.join(scan.root_path, 'solid', 'medium.mp4')
+        folder = os.path.join(scan.root_path, 'sparse')
+        other = os.path.join(scan.root_path, 'top.iso')
+        scan.remove_paths([os.path.join(folder, 'huge.bin'), other, folder, other])
+        self.assertEqual((scan.root.size, scan.root.logical_size, scan.root.files), (2000, 2000, 1))
+        self.assertEqual(scan.stats['revision'], 1)
+        self.assertEqual([f['path'] for f in scan.top_files], [keep])
+        self.assertEqual(scan.exts, {'.mp4': [1, 2000]})
+        self.assertEqual([c.name for c in scan.root.children], ['solid'])
+
+    def test_partial_folder_breakdown_stays_labeled_until_rescan(self):
+        scan, _ = self.build(top_limit=1)
+        scan.remove_paths([os.path.join(scan.root_path, 'sparse')])
+        self.assertEqual(scan.root.size, 2300)
+        self.assertTrue(scan.stats['types_stale'])
+        self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2316)
+
+    def test_large_batch_uses_one_parent_lookup_per_folder(self):
+        names = [self.make(f'same/sub/{i}.txt', 10) for i in range(140)]
+        scan = scanner.SpaceScan(os.path.join(self.tmp, 'same')).run()
+        with mock.patch.object(scan, 'find', wraps=scan.find) as find:
+            scan.remove_paths(names[:-2])
+        self.assertEqual(find.call_count, 1)
+        self.assertEqual((scan.root.size, scan.root.files, scan.root.dirs), (20, 2, 1))
+        self.assertEqual(scan.exts, {'.txt': [2, 20]})
+
     def test_remove_directory_updates_both_ancestor_totals(self):
         scan, _ = self.build()
         scan.remove_path(os.path.join(scan.root_path, 'sparse'), 0, 0)

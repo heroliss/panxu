@@ -347,6 +347,11 @@
         locationBar()));
       return;
     }
+    if (stats?.needs_rescan || stats?.estimated_change) {
+      const note = stats.needs_rescan ? '部分文件与之前的扫描不一致，无法核实的占用保留上次统计。'
+        : '部分小文件按移走时的大小估算，统计可能与实际有差异。';
+      container.appendChild(PX.notice(note + '可在上方选取磁盘或文件夹重新扫描。', 'info'));
+    }
     if (stats && stats.denied) {
       container.appendChild(PX.notice(PX.spaceReadNote(stats, PX.state.init.admin), 'info',
         h('button.btn.small', { type: 'button', onclick: (e) => PX.spaceChart.showIssues(state.result, e.currentTarget) }, '查看未读位置')));
@@ -663,11 +668,18 @@
   // ---------------- file types view
   async function loadTypes() {
     if (state.types) return;
-    try { state.types = await PX.api.call('space_types'); } catch (e) { PX.fail(e); }
+    const result = state.result;
+    try {
+      const rows = await PX.api.call('space_types');
+      if (state.result !== result) return;
+      state.types = rows;
+    } catch (e) { if (state.result === result) PX.fail(e); }
     rerender();
   }
   function drawTypes(container) {
     if (!state.types) { container.appendChild(PX.progressBar(null)); return; }
+    if (state.result.stats.types_stale) container.appendChild(PX.notice(
+      '部分文件夹已移走，无法逐一还原各类型的占用变化。这里保留上次完整的类型统计，重新扫描可更新。', 'info'));
     const total = state.types.reduce((s, t) => s + t.bytes, 0) || 1;
     container.appendChild(h('div.small.muted', { style: { marginBottom: '10px' } }, '点击任意类型，可直接查看该类型下最大的文件。'));
     const head = (id, cls) => PX.sortHead(TYPE_SORT, state.typeSort, id, (s) => { state.typeSort = s; rerender(true); }, cls);
@@ -875,10 +887,12 @@
           state.ai.result = null;
         } else {
           const changedScan = !state.result || found.scanned_at !== state.result.scanned_at;
+          if (changedScan || found.stats.revision !== state.result.stats.revision) state.types = null;
           state.result = found;
           state.target = found.root.path;
           state.status = 'done';
-          if (changedScan) { state.types = null; state.view = 'dirs'; }
+          if (changedScan) state.view = 'dirs';
+          if (state.view === 'types' && !state.types) loadTypes();
           const suggestions = await PX.api.call('ai_results');
           if (root !== container || ticket !== openSeq || state.result !== found) return;
           state.ai.result = suggestions.length ? { ...(changedScan ? { requests: 0, errors: [] } : state.ai.result || { requests: 0, errors: [] }), suggestions } : null;

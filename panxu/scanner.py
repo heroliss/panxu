@@ -479,35 +479,124 @@ class SpaceScan:
         return top, count
 
     def remove_path(self, path: str, removed_bytes: int, removed_files: int, logical_size: int | None = None):
-        """Reflect a deletion in the tree without rescanning.
+        self.remove_paths([path], {path: (removed_bytes, logical_size, removed_files)})
 
-        Callers retain a file's logical size before deleting it. Legacy callers
-        can omit it for ordinary files; large files also retain it in the scan.
-        """
-        node = self.find(path)
-        target_parent = None
-        removed_dirs = 0
-        if node is not None and node is not self.root:
-            target_parent = node.parent
-            target_parent.children = tuple(c for c in target_parent.children or () if c is not node) or None
-            removed_bytes, removed_files = node.size, node.files
-            removed_dirs = 1 + node.dirs
-            logical_size = node.logical_size
-        else:
-            target_parent = self.find(os.path.dirname(path.rstrip('\\/')))
-        k = paths.key(path)
-        if logical_size is None:
-            logical_size = next((f['logical_size'] for f in self.top_files if paths.key(f['path']) == k), removed_bytes)
-        n = target_parent
-        while n is not None:
-            n.size = max(0, n.size - removed_bytes)
-            n.logical_size = max(0, n.logical_size - logical_size)
-            n.files = max(0, n.files - removed_files)
-            n.dirs = max(0, n.dirs - removed_dirs)
-            if n.children:
-                n.children = tuple(sorted(n.children, key=lambda c: c.size, reverse=True))
-            n = n.parent
-        if self.stats:
-            self.stats.update(bytes=self.root.size, logical_bytes=self.root.logical_size, files=self.root.files,
-                              dirs=max(1, self.stats.get('dirs', len(self.nodes)) - removed_dirs))
-        self.top_files = [f for f in self.top_files if not paths.is_within(f['path'], path)]
+    def remove_paths(self, removed: list[str], measured: dict | None = None):
+        """Update a batch once. Never charge a changed file to its siblings or subfolders."""
+        by_key = {paths.key(p): p for p in removed}
+        gone = set(by_key)
+        parents = {}
+        volume_roots = {paths.key(n.name) for n in self.root.children or ()} if self.multiple else set()
+        for key, path in by_key.items():
+            if key in volume_roots:
+                parents.setdefault('', ('', {}))[1][key] = path
+                continue
+            parent = os.path.dirname(path.rstrip('\\/'))
+            if not parent or paths.within_any(parent, gone):
+                continue  # A removed ancestor already accounts for this subtree.
+            parents.setdefault(paths.key(parent), (parent, {}))[1][key] = path
+        if not parents:
+            return
+
+        # Only the largest files are individually indexed. Reserve their scanned
+        # bytes before trying to account for files outside that bounded list.
+        indexed, reserved, keep = {}, {}, []
+        changes = {}
+
+        def type_change(path, size):
+            slot = changes.setdefault(os.path.splitext(path)[1].lower(), [0, 0])
+            slot[0] += 1
+            slot[1] += size
+
+        for f in self.top_files:
+            key = paths.key(f['path'])
+            indexed[key] = f
+            folder = paths.key(os.path.dirname(f['path']))
+            used, logical, count = reserved.get(folder, (0, 0, 0))
+            reserved[folder] = used + f['size'], logical + f['logical_size'], count + 1
+            if paths.key_within_any(key, gone):
+                type_change(f['path'], f['size'])
+            else:
+                keep.append(f)
+
+        touched = set()
+        removed_dirs = removed_count = 0
+        for parent, targets in parents.values():
+            node = self.find(parent) if parent else self.root
+            if node is None:
+                continue
+            children = node.children or ()
+            known, lengths, indexed_count = reserved.get(paths.key(parent), (0, 0, 0))
+            own, logical, count = node.size - known, node.logical_size - lengths, node.files - indexed_count
+            used_drop = logical_drop = file_drop = dir_drop = 0
+            remaining = []
+            for child in children:
+                own -= child.size
+                logical -= child.logical_size
+                count -= child.files
+                if targets.pop(paths.key(os.path.join(parent, child.name)), None) is None:
+                    remaining.append(child)
+                else:
+                    used_drop += child.size
+                    logical_drop += child.logical_size
+                    file_drop += child.files
+                    dir_drop += 1 + child.dirs
+            if dir_drop:
+                node.children = tuple(remaining) or None
+            for key, path in targets.items():
+                if key in indexed:
+                    row = indexed[key]
+                    used_drop += row['size']
+                    logical_drop += row['logical_size']
+                    file_drop += 1
+                    continue
+                # The live listing can include files created after the scan.
+                # Use measured sizes only if they fit the unindexed direct files.
+                used, length, n = (measured or {}).get(path, (0, None, 0))
+                length = used if length is None else length
+                if (n != 1 or count <= 0 or not 0 <= used <= own or not 0 <= length <= logical
+                        or (count == 1 and (used, length) != (own, logical))):
+                    self.stats['needs_rescan'] = True
+                    continue
+                own -= used
+                logical -= length
+                count -= 1
+                used_drop += used
+                logical_drop += length
+                file_drop += 1
+                type_change(path, used)
+                self.stats['estimated_change'] = True
+            removed_count += file_drop
+            removed_dirs += dir_drop
+            while node is not None:
+                node.size -= used_drop
+                node.logical_size -= logical_drop
+                node.files -= file_drop
+                node.dirs -= dir_drop
+                touched.add(node)
+                node = node.parent
+        if not touched:
+            return
+        self.top_files = keep
+        for node in touched:
+            if node.children:
+                node.children = tuple(sorted(node.children, key=lambda c: c.size, reverse=True))
+
+        # Per-extension totals have no per-folder index. If a subtree was only
+        # partly indexed, keep the last consistent breakdown and label it.
+        if not self.stats.get('types_stale'):
+            if (sum(n for n, _ in changes.values()) != removed_count
+                    or any(ext not in self.exts or n > self.exts[ext][0] or size > self.exts[ext][1]
+                           or (n == self.exts[ext][0] and size != self.exts[ext][1])
+                           for ext, (n, size) in changes.items())):
+                self.stats['types_stale'] = True
+            else:
+                for ext, (n, size) in changes.items():
+                    slot = self.exts[ext]
+                    slot[0] -= n
+                    slot[1] -= size
+                    if not slot[0]:
+                        del self.exts[ext]
+        self.stats.update(bytes=self.root.size, logical_bytes=self.root.logical_size, files=self.root.files,
+                          dirs=max(1, self.stats.get('dirs', len(self.nodes)) - removed_dirs),
+                          revision=self.stats.get('revision', 0) + 1)

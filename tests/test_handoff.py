@@ -53,6 +53,9 @@ class HandoffTest(TempDirTest):
         victim = next(n for n in scan.nodes if n.parent and n.children)
         gone_path = scan.path_of(victim)
         scan.remove_path(gone_path, victim.size, victim.files, victim.logical_size)
+        scan.stats['read_issues'] = {'denied': 1}
+        scan._read_samples = {'denied': [(scan.nodes[1], 'sensitive-file-name.docx')]}
+        self.assertNotIn('sensitive-file-name', json.dumps(handoff.scan_data(scan)))
         self.b.ai_results = {2: {'reason': 'kept'}}
         self.b.dup_ai = {'a': {'rank': 'keep'}}
         self.b.large_ai = {'a': {'verdict': 'archive'}}
@@ -72,6 +75,9 @@ class HandoffTest(TempDirTest):
         self.assertEqual(replacement.resume['selection'], self.b.restart_ui['selection'])
         self.assertIsNone(replacement.scan.find(gone_path), 'removed children must not come back')
         self.assertEqual(len(replacement.scan.nodes), len(scan.nodes))
+        sample = replacement.m_space_issues(scan.finished_at)['items'][0]
+        self.assertEqual(sample['path'], scan.path_of(scan.nodes[1]))
+        self.assertFalse(sample['entry'])
         for expected, actual in zip(scan.nodes, replacement.scan.nodes):
             self.assertEqual((actual.id, actual.size, replacement.scan.path_of(actual)),
                              (expected.id, expected.size, scan.path_of(expected)))

@@ -221,11 +221,11 @@
       }
       content.appendChild(h('p', advice));
       content.appendChild(h('div.muted.small', { role: 'status' },
-        rows.length < db.counts[code] ? `共 ${fmt.count(db.counts[code])} 处，仅保留 ${rows.length} 个位置示例。`
+        !rows.length ? '未保留位置示例，可重新扫描查看。' : rows.length < db.counts[code] ? `共 ${fmt.count(db.counts[code])} 处，仅保留 ${rows.length} 个位置示例。`
           : `共 ${fmt.count(rows.length)} 处，已列出全部位置。`));
       if (rows.length) content.appendChild(PX.reviewList(rows, (r) => h('div.row',
         h('div.confirm-item', h('div.mono-path', PX.displayPath(r.path)),
-          h('div.small.muted', r.entry ? '读取这一项时出错' : '无法完整列出此文件夹')),
+          h('div.small.muted', r.entry ? '读取这一项时出错' : '该文件夹中有内容未能完整读取')),
         PX.copyPathButton(r.path, '复制路径', 'button.btn.small'))));
     }
     for (const [code, n] of groups) {

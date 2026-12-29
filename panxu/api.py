@@ -232,12 +232,7 @@ class Backend:
         if not removed:
             return
         if self.scan is not None and self.scan.complete:
-            for p in removed:
-                try:
-                    used, logical, count = (measured or {}).get(p, (0, None, 0))
-                    self.scan.remove_path(p, used, count, logical)
-                except (ValueError, KeyError):
-                    pass
+            self.scan.remove_paths(removed, measured)
         gone = {paths.key(p) for p in removed}
 
         def alive(path):
