@@ -855,6 +855,7 @@
       const path = group?.files[index]?.path;
       if (!path || scan_id !== duplicateResult.stats.scan_id) throw Error('请重新打开本组。');
       if (warm) return { prepared: true };
+      if (/\.mov$/i.test(path)) return { kind: 'media', label: 'MOV 影片信息', title: '2:16', text: '3840 × 2160' };
       if (path.endsWith('.wav')) return { kind: 'wave', seconds: 41, channels: 2, rate: 44100, bits: 16,
         peaks: Array.from({ length: 96 }, (_, i) => Math.round(15 + 76 * Math.abs(Math.sin(0.19 * i) * Math.cos(i * 0.64)))) };
       if (path.endsWith('.md')) return { kind: 'text', truncated: true,

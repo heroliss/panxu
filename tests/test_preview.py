@@ -379,7 +379,6 @@ class PreviewTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'nt', 'Windows PDF renderer')
     def test_pdf_first_page_isolated_renderer_and_validated_shared_cache(self):
-        from panxu import pdf_preview
         data = sandbox._sample_invoice(2 * p.MB + 555)
         self.assertEqual(len(data), 2 * p.MB + 555)
         self.pair('pdf', data)
@@ -389,7 +388,7 @@ class PreviewTests(unittest.TestCase):
         self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
         with self.assertRaises(UserError):
             self.read(detail=True, warm=True)
-        with patch.object(pdf_preview, 'first_page', wraps=pdf_preview.first_page) as render:
+        with patch.object(p, 'first_page', wraps=p.first_page) as render:
             small = self.read()
             large = self.read(detail=True)
         self.assertEqual(render.call_count, 1)

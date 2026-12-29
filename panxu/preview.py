@@ -16,6 +16,7 @@ import time
 from . import fsops, winapi
 from .duplicates import EDGE
 from .jobs import UserError
+from .pdf_preview import MAX_INPUT as PDF_LIMIT, first_page
 from .preview_media import MEDIA, metadata
 from .preview_formats import (BIDI as _BIDI, LISTING, OFFICE, archive as _archive,
                               directory_snapshot, first_gif_frame, largest_icon, waveform)
@@ -33,7 +34,7 @@ TEXT = frozenset(('txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml y
 FORMATS = {**dict.fromkeys(IMAGE, 'image'), **dict.fromkeys(TEXT, 'text'), **dict.fromkeys(LISTING, 'listing'),
            **dict.fromkeys(OFFICE, 'office'), **dict.fromkeys(MEDIA, 'media'), 'wav': 'wave', 'pdf': 'pdf', 'svg': 'source'}
 # Long text and classic ZIP directories can use the scanner's validated full digest for a short read.
-LIMITS = {'text': 4096, 'listing': 4096, 'media': 8 * 1024 * 1024, 'pdf': 32, 'source': 8}
+LIMITS = {'text': 4096, 'listing': 4096, 'media': 8 * 1024 * 1024, 'pdf': PDF_LIMIT // MB, 'source': 8}
 _UNAVAILABLE = '这份文件受保护、已排除或不在本地，未读取内容。'
 _CHANGED = '文件或查重结果已变化，请重新扫描后查看。'
 _UNSUPPORTED = '无法生成预览。文件可能损坏，或本机缺少对应的图像解码器。'
@@ -44,6 +45,16 @@ _DECODER = threading.Lock()
 _PDF = threading.Lock()
 _SCRATCH = None  # Reused only under _DECODER, cleared before releasing the lock.
 _DECODED_PIXELS = 0
+
+
+def _limit_mb(ext, kind):
+    return 32 if ext == 'gif' else LIMITS.get(kind, SOURCE_LIMIT // MB)
+
+
+def client_policy():
+    """The bundled list, viewer and native reader all use exactly the same limits and extensions."""
+    return {'types': {ext: (kind, _limit_mb(ext, kind)) for ext, kind in FORMATS.items()},
+            'prefetch': PREFETCH_LIMIT, 'privateName': _PRIVATE_NAME.pattern}
 
 
 class PreviewCache:
@@ -349,7 +360,7 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
             raise UserError('此类型不自动读取内容。')
     if warm and (not detail or kind == 'pdf' or group['size'] > PREFETCH_LIMIT):
         raise UserError('不预取这份文件。')
-    limit_mb = 32 if ext == 'gif' else LIMITS.get(kind, SOURCE_LIMIT // MB)
+    limit_mb = _limit_mb(ext, kind)
     if not 0 < group['size'] <= limit_mb * MB:
         raise UserError('文件超过预览上限，可点开核对详细信息。')
     if (item.get('account') or item.get('blocked') or path.startswith(('\\\\', '//')) or _PRIVATE_NAME.search(name)
@@ -379,7 +390,6 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
         elif kind in ('listing', 'office'):
             result_row = _archive(data, ext)
         elif kind == 'pdf':
-            from .pdf_preview import first_page
             result_row = first_page(data)
         elif kind == 'media':
             result_row = _media(data, ext, decode)

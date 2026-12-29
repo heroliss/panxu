@@ -436,7 +436,7 @@
   function previewModeControl() {
     const mode = dup.pendingPreview || previewMode();
     return h('label.small.dup-thumbnail-toggle',
-      { title: '可包含文档摘录、ZIP 目录和 WAV 波形。只在内存中缓存。选“仅手动”可停止自动加载并清空缓存。' },
+      { title: '“图片和其他内容”还显示 PDF 首页、文档摘录、压缩包目录、音视频信息和封面。只在本机内存中缓存。选“仅手动”可停止自动加载并清空缓存。' },
       '列表预览', h('select', { 'aria-label': '列表预览', disabled: !!dup.pendingPreview,
         onchange: async event => {
           const choice = event.currentTarget.value;

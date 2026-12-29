@@ -3,44 +3,75 @@
   'use strict';
   const { h, fmt } = PX;
   const MB = 1024 * 1024;
+  const policy = /* build:preview-policy */ {};
+  const formats = new Map(Object.entries(policy.types));
   const types = {
-    image: ['图片', 'photo', 'jpg jpeg jpe jfif png gif bmp webp heic heif avif svg tif tiff psd raw dng'],
-    video: ['视频', 'video', 'mov mp4 m4v mkv webm avi flv wmv mts m2ts mpg mpeg'],
-    audio: ['音频', 'audio', 'wav mp3 wma flac ogg opus m4a aac mid midi aiff'],
-    text: ['文本与代码', 'document', 'txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml yml toml ini html htm css js ts jsx tsx py rs c cpp h hpp cs java go sql vue tex'],
-    document: ['文档', 'document', 'pdf doc docx xls xlsx ppt pptx rtf epub odt odp ods pages key numbers'],
-    archive: ['压缩包', 'archive', 'zip 7z rar gz tgz tar bz2 xz cab'],
-    program: ['程序与安装包', 'apps', 'exe dll msi msp sys appx msix apk dmg bat cmd lnk ps1'],
-    other: ['其他', 'file', ''],
+    image: ['图片', 'svg psd raw dng cr2 cr3 nef arw raf orf'],
+    video: ['视频', 'mov mp4 m4v mkv webm avi flv wmv mts m2ts mpg mpeg 3gp'],
+    audio: ['音频', 'wav mp3 wma flac ogg opus m4a aac mid midi aiff ape'],
+    text: ['文本与代码', ''],
+    document: ['文档', 'pdf doc xls ppt rtf epub odt odp ods pages key numbers'],
+    archive: ['压缩包', '7z rar gz tgz tar bz2 xz cab iso zst'],
+    program: ['程序与安装包', 'exe dll msi msp sys appx msix apk dmg lnk'],
+    other: ['其他', ''],
   };
   const byExt = new Map();
-  for (const [type, [, , list]] of Object.entries(types)) for (const ext of list.split(' ')) byExt.set(ext, type);
-  const nameOf = (path) => path.split(/[\\/]/).pop();
-  const extOf = (path) => /\.([a-z0-9]{1,12})$/i.exec(path)?.[1].toLowerCase() || '';
-  const raster = new Set('jpg jpeg jpe jfif png bmp gif webp tif tiff avif heic heif'.split(' '));
-  const textDocs = new Set(['docx', 'pptx', 'xlsx']);
-  const privateName = /(?:^|[._ -])(?:passwords?|secrets?|credentials?|tokens?|id_rsa|私钥|密码)(?:[._ -]|$)/i;
+  for (const [type, [, list]] of Object.entries(types)) {
+    for (const ext of list.split(' ')) if (ext) byExt.set(ext, type);
+  }
+  const category = { office: 'document', listing: 'archive', text: 'text', image: 'image' };
+  const nameOf = path => path.split(/[\\/]/).pop();
+  const extOf = path => /\.([a-z0-9]{1,12})$/i.exec(path)?.[1].toLowerCase() || '';
+  const privateName = new RegExp(policy.privateName, 'i');
+  const actions = { image: '看图片', listing: '看目录', wave: '看波形', pdf: '看首页', media: '看信息', source: '看源码' };
   function describe(g) {
-    // Prefer a usable member, even when the first copy has a different extension.
-    let fallback, best;
+    // Choose a displayable file before a renamed or oversized copy. Prefer an actual image.
+    let fallback, best, limited;
     for (let i = 0; i < g.files.length; i++) {
       const file = g.files[i];
       if (file.account || file.blocked || privateName.test(nameOf(file.path))) continue;
       fallback ??= i;
-      const ext = extOf(file.path);
-      if (raster.has(ext)) { best = i; break; }
-      if (ext === 'zip' || ext === 'wav' || textDocs.has(ext) || byExt.get(ext) === 'text') best ??= i;
+      const format = formats.get(extOf(file.path));
+      if (!format) continue;
+      if (g.size > format[1] * MB) { limited ??= i; continue; }
+      if (format[0] === 'image') { best = i; break; }
+      best ??= i;
     }
-    const index = best ?? fallback ?? 0;
+    const index = best ?? limited ?? fallback ?? 0;
     const file = g.files[index], ext = extOf(file.path);
-    const kind = byExt.get(ext) || 'other';
-    const [label, icon] = types[kind];
-    const limit = ext === 'gif' ? 4 : 24;
-    const tooLarge = best != null && g.size > limit * MB;
-    const readable = best != null && g.size > 0 && !tooLarge;
-    const action = !readable ? '看详情' : kind === 'image' ? '看图片' : ext === 'zip' ? '看目录'
-      : ext === 'wav' ? '看波形' : ext === 'xlsx' ? '看表名' : '读摘录';
-    return { index, file, ext, label, icon, kind, readable, action, limit, tooLarge, protected: fallback == null };
+    const [format, limit] = formats.get(ext) || [];
+    const kind = byExt.get(ext) || category[format] || 'other';
+    const [label] = types[kind];
+    const tooLarge = best == null && limited != null;
+    const readable = best != null && g.size > 0;
+    const action = !readable ? '看详情' : actions[format] || (['xlsx', 'xltx'].includes(ext) ? '看表名' : '读摘录');
+    return { index, file, ext, label, kind, format, readable, action, limit, tooLarge, protected: fallback == null };
+  }
+
+  const fileLabels = { program: '应用程序', document: '文档', image: '图片', archive: '压缩包', text: '文本', other: '文件' };
+  const specific = { dll: '程序组件', sys: '系统组件', msi: '安装包', msp: '安装包', dmg: '磁盘映像', lnk: '快捷方式',
+    iso: '磁盘映像', psd: '设计稿', raw: '原始照片', epub: '电子书', svg: '矢量图',
+    prefab: '预制体', unity: '场景', blend: '三维工程', fbx: '三维模型', obj: '三维模型', glb: '三维模型',
+    woff: '字体', woff2: '字体', otf: '字体', ttf: '字体', ttc: '字体',
+    sqlite: '数据库', sqlite3: '数据库', db: '数据库', mdb: '数据库', accdb: '数据库' };
+  function fileLabel(info) {
+    return Object.hasOwn(specific, info.ext) ? specific[info.ext] : fileLabels[info.kind] || info.label;
+  }
+  const covers = { program: 'coverApp', archive: 'coverZip', document: 'coverDoc', text: 'coverText',
+    audio: 'coverAudio', video: 'coverFilm', image: 'coverPhoto', other: 'coverDoc' };
+  function artwork(info) {
+    const label = fileLabel(info);
+    const icon = label === '字体' ? 'coverFont' : label === '数据库' ? 'coverDatabase' :
+      ['预制体', '三维工程', '三维模型', '场景'].includes(label) ? 'coverModel' : covers[info.kind];
+    return h('span.dup-file-art.' + info.kind, { 'aria-hidden': 'true' },
+      PX.icon(icon), info.protected ? h('i', PX.icon('lock')) : null);
+  }
+  function fileTile(button, info, reason = '') {
+    const type = fileLabel(info);
+    const caption = reason || (info.protected ? '仅信息' : info.readable ? info.action : type);
+    const ext = info.ext && info.ext.length <= 7 ? info.ext.toUpperCase() : type;
+    button.replaceChildren(artwork(info), h('span.dup-file-copy', h('b', ext),
+      h('span', ext === caption ? '看详情' : caption)), h('span.dup-peek', PX.icon('chev')));
   }
 
   function filter(groups, selected, onChange) {
@@ -97,12 +128,26 @@
       h('span.dup-wave-time', duration));
   }
 
+  function media(result, small) {
+    const cover = typeof result.data === 'string' && /^data:image\/(png|jpeg);base64,/.test(result.data);
+    const video = result.label.includes('影片');
+    return h('span.dup-media-card' + (cover ? '.with-cover' : ''), cover ?
+      h('img', { src: result.data, alt: '内嵌封面', decoding: 'async', draggable: 'false' }) : PX.icon(video ? 'video' : 'audio'),
+    h('span.dup-media-copy', h('b', result.title || result.label), h('span', small && cover ? result.label.split(' ')[0] :
+      result.text || (result.title ? result.label : ''))));
+  }
+
   function showThumb(button, result) {
     if (picture(result)) {
       button.classList.add('has-photo');
       button.replaceChildren(h('img', { src: result.data, alt: '', decoding: 'async', draggable: 'false' }),
+        ...(result.pages ? [h('span.dup-page-count', 'PDF · ' + fmt.count(result.pages) + ' 页')] : []),
         h('span.dup-enlarge', PX.icon('search')));
-      button.title = '查看大图 · ' + result.width + ' × ' + result.height + ' · 仅在本机显示';
+      button.title = (result.pages ? '查看 PDF 首页 · 共 ' + fmt.count(result.pages) + ' 页' :
+        '查看大图 · ' + result.width + ' × ' + result.height) + ' · 仅在本机显示';
+    } else if (result?.kind === 'media') {
+      button.classList.add('has-excerpt');
+      button.replaceChildren(media(result, true));
     } else if (result?.kind === 'wave') {
       button.classList.add('has-excerpt');
       button.replaceChildren(wave(result));
@@ -110,7 +155,7 @@
       const zip = result.kind === 'zip';
       const excerpt = zip ? result.entries.map(entry => entry.name).join(' · ') : result.text;
       button.classList.add('has-excerpt');
-      button.replaceChildren(h('span.dup-excerpt-type', zip ? 'ZIP · ' + fmt.count(result.count) + ' 个文件' : result.label || '文本摘录'),
+      button.replaceChildren(h('span.dup-excerpt-type', zip ? button._previewTask.info.ext.toUpperCase() + ' · ' + fmt.count(result.count) + ' 个文件' : result.label || '文本摘录'),
         h('span.dup-excerpt', { dir: 'auto' }, excerpt.trim().replace(/\s+/g, ' ') || '内容为空'));
     } else {
       throw new Error('无可用预览');
@@ -120,15 +165,15 @@
   function failedPreview(button, task, error) {
     // Only use known client labels. A native codec's message can include a private path.
     const message = String(error?.message || '');
-    const reason = /已变化|重新扫描/.test(message) ? '文件已变化'
-      : /受保护|已排除|不在本地/.test(message) ? '受保护或离线'
-        : /像素过多|超过|过大/.test(message) ? '超过预览上限'
-          : /加密/.test(message) ? '文件已加密'
-            : /解码器/.test(message) ? '无法解码' : '未能预览';
-    button.classList.add('preview-failed');
-    button.replaceChildren(PX.icon(task.icon), h('span', reason));
-    button.title = reason + ' · 点开查看说明';
-    button.setAttribute('aria-label', reason + ' · ' + task.label);
+    const reason = /已变化|重新(?:扫描|查重)/.test(message) ? '需复查'
+      : /受保护|已排除|不在本地/.test(message) ? '仅信息'
+        : /加密/.test(message) ? '已加密' : '看详情';
+    fileTile(button, task.info, reason);
+    const detail = reason === '需复查' ? '文件可能已变化，请重新查重' :
+      reason === '已加密' ? '文件已加密' : /像素过多/.test(message) ? '图片像素超出解码预算' :
+        /解码器/.test(message) ? '图片损坏或本机缺少解码器' : '未载入预览，可点开查看原因';
+    button.title = detail + ' · ' + nameOf(task.info.file.path);
+    button.setAttribute('aria-label', button.title);
   }
 
   async function drain() {
@@ -138,7 +183,10 @@
     if (delay > 0) { schedule(Math.ceil(delay)); return; }
     running = true;
     try {
-      for (const [button, task] of waiting) {
+      // A cold PDF renderer may take seconds. Show photos and lightweight summaries first.
+      const priority = item => item.info.format === 'pdf' ? 2 : item.info.format === 'image' ? 0 : 1;
+      const queue = [...waiting].sort((a, b) => priority(a[1]) - priority(b[1]));
+      for (const [button, task] of queue) {
         waiting.delete(button);
         if (!button.isConnected || task.epoch !== epoch || !task.visible) continue;
         task.loading = true;
@@ -180,62 +228,34 @@
             if (shown) {
               target.classList.remove('has-photo');
               target.classList.remove('has-excerpt');
-              target.replaceChildren(PX.icon(item.icon), h('span', item.action));
+              fileTile(target, item.info);
+              target.title = item.title;
             }
           } else if (!item.failed && !item.loading && !shown) waiting.set(target, item);
         }
         if (waiting.size) schedule(80);
       };
-      observer = window.IntersectionObserver
-        ? new IntersectionObserver(changed, { root: scrollRoot, rootMargin: '96px 0px' })
-        : fallbackObserver(scrollRoot, changed);
+      observer = new IntersectionObserver(changed, { root: scrollRoot, rootMargin: '96px 0px' });
     }
     button._previewTask = task;
     observer.observe(button);
   }
-  function fallbackObserver(root, changed) {
-    // Older webviews can still lazily show the visible rows. Only the current page is mounted.
-    const targets = new Set();
-    let frame;
-    const queue = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        const viewport = root.getBoundingClientRect();
-        changed([...targets].map(target => {
-          const box = target.getBoundingClientRect();
-          return { target, isIntersecting: box.bottom >= viewport.top - 96 && box.top <= viewport.bottom + 96 };
-        }));
-      });
-    };
-    root.addEventListener('scroll', queue, { passive: true });
-    window.addEventListener('resize', queue);
-    return {
-      observe(target) { targets.add(target); queue(); },
-      unobserve(target) { targets.delete(target); },
-      disconnect() {
-        cancelAnimationFrame(frame);
-        root.removeEventListener('scroll', queue);
-        window.removeEventListener('resize', queue);
-        targets.clear();
-      },
-    };
-  }
-  const automatic = (mode, kind) => mode === 'rich' || (mode === 'images' && kind === 'image');
+  const automatic = (mode, format) => mode === 'rich' || (mode === 'images' && format === 'image');
 
   function page(scan, groups, mode, locate) {
     if (scan !== currentScan) reset(true);
     currentScan = scan;
     return function badge(g) {
       const info = describe(g);
-      const note = info.tooLarge ? '超过 ' + info.limit + ' MiB' : info.protected ? '受保护' : '';
-      const label = (note || info.action) + ' · ' + nameOf(info.file.path);
-      const button = h('button.dup-badge.' + info.kind, { type: 'button', title: label + ' · 仅在本机显示',
-        'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, mode, locate) },
-      PX.icon(info.icon), h('span', note || (info.readable ? info.action : info.ext.slice(0, 6).toUpperCase() || '详情')));
-      if (scan && g.content_id && info.readable && automatic(mode, info.kind)) {
-        if (info.kind !== 'image') button.classList.add('auto-excerpt');
-        observe(button, { epoch, label, icon: info.icon, action: info.action, params: params(scan, g, info, false) });
+      const note = info.protected ? '受保护，仅显示信息' : info.tooLarge ? '超过 ' + info.limit + ' MiB，仅显示信息' : '';
+      const label = [info.action, nameOf(info.file.path), note].filter(Boolean).join(' · ');
+      const title = label + ' · 仅在本机显示';
+      const button = h('button.dup-badge.' + info.kind, { type: 'button', title,
+        'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, mode, locate) });
+      fileTile(button, info);
+      if (scan && g.content_id && info.readable && automatic(mode, info.format) && window.IntersectionObserver) {
+        button.classList.add('auto-preview');
+        observe(button, { epoch, title, info, params: params(scan, g, info, false) });
       }
       return button;
     };
@@ -275,9 +295,9 @@
     function prepareAdjacent(active) {
       if (!enabled || !active()) return;
       const candidate = groups[at + direction];
-      if (!candidate?.content_id || candidate.size > 8 * MB) return;
+      if (!candidate?.content_id || candidate.size > policy.prefetch) return;
       const info = describe(candidate);
-      if (!info.readable || !automatic(mode, info.kind)) return;
+      if (!info.readable || info.format === 'pdf' || !automatic(mode, info.format)) return;
       warmTimer = setTimeout(() => {
         if (!active() || document.hidden || detailInFlight || running) return;
         // Discard the result at the bridge. Only a validated cache entry can be reused.
@@ -294,8 +314,67 @@
     const stage = h('div.dup-view-stage');
     const side = h('div.dup-view-side');
     const status = h('div.small.muted.dup-view-status', { role: 'status' });
+    let photo = null, drag = null, pageWidth = false;
+    const zoom = h('button.btn.quiet.small.dup-zoom', { type: 'button', hidden: true,
+      title: '也可以点图片放大，放大后可拖动或滚动', onclick: () => toggleZoom() });
+    function zoomLabel(expanded) {
+      zoom.setAttribute('aria-pressed', String(expanded));
+      zoom.replaceChildren(PX.icon('search'), expanded ? '适应窗口' : pageWidth ? '按页宽查看' : '放大预览');
+    }
+    function toggleZoom(event) {
+      if (!photo?.naturalWidth) return;
+      const expanded = stage.classList.contains('magnified');
+      if (expanded) {
+        stage.classList.remove('magnified');
+        photo.style.width = '';
+        stage.scrollLeft = stage.scrollTop = 0;
+      } else {
+        const w = photo.naturalWidth, h = photo.naturalHeight;
+        const fit = Math.min(stage.clientWidth / w, stage.clientHeight / h);
+        const scale = Math.max(1, fit * 2);
+        // Fit portrait pages to the available width including the scrollbar. Clicking still zooms around a point.
+        if (pageWidth && !event) {
+          stage.classList.add('magnified');
+          photo.style.width = '100%';
+          stage.scrollLeft = stage.scrollTop = 0;
+          zoomLabel(true);
+          return;
+        }
+        const point = (offset, viewport, pixels) => Math.max(0, Math.min(1, .5 + (offset - viewport / 2) / (pixels * fit)));
+        const x = event ? point(event.offsetX, stage.clientWidth, w) : .5;
+        const y = event ? point(event.offsetY, stage.clientHeight, h) : (h > w ? 0 : .5);
+        stage.classList.add('magnified');
+        photo.style.width = Math.round(w * scale) + 'px';
+        stage.scrollLeft = x * w * scale - stage.clientWidth / 2;
+        stage.scrollTop = y * h * scale - stage.clientHeight / 2;
+      }
+      zoomLabel(!expanded);
+    }
+    function displayPicture(result, name) {
+      pageWidth = !!result.pages && result.height * stage.clientWidth > result.width * stage.clientHeight;
+      photo = h('img', { src: result.data, alt: name, decoding: 'async', draggable: 'false',
+        onpointerdown: e => {
+          drag = null;
+          if (e.pointerType !== 'mouse' || e.button || !stage.classList.contains('magnified')) return;
+          drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: stage.scrollLeft, top: stage.scrollTop };
+          photo.setPointerCapture(e.pointerId);
+        },
+        onpointermove: e => {
+          if (!drag || drag.id !== e.pointerId || !(e.buttons & 1)) return;
+          const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+          if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+          drag.moved = true;
+          stage.scrollLeft = drag.left - dx;
+          stage.scrollTop = drag.top - dy;
+        },
+        onpointercancel: () => { drag = null; },
+        onclick: e => { if (!drag?.moved) toggleZoom(e); drag = null; } });
+      stage.replaceChildren(photo);
+      zoomLabel(false);
+      zoom.hidden = false;
+    }
     const body = h('div.dup-view', h('div.dup-view-top', heading, h('div.dup-view-nav', prev, position, next)),
-      h('div.dup-view-grid', stage, side), status);
+      h('div.dup-view-grid', stage, side), h('div.dup-view-bottom', status, zoom));
     const modal = PX.modal({ title: '本机预览', body, wide: true,
       actions: [{ spacer: true, node: h('span.small.muted.dup-view-safe', PX.icon('shield'), '仅在本机 · 不发送给 AI') },
         ...(locate ? [{ label: '定位这组', value: 'locate' }] : []),
@@ -337,9 +416,12 @@
       position.textContent = `${fmt.count(at + 1)} / ${fmt.count(groups.length)} 组`;
       heading.replaceChildren(h('b', { title: name }, name), h('span.small.muted',
         `${info.label} · ${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`));
-      if (stage.contains(document.activeElement) || side.contains(document.activeElement)) modal.box.focus({ preventScroll: true });
+      if (document.activeElement === zoom || stage.contains(document.activeElement) || side.contains(document.activeElement)) modal.box.focus({ preventScroll: true });
+      zoom.hidden = true;
+      photo = drag = null;
+      stage.classList.remove('magnified');
       stage.replaceChildren();
-      stage.scrollTop = 0;
+      stage.scrollLeft = stage.scrollTop = 0;
       side.replaceChildren(h('b', '副本位置'), h('p.small.muted', '查重时内容相同。请分别核对位置和用途。'));
       side.scrollTop = 0;
       let offset = 0;
@@ -350,7 +432,7 @@
           side.appendChild(h('div.dup-view-copy',
             h('div.dup-copy-head', h('span.small', offset === info.index && info.readable ? '预览来源' : '副本 ' + (offset + 1)),
               h('span.grow'), PX.copyPathButton(file.path), PX.revealButton(file.path)),
-            h('div.dup-copy-path', PX.displayPath(file.path)), h('span.small.muted', '修改于 ' + fmt.date(file.mtime))));
+            h('div.dup-copy-path', PX.displayPath(file.path).split(/([\\/])/).map((part, i) => i % 2 ? [part, h('wbr')] : part)), h('span.small.muted', '修改于 ' + fmt.date(file.mtime))));
         }
         if (offset < g.files.length) side.appendChild(h('button.btn.small', { type: 'button',
           onclick: e => { e.currentTarget.remove(); paths(); } }, '再看 ' + Math.min(10, g.files.length - offset) + ' 份'));
@@ -359,8 +441,8 @@
       status.textContent = '';
       stage.setAttribute('aria-busy', 'false');
       const placeholder = (note, action) => {
-        stage.replaceChildren(h('div.dup-view-note', PX.icon(info.icon), h('b', info.ext.toUpperCase() || info.label),
-          h('span', note), action));
+        stage.replaceChildren(h('div.dup-view-note', artwork(info),
+          h('b', [fileLabel(info), info.ext.toUpperCase()].filter(Boolean).join(' · ')), h('span', note), action));
       };
       if (!info.readable) {
         const note = info.protected ? '此组没有可安全预览的副本，未读取内容。'
@@ -383,14 +465,19 @@
           const result = await PX.api.call('dup_preview', params(scan, g, info, true));
           if (!active()) return;
           if (picture(result)) {
-            stage.replaceChildren(h('img', { src: result.data, alt: name, decoding: 'async', draggable: 'false' }));
-            status.textContent = `原图 ${result.width} × ${result.height} 像素 · 适应窗口${['gif', 'webp'].includes(info.ext) ? ' · 动图只显示第一帧' : ''}`;
+            displayPicture(result, name);
+            status.textContent = result.pages ? `PDF 首页 · 共 ${fmt.count(result.pages)} 页` :
+              `原图 ${result.width} × ${result.height} 像素${['gif', 'webp', 'apng'].includes(info.ext) ? ' · 动图只显示第一帧' : ''}`;
+          } else if (result.kind === 'media') {
+            stage.replaceChildren(media(result, false));
+            status.textContent = result.label + (result.data ? ' · 内嵌封面' : '') + ' · 仅显示文件信息，未播放';
           } else if (result.kind === 'wave') {
             stage.replaceChildren(wave(result));
             status.textContent = `${result.rate / 1000} kHz · ${result.bits} 位 · ${result.channels === 1 ? '单声道' : '立体声'} · 采样波形，未播放音频`;
           } else if (result.kind === 'text') {
             stage.replaceChildren(h('pre', { tabindex: 0, 'aria-label': '纯文本摘录' }, result.text));
-            status.textContent = result.label ? result.label + ' · 仅供辨认，不含格式或嵌入内容。'
+            status.textContent = info.format === 'source' ? '只显示 SVG 源码，不加载外部资源或运行脚本。'
+              : result.label ? result.label + ' · 仅供辨认，不含格式或嵌入内容。'
               : result.truncated ? '仅显示开头部分，最多 3,000 个字符。' : '以纯文本显示，不运行代码。';
           } else if (result.kind === 'zip') {
             stage.replaceChildren(h('div.dup-zip-rows', { tabindex: 0, 'aria-label': '压缩包目录' }, result.entries.length
