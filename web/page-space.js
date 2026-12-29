@@ -178,7 +178,7 @@
   const state = { status: 'idle', loading: false, target: null, progress: {}, jobId: null, result: null, nodeId: 0,
     node: null, treemap: null, chartMode: 'map', tablePage: 0, view: 'dirs', selected: PX.sel.paths, focus: null, search: null,
     ai: { status: 'idle', result: null, progress: {}, selected: PX.sel.paths, jobId: null, showKeep: false },
-    types: null, sort: { key: 'size', dir: 'desc' }, typeSort: { key: 'bytes', dir: 'desc' }, aiSort: { key: 'score', dir: 'desc' } };
+    types: null, typesFailed: false, sort: { key: 'size', dir: 'desc' }, typeSort: { key: 'bytes', dir: 'desc' }, aiSort: { key: 'score', dir: 'desc' } };
   let searchSeq = 0, searchTimer = null, openSeq = 0;
   const dirSearch = PX.makeSearch('查找文件夹', (q) => {
     clearTimeout(searchTimer);
@@ -224,7 +224,8 @@
     if (state.status === 'scanning') { PX.go('space'); return; }
     if (PX.workBlocked()) return;
     const prev = { target: state.target, result: state.result, nodeId: state.nodeId, node: state.node,
-      treemap: state.treemap, ai: state.ai, types: state.types };
+      treemap: state.treemap, ai: state.ai, types: state.types, typesFailed: state.typesFailed, search: state.search };
+    const previousQuery = prev.search ? dirSearch.query : '';
     openSeq++;
     searchSeq++;
     clearTimeout(searchTimer);
@@ -236,6 +237,7 @@
     state.treemap = null;
     state.ai = { status: 'idle', result: null, progress: {}, selected: PX.sel.paths, jobId: null, showKeep: false };
     state.types = null;
+    state.typesFailed = false;
     dirSearch.query = '';
     state.search = null;
     PX.go('space', { top: true });
@@ -249,14 +251,17 @@
       state.status = 'done';
       await open(state.result.root.id, true);
     } catch (e) {
-      if (e.cancelled && prev.result) {
+      if (!state.result && prev.result) {
         Object.assign(state, prev, { status: 'done' });
+        dirSearch.query = previousQuery;
       } else {
         state.status = state.result ? 'done' : 'idle';
       }
       if (!e.cancelled) PX.fail(e);
     }
     state.jobId = null;
+    state.loading = false;
+    if (state.view === 'types' && state.result && !state.types) await loadTypes(false);
     rerender();
   }
 
@@ -666,18 +671,31 @@
   });
 
   // ---------------- file types view
-  async function loadTypes() {
-    if (state.types) return;
+  let loadingTypesFor;
+  async function loadTypes(paint = true) {
     const result = state.result;
+    if (!result || state.types || loadingTypesFor === result) return;
+    loadingTypesFor = result;
+    state.typesFailed = false;
     try {
       const rows = await PX.api.call('space_types');
       if (state.result !== result) return;
       state.types = rows;
-    } catch (e) { if (state.result === result) PX.fail(e); }
-    rerender();
+    } catch (e) {
+      if (state.result !== result) return;
+      state.typesFailed = true;
+      PX.fail(e);
+    } finally {
+      if (loadingTypesFor === result) loadingTypesFor = null;
+    }
+    if (paint) rerender(true);
   }
   function drawTypes(container) {
-    if (!state.types) { container.appendChild(PX.progressBar(null)); return; }
+    if (!state.types) {
+      container.appendChild(state.typesFailed ? PX.empty('未能读取文件类型', '本次扫描结果仍然保留。',
+        h('button.btn', { type: 'button', onclick: () => { loadTypes(); rerender(true); } }, '重新读取')) : PX.progressBar(null));
+      return;
+    }
     if (state.result.stats.types_stale) container.appendChild(PX.notice(
       '部分文件夹已移走，无法逐一还原各类型的占用变化。这里保留上次完整的类型统计，重新扫描可更新。', 'info'));
     const total = state.types.reduce((s, t) => s + t.bytes, 0) || 1;
@@ -887,7 +905,10 @@
           state.ai.result = null;
         } else {
           const changedScan = !state.result || found.scanned_at !== state.result.scanned_at;
-          if (changedScan || found.stats.revision !== state.result.stats.revision) state.types = null;
+          if (changedScan || found.stats.revision !== state.result.stats.revision) {
+            state.types = null;
+            state.typesFailed = false;
+          }
           state.result = found;
           state.target = found.root.path;
           state.status = 'done';
