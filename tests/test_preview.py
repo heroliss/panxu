@@ -31,7 +31,7 @@ class PreviewTests(unittest.TestCase):
         self.policy.reason.return_value = None
         self.server = SimpleNamespace(local_preview_drive=Mock(return_value=True), policy=lambda: self.policy,
                                       _other_account_file=Mock(return_value=False),
-                                      settings=Mock(get=Mock(return_value={'duplicates': {'thumbnails': True}})))
+                                      settings=Mock(get=Mock(return_value={'duplicates': {'preview_mode': 'images'}})))
         self.codec = Mock(return_value={'kind': 'image', 'data': 'bounded'})
 
     def pair(self, ext='png', data=None, *, filename='copy'):
@@ -186,10 +186,10 @@ class PreviewTests(unittest.TestCase):
         opts = self.server.settings.get.return_value['duplicates']
         with self.assertRaises(UserError):
             self.read()
-        opts['list_excerpts'] = True
+        opts['preview_mode'] = 'rich'
         self.assertEqual(self.read()['text'], 'A' * 240)
         self.assertEqual(self.read(detail=True)['text'], 'A' * 1500)
-        opts['thumbnails'] = False
+        opts['preview_mode'] = 'manual'
         with self.assertRaises(UserError):
             self.read()
         with self.assertRaises(UserError):
@@ -202,7 +202,7 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(UserError):
             self.read()
         self.assertEqual(self.read(detail=True)['text'], '一段文字\n这 <不是> 标记')
-        self.server.settings.get.return_value['duplicates']['list_excerpts'] = True
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
         self.assertEqual(self.read()['label'], '文档摘录')
         self.pair('pptx', sandbox.pptx(['第一页', '第二页', '第三页', '第四页', '第五页']))
         slide = self.read(detail=True)
@@ -256,11 +256,11 @@ class PreviewTests(unittest.TestCase):
 
     def test_preview_switch_large_files_invalid_signatures_and_limits(self):
         self.pair()
-        self.server.settings.get.return_value['duplicates']['thumbnails'] = False
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'manual'
         with self.assertRaises(UserError):
             self.read()
         self.read(detail=True)
-        self.server.settings.get.return_value['duplicates']['thumbnails'] = True
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'images'
         self.g['size'] = p.THUMB_LIMIT + 1
         with self.assertRaisesRegex(UserError, '点开'):
             self.read()

@@ -298,11 +298,14 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
     ext = ntpath.splitext(name)[1][1:].lower()
     kind = ('image' if ext in IMAGE else 'text' if ext in TEXT else 'archive' if ext in OFFICE or ext == 'zip'
             else 'wave' if ext == 'wav' else None)
-    prefs = backend.settings.get()['duplicates']
-    if not kind or ((not detail or warm) and kind != 'image' and not prefs.get('list_excerpts')):
+    if not kind:
         raise UserError('此类型不自动读取内容。')
-    if (not detail or warm) and prefs.get('thumbnails') is False:
-        raise UserError('自动预览已关闭。')
+    if not detail or warm:
+        mode = backend.settings.get()['duplicates']['preview_mode']
+        if mode == 'manual':
+            raise UserError('自动预览已关闭。')
+        if mode != 'rich' and (mode != 'images' or kind != 'image'):
+            raise UserError('此类型不自动读取内容。')
     if warm and (not detail or group['size'] > PREFETCH_LIMIT):
         raise UserError('不预取这份文件。')
     if ext == 'gif' and group['size'] > 4 * MB:

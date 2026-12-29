@@ -42,7 +42,7 @@ from .knowledge import Knowledge
 from .oplog import OperationLog
 from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
-from .settings import Settings
+from .settings import PREVIEW_MODES, Settings
 from .startup import StartupManager
 
 log = logging.getLogger(__name__)
@@ -1435,23 +1435,24 @@ class Backend:
             bases[key] = rows
         return bases
 
-    def m_dup_references(self, ref_key: str = '', ref_keys=None, resume_id: str = '', continuous: bool = False,
-                         slice_limit: int | None = None, extended: bool = False, large_only: bool = False):
-        """Read explicitly chosen scanned locations. Never accept paths or change the check-up."""
+    def m_dup_references(self, ref_keys: list[str], resume_id: str = '', mode: str = 'once',
+                         slice_limit: int | None = None, large_only: bool = False):
+        """Read only selected scan IDs. One location and a batch share the same result and limits."""
         result = self.dups
-        keys = ref_keys if ref_keys is not None else [ref_key]
-        limit = 256 if continuous is True else 64
-        if not isinstance(extended, bool) or extended and continuous is not True:
-            raise UserError('请明确选择连续补查方式。')
-        slices = REF_EXTENDED_SLICES if extended else REF_CONTINUOUS_SLICES if continuous else 1
+        keys = ref_keys
+        if mode not in ('once', 'continuous', 'extended'):
+            raise UserError('请选择有效的补查方式。')
+        continuous = mode != 'once'
+        limit = 256 if continuous else 64
+        slices = {'once': 1, 'continuous': REF_CONTINUOUS_SLICES, 'extended': REF_EXTENDED_SLICES}[mode]
         if slice_limit is not None:
             if type(slice_limit) is not int or not 1 <= slice_limit <= slices:
                 raise UserError('补查轮数不在允许范围内。')
             slices = slice_limit
-        if (not result or not isinstance(continuous, bool) or not isinstance(large_only, bool)
+        if (not result or not isinstance(large_only, bool)
                 or not isinstance(keys, list) or not 1 <= len(keys) <= limit
                 or not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys)
-                or (ref_key and ref_keys is not None) or not isinstance(resume_id, str)):
+                or not isinstance(resume_id, str)):
             raise UserError(f'请在本次结果中选择 1 至 {limit} 个不同的工程位置。')
         saved = self._reference_session
         if resume_id and (not saved or saved['token'] != resume_id or saved['keys'] != keys
@@ -1460,8 +1461,6 @@ class Backend:
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
         targets, omitted, by_key = self._reference_targets(result, keys, policy, skip)
-        if not targets and ref_keys is None:
-            raise UserError('该位置受保护、已排除或不可访问，无法补查。')
         if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
             raise UserError('可查范围已变化，请重新补查。')
         bases = self._large_reference_bases(targets, by_key) if large_only else {}
@@ -1474,19 +1473,35 @@ class Backend:
 
         def run(job):
             self._reference_session = session
-            before, steps = scan.searched, scan.visited
+            before, steps, start_bytes = scan.searched, scan.visited, scan.bytes
+
+            def progress(p):
+                # Location coverage spans resumes. Counters next to the timer describe this run alone.
+                job.update(**dict(p, searched=p['searched'] - before, bytes=p['bytes'] - start_bytes,
+                                  steps=p['steps'] - steps, batch=batch, batches=slices, large_only=large_only))
+
             deadline = time.monotonic() + REF_PASS_SECONDS * slices
+            reason = 'round_limit'
             for batch in range(1, slices + 1):
                 checkpoint = scan.visited
                 seconds = min(REF_PASS_SECONDS, max(0, deadline - time.monotonic()))
-                stats = scan.advance(cancel=job.cancel, progress=lambda p: job.update(**p, batch=batch, batches=slices),
+                stats = scan.advance(cancel=job.cancel, progress=progress,
                                      skip=skip, follow_up=True, concurrent_reads=continuous,
                                      max_seconds=seconds, max_files=REF_MAX_FILES,
                                      max_bytes=REF_MAX_BYTES)
                 if self.dups is not result or self._reference_session is not session or policy.excluded != self.policy().excluded:
                     raise UserError('结果或排除范围已更改，请重新核对。')
-                if not scan.pending or scan.paused or scan.visited == checkpoint or time.monotonic() >= deadline:
-                    break
+                if not scan.pending:
+                    reason = 'finished' if targets else 'unavailable'
+                elif scan.paused:
+                    reason = 'paused'
+                elif scan.visited == checkpoint:
+                    reason = 'stalled'
+                elif time.monotonic() >= deadline:
+                    reason = 'time_limit'
+                else:
+                    continue
+                break
             reports = {}
             for key, files in targets.items():
                 loc = scan.locations[key]
@@ -1508,14 +1523,11 @@ class Backend:
                 session['token'] = uuid.uuid4().hex
             else:
                 self._reference_session = None
-            common = {'resume_id': session['token'], 'paused': scan.paused, 'passes': scan.passes,
-                      'slices': batch, 'added_steps': scan.visited - steps, 'added_files': scan.searched - before,
-                      'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
-                      'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
-                      'remaining': scan.unfinished}
-            if ref_keys is None:
-                return {**reports[ref_key], **common}
-            return {**stats, **common, 'complete': stats['complete'] and len(targets) == len(keys),
+            return {**stats, 'complete': stats['complete'] and len(targets) == len(keys),
+                    'stop_reason': reason, 'resume_id': session['token'], 'remaining': scan.unfinished,
+                    'slices': batch, 'added_files': scan.searched - before, 'added_bytes': scan.bytes - start_bytes,
+                    'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
+                    'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
                     'reports': reports, 'skipped': [k for k in keys if k not in targets]}
         return self.jobs.start('dup_references', run, group='dups')
 
@@ -2512,7 +2524,10 @@ class Backend:
             'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
         # Saved scan scopes have a dedicated, serialized opt-in and removal operation.
         if isinstance(changes.get('duplicates'), dict):
-            changes['duplicates'] = {k: v for k, v in changes['duplicates'].items() if k != 'remember_progress'}
+            prefs = changes['duplicates']
+            if 'preview_mode' in prefs and prefs['preview_mode'] not in PREVIEW_MODES:
+                raise UserError('请选择有效的列表预览方式')
+            changes['duplicates'] = {k: v for k, v in prefs.items() if k != 'remember_progress'}
         for key in ('update_mode', 'portable_update_mode'):
             if key in changes and changes[key] not in UPDATE_MODES:
                 raise UserError('请选择有效的更新方式')

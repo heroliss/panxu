@@ -103,6 +103,9 @@
     if (!j) return { status: 'missing' };
     if (j.snapshot && j.snapshot.status !== 'running') return j.snapshot;
     j.i += 1;
+    if (j.cancel && j.kind === 'dup_references') {
+      return j.snapshot = { id, kind: j.kind, status: 'done', result: j.result((j.i - 1) / j.steps) };
+    }
     if (j.cancel) return j.snapshot = { id, kind: j.kind, status: 'cancelled' };
     if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: j.progressFn ? j.progressFn(j.i / j.steps) : {} };
     return j.snapshot = { id, kind: j.kind, status: 'done', result: typeof j.result === 'function' ? j.result() : j.result };
@@ -113,7 +116,7 @@
   checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
-  duplicates: { min_size_mb: 1 }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
+  duplicates: { min_size_mb: 1, preview_mode: 'images', remember_progress: false }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
   const previewKeys = new Set(['deepseek\nhttps://api.deepseek.com']);
   const currentKey = () => [settings.ai.preset, settings.ai.base_url].join('\n');
   const hasKey = () => previewKeys.has(currentKey());
@@ -874,30 +877,42 @@
       a.lineTo(960, 334); a.lineTo(960, 600); a.lineTo(0, 600); a.fill();
       return { kind: 'image', width: 3840, height: 2400, data: c.toDataURL('image/png') };
     },
-    dup_references: (p) => job(6, () => {
-      const keys = new Set(p.ref_keys || [p.ref_key]), reports = {};
-      const finished = !!(p.large_only || p.resume_id || p.continuous), searched = p.large_only ? 1 : finished ? 312 : 210;
-      for (const file of duplicateResult.groups.flatMap((g) => g.files)) {
-        if (!keys.has(file.ref_key)) continue;
-        const issues = p.large_only ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded'] : [])
-          : finished ? (/-[0-9]*[02468]$/.test(file.ref_key) ? ['excluded', 'large'] : []) : ['timeout'];
-        const complete = !issues.length;
-        const found = p.large_only ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
-        reports[file.ref_key] = { root: file.place_root, searched, bytes: 4 * MB, complete, finished, large_only: !!p.large_only,
-          copies: { [file.path]: { found, count: found.length, searched: p.large_only ? 313 : searched, complete, issues,
-            exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
-      }
-      return { reports, complete: Object.values(reports).every((row) => row.complete),
-        skipped: [], remaining: finished ? 0 : keys.size, added_steps: 450 * keys.size,
-        added_files: (p.resume_id ? 102 : searched) * keys.size, resume_id: finished ? '' : 'resume-example' };
-    }, (f) => {
-      const total = p.ref_keys?.length || 1;
-      const files = Math.floor(f * total * (p.large_only ? 1 : 312));
-      const done = Math.floor(f * total), key = p.ref_keys?.[done] || p.ref_key;
-      const current = duplicateResult.groups.flatMap((g) => g.files).find((file) => file.ref_key === key)?.place_root;
-      return { phase: 'refs', current, searched: files, steps: files + 36,
-        bytes: f * total * 4 * MB, total, done, batch: 1, batches: p.extended ? 160 : p.continuous ? 12 : 1 };
-    }),
+    dup_references: (p) => {
+      const rows = duplicateResult.groups.flatMap(g => g.files);
+      const keys = p.ref_keys, total = keys.length, perRoot = p.large_only ? 1 : 312;
+      const previous = Number(p.resume_id) || 0;
+      const target = !p.large_only && !p.resume_id && p.mode === 'once' ? 210 * total : perRoot * total;
+      const volume = n => Math.round(n * 4 * MB / perRoot);
+      const current = f => previous + Math.floor(f * (target - previous));
+      return job(location.hash.includes('slowrefs') ? 120 : 8, (fraction = 1) => {
+        const progress = current(fraction), reports = {};
+        const remaining = total - Math.floor(progress / perRoot);
+        const stop = fraction < 1 ? 'paused' : remaining ? 'round_limit' : 'finished';
+        for (const file of rows) {
+          const index = keys.indexOf(file.ref_key);
+          if (index < 0) continue;
+          const searched = Math.min(perRoot, Math.max(0, progress - index * perRoot));
+          const finished = searched === perRoot;
+          const issues = !finished ? [stop === 'paused' ? 'stopped' : 'budget']
+            : /-[0-9]*[02468]$/.test(file.ref_key) ? (p.large_only ? ['excluded'] : ['excluded', 'large']) : [];
+          const complete = !issues.length;
+          const found = p.large_only && finished ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
+          reports[file.ref_key] = { root: file.place_root, searched, bytes: volume(searched), complete, finished,
+            large_only: !!p.large_only, copies: { [file.path]: { found, count: found.length,
+              searched: p.large_only ? 312 + searched : searched, complete, issues,
+              exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
+        }
+        return { reports, complete: Object.values(reports).every(row => row.complete), skipped: [],
+          remaining, stop_reason: stop, slices: 1, added_bytes: volume(progress) - volume(previous),
+          added_files: progress - previous, resume_id: remaining ? String(progress) : '' };
+      }, f => {
+        const done = Math.floor(current(f) / perRoot), files = current(f) - previous;
+        const folder = rows.find(file => file.ref_key === keys[done])?.place_root;
+        return { phase: 'refs', current: folder, searched: files, steps: files + 36,
+          large_only: !!p.large_only, bytes: volume(files), total, done,
+          batch: 1, batches: { extended: 160, continuous: 12, once: 1 }[p.mode] };
+      });
+    },
     dup_continue: () => job(12, () => {
       duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },

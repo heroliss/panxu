@@ -17,17 +17,25 @@
   const actionFor = (key) => PX.referenceAction(reports.get(key), canResume(key));
   const primary = (label, onclick) => h('button.btn.small.primary', { type: 'button', onclick }, label);
 
-  function showReport(report, file, refresh, parent) {
+  function outcomeNote(outcome) {
+    return outcome && PX.notice(h('div', { role: 'status' }, h('b', outcome.title),
+      h('div.small', outcome.detail)), outcome.warn ? 'warn' : 'info');
+  }
+
+  function showReport(report, file, refresh, parent, resumed) {
     const rows = Object.entries(report.copies);
     const { hits, issues, exclusions } = summary(report);
     rows.sort(([a, x], [b, y]) => Number(b === file.path) - Number(a === file.path) || y.count - x.count);
+    const gaps = report.stop ? issues.filter(code => !['timeout', 'budget', 'stopped'].includes(code)) : issues;
+    const note = [report.stop, PX.referenceGaps({ issues: gaps, exclusions })].filter(Boolean).join('。');
+    const what = report.large_only ? '较大文本' : '文件';
     const body = h('div', heading(report.root),
-      h('p', report.large_only ? `另查了 ${fmt.count(report.searched)} 个较大文本（${fmt.bytes(report.bytes)}）。合并先前的线索后，`
-        : `已查阅 ${fmt.count(report.searched)} 个文件（${fmt.bytes(report.bytes)}）。`,
-      `核对 ${fmt.count(rows.length)} 份副本，${fmt.count(hits)} 份找到同名引用。`),
+      h('p', resumed ? resumed.detail + '。' : '',
+        `累计查阅 ${fmt.count(report.searched)} 个${what}（${fmt.bytes(report.bytes)}）。`,
+        report.large_only ? '合并先前的线索后，' : '',
+        `核对 ${fmt.count(rows.length)} 份副本，${fmt.count(hits)} 份找到同名引用。`),
       report.omitted ? h('p', `另有 ${fmt.count(report.omitted)} 份副本受保护或已排除，未纳入补查。`) : null,
-      report.complete ? null : PX.notice((PX.referenceGaps({ issues, exclusions }) || '部分范围未核实') +
-        (canResume(file.ref_key) ? '，可以接着查。' : '。') + '建议保留相关副本。', 'warn'),
+      report.complete ? null : PX.notice((note || '部分范围未核实') + '。建议保留相关副本。', 'warn'),
       PX.reviewList(rows, ([path, refs]) => h('div.row.dup-ref-result', h('div.cell-main',
         h('div.mono-path', PX.displayPath(path)),
         h('div.small' + (refs.count ? '.caution-text' : '.muted'), refs.count
@@ -90,15 +98,20 @@
     if (!ok || generation !== revision || !PX.isCurrent('dups') || PX.workBlocked() || previous !== session) return;
     parent?.close();
     let id, stopping = false, dialog = null, foreground;
-    const status = h('p.small.muted', '正在检查可读取范围…');
     const phase = h('b', { role: 'status' }, '准备核对所选位置');
+    const round = h('span.small.muted.num');
     const location = h('div.ref-current.small.muted', { hidden: true });
     const pace = PX.referencePace(performance.now());
-    const activity = h('div.ref-pace.num');
-    const meter = h('progress.ref-meter', { max: keys.length, 'aria-label': '已走完的工程位置' });
-    const body = h('div', single ? heading(files[0].place_root) : null, phase, meter, activity, status, location,
-      !single ? h('p.small.muted', '进度条按位置计数。一个大型工程可能比许多小工程更费时。') : null,
-      h('p.small.muted', '收起后可继续浏览结果，从顶部查看进度或暂停。关闭盘序会结束本次补查。'));
+    const activity = h('div.ref-pace.small.num', '正在检查可读取范围…');
+    const filesRead = h('b.num', '0'), volume = h('b.num', '0 B'), elapsed = h('b.num', '0:00');
+    const meter = single ? null : h('progress.ref-meter', { max: keys.length, value: 0, 'aria-label': '已遍历的工程位置' });
+    const stat = (label, value) => h('div', h('dt.small.muted', label), h('dd', value));
+    const body = h('div.ref-progress', single ? heading(files[0].place_root) : null,
+      h('div.ref-counts', phase, round), meter,
+      h('dl.ref-metrics', stat('本次查阅文件', filesRead), stat('本次读取量', volume), stat('本次用时', elapsed)),
+      activity, location,
+      !single ? h('p.small.muted', '进度条只计算位置。检查大工程时，文件数和读取量会继续变化。') : null,
+      h('p.small.muted', '收起后仍会继续，可从顶部查看进度或暂停。退出盘序会结束补查。'));
     const updateHint = (running) => {
       for (const hint of document.querySelectorAll('[data-review-hint]')) {
         hint.textContent = running ? '正在补查 · 查看进度与暂停' : hint.dataset.reviewHint;
@@ -106,7 +119,7 @@
     };
     progressView = () => {
       if (dialog) return;
-      dialog = PX.modal({ title: '正在补查工程引用', body, onClose: () => { dialog = null; },
+      dialog = PX.modal({ title: largeOnly ? '正在补查工程引用 · 较大文本' : '正在补查工程引用 · 普通文本', body, onClose: () => { dialog = null; },
         actions: [{ label: '收起进度' }, { label: stopping ? '正在暂停…' : '暂停补查', disabled: stopping,
           onClick: async (button) => {
             stopping = true;
@@ -121,22 +134,23 @@
     updateHint(true);
     let result;
     try {
-      const params = { ref_keys: keys, resume_id: resume ? previous.token : '', continuous: mode !== 'once', large_only: largeOnly,
-        extended: mode === 'extended' };
+      const params = { ref_keys: keys, resume_id: resume ? previous.token : '', mode, large_only: largeOnly };
       result = await PX.api.run('dup_references', params, (p) => {
-        const current = p.batches > 1 ? `第 ${p.batch} 轮，上限 ${p.batches} 轮 · ` : '';
-        const title = current + (p.total ? `已走完 ${p.done || 0} / ${p.total} 个可查位置` : '正在查阅工程文件');
+        const title = !single && p.total ? `已遍历 ${p.done || 0} / ${p.total} 个可查位置` : '正在查阅工程文件';
         if (phase.textContent !== title) phase.textContent = title;
-        if (p.total && !single) { meter.max = p.total; meter.value = p.done || 0; }
-        activity.textContent = pace(p, performance.now());
+        if (p.total && meter) { meter.max = p.total; meter.value = p.done || 0; }
+        round.textContent = p.batch ? `第 ${p.batch} 轮 · 最多 ${p.batches} 轮` : '';
+        const { time, recent } = pace(p, performance.now());
+        filesRead.textContent = fmt.count(p.searched);
+        volume.textContent = fmt.bytes(p.bytes || 0);
+        elapsed.textContent = time;
+        activity.textContent = recent || (p.steps ? `已检查 ${fmt.count(p.steps)} 个目录或文件` : '正在检查可读取范围…');
         if (!single && !!p.current) {
           const path = PX.displayPath(p.current);
           location.hidden = false;
           location.title = path;
           location.textContent = '当前位置　' + path;
         } else location.hidden = true;
-        status.textContent = `已查阅 ${fmt.count(p.searched || 0)} 个文件 · ${fmt.bytes(p.bytes || 0)}`
-          + (p.steps > p.searched ? ` · 已处理 ${fmt.count(p.steps)} 个文件和目录` : '');
       }, (job) => { id = job; if (stopping) PX.api.cancel(job).catch(PX.fail); });
     } catch (err) {
       if (resume) {
@@ -153,22 +167,23 @@
     }
     if (!result || generation !== revision) return;
     scanId = PX.dupsResult()?.stats.scan_id;
-    for (const [key, report] of Object.entries(result.reports)) reports.set(key, report);
+    const outcome = PX.referenceOutcome(result, largeOnly);
+    for (const [key, report] of Object.entries(result.reports)) {
+      reports.set(key, report.finished ? report : { ...report, stop: outcome.reason });
+    }
     for (const key of result.skipped) { reports.delete(key); unavailable.add(key); }
     session = result.resume_id ? { keys, files, token: result.resume_id, remaining: result.remaining, mode, largeOnly } : null;
     if (PX.isCurrent('dups')) refresh();
     if (!foreground || !PX.isCurrent('dups')) {
-      const next = result.remaining ? `剩余 ${fmt.count(result.remaining)} 个位置可继续`
-        : result.complete ? '限定范围已查完' : '仍有跳过项，建议保留相关副本';
-      PX.toast(`工程引用${result.paused ? '已暂停' : '补查结束'} · ${next}`, false, {
-        label: '查看', onClick: () => PX.isCurrent('dups') ? workspace(refresh) : PX.go('dups', { top: true }) });
+      PX.toast(outcome.title, outcome.warn, {
+        label: '查看', onClick: () => PX.isCurrent('dups') ? workspace(refresh, outcome) : PX.go('dups', { top: true }) });
       return;
     }
-    if (single && result.reports[keys[0]]) { showReport(result.reports[keys[0]], files[0], refresh); return; }
-    const message = [result.paused ? '已暂停' : result.remaining && result.added_steps === 0 ? '没有进展，已停止' : '',
-      `本批新增查阅 ${fmt.count(result.added_files)} 个${largeOnly ? '较大文本' : '文件'}`,
-      result.shared_files ? `嵌套位置复用 ${fmt.count(result.shared_files)} 次查阅` : ''].filter(Boolean).join(' · ');
-    workspace(refresh, message);
+    if (single && result.reports[keys[0]]) {
+      showReport(reports.get(keys[0]), files[0], refresh, null, resume && outcome);
+      return;
+    }
+    workspace(refresh, outcome);
   }
 
   const review = (rows) => PX.referenceReview(rows, reports, unavailable, session?.keys);
@@ -182,7 +197,7 @@
       h('div.ref-track', { 'aria-hidden': 'true' }, counts.map(([id, , n]) => h('i.' + id, { style: { flex: n } }))));
   }
 
-  function workspace(refresh, message = '') {
+  function workspace(refresh, outcome) {
     if (progressView) { progressView(); return; }
     const result = PX.dupsResult();
     const rows = PX.reviewLocations(result?.groups || []);
@@ -196,7 +211,7 @@
         : complete ? '已查完这些位置的限定范围。' : '当前结果没有可显示的工程位置。';
     const scopeStatus = h('span', { role: 'status' }, status);
     const body = h('div.ref-workspace', coverageStrip(result?.stats, state),
-      message ? h('p.ref-update.small', PX.icon('info'), message) : null,
+      outcomeNote(outcome),
       h('p', scopeStatus, h('span.small.muted', ' ' + caution)),
       restarts ? h('p.small.muted', `待补查里有 ${restarts} 个位置的续查进度已失效，重新补查会从头读取。`) : null,
       rows.length > 1 ? h('p.small.muted', `首轮有 ${fmt.count(rows.length)} 个位置未查完。`,

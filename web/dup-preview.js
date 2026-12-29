@@ -221,7 +221,9 @@
       },
     };
   }
-  function page(scan, groups, enabled, excerpts = false, locate) {
+  const automatic = (mode, kind) => mode === 'rich' || (mode === 'images' && kind === 'image');
+
+  function page(scan, groups, mode, locate) {
     if (scan !== currentScan) reset(true);
     currentScan = scan;
     return function badge(g) {
@@ -229,9 +231,9 @@
       const note = info.tooLarge ? '超过 ' + info.limit + ' MiB' : info.protected ? '受保护' : '';
       const label = (note || info.action) + ' · ' + nameOf(info.file.path);
       const button = h('button.dup-badge.' + info.kind, { type: 'button', title: label + ' · 仅在本机显示',
-        'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, enabled, excerpts, locate) },
+        'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, mode, locate) },
       PX.icon(info.icon), h('span', note || (info.readable ? info.action : info.ext.slice(0, 6).toUpperCase() || '详情')));
-      if (enabled && scan && g.content_id && info.readable && (info.kind === 'image' || excerpts)) {
+      if (scan && g.content_id && info.readable && automatic(mode, info.kind)) {
         if (info.kind !== 'image') button.classList.add('auto-excerpt');
         observe(button, { epoch, label, icon: info.icon, action: info.action, params: params(scan, g, info, false) });
       }
@@ -261,7 +263,8 @@
     other: '只展示文件信息。删除前请先确认用途和备份位置。',
   };
 
-  function viewer(scan, groups, first, enabled, excerpts, locate) {
+  function viewer(scan, groups, first, mode, locate) {
+    const enabled = mode === 'images' || mode === 'rich';
     let at = groups.indexOf(first), seq = 0, closed = false;
     let direction = 1, detailTimer = 0, warmTimer = 0;
     function cancelPending() {
@@ -274,7 +277,7 @@
       const candidate = groups[at + direction];
       if (!candidate?.content_id || candidate.size > 8 * MB) return;
       const info = describe(candidate);
-      if (!info.readable || (info.kind !== 'image' && !excerpts)) return;
+      if (!info.readable || !automatic(mode, info.kind)) return;
       warmTimer = setTimeout(() => {
         if (!active() || document.hidden || detailInFlight || running) return;
         // Discard the result at the bridge. Only a validated cache entry can be reused.

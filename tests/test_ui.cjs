@@ -169,7 +169,7 @@ assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释�
 {
   const sys = { id: 'component_store', name: '组件存储清理（WinSxS）', freed: 0, files: 0 };
   const denied = { ...sys, error: 'Windows 拒绝访问', error_code: '0x80070005', advice: '请先完成更新' };
-  const legacy = { ...sys, skipped: '清理出错：拒绝访问。' };
+  const partial = { ...sys, error: '清理工具未完成', skipped: '跳过了部分位置' };
   const done = { id: 'thumbcache', name: '缩略图缓存', freed: 7347640, files: 4 };
   const held = { name: '缓存', failed: 2, in_use: 2 };
   assert.strictEqual(PX.junkStatus({ ...sys, admin: true }, { ...cache, size: 0 }, true).unknown, true);
@@ -177,10 +177,11 @@ assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释�
   assert.strictEqual(PX.junkIssue(done), null);
   assert.strictEqual(PX.junkOutcome([done], done.freed).tone, 'good');
   assert.strictEqual(PX.junkOutcome([denied]).title, '清理未完成');
-  assert.strictEqual(PX.junkOutcome([legacy]).tone, 'bad');
-  assert.match(PX.junkIssue(legacy).advice, /不要手动删除 WinSxS/);
-  assert.strictEqual(PX.junkIssue(legacy).code, '', 'do not invent a code for old records');
-  assert.strictEqual(PX.junkIssue({ skipped: '回收站未能清空' }).tone, 'bad');
+  assert.strictEqual(PX.junkOutcome([partial]).tone, 'bad');
+  assert.strictEqual(PX.junkIssue(partial).text, partial.error);
+  assert.strictEqual(PX.junkIssue(partial).code, '');
+  assert.strictEqual(PX.junkIssue({ error: '回收站未能清空' }).tone, 'bad');
+  assert.strictEqual(PX.junkIssue(denied).advice, denied.advice);
   assert.strictEqual(PX.junkIssue({ skipped: '需要管理员权限' }).tone, 'warn');
   assert.strictEqual(PX.junkOutcome([{ skipped: '请先关闭' }]).title, '本次未清理');
   const mix = PX.junkOutcome([done, held, denied], done.freed);
@@ -333,11 +334,23 @@ assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
 {
   const pace = PX.referencePace(1000);
   const p = { total: 177, done: 176, searched: 270000, steps: 300000 };
-  assert.strictEqual(pace(p, 1000), '本次用时 0:00');
-  assert.match(pace({ ...p, searched: 270120 }, 11000), /近 10 秒新查阅 120 个文件/);
-  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 26000), /近 15 秒新检查 31 个目录或文件/);
-  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 41000), /近 15 秒暂无新计数/);
-  assert.strictEqual(pace({ searched: 3, steps: 4 }, 3724000), '本次用时 1:02:03');
+  assert.deepStrictEqual(pace(p, 1000), { time: '0:00', recent: '' });
+  assert.match(pace({ ...p, searched: 270120, bytes: 3 * 1024 ** 2 }, 11000).recent, /近 10 秒新查阅 120 个文件 · 3.0 MB/);
+  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 26000).recent, /近 15 秒新检查 31 个目录或文件/);
+  assert.match(pace({ ...p, searched: 270120, steps: 300031 }, 41000).recent, /近 15 秒暂无新计数/);
+  assert.deepStrictEqual(pace({ searched: 3, steps: 4 }, 3724000), { time: '1:02:03', recent: '' });
+  const partial = { slices: 2, remaining: 1, added_files: 15, added_bytes: 8 * 1024 ** 2 };
+  const stall = PX.referenceOutcome({ ...partial, stop_reason: 'stalled' }, true);
+  assert.match(stall.title, /最后一轮没有进展.*1 个位置可继续/);
+  assert.match(stall.detail, /15 个较大文本.*8.0 MB/);
+  assert(stall.warn);
+  for (const [reason, message] of [['round_limit', /本次 2 轮/], ['time_limit', /时间上限/], ['paused', /已暂停/]]) {
+    const outcome = PX.referenceOutcome({ ...partial, stop_reason: reason });
+    assert.match(outcome.title, message);
+    assert.match(outcome.title, /可继续/);
+  }
+  assert.match(PX.referenceOutcome({ ...partial, remaining: 0, stop_reason: 'finished' }).title, /跳过项.*保留/);
+  assert.match(PX.referenceOutcome({ ...partial, remaining: 0, stop_reason: 'unavailable' }).title, /无法进入/);
 }
 const skippedRef = { ref_key: 'session', place_root: 'D:\\code', refs: { complete: false, issues: ['timeout', 'large'] } };
 assert(PX.canReviewRefs(skippedRef));

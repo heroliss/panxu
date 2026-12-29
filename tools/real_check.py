@@ -261,6 +261,12 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                 lines.append(f'另读 {larger["files"]:,} 份较大文本，{larger["added_hits"]:,} 份副本新增同名线索。'
                              '两次补查的位置可能重叠。')
                 _describe_exclusions(lines, '较大文本补查', larger.get('exclusions'))
+            reasons = {'round_limit': '已到设定轮数上限', 'time_limit': '已到本次时间上限',
+                       'paused': '已暂停', 'stalled': '最后一轮没有进展，已停止重试',
+                       'waiting_for_regular': '普通文本尚未查完，未开始查阅较大文本'}
+            for label, part in (('普通文本', review), ('较大文本', larger)):
+                if part and part.get('stop_reason') in reasons:
+                    lines.append(f'{label}补查已执行 {part["passes"]} 轮。{reasons[part["stop_reason"]]}。')
             total = dups.get('reference_locations', 0)
             if total:
                 lines.append(f'合计在限定范围内查完 {completed:,} / {total:,} 个位置，'
@@ -316,6 +322,8 @@ def follow_references(bridge, groups, max_passes=40, *, include_large=False) -> 
     if include_large:
         remaining = max_passes - regular['passes'] if not regular['pending'] else 0
         regular['larger'] = _review_locations(bridge, list(bases), remaining, large_bases=bases)
+        if regular['pending'] and bases:
+            regular['larger']['stop_reason'] = 'waiting_for_regular'
     return regular
 
 
@@ -327,6 +335,7 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
                  hits=0, copies=0, bytes=0, passes=0, omitted=0, shared_files=0, shared_bytes=0)
     if large_only:
         total['added_hits'] = 0
+    stopped = ''
     gaps, exclusions = Counter(), Counter()
     for i in range(0, len(keys), 256):
         if total['passes'] >= max_passes:
@@ -335,10 +344,9 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
         cursor = ''
         while True:
             remaining = max_passes - total['passes']
-            job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor, 'continuous': True,
-                              'large_only': large_only,
-                              'extended': remaining > REF_CONTINUOUS_SLICES,
-                              'slice_limit': min(REF_EXTENDED_SLICES, remaining)})
+            mode = 'extended' if remaining > REF_CONTINUOUS_SLICES else 'continuous'
+            job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor, 'mode': mode,
+                              'large_only': large_only, 'slice_limit': min(REF_EXTENDED_SLICES, remaining)})
             if not job['ok']:
                 raise RuntimeError('无法启动工程引用补查')
             last_progress = 0.0
@@ -349,7 +357,8 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
                 p = state.get('progress') or {}
                 if p.get('batch') and time.monotonic() - last_progress >= 20:
                     last_progress = time.monotonic()
-                    print(f'{label}第 {total["passes"] + p["batch"]} 轮，本批已查阅 {p.get("searched", 0):,} 个文件，'
+                    print(f'{label}第 {total["passes"] + p["batch"]} 轮，本次新增 {p.get("searched", 0):,} 个文件，'
+                          f'读取 {p.get("bytes", 0) / GB:.2f} GiB，'
                           f'已访问完 {p.get("done", 0)} / {len(chosen)} 个位置。', file=sys.stderr, flush=True)
                 time.sleep(0.25)
             if state['status'] != 'done':
@@ -359,7 +368,9 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
             total['passes'] += current['slices']
             print(f'{label}第 {total["passes"]} 轮，最近 {current["slices"]} 轮新增 {current["added_files"]:,} 个文件，'
                   f'本批剩余 {current["remaining"]} 个位置。', file=sys.stderr, flush=True)
-            if not cursor or current['paused'] or not current['added_steps'] or total['passes'] >= max_passes:
+            if current['stop_reason'] in ('paused', 'stalled', 'time_limit'):
+                stopped = current['stop_reason']
+            if not cursor or stopped or total['passes'] >= max_passes:
                 break
         total['files'] += current['searched']
         total['bytes'] += current['bytes']
@@ -379,8 +390,10 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
             total['hits'] += sum(bool(entry['count']) for entry in row['copies'].values())
             gaps.update({reason for entry in row['copies'].values() for reason in entry.get('issues', ())})
             exclusions.update({code for entry in row['copies'].values() for code in entry.get('exclusions', ())})
-        if current['paused'] or (cursor and not current['added_steps']):
+        if stopped:
             break
+    if total['pending']:
+        total['stop_reason'] = stopped or 'round_limit'
     total['issues'] = dict(gaps)
     if exclusions:
         total['exclusions'] = dict(exclusions)

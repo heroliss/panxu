@@ -117,7 +117,8 @@
     if (el.hidden) return;
     if (reviewing) {
       const p = job.progress || {};
-      const text = p.total ? `已走完 ${p.done || 0} / ${p.total} 个位置 · 已查阅 ${PX.fmt.count(p.searched || 0)} 个文件` : '正在核对所选位置，可继续浏览已有结果。';
+      const text = p.total ? `${p.large_only ? '较大文本' : '普通文本'} · 已遍历 ${p.done || 0} / ${p.total} 个位置`
+        + ` · 本次查阅 ${PX.fmt.count(p.searched)} 个文件（${PX.fmt.bytes(p.bytes || 0)}）` : '正在核对所选位置，可继续浏览已有结果。';
       if (el.dataset.activity !== job.id || !el.querySelector('p')) {
         el.dataset.activity = job.id;
         PX.clear(el).append(h('div.grow', h('b', '正在补查工程引用'), h('p', text)),

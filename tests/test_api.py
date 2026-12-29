@@ -35,6 +35,26 @@ class BridgeTest(TempDirTest):
         self.assertIn('扫描', r['error'])
         self.assertFalse(self.bridge.call('init', {'unexpected': 1})['ok'])
 
+    def test_preview_mode_has_one_value_and_cannot_enable_persistent_history(self):
+        from panxu.settings import Settings
+        def save(mode):
+            return self.bridge.call('settings_save', {'changes': {
+                'duplicates': {'preview_mode': mode, 'remember_progress': True}}})
+
+        self.assertEqual(self.backend.settings.get()['duplicates']['preview_mode'], 'images')
+        for mode in ('rich', 'images', 'manual'):
+            response = save(mode)
+            self.assertTrue(response['ok'])
+            prefs = response['data']['settings']['duplicates']
+            self.assertEqual(prefs['preview_mode'], mode)
+            self.assertFalse(prefs['remember_progress'])
+            self.assertEqual(Settings(self.backend.data_dir).get()['duplicates'], prefs)
+        for mode in ('everything', False, None, {}):
+            self.assertFalse(save(mode)['ok'])
+        self.assertEqual(self.backend.settings.get()['duplicates']['preview_mode'], 'manual')
+        self.backend.settings.update({'duplicates': {'preview_mode': 3}})
+        self.assertEqual(Settings(self.backend.data_dir).get()['duplicates']['preview_mode'], 'manual')
+
     def test_navigation_summary_only_names_tools_that_have_results(self):
         self.assertEqual(self.bridge.call('nav_summary')['data'], {})
         self.make('area/a.bin', 4000)

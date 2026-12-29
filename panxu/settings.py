@@ -10,7 +10,8 @@ import threading
 
 from . import winapi
 
-SETTINGS_VERSION = 5
+SETTINGS_VERSION = 6
+PREVIEW_MODES = ('images', 'rich', 'manual')
 DEFAULTS = {
     'version': SETTINGS_VERSION,
     'theme': 'system',  # system | light | dark
@@ -58,7 +59,7 @@ DEFAULTS = {
         'download_days': 180,    # downloads older than this are worth a look
         'other_accounts': False, # 「我的文件」 page: include other accounts' folders (administrator only)
     },
-    'duplicates': {'min_size_mb': 1, 'thumbnails': True, 'list_excerpts': False, 'remember_progress': False},
+    'duplicates': {'min_size_mb': 1, 'preview_mode': 'images', 'remember_progress': False},
     'large_files': {'min_size_mb': 100},
     'excluded_paths': [],
     'extra_personal_paths': [],  # more folders for 「我的文件」 (e.g. D:\\资料)
@@ -78,12 +79,16 @@ def merge_settings(base: dict, extra: dict | None) -> dict:
         if isinstance(out[k], dict):
             if isinstance(v, dict):
                 out[k] = merge_settings(out[k], v)
+        elif k == 'preview_mode':
+            out[k] = v if v in PREVIEW_MODES else 'manual'
         elif isinstance(out[k], str) and not isinstance(v, str):
             continue
         elif k == 'selected_drives':
             # A damaged explicit selection must never expand to all fixed disks.
-            out[k] = [p for p in v if isinstance(p, str) and p.strip()] if isinstance(v, list) else (
-                None if v is None else [])
+            if isinstance(v, list):
+                out[k] = [p for p in v if isinstance(p, str) and p.strip()]
+            else:
+                out[k] = None if v is None else []
         elif k == 'auto_threshold':
             if type(v) is int:
                 out[k] = max(0, min(10, v))

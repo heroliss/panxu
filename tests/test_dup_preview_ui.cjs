@@ -106,7 +106,7 @@ module.exports = (async () => {
   protectedGroup.files[1].blocked = true;
   assert.equal(view.describe(protectedGroup).readable, false);
 
-  const page = view.page('A', rows, true);
+  const page = view.page('A', rows, 'images');
   const [a, b, c] = rows.slice(0, 40).map(page);
   [...extra, protectedGroup, group(6200, 'png', 8 * MB + 1)].forEach(page);
   assert.equal(io.watched.size, 41, 'images above the former 8 MiB limit now load automatically');
@@ -142,12 +142,12 @@ module.exports = (async () => {
   await done();
   assert.ok(!pic(c), 'stale response was dropped');
   old.see(true, a);
-  rows.slice(0, 40).map(view.page('B', rows, false));
+  rows.slice(0, 40).map(view.page('B', rows, 'manual'));
   await tick(500);
   assert.equal(calls.length, 2);
   assert.equal(io, old, 'no observer when disabled');
 
-  const fresh = rows.slice(0, 29).map(view.page('C', rows, true));
+  const fresh = rows.slice(0, 29).map(view.page('C', rows, 'images'));
   io.see(true, ...fresh);
   view.release({ querySelector: () => fresh[27] });
   for (let i = 0; i < 28; i++) {
@@ -179,7 +179,7 @@ module.exports = (async () => {
 
   const mixed = [group(7000, 'png', 13 * MB), group(7001, 'md'), group(7002, 'zip'), ...rows.slice(0, 47)];
   let located;
-  const badges = mixed.slice(0, 40).map(view.page('D', mixed, true, true, (idx, g) => { located = [idx, g.id]; }));
+  const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }));
   io.see(true, badges[1], badges[2]);
   await tick(95);
   assert.equal(calls.at(-1).group_id, 7001);
@@ -234,7 +234,7 @@ module.exports = (async () => {
   await tick(300);
   assert.equal(pending.length, 0, 'closing cancels adjacent prefetch');
   view.reset(true);
-  const manual = view.page('E', mixed, false)(mixed[0]);
+  const manual = view.page('E', mixed, 'manual')(mixed[0]);
   manual.attrs.onclick();
   await done();
   arrow();
@@ -243,7 +243,7 @@ module.exports = (async () => {
   assert.equal(stage().children[0].tag, 'div.dup-view-note');
   modal.close();
   view.reset(true);
-  const blocked = view.page('F', rows, true)(rows[0]);
+  const blocked = view.page('F', rows, 'images')(rows[0]);
   io.see(true, blocked);
   await tick(100);
   assert.equal(blocked.attrs['aria-busy'], 'true');

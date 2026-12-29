@@ -293,17 +293,9 @@
   PX.directEstimate = (totals) => totals.unmeasured
     ? totals.direct ? PX.fmt.bytes(totals.direct) + ' + 未知' : '无法估算'
     : PX.fmt.bytes(totals.direct);
-  // Older versions recorded command errors as skips. Preserve the original log and
-  // classify those entries when displaying them, even when failure_count was zero.
   PX.junkIssue = (row) => {
     if (!row || typeof row !== 'object') return null;
-    const legacy = typeof row.skipped === 'string' && /^清理出错[:：]|^回收站未能清空/.test(row.skipped);
-    const problem = row.error || (legacy && row.skipped.replace(/^清理出错[:：]\s*/, ''));
-    if (problem) {
-      const advice = row.advice || (row.id === 'component_store' && /拒绝访问|access.*denied/i.test(problem)
-        ? '请先完成 Windows 更新并重启，再重新扫描。若仍失败，请查看 DISM.log 和 CBS.log。不要手动删除 WinSxS 文件。' : '');
-      return { tone: 'bad', text: problem, code: row.error_code || '', advice };
-    }
+    if (row.error) return { tone: 'bad', text: row.error, code: row.error_code || '', advice: row.advice || '' };
     const notes = [];
     if (row.skipped) notes.push(row.skipped);
     if (row.restart_required) notes.push('清理完成，需重启 Windows');
@@ -653,6 +645,23 @@
     const allowed = new Set(ready);
     return { shown, actionable: shown.filter((row) => allowed.has(row)) };
   };
+  PX.referenceOutcome = (r, largeOnly) => {
+    const count = PX.fmt.count;
+    const title = ({
+      paused: '已暂停补查', stalled: '最后一轮没有进展，已停止重试',
+      time_limit: '已到本次时间上限', round_limit: `已到本次 ${count(r.slices)} 轮上限`,
+      unavailable: '所选位置已排除、受保护或无法进入',
+      finished: r.complete ? '限定范围已查完' : '已查完可读范围，仍有跳过项',
+    })[r.stop_reason] || '补查结束';
+    const next = r.remaining ? `还有 ${count(r.remaining)} 个位置可继续`
+      : r.complete ? '' : '建议保留相关副本';
+    const detail = [
+      `本次查阅 ${count(r.added_files)} 个${largeOnly ? '较大文本' : '文件'}（${PX.fmt.bytes(r.added_bytes)}）`,
+      r.shared_files ? `嵌套位置累计复用 ${count(r.shared_files)} 次查阅` : '',
+    ].filter(Boolean).join(' · ');
+    return { reason: title, title: [title, next].filter(Boolean).join('，'), detail,
+      warn: ['stalled', 'unavailable'].includes(r.stop_reason) };
+  };
   // A single large project can outlast hundreds of small ones. Show measured
   // progress for this run, including work on folders with no eligible text.
   PX.referencePace = (started) => {
@@ -661,18 +670,19 @@
       const elapsed = Math.max(0, Math.floor((now - started) / 1000));
       const time = elapsed < 3600 ? PX.fmt.clock(elapsed)
         : `${Math.floor(elapsed / 3600)}:${PX.fmt.clock(elapsed % 3600).padStart(5, '0')}`;
-      const files = p.searched || 0, steps = p.steps || 0;
+      const files = p.searched || 0, steps = p.steps || 0, bytes = p.bytes || 0;
       if (history.length && (files < history.at(-1).files || steps < history.at(-1).steps)) history.length = 0;
-      if (!history.length || elapsed !== history.at(-1).elapsed) history.push({ elapsed, files, steps });
+      if (!history.length || elapsed !== history.at(-1).elapsed) history.push({ elapsed, files, steps, bytes });
       while (history.length > 1 && history[1].elapsed <= elapsed - 15) history.shift();
       const first = history[0], span = elapsed - first.elapsed;
       let recent = '';
       if (span >= 2) {
-        if (files > first.files) recent = `近 ${span} 秒新查阅 ${PX.fmt.count(files - first.files)} 个文件`;
+        if (files > first.files) recent = `近 ${span} 秒新查阅 ${PX.fmt.count(files - first.files)} 个文件`
+          + (bytes > first.bytes ? ` · ${PX.fmt.bytes(bytes - first.bytes)}` : '');
         else if (steps > first.steps) recent = `近 ${span} 秒新检查 ${PX.fmt.count(steps - first.steps)} 个目录或文件`;
         else if (span >= 15) recent = `近 ${span} 秒暂无新计数，等待本机读取`;
       }
-      return [`本次用时 ${time}`, recent].filter(Boolean).join(' · ');
+      return { time, recent };
     };
   };
   // Same stages as checkup.dup_progress. Quick checks and full reads alternate by size.
