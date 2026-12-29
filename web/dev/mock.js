@@ -942,7 +942,11 @@
     large_files: ({ min_mb, category, older_days }) => ({ files: largeFiles.filter((f) => f.size >= min_mb * MB
       && (!category || f.category === category) && (!older_days || f.mtime <= now - older_days * day)), scanned_root: 'C:\\', scanned_at: now }),
     check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, version: 'sample', size: sampleSize(p),
-      files: 10, blocked: null, caution: p.includes('Roaming') ? '位于应用配置目录，可能包含应用设置或账号数据' : null, note: null })),
+      directory: nodes.some(n => n.path === p && n.kind !== 'file'), files: 10, blocked: null, caution: p.includes('Roaming') ? '位于应用配置目录，可能包含应用设置或账号数据' : null, note: null })),
+    review_folders: ({ items, source }) => job(3, () => items.map(path => ({
+      path, directory: true, version: 'sample-confirmed', permanent: source === 'space' && !path.includes('Roaming'),
+      size: sampleSize(path), files: 118, dirs: 8, newest: now - day, risk: '', blocked: null,
+    })), f => ({ current: items[0], files: Math.round(118 * f), dirs: 8, total: items.length, size: f * sampleSize(items[0]) })),
     // a folder named Temp is too large for the Recycle Bin here, and the user says yes to Windows' prompt
     delete_paths: ({ items, mode }) => job(12, () => {
       const permanent = mode === 'recycle' ? items.filter((p) => /\\Temp$/i.test(p)) : [];

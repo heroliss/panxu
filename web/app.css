@@ -771,6 +771,12 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
 .confirm-details summary { display: flex; gap: 6px; align-items: center; cursor: pointer; color: var(--cobalt); list-style: none; }
 .confirm-details summary svg { width: 15px; }
 .confirm-details[open] summary svg { transform: rotate(90deg); }
+.folder-review { display: flex; gap: 10px; padding: 12px 14px; margin: 12px 0; line-height: 1.6;
+  background: var(--cobalt-tint); border-radius: var(--r-s); }
+.folder-review > svg { flex: none; color: var(--cobalt); margin-top: 3px; }
+.folder-review b { color: var(--cobalt); font-size: 14px; }
+.excluded-folders { margin: 12px 0; }
+.excluded-folders summary { cursor: pointer; color: var(--amber); padding: 6px 0; }
 .confirm-item { min-width: 0; overflow-wrap: anywhere; }
 .confirm-item .mono-path { white-space: normal; overflow-wrap: anywhere; word-break: break-all; }
 .confirm-details .row { align-items: start; }

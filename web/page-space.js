@@ -5,6 +5,56 @@
   const { h, fmt } = PX;
 
   // ------------------------------------------------------------------ shared delete flow
+  // Keep the interactive confirmation separate from the read-only, cancellable inventory.
+  async function reviewFolders(checks, source, stale) {
+    const folders = checks.filter(c => c.directory && c.exists && !c.blocked);
+    if (!folders.length) return checks;
+    let modal, cancelled = false;
+    const detail = h('div.small.muted', { role: 'status' }, '正在读取文件信息…');
+    const current = h('div.mono-path');
+    const stop = PX.cancelOnStart(detail, '正在停止核对，没有移动文件。');
+    const timer = setTimeout(() => {
+      modal = PX.modal({ title: '核对文件夹内容', locked: true,
+        body: h('div', h('p', '只检查所选目录的文件信息，不读取正文。核对完再由你确认。'),
+          PX.progressBar(null), current, detail),
+        actions: [{ label: '停止核对', onClick: btn => { cancelled = true; return stop.stop(btn); } }] });
+    }, 220);
+    let reviewed;
+    try {
+      reviewed = await PX.api.run('review_folders', { items: folders.map(c => c.path),
+        versions: Object.fromEntries(folders.map(c => [c.path, c.version])), source }, p => {
+        if (cancelled) return;
+        current.textContent = p.current ? PX.displayPath(p.current) : '';
+        detail.textContent = (p.total > 1 ? `第 ${(p.done || 0) + 1} / ${p.total} 个目录 · ` : '')
+          + `已核对 ${fmt.count(p.files)} 个文件 · ${fmt.count(p.dirs)} 个文件夹 · ${fmt.bytes(p.size || 0)}`;
+      }, stop.started);
+    } catch (e) {
+      if (!e.cancelled) PX.fail(e);
+      return null;
+    } finally {
+      clearTimeout(timer);
+      modal?.close();
+    }
+    if (cancelled || stale()) return null;
+    const byPath = new Map((reviewed || []).map(r => [r.path, r]));
+    return checks.map(c => {
+      if (!c.directory || !c.exists || c.blocked) return c;
+      const row = byPath.get(c.path);
+      if (!row || (!row.blocked && (!row.version || !row.directory))) return { ...c, blocked: '未能完整核对，请重新扫描' };
+      return { ...c, ...row };
+    });
+  }
+
+  function folderSummary(folders) {
+    const count = folders.reduce((sum, c) => sum + (c.files || 0), 0);
+    const children = folders.reduce((sum, c) => sum + (c.dirs || 0), 0);
+    return h('div.folder-review',
+      PX.icon('shield'), h('div',
+        h('b', `已核对 ${fmt.count(folders.length)} 个目录 · 含 ${fmt.count(count)} 个文件、${fmt.count(children)} 个子目录`),
+        h('div.small', '操作前再检查一次。发现新增、移除或文件信息变化时，保留对应目录。'),
+        h('div.small.muted', '核对依据是名称、身份、大小和时间等信息，不能判断文件用途。请先确认没有需要保留的内容。')));
+  }
+
   // paths: list of absolute paths. Returns the job result, or null if cancelled.
   // warning: what the user should read before confirming (shown above the list)
   PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings, current: stillCurrent }) {
@@ -16,8 +66,22 @@
       return true;
     };
     if (stale()) return null;
+    if (method !== 'delete_paths' && checks.some(c => c.directory)) {
+      PX.toast('原文件已变成文件夹，请重新扫描后核对。', true);
+      return null;
+    }
+    checks = await reviewFolders(checks, source, stale);
+    if (!checks) return null;
     const blocked = checks.filter((c) => c.blocked);
     const ok = checks.filter((c) => !c.blocked && c.exists);
+    const declined = blocked.filter(c => c.directory);
+    const blockedList = () => PX.reviewList(blocked, c => h('div.row',
+      h('div.confirm-item', h('div.mono-path', PX.displayPath(c.path)), h('div.small.caution-text', c.blocked))));
+    if (!ok.length && declined.length) {
+      PX.modal({ title: '文件夹已保留', body: h('div', h('p', '没有移动或删除文件。请先核对以下位置。'), blockedList()),
+        actions: [{ label: '知道了', kind: 'primary' }] });
+      return null;
+    }
     if (!ok.length) {
       PX.toast(blocked.length ? `「${PX.displayPath(blocked[0].path)}」不能删除：${blocked[0].blocked}` : '选中的项目已不存在', true);
       return null;
@@ -25,12 +89,18 @@
     const size = ok.reduce((s, c) => s + (c.size || 0), 0);
     const unmeasured = ok.filter((c) => !Number.isFinite(c.size)).length;
     const cautions = ok.filter((c) => c.caution || pathWarnings?.get(c.path));
-    let mode = defaultMode;
+    const folders = ok.filter(c => c.directory);
+    const recycleOnly = folders.some(c => !c.permanent);
+    allowPermanent = allowPermanent && !recycleOnly;
+    let mode = allowPermanent ? defaultMode : 'recycle';
     if (method === 'dup_delete' && ok.length !== paths.length) {
       PX.toast('有副本已受保护或不存在。请重新查找后核对保留项。', true);
       return null;
     }
     const list = PX.reviewList(ok, (c) => h('div.row', h('div.confirm-item', h('div.mono-path', PX.displayPath(c.path)),
+      c.directory ? h('div.small.muted', `${fmt.count(c.files)} 个文件 · ${fmt.count(c.dirs)} 个子目录`
+        + (c.newest ? ' · 最近修改 ' + fmt.datetime(c.newest) : '')) : null,
+      c.risk ? h('div.small.caution-text', c.risk) : null,
       PX.sizeDifference(c) ? h('div.small.muted', PX.sizeDifference(c)) : null,
       c.caution ? h('div.small.caution-text', c.caution) : null,
       pathWarnings?.get(c.path) ? h('div.small.caution-text', pathWarnings.get(c.path)) : null),
@@ -58,12 +128,13 @@
     const body = h('div',
       h('div.summary', PX.directEstimate({ direct: size, unmeasured })),
       warning ? PX.notice(warning, 'warn') : null,
-      ok.some(c => c.directory) ? PX.notice('选中文件夹会处理整个目录。大小来自上次扫描，确认时会核对目录本身，深层文件变化可能无法发现。请优先移到回收站。', 'info') : null,
+      folders.length ? folderSummary(folders) : null,
       cautions.length ? PX.notice(`有 ${cautions.length} 项需要留意，请逐项核对路径下的提示。`, 'warn') : null,
       list,
-      blocked.length ? PX.notice(`${blocked.length} 项受保护，已排除：${blocked[0].blocked}`) : null,
+      blocked.length ? h('details.excluded-folders', h('summary', `另有 ${blocked.length} 项已保留 · 查看原因`), blockedList()) : null,
+      recycleOnly ? h('p.small.muted', '所选位置包含需谨慎处理的目录。本批仅允许移到回收站。') : null,
       choices);
-    const confirmed = await PX.confirm({ title: title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
+    const confirmed = await PX.confirm({ title: blocked.length ? `仅处理已核对的 ${ok.length} 项` : title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
     if (!confirmed || stale()) return null;
 
     // stays until the work is done (a click beside it must not hide it): what is being moved, how far, for how long
@@ -79,7 +150,8 @@
       const p = last;
       PX.workBar(bar, p.total > 1 ? (p.done || 0) / p.total : null);
       current.textContent = p.current ? PX.displayPath(p.current) : '';
-      meta.firstChild.textContent = p.total ? `${p.done || 0} / ${p.total} 项`
+      meta.firstChild.textContent = p.reviewing ? `再次核对 · ${fmt.count(p.review_files)} 个文件 · ${fmt.bytes(p.review_size)}`
+        : p.total ? `${p.done || 0} / ${p.total} 项`
         + (p.removed_files ? ` · 已删除 ${fmt.count(p.removed_files)} 个文件` : '')
         + (p.freed ? ` · ${fmt.bytes(p.freed)}` : '') : '准备中…';
       meta.lastChild.textContent = `已用 ${fmt.clock((Date.now() - started) / 1000)}`;
@@ -107,6 +179,8 @@
     try {
       const callParams = params ? { ...params } : { items: ok.map((c) => c.path), mode, source };
       if (method === 'delete_paths') {
+        callParams.items = ok.map(c => c.path);
+        callParams.source = source;
         callParams.mode = mode;
         callParams.versions = Object.fromEntries(ok.map(c => [c.path, c.version]));
       }
@@ -632,6 +706,11 @@
     const { targets: chosen, paths: checked } = visibleSelection();
     if (!chosen.length) return;
     const result = await PX.deleteFlow({ paths: chosen, title: `处理 ${chosen.length} 个已选位置`,
+      current: () => {
+        const next = visibleSelection();
+        return next.targets.length === chosen.length && next.targets.every((p, i) => chosen[i] === p)
+          && next.paths.length === checked.length && next.paths.every((p, i) => checked[i] === p);
+      },
       warning: checked.length > chosen.length ? '所选位置有包含关系。只列出上级目录，操作会影响目录内全部内容。' : '' });
     if (result) {
       for (const p of checked) {
@@ -865,7 +944,8 @@
         h('button.btn', { type: 'button', onclick: () => { for (const p of sel) ai.selected.delete(p); rerender(true); } }, '取消选择'),
         h('button.btn.primary', { type: 'button', onclick: async () => {
           const r = await PX.deleteFlow({ paths: sel, title: `移到回收站 · ${sel.length} 个文件夹`,
-            source: 'ai', allowPermanent: false, warning: '请核对文件夹内是否有需要保留的资料。盘序会再次检查可自动勾选的缓存目录，发现变化就保留。' });
+            source: 'ai', allowPermanent: false, current: () => sel.every(path => ai.selected.has(path)),
+            warning: '请核对文件夹内是否有需要保留的资料。可自动勾选的缓存目录还会检查文件类型。' });
           if (r) {
             for (const p of r.done) ai.selected.delete(p);
             state.types = null;

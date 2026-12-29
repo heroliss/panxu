@@ -24,10 +24,11 @@ import json
 import ntpath
 import os
 import re
+import stat
 import time
 import uuid
 
-from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
+from . import APP_NAME, devcache, file_review, folder_review, fsops, itemfacts, paths, winapi
 from .analyst import DUP_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
@@ -881,12 +882,14 @@ class PlanBuilder:
             if f['kind'] == 'empty_folders':
                 # nothing to free: one item for all of them instead of a row per folder (split own vs other accounts)
                 by_owner: dict[str | None, list[str]] = {}
+                marks = {x['path']: x.get('folder_mark') for x in f['files']}
                 for x in f['files']:
                     if not self.policy.reason(x['path']):
                         by_owner.setdefault(x.get('account') or None, []).append(x['path'])
                 for owner, folders in by_owner.items():
                     suffix = f':{owner}' if owner else ''
                     self.add({'id': 'empty:' + f['id'] + suffix, 'kind': 'paths', 'group': 'review', 'category': f['kind_label'],
+                              'folder_marks': {p: marks.get(p) for p in folders},
                               'finding': f['id'], 'finding_kind': f['kind'], 'title': f'{len(folders)} 个空文件夹', 'size': 0,
                               'count': 0, 'what': '', 'advice': f['advice'], 'why': f['reason'],
                               'effect': '不释放空间，只是更整洁。', 'action': 'recycle',
@@ -1560,6 +1563,16 @@ def run(backend, job, options: dict | None = None) -> dict:
 
 
 def residue_result(builder, scan, stats, registry):
+    # Preserve the original evidence even when another page later scans a
+    # different root. These items are shared with the home plan.
+    if scan:
+        for item in builder.items:
+            if (item['kind'] == 'paths' and item['source'] in ('ai', 'knowledge', 'heuristic')
+                    and len(item['paths']) == 1):
+                item['folder_mark'] = scan.folder_mark(scan.find(item['paths'][0]))
+                if not item['folder_mark']:
+                    item.update(selected=False, eligible=False, blocked=item.get('blocked') or
+                                '目录未完整读取，请改选已核对的子项')
     return {'items': [item for item in builder.items if item['category'] in RESIDUE_CATEGORIES],
             'registry': registry, 'stats': {**stats, 'roots': scan.roots if scan else [],
                                           'incomplete': bool(scan and scan.stats.get('incomplete'))},
@@ -1808,11 +1821,30 @@ def _execute_selected(backend, chosen, job, report):
             # a Temp folder at the top of a drive holds many programs' leftovers: what nobody uses there still
             # goes. Every other folder a running program uses is left whole (fsops.recycle).
             mixed = {p for item, p in to_recycle if item['category'] == '其他临时目录'}
+            verify, versions = {}, {}
+            skip = space_skip(backend.env, policy, backend.app_dirs)
+            for item, path in to_recycle:
+                empty = item.get('finding_kind') == 'empty_folders'
+                if empty or 'folder_mark' in item:
+                    verify[path] = folder_review.FolderGuard(
+                        policy, path, job.cancel, empty=empty, pieces=path in mixed,
+                        mark=item.get('folder_marks', {}).get(path) if empty else item.get('folder_mark'),
+                        skip=policy.is_excluded if empty else skip,
+                        progress=lambda n, dirs, size: job.update(
+                            detail=f'复查整目录，已核对 {n:,} 个文件、{dirs:,} 个文件夹'))
+                versions[path] = file_review.manual_target(path)[1]
+
+            def guard(path):
+                st, live = file_review.manual_target(path)
+                if not live or live != versions.get(path) or not st or (path in verify) != stat.S_ISDIR(st.st_mode):
+                    return folder_review.CHANGED if path in verify else folder_review.MISSING
+                return policy.reason(path)
+
             for item, _ in to_recycle:
                 item.pop('in_use', None)   # what an earlier run said; this run finds out again
             hwnd = backend.window_controls.hwnd() or winapi.find_window(APP_NAME)
             stats, recycled = fsops.recycle(unique, cancel=job.cancel, hwnd=hwnd,
-                                            progress=on_progress, piecewise=mixed)
+                                            progress=on_progress, piecewise=mixed, guard=guard, verify_folders=verify)
         except fsops.Cancelled:
             backend.oplog.drop(pending)  # stopped while sizing, before anything moved
             raise
@@ -1835,6 +1867,7 @@ def _execute_selected(backend, chosen, job, report):
         report['skipped'] += [{**s, 'title': titles.get(paths.key(s['path']))} for s in stats.skipped()]
         in_use = {paths.key(s['path']): s for s in stats.skipped()}
         cancelled_paths = {paths.key(f['path']) for f in stats.failures if f.get('reason') == '已取消' and f.get('path')}
+        issues = {paths.key(p['path']): p['reason'] for p in stats.problems() if p.get('path')}
         for item in {id(i): i for i, _ in to_recycle}.values():
             ok = [p for p in item['paths'] if paths.key(p) in gone or any(paths.is_within(p, g) for g in recycled)]
             share = sum(stats.measured[p][0] for p in ok if p in stats.measured)
@@ -1845,7 +1878,10 @@ def _execute_selected(backend, chosen, job, report):
             share += sum(stats.partial[p]['bytes'] for p in part)
             busy = sum(in_use[paths.key(p)]['left'] for p in item['paths'] if paths.key(p) in in_use)
             # In the Recycle Bin: the space comes back when it is emptied.
-            if any(paths.within_any(p, uncertain_keys) for p in ok + part):
+            if any(stats.partial[p].get('changed') for p in part):
+                item['unconfirmed'] = any(paths.within_any(p, uncertain_keys) for p in ok + part)
+                done(item, 'partial', '分批处理时内容发生变化，未确认的项目已保留。请检查回收站并重新扫描', freed=share)
+            elif any(paths.within_any(p, uncertain_keys) for p in ok + part):
                 item['unconfirmed'] = True
                 done(item, 'done' if len(ok) == len(item['paths']) else 'partial',
                      '还原状态待核实，请先检查回收站' + (f'，{busy} 个文件正在使用' if busy else ''), freed=share)
@@ -1872,7 +1908,8 @@ def _execute_selected(backend, chosen, job, report):
             elif cancelled or any(paths.within_any(p, cancelled_paths) for p in item['paths']):
                 pass  # stopped before reaching this item: keep pending so the user can resume later
             else:
-                done(item, 'failed', '没有移到回收站')
+                reason = next((issues[paths.key(p)] for p in item['paths'] if paths.key(p) in issues), None)
+                done(item, 'failed', reason or '没有移到回收站')
         real_problems = [f for f in stats.problems() if f.get('reason') != '已取消']
         if recycled or real_problems or stats.partial or stats.held:
             title = '清理方案 · ' + stats.recycle_title(recycled) + ('（已停止）' if cancelled else '')

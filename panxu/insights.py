@@ -27,7 +27,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 
-from . import fsops, paths, winapi
+from . import folder_review, fsops, paths, winapi
 
 DAY = 86400.0
 INSTALLER_EXTS = {'.exe', '.msi', '.msix', '.msixbundle', '.appx', '.appxbundle'}
@@ -78,7 +78,7 @@ KIND_INFO = {
     'name_versions': ('同一文件的多个版本', '名字相近、像是同一份文件的不同版本或副本。通常只需要保留最新、最完整的一份。'),
     'stale_large': ('很久没动过的大文件', '这些大文件很久没有修改过。不需要的可以删除；珍贵的照片视频建议移到移动硬盘或网盘。'),
     'old_downloads': ('下载文件夹里的旧文件', '下载文件夹常被当作临时中转站，这些文件放了很久。看看哪些还需要，需要的移到合适的文件夹。'),
-    'empty_folders': ('空文件夹', '这些文件夹里什么都没有，删除不会丢失任何内容。'),
+    'empty_folders': ('空文件夹', '扫描时没有发现文件。软件也可能需要空目录，请先确认用途。'),
 }
 KIND_ORDER = list(KIND_INFO)
 
@@ -485,6 +485,7 @@ class Insights:
         self.now = now or time.time()
         self.files: list[FileRec] = []
         self.empty_dirs: list[str] = []
+        self._empty_marks: dict[str, str] = {}
         self.roots: list[str] = []
         # folders whose files came together as one package (a program's folder, an extracted archive):
         # 「release-v0.3.1.md」 and 「release-v0.4.0.md」 there are two documents, not two versions of one
@@ -708,6 +709,7 @@ class Insights:
                 break
         # topmost folders with nothing in them at any depth
         empty: dict[str, bool] = {}
+        marks: dict[str, bytes] = {}
 
         def is_empty(d):
             if d in empty:
@@ -716,16 +718,28 @@ class Insights:
             if value:
                 # walk_files omits links, and an inaccessible/new entry must not
                 # turn a folder into an "empty folder" recommendation.
-                known = {paths.key(c) for c in dir_children.get(d, [])}
+                known = {os.path.basename(c): marks.get(c) for c in dir_children.get(d, [])}
                 try:
+                    current = os.lstat(fsops.long_path(d))
+                    if fsops.st_is_link(current) or getattr(current, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+                        empty[d] = False
+                        return False
                     with os.scandir(fsops.long_path(d)) as entries:
-                        value = all(not fsops.is_link(e) and e.is_dir(follow_symlinks=False)
-                                    and paths.key(os.path.join(d, e.name)) in known for e in entries)
+                        names = set()
+                        for entry in entries:
+                            if fsops.is_link(entry) or not entry.is_dir(follow_symlinks=False) or not known.get(entry.name):
+                                value = False
+                                break
+                            names.add(entry.name)
+                    value = value and names == known.keys()
+                    if value:
+                        marks[d] = folder_review.tree_mark(folder_review.local_mark(current, []), known.items())
                 except OSError:
                     value = False
             empty[d] = value
             return value
         for d in sorted(dir_children, key=len, reverse=True):
+            fsops.check_cancel(cancel)
             is_empty(d)
         root_keys = {paths.key(r) for r in self.roots}
 
@@ -734,6 +748,7 @@ class Insights:
             return paths.key(parent) in root_keys or not empty.get(parent, False)
         self.empty_dirs = sorted(d for d, e in empty.items() if e and paths.key(d) not in root_keys and topmost(d)
                                  and not any(paths.is_within(d, p) for p in projects + self.program_dirs))
+        self._empty_marks = {d: marks[d].hex() for d in self.empty_dirs[:500]}
         self.stats = {'files': len(self.files), 'cloud_skipped': cloud, 'bytes': sum(f.disk_size for f in self.files),
                       'seconds': round(time.time() - started, 1), 'roots': self.roots,
                       'root_details': root_details, 'requested_roots': requested, 'dirs': directories,
@@ -1036,7 +1051,7 @@ class Insights:
         if not self.empty_dirs:
             return []
         files = [{'path': d, 'name': os.path.basename(d), 'size': 0, 'mtime': 0, 'note': '空文件夹', 'remove': True,
-                  'category': 'folder', **({'account': self.account_of(d)} if self.account_of(d) else {})}
+                  'category': 'folder', 'folder_mark': self._empty_marks.get(d), **({'account': self.account_of(d)} if self.account_of(d) else {})}
                  for d in self.empty_dirs[:500]]
         return [Finding('empty', 'empty_folders', f'{len(files)} 个空文件夹', files, 0, '里面没有任何文件（包括子文件夹）。', 0.95)]
 

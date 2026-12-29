@@ -525,7 +525,7 @@ class AppManager:
                        ('APPDATA', '漫游应用数据', '通常是设置和账号数据：确认以后不会再装它'),
                        ('LOCALLOW', 'LocalLow', '游戏常把存档放在这里'), ('ProgramData', '所有用户的应用数据', ''))
 
-    def leftovers(self, app_id: str, scan=None) -> list[dict]:
+    def leftovers(self, app_id: str, scan=None, *, inspect_folder=None) -> list[dict]:
         """Folders an uninstalled program left behind: its install folder if still there, and folders named
         like it in AppData, LocalLow and ProgramData -- directly, or inside its publisher's folder
         (AppData\\Roaming\\Tencent\\WeChat, never all of Tencent). Folders another installed program still
@@ -594,14 +594,24 @@ class AppManager:
             node = scan.find(path) if scan is not None else None
             if scan is not None and node is None:
                 continue  # outside the selected scope or excluded from this scan
-            size, count = (node.size, node.files) if node is not None else path_size(path)
+            assessed = inspect_folder(path) if inspect_folder else None
+            if assessed is not None and assessed.get('blocked'):
+                out.append({'path': path, 'where': where, 'size': None, 'files': None, 'mtime': None,
+                            'logical_size': None, 'caution': note or None, **assessed})
+                continue
+            if node is not None:
+                size, count = node.size, node.files
+            elif assessed is not None:
+                size, count = assessed['size'], assessed['files']
+            else:
+                size, count = path_size(path)
             valuable = valuable_inside(node) if node is not None else _named_inside(path, VALUABLE_DIRS)
             try:
                 mtime = node.mtime if node is not None else os.stat(path).st_mtime
             except OSError:
                 mtime = None
             out.append({'path': path, 'where': where, 'size': size, 'files': count, 'mtime': mtime,
-                        'logical_size': node.logical_size if node is not None else None,
+                        'logical_size': node.logical_size if node is not None else None, **(assessed or {}),
                         'caution': f'里面有「{valuable}」文件夹，可能是存档、个人资料或备份' if valuable else note or None})
         return out
 

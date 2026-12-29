@@ -570,6 +570,16 @@ class CheckupTest(TempDirTest):
     def test_stop_mid_file_cleanup_from_junk_updates_the_plan_and_invalidates_touched_review(self):
         self._stop_during_file_cleanup(False)
 
+    def reviewed_versions(self, selected, source='space'):
+        rows = self.call('check_paths', items=selected)
+        versions = {row['path']: row['version'] for row in rows}
+        folders = [row['path'] for row in rows if row['directory']]
+        if folders:
+            for row in self.wait(self.call('review_folders', items=folders, versions=versions, source=source)):
+                self.assertFalse(row.get('blocked'), row.get('blocked'))
+                versions[row['path']] = row['version']
+        return versions
+
     def test_stopping_permanent_delete_inside_one_directory_returns_and_logs_progress(self):
         root = os.path.join(self.backend.env['USERPROFILE'], 'Downloads', 'stop-mid-directory')
         self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
@@ -586,8 +596,10 @@ class CheckupTest(TempDirTest):
                 raise AssertionError('cancel was never requested')
             return result
 
+        self.wait(self.call('space_scan', root=os.path.dirname(root)))
+        versions = self.reviewed_versions([root])
         with patch.object(fsops, 'remove_file', side_effect=after_one):
-            job = self.call('delete_paths', items=[root], mode='permanent')
+            job = self.call('delete_paths', items=[root], mode='permanent', versions=versions)
             try:
                 self.assertTrue(started.wait(10))
                 self.assertTrue(self.call('cancel_job', job_id=job))
@@ -1039,9 +1051,11 @@ class CheckupTest(TempDirTest):
         rows = self.wait(self.call('app_leftovers', app_id=qv['id']))
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(r['blocked'] is None for r in rows))
-        r = self.wait(self.call('delete_paths', items=[r['path'] for r in rows if not r['caution']], mode='recycle', source='leftovers'))
+        selected = [r['path'] for r in rows if not r['caution']]
+        r = self.wait(self.call('delete_paths', items=selected, mode='recycle', source='uninstalled',
+                                versions=self.reviewed_versions(selected, 'uninstalled')))
         self.assertEqual(len(r['done']), 2)
-        self.assertEqual(self.call('history', limit=1)[0]['details']['source'], 'leftovers')
+        self.assertEqual(self.call('history', limit=1)[0]['details']['source'], 'uninstalled')
 
     def test_closing_a_program_unlocks_its_rule_without_rescanning(self):
         plan = self.checkup(use_ai=False)
