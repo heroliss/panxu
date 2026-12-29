@@ -11,13 +11,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'assets' / 'panxu.ico'
+GUIDE = ROOT / 'docs' / 'QuickStart.html'
+SOURCE = ROOT / 'web' / 'mark.svg'
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
 def render() -> bytes:
     import resvg_py
 
-    detailed = (ROOT / 'web' / 'mark.svg').read_text(encoding='utf-8')
+    detailed = SOURCE.read_text(encoding='utf-8')
     small = (ROOT / 'assets' / 'panxu-small.svg').read_text(encoding='utf-8')
     directory = bytearray(struct.pack('<HHH', 0, 1, len(SIZES)))
     data = bytearray()
@@ -33,16 +35,28 @@ def render() -> bytes:
     return bytes(directory + data)
 
 
+def guide_with_mark() -> str:
+    """The offline guide is a single file that also works outside the package."""
+    guide = GUIDE.read_text(encoding='utf-8')
+    start = guide.index('<svg ', guide.index('<header>'))
+    end = guide.index('</svg>', start) + len('</svg>')
+    mark = SOURCE.read_text(encoding='utf-8').strip().replace(
+        '<svg xmlns="http://www.w3.org/2000/svg"', '<svg width="30" height="30" aria-hidden="true"', 1)
+    return guide[:start] + mark.replace('\n', '\n  ') + guide[end:]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='fail if the committed icon is out of date')
     args = parser.parse_args()
     payload = render()
+    guide = guide_with_mark()
     if args.check:
-        if OUT.read_bytes() != payload:
+        if OUT.read_bytes() != payload or GUIDE.read_text(encoding='utf-8') != guide:
             raise SystemExit('Stale icon. Run python tools/make_icon.py')
     else:
         OUT.write_bytes(payload)
+        GUIDE.write_text(guide, encoding='utf-8', newline='\n')
     print(f'{OUT.name}: {len(SIZES)} sizes, {len(payload)} bytes')
 
 

@@ -42,6 +42,11 @@ class BrandTest(unittest.TestCase):
         self.assertEqual(html.count('href="#px-mark"'), 2)
         self.assertNotIn('src="mark.svg"', html)
 
+    def test_offline_guide_inlines_the_same_mark(self):
+        guide = make_icon.GUIDE.read_text('utf-8')
+        self.assertEqual(guide, make_icon.guide_with_mark())
+        self.assertEqual(guide.count('id="px-mark"'), 1)
+
     @unittest.skipUnless(importlib.util.find_spec('resvg_py'), 'optional icon rendering tool')
     def test_render_reproduces_all_frames(self):
         self.assertEqual(make_icon.OUT.read_bytes(), make_icon.render())

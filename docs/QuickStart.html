@@ -67,8 +67,32 @@
 </head>
 <body id="top">
 <header>
-  <svg width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="2.8" aria-hidden="true">
-    <circle cx="15" cy="15" r="12"/><path d="M15 3v12h12M8 21l7-6"/>
+  <svg width="30" height="30" aria-hidden="true" id="px-mark" viewBox="0 0 256 256" stroke="none">
+  <defs>
+    <linearGradient id="px-base" x1=".12" y1="0" x2=".86" y2="1">
+      <stop stop-color="#1FADFF"/><stop offset=".5" stop-color="#245AEF"/><stop offset="1" stop-color="#2523A9"/>
+    </linearGradient>
+    <linearGradient id="px-rim" x1=".2" y1="0" x2=".65" y2="1">
+      <stop stop-color="#DAF9FF"/><stop offset=".52" stop-color="#8EC5FF" stop-opacity=".17"/><stop offset="1" stop-color="#667FFF" stop-opacity=".4"/>
+    </linearGradient>
+    <linearGradient id="px-shell" x1=".24" y1="0" x2=".6" y2="1">
+      <stop stop-color="#FFFFFF"/><stop offset=".56" stop-color="#F5FBFF"/><stop offset="1" stop-color="#ADCDFE"/>
+    </linearGradient>
+    <linearGradient id="px-mint" x1=".15" y1=".1" x2=".9" y2=".8">
+      <stop stop-color="#B8FFF0"/><stop offset=".5" stop-color="#46F8E2"/><stop offset="1" stop-color="#00D6CC"/>
+    </linearGradient>
+    <path id="px-p" d="M48 213l15-106C69 68 102 39 145 39s73 29 67 68c-6 40-40 70-83 70h-26l5-37h27c20 0 36-14 39-33s-10-32-32-32-38 14-41 33l-11 81q-4 24-29 24Z"/>
+    <path id="px-disk" d="M101 190h25c31 0 57-11 76-31l-1 7c-5 29-43 47-80 47H97Z"/>
+  </defs>
+  <path fill="url(#px-base)" d="M128 3C178 3 203 3 222 16C242 30 253 47 253 111V145C253 209 242 226 222 240C203 253 178 253 128 253C78 253 53 253 34 240C14 226 3 209 3 145V111C3 47 14 30 34 16C53 3 78 3 128 3Z"/>
+  <path fill="#130777" opacity=".16" d="M4 165C66 219 202 172 252 76Q253 93 253 111V145C253 209 242 226 222 240C203 253 178 253 128 253C78 253 53 253 34 240C16 227 6 211 4 165Z"/>
+  <path d="M128 5C178 5 202 5 221 18C240 31 251 48 251 111V145C251 208 240 225 221 238C202 251 178 251 128 251C78 251 54 251 35 238C16 225 5 208 5 145V111C5 48 16 31 35 18C54 5 78 5 128 5Z" fill="none" stroke="url(#px-rim)" stroke-width="3"/>
+  <g fill="#13185B" opacity=".26" transform="translate(0 6)">
+    <use href="#px-p"/><use href="#px-disk"/>
+  </g>
+  <use href="#px-p" fill="url(#px-shell)"/>
+  <circle fill="url(#px-mint)" cx="137" cy="107" r="14"/>
+  <use href="#px-disk" fill="url(#px-mint)"/>
   </svg>
   <b>盘序</b><span>Windows · 离线使用指南</span>
 </header>
