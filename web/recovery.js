@@ -4,6 +4,7 @@
   const { h, fmt } = PX;
   const states = {
     found: ['已匹配', 'good', '原路径、删除时间与记录相符'],
+    restored: ['已在演练中还原', 'good', '已还原到原位置，后续变动请重新扫描确认'],
     missing: ['未匹配', '', '可能已经还原、清空，或回收站记录不可读'],
     ambiguous: ['多条匹配', 'warn', '请在回收站核对原位置和删除时间'],
     unavailable: ['无法核对', 'warn', '请确认磁盘已连接，并在原账户的回收站核对'],
@@ -12,7 +13,7 @@
     manual: ['需手动核对', '', '记录不完整，请按原位置查找'],
     permanent: ['已永久删除', 'bad', '不能从回收站还原'],
   };
-  const bucket = (row) => ['found', 'permanent'].includes(row.status) ? row.status : 'review';
+  const bucket = (row) => ['found', 'restored', 'permanent'].includes(row.status) ? row.status : 'review';
   const available = (entry) => entry.kind === 'recycle' && entry.state !== 'running' &&
     (entry.item_count || entry.items?.length || 0) > (entry.details?.permanent_count || entry.details?.permanent?.length || 0);
   const canUndo = (entry) => !!(entry.revert && !entry.state && !entry.undo_blocked && !entry.followup?.reverted);
@@ -39,7 +40,6 @@
     let report, kind = '', closed = false, busy = false, refresh;
     const search = PX.makeSearch('在本次记录中查找', () => draw());
     search.query = query;
-    const restored = new Set();
 
     async function restore(row, btn) {
       if (busy || !demo || !row.sandbox_id || row.status !== 'found') return;
@@ -49,7 +49,6 @@
       btn.disabled = true;
       try {
         await PX.api.call('sandbox_restore', { item_id: row.sandbox_id });
-        restored.add(row.path);
         PX.sandbox.refresh();
         PX.toast('已还原到演练目录，重新扫描可更新分析结果');
         await load();
@@ -57,15 +56,14 @@
     }
 
     function item(row) {
-      const done = restored.has(row.path) && row.status === 'missing';
-      const [name, tone, hint] = done ? ['已在演练中还原', 'good', '已还原到原位置'] : states[row.status] || states.manual;
+      const [name, tone, hint] = states[row.status] || states.manual;
       const path = PX.displayPath(row.path);
       const file = path.split(/[\\/]/).pop() || path;
       return h('div.row.recovery-item',
         h('div.confirm-item', h('div.recovery-name', PX.tag(name, tone), h('b.mono-path', file)),
           h('div.mono-path.muted.small', path),
-          h('div.small.muted', row.deleted_at ? '删除时间 ' + timestamp(row.deleted_at) : hint,
-            row.uncertain && !done ? ' · 清理时未确认去向' : '')),
+          h('div.small.muted', row.deleted_at && row.status !== 'restored' ? '删除时间 ' + timestamp(row.deleted_at) : hint,
+            row.uncertain && row.status !== 'restored' ? ' · 清理时未确认去向' : '')),
         h('div.recovery-actions',
           h('button.btn.small', { type: 'button', onclick: () => PX.copyText(file, '已复制名称，可到回收站搜索') }, '复制名称'),
           PX.copyPathButton(row.path, null, 'button.btn.small'),
@@ -77,14 +75,14 @@
       if (!report || closed) return;
       const pos = search.captureFocus();
       const rows = report.items;
-      const counts = { found: 0, review: 0, permanent: 0 };
+      const counts = { found: 0, restored: 0, review: 0, permanent: 0 };
       for (const row of rows) counts[bucket(row)]++;
       if (kind && !counts[kind]) kind = '';
       const q = search.query.trim().toLowerCase();
       const shown = rows.filter((r) => (!kind || bucket(r) === kind) &&
         (!q || PX.displayPath(r.path).toLowerCase().includes(q)));
       const tabs = [['', '全部', rows.length], ['found', '已匹配', counts.found],
-        ['review', '需核对', counts.review], ['permanent', '永久删除', counts.permanent]];
+        ['restored', '已还原', counts.restored], ['review', '需核对', counts.review], ['permanent', '永久删除', counts.permanent]];
       const controls = h('div.chips', { role: 'group', 'aria-label': '按回收站核对结果筛选' });
       for (const [value, label, n] of tabs) {
         if (value && !n) continue;

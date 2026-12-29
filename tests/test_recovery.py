@@ -179,11 +179,17 @@ class DemoRecoveryTests(TempDirTest):
                 self.backend.m_sandbox_restore(by_name[second]['sandbox_id'])
             with open(second, 'rb') as handle:
                 self.assertEqual(handle.read(), b'new')
-            self.assertEqual(self.backend.m_recovery(ident)['counts'], {'found': 1, 'missing': 1})
+            self.assertEqual(self.backend.m_recovery(ident)['counts'], {'found': 1, 'restored': 1})
+            self.sb.load()
+            previous = next(row for row in self.backend.m_recovery(ident)['items'] if row['path'] == first)
+            self.assertEqual(previous['status'], 'restored')
+            self.assertNotIn('sandbox_id', previous)
             # Later reuse of the exact same original name is not a match.
             self.sb.recycle_paths([first])
             self.sb.state['recycle'][-1]['time'] += 60
-            self.assertEqual(self.backend.m_recovery(ident)['counts'], {'found': 1, 'missing': 1})
+            self.assertEqual(self.backend.m_recovery(ident)['counts'], {'found': 1, 'restored': 1})
+            self.sb.empty_recycle_bin()
+            self.assertEqual(self.backend.m_recovery(ident)['counts'], {'missing': 1, 'restored': 1})
             with self.assertRaises(UserError):
                 self.backend.m_recovery(self.backend.oplog.add('delete', '永久删除', items=[first])['id'])
             pending = self.backend.oplog.begin('recycle', '还在进行', items=[first])

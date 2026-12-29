@@ -902,6 +902,13 @@ class Sandbox:
                 stored = self._bin_location(row)
                 if stored and not fsops.path_issue(stored):
                     yield row['original'], row['time'], row['id']
+            # In the simulator only, a receipt with no active ID means our own
+            # restore succeeded. Never infer this from an absent payload.
+            for original, deleted in self.state.get('restored', []):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                if since - .005 <= deleted <= until and paths.is_within(original, root):
+                    yield original, deleted, None
 
     def recycle_bin_info(self, root: str | None = None) -> tuple[int, int]:
         with self.lock:
@@ -930,6 +937,9 @@ class Sandbox:
                 raise FileExistsError('原位置已经有同名文件或目录，未覆盖')
             os.rename(stored, row['original'])
             self.state['recycle'].remove(row)
+            restored = self.state.setdefault('restored', [])
+            restored.append([row['original'], row['time']])
+            del restored[:-2000]
             self.save()
             return row['original']
 

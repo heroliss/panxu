@@ -88,8 +88,11 @@ def inspect_batch(entry: dict, sandbox=None) -> dict:
                 else:
                     when, token = hits[key]
                     row.update(status='found', deleted_at=when)
-                    if sandbox is not None and token:
-                        row['sandbox_id'] = token
+                    if sandbox is not None:
+                        if token is None:
+                            row['status'] = 'restored'
+                        else:
+                            row['sandbox_id'] = token
     return {'id': entry['id'], 'time': entry['time'], 'state': entry.get('state'), 'items': rows,
             'total': max(len(rows), entry.get('item_count', 0)), 'checked_at': time.time(),
             'counts': dict(collections.Counter(r['status'] for r in rows))}

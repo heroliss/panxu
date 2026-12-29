@@ -57,4 +57,11 @@ module.exports = (async () => {
   assert.match(content(modal.body), /file880/);
   assert.doesNotMatch(content(modal.body), /file879/);
   assert.equal(calls.length, 3);
+  PX.state.init.sandbox = true;
+  review.open('restored');
+  finish({ id: 'restored', items: [{ path: 'C:\\example', status: 'restored', deleted_at: 45 }], total: 1 });
+  await done();
+  assert.match(content(modal.body), /已还原 1/);
+  assert.match(content(modal.body), /已还原到原位置/);
+  assert.doesNotMatch(content(modal.body), /需核对|还原演练文件/);
 })();
