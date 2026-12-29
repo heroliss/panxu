@@ -697,6 +697,7 @@
       : r.complete ? '' : '建议保留相关副本';
     const detail = [
       `本次查阅 ${count(r.added_files)} 个${largeOnly ? '较大文本' : '文件'}（${PX.fmt.bytes(r.added_bytes)}）`,
+      r.saved_locations ? `已加密记录 ${count(r.saved_locations)} 个未完工程的目录标识` : '',
       r.reused ? `累计复用 ${count(r.reused)} 个未变化文本，少读 ${PX.fmt.bytes(r.saved_bytes)}` : '',
       r.shared_files ? `嵌套位置累计复用 ${count(r.shared_files)} 次查阅` : '',
     ].filter(Boolean).join(' · ');

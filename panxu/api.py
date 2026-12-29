@@ -1417,6 +1417,8 @@ class Backend:
         def run(job):
             stats = previous['stats']
             memo = self.duplicate_pass(stats['roots'], stats['min_size'], stats['cross_drives'], self.m_drives())
+            if memo and memo.index.remember:
+                memo.recovering_review = backlog.review_ids
             result, pending = continue_duplicates(
                 previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
                 skip=skip, ref_skip=ref_skip, memo=memo, preview=LiveScan(job))
@@ -1430,7 +1432,10 @@ class Backend:
             if (coverage.get('duplicates') or {}).get('continuation_id') == continuation_id:
                 # Only coverage changes. Confirmed additions stay in the tool for manual review.
                 coverage['duplicates'] = result['stats']
-            return self.m_dup_result()
+            self.m_dup_result()
+            if memo and memo.recovering_review:
+                self.dup_index.mark_recovered(result, memo.recovering_review)
+            return result
         return self.jobs.start('dup_continue', run, group='dups')
 
     def _reference_targets(self, result, keys, policy, skip):
@@ -1524,6 +1529,9 @@ class Backend:
         def run(job):
             self._reference_session = session
             before, steps, start_bytes = scan.searched, scan.visited, scan.bytes
+            # A running job may be interrupted by Windows logoff. A marker
+            # restores the search range, never a trusted list of files.
+            self.dup_index.review_checkpoint(scan, result['stats'])
 
             def progress(p):
                 # Location coverage spans resumes. Counters next to the timer describe this run alone.
@@ -1572,12 +1580,16 @@ class Backend:
             if large_only:
                 stats['completed'] = sum(r['complete'] for r in reports.values())
                 stats['complete'] = stats['completed'] == len(targets)
+            saved_count = self.dup_index.review_checkpoint(scan, result['stats'])
+            if self.dup_backlog:
+                self.dup_backlog.review_ids = ()
             if scan.pending:
                 session['token'] = uuid.uuid4().hex
             else:
                 self._reference_session = None
             return {**stats, 'complete': stats['complete'] and len(targets) == len(keys),
                     'stop_reason': reason, 'resume_id': session['token'], 'remaining': scan.unfinished,
+                    'saved_locations': saved_count,
                     'slices': batch, 'added_files': scan.searched - before, 'added_bytes': scan.bytes - start_bytes,
                     'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
                     'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
@@ -1630,7 +1642,14 @@ class Backend:
     def m_dup_cache_info(self):
         return self.dup_index.info()
 
+    def _clear_recovery_hints(self):
+        if self.dup_backlog:
+            self.dup_backlog.review_ids = ()
+        if self.dups:
+            self.dups['stats'].pop('recovered_reference_keys', None)
+
     def m_dup_cache_clear(self):
+        self._clear_recovery_hints()
         self.preview_cache.clear()
         return self.dup_index.clear()
 
@@ -1640,6 +1659,8 @@ class Backend:
         if not self.dup_index.allow_disk:
             raise UserError('请在自己的 Windows 账户下管理查重进度。')
         self.settings.update({'duplicates': {'remember_progress': remember}})
+        if not remember:
+            self._clear_recovery_hints()
         return self.dup_index.configure(remember)
 
     def m_dup_recover(self, ticket: str):
@@ -1654,12 +1675,13 @@ class Backend:
             raise UserError('上次的本机磁盘现不可用。请重新选择查找范围。')
         if not self.dup_index.matches(ticket, roots):
             raise UserError('原来的磁盘或文件夹已变化，无法继续上次的查重。请重新选择查找范围。')
-        return self._start_dup_scan(roots, saved['min_size'], saved['cross_drives'], recovering=True)
+        return self._start_dup_scan(roots, saved['min_size'], saved['cross_drives'], recovering=True,
+                                    review_ids=self.dup_index.review_ids(ticket))
 
     def m_dup_scan(self, roots: list, min_size_mb: float = 1):
         return self._start_dup_scan(roots, int(float(min_size_mb) * 1024 * 1024), True)
 
-    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False):
+    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False, review_ids=()):
         if not isinstance(roots, list) or not roots:
             raise UserError('请至少选择一个存在的文件夹')
         if any(not isinstance(r, str) or not r or fsops.has_reparse_ancestor(r) or not os.path.isdir(r) for r in roots):
@@ -1681,6 +1703,8 @@ class Backend:
         def run(job):
             backlog = DuplicateBacklog(frozenset(paths.key(p) for p in policy.excluded))
             memo = self.duplicate_pass(ordered, minimum, cross_drives, drives)
+            if memo and review_ids:
+                memo.recovering_review = backlog.review_ids = review_ids
             result = find_duplicates(ordered, backlog=backlog, min_size=minimum, skip=skip, memo=memo,
                                      drive_roots=[d['root'] for d in drives], cross_drives=cross_drives,
                                      ref_skip=ref_skip, container_roots=containers, preview=LiveScan(job), **bounds,
@@ -1695,6 +1719,8 @@ class Backend:
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
                     f['ai'] = advice.get(f['path'])
+            if review_ids:
+                self.dup_index.mark_recovered(result, review_ids)
             self._forget_dup_backlog()
             original = ((self.plan or {}).get('coverage') or {}).get('duplicates')
             if original:

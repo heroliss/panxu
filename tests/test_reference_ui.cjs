@@ -84,6 +84,7 @@ module.exports = (async () => {
   result.groups = [{ files }];
   result.stats.reference_locations = 2;
   result.stats.scan_id = 'second';
+  result.stats.recovered_reference_keys = ['A'];
   Object.assign(files[0].refs, { issues: ['oversized'], inventory: '3:1' });
   Object.assign(files[1].refs, { issues: ['excluded'], exclusions: ['private_config'] });
   const confirmations = [];
@@ -104,6 +105,9 @@ module.exports = (async () => {
       stop_reason: finished ? 'finished' : 'paused', resume_id: finished ? '' : 'next', remaining: finished ? 0 : 1 };
   };
   PX.dupReferences.workspace(() => refreshes++);
+  assert.match(read(modal.body), /目录身份与上次相符/);
+  assert.equal(PX.dupReferences.restoredCount(result.stats), 1);
+  assert.ok(!read(modal.body).includes('D:\\B'));
   await press('扩大至 128 MiB · 1 个位置');
   assert.equal(requests, 0);
   assert.match(read(confirmations[0].body), /128 MiB.*不.*调用 AI/);
@@ -115,5 +119,6 @@ module.exports = (async () => {
   assert.match(read(modal.body), /Unity 资源标识.*art\.unity/);
   assert.equal(PX.dupReferences.latest(files[0]).kinds[0], 'unity');
   assert.equal(PX.dupReferences.progress('second').protectedCount, 1);
+  assert.equal(PX.dupReferences.restoredCount(result.stats), 0);
   assert.equal(PX.dupReferences.progress('scan'), null);
 })();

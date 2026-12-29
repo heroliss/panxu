@@ -75,7 +75,7 @@
     const clearing = remember === undefined;
     const title = clearing ? '清除查重缓存' : remember ? '在本机记住查重进度' : '关闭进度保存并清除缓存';
     const body = remember ? h('div',
-      h('p', '盘序将按当前 Windows 账户加密保存查重摘要和未命中文本的校验记录。还有候选未完成时，同时保存查找范围、最小文件大小和待查数量。'),
+      h('p', '盘序将按当前 Windows 账户加密保存查重摘要和未命中文本的校验记录。候选比对或工程补查未完成时，还会保存查找范围、最小大小、待查数量和未完工程的目录标识。'),
       h('p', '仅复用本机固定 NTFS 或 ReFS 磁盘上可验证的文件。摘要有效期 14 天，缓存文件上限 6 MiB。不会保存图片、正文、逐个文件的路径或勾选状态。'),
       h('p.small.muted', '重新打开后由你确认范围。会重新枚举目录并检查引用。文件名集合和文本版本都没变时，部分未命中文本无需重读。处理前仍会完整复核文件内容。'))
       : h('div', h('p', '清除本次内存中的查重摘要和已保存的查重进度。当前结果、勾选、历史和原文件都会保留。'),
@@ -85,6 +85,7 @@
     try {
       dup.cache = await PX.api.call(clearing ? 'dup_cache_clear' : 'dup_cache_configure', clearing ? {} : { remember });
       PX.state.init.settings.duplicates.remember_progress = dup.cache.remember;
+      if ((clearing || !remember) && dup.result?.stats) delete dup.result.stats.recovered_reference_keys;
       PX.toast(dup.cache.warning || (clearing ? '已清除查重缓存' : remember ? '已开启进度保存' : '进度保存已关闭，查重缓存已清除'), !!dup.cache.warning);
     } catch (e) { PX.fail(e); }
     finally {
@@ -110,8 +111,10 @@
       entries || bytes || resume || warning ? h('button.btn.small.quiet', { type: 'button', disabled: dup.savingCache,
         onclick: () => changeCache() }, '清除缓存') : null));
     if (warning) c.appendChild(PX.notice(warning, 'warn'));
-    if (resume && !dup.result?.stats.continuation_id && !warning) {
-      scope.before(h('section.dup-return', PX.icon('scan'), h('div.grow', h('b', '上次查重还有 ' + fmt.count(resume.pending) + ' 个候选待核对'),
+    if (resume && !dup.result?.stats.continuation_id && !warning && (!resume.references || !dup.result)) {
+      const pending = [resume.pending && fmt.count(resume.pending) + ' 个候选',
+        resume.references && fmt.count(resume.references) + ' 个工程位置'].filter(Boolean).join('、');
+      scope.before(h('section.dup-return', PX.icon('scan'), h('div.grow', h('b', '上次查重还有 ' + pending + ' 待核对'),
         h('div.small.muted', `${fmt.date(resume.saved)} · ${resume.roots.length} 个位置 · 确认范围后复用仍有效的摘要`)),
       h('button.btn.primary', { type: 'button', onclick: () => scanDups(false, resume) }, '核对范围并继续')));
     }
@@ -127,6 +130,7 @@
         h('p', `将重新列出以下位置的文件，最小 ${fmt.bytes(saved.min_size)}，${saved.cross_drives ? '包含跨盘比对' : '只在同一磁盘内比对'}。`),
         PX.reviewList(saved.roots, path => h('div.row.mono-path', PX.displayPath(path))),
         h('p', '会应用当前排除和保护规则，重新检查工程引用。文件变动后数量可能不同，整盘仍有首轮读盘上限。'),
+        saved.references ? PX.notice(`重新列出文件后，会标出仍匹配的 ${fmt.count(saved.references)} 个未完工程中的可查位置。需再次确认补查，不会自动读取较大文本。`, 'info') : null,
         h('p.small.muted', '不会恢复旧勾选或自动删除文件。只在本机执行。')) });
       if (!allow || dup.cache?.resume?.id !== saved.id || dup.result !== previous || PX.workBlocked()) return;
     } else if (continuing) {
@@ -307,7 +311,9 @@
       h('div.grow', h('h2', title), h('div.small.muted', subtitle || '仅确认完整内容一致的副本')),
       resume ? h('button.btn.primary', { type: 'button', onclick: () => scanDups(true) }, PX.icon('scan'), label)
         : n || stats.file_limit_reached ? h('button.btn.small', { type: 'button', onclick: () => onlyFolder(false) }, '改为单个文件夹') : null));
-    const notes = [stats.reference_reused ? `复用 ${fmt.count(stats.reference_reused)} 个已核对文本，少读 ${fmt.bytes(stats.reference_saved_bytes)}` : '',
+    const recovered = PX.dupReferences.restoredCount(stats);
+    const notes = [recovered ? `找到 ${fmt.count(recovered)} 个上次未完的工程位置，可在「工程引用」中核对` : '',
+      stats.reference_reused ? `复用 ${fmt.count(stats.reference_reused)} 个已核对文本，少读 ${fmt.bytes(stats.reference_saved_bytes)}` : '',
       stats.recovered_scope ? '已按上次范围重新核对' : '',
       n && dup.cache?.remember && !dup.cache?.warning ? (dup.cache?.resume ? '本机进度已加密保存' : '当前范围不支持重启后恢复') : '',
       n && !resume ? '待比对清单已失效，需重新查找' : '',

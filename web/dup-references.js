@@ -130,7 +130,9 @@
       h('dl.ref-metrics', stat('本次查阅文件', filesRead), stat('本次读取量', volume), stat('本次用时', elapsed)),
       activity, location,
       !single ? h('p.small.muted', '进度条只计算位置。检查大工程时，文件数和读取量会继续变化。') : null,
-      h('p.small.muted', '收起后仍会继续，可从顶部查看进度或暂停。退出盘序会结束补查。'));
+      h('p.small.muted', PX.state?.init?.settings?.duplicates?.remember_progress
+        ? '收起后仍会继续。重开时可核对已保存范围，重新检查未完成的位置。'
+        : '收起后仍会继续，可从顶部暂停。退出后，本次补查进度会清除。'));
     const updateHint = (running) => {
       for (const hint of document.querySelectorAll('[data-review-hint]')) {
         hint.textContent = running ? '正在补查 · 查看进度与暂停' : hint.dataset.reviewHint;
@@ -223,6 +225,8 @@
     const result = PX.dupsResult();
     const rows = PX.reviewLocations(result?.groups || []);
     const state = review(rows);
+    const restoredIds = new Set(result?.stats.recovered_reference_keys || []);
+    const restored = rows.filter(r => restoredIds.has(r.key) && !reports.has(r.key) && !unavailable.has(r.key));
     const { ready, resuming, skipped, larger, complete, causes, protectedRows, attention, limited } = state;
     const restarts = ready.filter((r) => reports.has(r.key)).length;
     const actionable = ready.length || session || larger.length;
@@ -264,10 +268,10 @@
       }
     }
     const list = body.appendChild(h('div.ref-folders'));
-    const tabs = [['all', '全部记录', rows], ['ready', '待补查', ready], ['resume', '可继续', resuming],
+    const tabs = [['all', `全部记录 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored], ['ready', '待补查', ready], ['resume', '可继续', resuming],
       ['big', '较大文本', larger], ['protected', '按规则跳过', protectedRows], ['check', '需核对', attention],
       ['limits', '其他限制', limited], ['done', '已有报告', rows.filter((r) => reports.has(r.key))]]
-      .filter(([key, , items]) => key === 'all' || items.length && items.length < rows.length);
+      .filter(([key, , items]) => key === 'all' || items.length && (key === 'restored' || items.length < rows.length));
     let active = 'all', causesOpen = false;
     const search = PX.makeSearch('搜索工程目录', () => draw(active));
     const draw = (choice, focus = false) => {
@@ -306,7 +310,8 @@
           byCause.appendChild(h('span.small.muted', '同一位置可能有多个原因'));
         }
       }
-      const hint = PX.referenceBoundaryHint(choice);
+      const hint = choice === 'restored' ? '目录身份与上次相符。已重新检查范围，请核对本次找到的副本后再补查。'
+        : PX.referenceBoundaryHint(choice);
       if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint));
       if (focus) {
         const target = typeof focus === 'string' ? list.querySelectorAll('.ref-causes button')[causes.findIndex((c) => c.code === focus)]
@@ -340,7 +345,7 @@
               : protectedRows.includes(r) ? PX.tag('按规则跳过', 'info') : PX.tag('建议保留', 'warn'));
       }, 24));
     };
-    draw('all');
+    draw(restored.length && !session && !outcome ? 'restored' : 'all');
   }
 
   PX.dupReferences = {
@@ -348,6 +353,7 @@
     showProgress() { if (!progressView) return false; progressView(); return true; },
     clear() { reports.clear(); unavailable.clear(); session = null; scanId = undefined; tally = undefined; revision++; },
     count() { return reports.size + unavailable.size; },
+    restoredCount(stats) { return (stats?.recovered_reference_keys || []).filter(k => !reports.has(k) && !unavailable.has(k)).length; },
     progress(id) {
       if (!id || id !== scanId) return null;
       const rows = [...reports.values()];

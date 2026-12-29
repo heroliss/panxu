@@ -284,6 +284,7 @@ class DuplicateBacklog:
     near: dict = field(default_factory=dict)
     containers: set = field(default_factory=set)
     paired_assets: set = field(default_factory=set)
+    review_ids: tuple = ()
     token: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -465,7 +466,7 @@ def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=N
         raise ValueError('重复文件结果已变化，请重新查找')
     started = time.time()
     remaining = DuplicateBacklog(backlog.excluded, homes=backlog.homes, near=backlog.near,
-                                 containers=backlog.containers, paired_assets=backlog.paired_assets)
+                                 containers=backlog.containers, paired_assets=backlog.paired_assets, review_ids=backlog.review_ids)
 
     def report(phase, **extra):
         if progress:

@@ -269,6 +269,56 @@ class CheckupTest(TempDirTest):
         self.assertEqual(copy['refs']['count'], 1)
         self.assertFalse(self.model.requests)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows user DPAPI')
+    def test_reopening_an_interrupted_review_marks_only_fresh_roots_and_never_restores_a_selection(self):
+        from pathlib import Path
+        from panxu import duplicates
+        parent = Path(self.sb.drive_roots[0]) / 'TestWork'
+        project = parent / 'privateProject'
+        project.mkdir(parents=True)
+        (project / 'package.json').write_text('{}')
+        (project / 'a.js').write_text('wall.bin')
+        (project / 'b.js').write_text('const n = 2;')
+        for name in ('wall.bin', 'other.bin'):
+            (project / name).write_bytes(b'x' * 32768)
+        self.call('dup_cache_configure', remember=True)
+        original = duplicates.check_references
+
+        def defer(*args, **kwargs):
+            kwargs['max_bytes'] = 0
+            return original(*args, **kwargs)
+
+        with patch.object(duplicates, 'check_references', defer):
+            result = self.wait(self.call('dup_scan', roots=[str(parent)], min_size_mb=0.01))
+        key = result['groups'][0]['files'][0]['ref_key']
+        with patch('panxu.api.REF_MAX_FILES', 1):
+            review = self.wait(self.call('dup_references', ref_keys=[key]))
+        self.assertEqual(review['saved_locations'], 1)
+        state = self.call('dup_cache_info')['resume']
+        self.assertEqual((state['references'], state['pending'], state['roots']), (1, 0, [str(parent)]))
+        self.assertNotIn('review_ids', state)
+        self.assertNotIn('privateProject', json.dumps(state))
+
+        # New backend, same Windows account. Never trust the old session key or cursor.
+        self.backend = Backend(os.path.join(self.tmp, 'data'), sandbox=self.sb)
+        self.bridge = Bridge(self.backend)
+        self.addCleanup(self.backend.jobs.stop)
+        self.assertIsNone(self.call('dup_result'))
+        with patch.object(duplicates, 'check_references', defer):
+            fresh = self.wait(self.call('dup_recover', ticket=state['id']))
+        rows = fresh['groups'][0]['files']
+        new_key = rows[0]['ref_key']
+        self.assertNotEqual(key, new_key)
+        self.assertEqual(fresh['stats']['recovered_reference_keys'], [new_key])
+        self.assertFalse(any(r.get('selected') for r in rows))
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': [key]})['ok'])
+        self.assertFalse(self.bridge.call('dup_recover', {'ticket': state['id']})['ok'])
+        finished = self.wait(self.call('dup_references', ref_keys=[new_key]))
+        self.assertEqual(finished['saved_locations'], 0)
+        self.assertTrue(finished['complete'])
+        self.assertFalse(self.call('dup_cache_info')['resume'])
+        self.assertFalse(self.model.requests)
+
     def test_batch_reference_review_resumes_once_and_cannot_expand_scope(self):
         roots = [os.path.join(self.sb.drive_roots[0], 'Work' + n) for n in ('One', 'Two')]
         files = []
