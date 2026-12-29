@@ -37,7 +37,9 @@ panxu/
   duplicate_index.py  已核对文件的摘要、工程文本未命中记录和加密的中断范围
   live_scan.py    只读阶段预览，限制条数和发送频率
   file_review.py  文件规则的私有版本索引与用户确认的目标标记
+  folder_review.py  整目录扫描标记、确认凭证、执行复查和拆分处理
   space_change.py 清理前后按本机卷核对可用空间
+  space_history.py  已完成空间扫描的有界目录比较与可选的本机加密记录
   update_restart.py   普通权限进程接收本次更新，等待旧窗口退出
   startup.py      开机启动项
   services.py     服务
@@ -106,6 +108,7 @@ python tools/ui_harness.py --resume-demo                             # 模拟普
 python tools/ui_harness.py --ai-status-demo missing                  # 缺配置提示；error/ready 模拟失败/成功，不联网
 python tools/sandbox_e2e.py                                         # 模拟模型，默认无网络
 python tools/sandbox_e2e.py --live                                  # 仅在获准时，用实际 API 或本机模型处理演练数据
+python tools/real_check.py --no-dups --compare-space                # 各根目录复扫一次，核对两次变动合计、导航和默认无落盘
 python tools/real_check.py --all-duplicates                          # 关闭自动分步，首轮仍遵守同一读盘上限
 python tools/real_check.py --fast-references                          # 可选，自动核对引用时允许同目录两份小文本并读
 python tools/real_check.py --continue-duplicates                     # 可选，在同一进程继续比对剩余候选，可能大量读盘
@@ -117,6 +120,8 @@ python tools/real_check.py                                          # 在真实�
 改了规则、检测或自动勾选后，跑一次 `real_check.py`，报告里不能有「严重」。报告含有你自己的路径，以 `real-check-` 开头的文件不会被提交。
 
 Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Windows 上确认；打包成功、演练环境通过都不等于 Windows 验收通过，验收按 [ACCEPTANCE.md](ACCEPTANCE.md) 走。
+
+整目录与变化追踪可优先运行 `python -B -m unittest discover -s tests -p "test_folder_review.py"` 和 `python -B -m unittest discover -s tests -p "test_space_history.py"`。在桌面演练中选择一个文件夹，确认框出现后向其中加入模拟文件，核对保留原因，再重扫看差额。同一位置也应能在多盘体检和单独扫描间比较。只在演练环境或临时夹具中更改文件。实机 `--compare-space` 使用临时数据目录，额外复扫每个可用范围，对比统计只输出合计，体检主报告仍可能有个人路径。
 
 ### 体检界面回归要点
 
@@ -171,7 +176,7 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
 
 ```powershell
-$version = '2.13.0'
+$version = '2.14.0'
 python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
 ```
 
