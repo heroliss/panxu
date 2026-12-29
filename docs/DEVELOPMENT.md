@@ -147,7 +147,7 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
 
 ```powershell
-$version = '2.8.0'
+$version = '2.9.0'
 python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
 ```
 
