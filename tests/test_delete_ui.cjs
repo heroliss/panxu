@@ -27,11 +27,12 @@ Object.assign(PX, {
   api: {
     call: async name => {
       assert.equal(name, 'check_paths');
-      return [{ path, exists: true, size: 100, logical_size: 100 }];
+      return [{ path, exists: true, directory: true, version: 'reviewed', size: 100, logical_size: 100 }];
     },
     run: (name, args, update, started) => {
       assert.equal(name, 'delete_paths');
       assert.equal(args.mode, 'permanent');
+      assert.equal(args.versions[path], 'reviewed');
       started('op');
       progress = update;
       return new Promise(resolve => { end = resolve; });

@@ -898,7 +898,7 @@
     },
     large_files: ({ min_mb, category, older_days }) => ({ files: largeFiles.filter((f) => f.size >= min_mb * MB
       && (!category || f.category === category) && (!older_days || f.mtime <= now - older_days * day)), scanned_root: 'C:\\', scanned_at: now }),
-    check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, size: sampleSize(p),
+    check_paths: ({ items }) => items.map((p) => ({ path: p, exists: true, version: 'sample', size: sampleSize(p),
       files: 10, blocked: null, caution: p.includes('Roaming') ? '位于应用配置目录，可能包含应用设置或账号数据' : null, note: null })),
     // a folder named Temp is too large for the Recycle Bin here, and the user says yes to Windows' prompt
     delete_paths: ({ items, mode }) => job(12, () => {

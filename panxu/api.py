@@ -11,6 +11,7 @@ import logging
 import ntpath
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -18,7 +19,7 @@ import uuid
 from contextlib import nullcontext
 from functools import lru_cache
 
-from . import APP_NAME, __version__, ai_client, checkup, fsops, insights, itemfacts, paths, winapi
+from . import APP_NAME, __version__, ai_client, checkup, file_review, fsops, insights, itemfacts, paths, winapi
 from .analyst import FILE_BATCH, Analyst, VerdictCache
 from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
@@ -1231,26 +1232,32 @@ class Backend:
         for path in items or []:
             if not isinstance(path, str):
                 continue
-            node = self.scan.find(path) if self.scan and self.scan.complete else None
+            blocked = policy.reason(path)
+            st, token = file_review.manual_target(path) if not blocked else (None, None)
+            directory = bool(st and stat.S_ISDIR(st.st_mode))
+            node = self.scan.find(path) if directory and self.scan and self.scan.complete else None
             if node is not None and node is not self.scan.root:
                 size, logical_size, count = node.size, node.logical_size, node.files
-            elif os.path.isfile(path):
-                st = os.lstat(fsops.long_path(path))
+            elif st and token and not directory:
                 size, logical_size, count = fsops.file_size(path, st), st.st_size, 1
             else:
                 size, logical_size, count = None, None, None
-            out.append({'path': path, 'exists': os.path.lexists(path), 'size': size,
+            out.append({'path': path, 'exists': st is not None, 'size': size, 'version': token, 'directory': directory,
                         'logical_size': logical_size, 'files': count,
-                        'blocked': policy.reason(path), 'caution': policy.caution(path),
+                        'blocked': blocked or (None if token else '无法确认当前文件或文件夹的身份，请刷新后重试'),
+                        'caution': policy.caution(path),
                         'note': self.knowledge.annotate(path)})
         return out
 
-    def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space'):
+    def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space', versions: dict | None = None):
         if source == 'ai' and mode != 'recycle':
             raise UserError('AI 建议的文件夹只能选择移到回收站')
-        return self._delete(items, mode, 'space' if source not in ('space', 'large_files', 'ai', 'plan', 'leftovers') else source)
+        if versions is not None and not isinstance(versions, dict):
+            raise UserError('确认信息无效，请重新核对')
+        source = source if source in ('space', 'large_files', 'ai', 'plan', 'leftovers') else 'space'
+        return self._delete(items, mode, source, versions=versions)
 
-    def _delete(self, items: list, mode: str, source: str, after=None, before=None):
+    def _delete(self, items: list, mode: str, source: str, after=None, before=None, versions=None):
         if mode not in ('recycle', 'permanent'):
             raise UserError('未知的删除方式')
         items = [p for p in items or [] if isinstance(p, str)]
@@ -1277,15 +1284,29 @@ class Backend:
         reviews.update({paths.key(s['path']): s['cache_review'] for s in self.ai_results.values()
                         if s.get('cache_review')})
         required = {p: reviews[paths.key(p)] for p in selected if paths.key(p) in reviews}
+        # The UI binds the selection when showing the confirmation dialog. Internal
+        # callers without a dialog still pin targets before the job goes into the queue.
+        pinned = {p: versions.get(p) if versions is not None else file_review.manual_target(p)[1] for p in selected}
+
+        def guard(path):
+            token = pinned.get(path)
+            if not token or token != file_review.manual_target(path)[1]:
+                return '确认后位置、类型或文件信息已变化，已保留。请重新核对'
+            return policy.reason(path)
 
         def run(job):
             if before:
                 before(job)
             stats = fsops.DeleteStats()
             changed = checkup.cache_changes(self, required, job.cancel)
-            for path, reason in changed.items():
-                stats.fail(path, reason)
-            ready = [p for p in selected if p not in changed]
+            ready = []
+            for path in selected:
+                fsops.check_cancel(job.cancel)
+                reason = changed.get(path) or guard(path)
+                if reason:
+                    stats.fail(path, reason)
+                else:
+                    ready.append(path)
             total = len(ready)
             watch = self.space_meter(ready) if ready and self.space_meter else None
             done, incomplete = [], []
@@ -1302,7 +1323,7 @@ class Backend:
                     hwnd = self.window_controls.hwnd() or winapi.find_window(
                         APP_NAME + ('（演练环境）' if self.sandbox is not None else ''))
                     part, recycled = fsops.recycle(ready, cancel=job.cancel, hwnd=hwnd,
-                                                   progress=on_progress)
+                                                   progress=on_progress, guard=guard)
                     done.extend(recycled)
                     stats.merge(part)
                 else:
@@ -1314,6 +1335,11 @@ class Backend:
                         if busy:
                             stats.hold(p, busy)   # a running program is using it: not deleted from under it
                             continue
+                        reason = guard(p)
+                        if reason:
+                            stats.fail(p, reason)
+                            continue
+
                         def on_removed(s):
                             job.update(freed=s.bytes, removed_files=s.files)
                             self.oplog.progress(pending, freed=s.bytes, done=len(done))

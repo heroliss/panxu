@@ -729,7 +729,7 @@ def programs_using_each(items: list[str], cancel=None) -> dict[str, list[str] | 
     return out
 
 
-def _shell_recycle(items: list[str], hwnd, cancel=None) -> tuple[dict[str, int], bool]:
+def _shell_recycle(items: list[str], hwnd, cancel=None, guard=None) -> tuple[dict[str, int | str], bool]:
     """Recycle ``items``: one call for all, then one each for what that left. ({path still there: the shell's
     code for it}, user aborted)."""
     if cancel is not None and cancel.is_set():
@@ -741,11 +741,14 @@ def _shell_recycle(items: list[str], hwnd, cancel=None) -> tuple[dict[str, int],
     left = [p for p in items if os.path.lexists(long_path(p))]
     if aborted or not left or len(items) == 1:
         return {p: rc for p in left}, aborted
-    still: dict[str, int] = {}
+    still: dict[str, int | str] = {}
     for index, path in enumerate(left):
         if cancel is not None and cancel.is_set():
             still.update({q: rc for q in left[index:]})
             break
+        if guard and (reason := guard(path)):
+            still[path] = reason
+            continue
         try:
             rc, aborted = winapi.recycle_paths([path], hwnd)
         except OSError:
@@ -790,7 +793,7 @@ def _recycle_pieces(folder: str, hwnd, cancel, budget: list, moved: list, depth:
 
 
 def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hwnd=None,
-            piecewise: set | frozenset = frozenset()) -> tuple[DeleteStats, list[str]]:
+            piecewise: set | frozenset = frozenset(), guard=None) -> tuple[DeleteStats, list[str]]:
     """Move paths to the Recycle Bin. Returns (stats, list of paths gone from their place).
 
     Paths must already be validated by the caller's ProtectionPolicy. ``hwnd``
@@ -808,6 +811,9 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
     pending = []
     for path in paths:
         check_cancel(cancel)
+        if guard and (reason := guard(path)):
+            stats.fail(path, reason)
+            continue
         if not os.path.lexists(long_path(path)):
             stats.fail(path, '已不存在')
             continue
@@ -839,8 +845,18 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             for path, _, _, _ in pending[start:]:
                 stats.fail(path, '已取消')
             break
+        if guard:
+            unchanged = []
+            for row in chunk:
+                reason = guard(row[0])
+                if reason:
+                    stats.fail(row[0], reason)
+                    stats.done_items += 1
+                else:
+                    unchanged.append(row)
+            chunk = unchanged
         free = [p for p in chunk if not users[p[0]]]
-        stuck, aborted = _shell_recycle([p[0] for p in free], hwnd, cancel) if free else ({}, False)
+        stuck, aborted = _shell_recycle([p[0] for p in free], hwnd, cancel, guard) if free else ({}, False)
         for path, size, logical, count in free:
             if path in stuck:
                 continue
@@ -855,6 +871,9 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
                 continue
             if aborted or stopped:
                 stats.fail(path, '已取消')
+                continue
+            if isinstance(stuck.get(path), str):
+                stats.fail(path, stuck[path])
                 continue
             folder = os.path.isdir(long_path(path)) and not path_is_link(path)
             if not (folder and path in piecewise):

@@ -16,14 +16,27 @@ WIDTH = 16
 MAX_FILES = 1_000_000  # 16 MB packed per rule, regardless of path lengths
 
 
-def _stamp(path: str, st: os.stat_result) -> bytes | None:
+def _stamp(path: str, st: os.stat_result, *, allow_dir=False) -> bytes | None:
     # Use lstat at both ends. On Windows a cached DirEntry.stat has no file ID.
-    if (not st.st_ino or not stat.S_ISREG(st.st_mode) or fsops.st_is_link(st)
+    supported = stat.S_ISREG(st.st_mode) or (allow_dir and stat.S_ISDIR(st.st_mode))
+    if (not st.st_ino or not supported or fsops.st_is_link(st)
             or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES):
         return None
     version = (paths.key(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
                getattr(st, 'st_birthtime_ns', st.st_ctime_ns))
     return hashlib.blake2b(repr(version).encode('utf-8', 'surrogatepass'), digest_size=WIDTH).digest()
+
+
+def manual_target(path: str) -> tuple[os.stat_result | None, str | None]:
+    """Identity of a selected path, not a content inventory of a manually chosen subtree."""
+    if not os.path.isabs(path) or fsops.path_issue(os.path.dirname(path), directory=True):
+        return None, None
+    try:
+        st = os.lstat(fsops.long_path(path))
+    except (OSError, ValueError):
+        return None, None
+    token = _stamp(path, st, allow_dir=True)
+    return st, token.hex() if token else None
 
 
 class FileReview(dict):

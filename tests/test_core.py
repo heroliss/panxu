@@ -334,6 +334,21 @@ class RecycleInUseTest(TempDirTest):
         self.assertEqual(len(stats.problems()), 1)
         self.assertEqual(stats.skipped(), [])
 
+    def test_retry_after_shell_rejection_rechecks_changed_file(self):
+        a, b = (self.make(f'retry/{x}.tmp', 100) for x in 'ab')
+        calls = []
+        def shell(items, hwnd):
+            calls.append(items)
+            return 32, False
+        def guard(path):
+            if calls and path == b:
+                return '已变化'
+        with patch.object(winapi, 'recycle_paths', side_effect=shell):
+            stats, done = fsops.recycle([a, b], guard=guard)
+        self.assertEqual(calls, [[a, b], [a]])
+        self.assertFalse(done)
+        self.assertTrue(any(x['path'] == b and x['reason'] == '已变化' for x in stats.failures))
+
     def test_cancel_between_batches_keeps_the_first_receipt(self):
         import threading
         a, b = (self.make(f'batch/{x}.tmp', 101) for x in 'ab')

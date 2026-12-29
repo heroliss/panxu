@@ -52,6 +52,7 @@
     const body = h('div',
       h('div.summary', PX.directEstimate({ direct: size, unmeasured })),
       warning ? PX.notice(warning, 'warn') : null,
+      ok.some(c => c.directory) ? PX.notice('选中文件夹会处理整个目录。大小来自上次扫描，确认时会核对目录本身，深层文件变化可能无法发现。请优先移到回收站。', 'info') : null,
       cautions.length ? PX.notice(`有 ${cautions.length} 项需要留意，请逐项核对路径下的提示。`, 'warn') : null,
       list,
       blocked.length ? PX.notice(`${blocked.length} 项受保护，已排除：${blocked[0].blocked}`) : null,
@@ -99,7 +100,10 @@
     let result = null;
     try {
       const callParams = params ? { ...params } : { items: ok.map((c) => c.path), mode, source };
-      if (params && method === 'delete_paths') callParams.mode = mode;
+      if (method === 'delete_paths') {
+        callParams.mode = mode;
+        callParams.versions = Object.fromEntries(ok.map(c => [c.path, c.version]));
+      }
       result = await PX.api.run(method, callParams, (p) => { last = p; paint(); }, (id) => {
         jobId = id;
         if (stopButton) stopButton.disabled = false;
