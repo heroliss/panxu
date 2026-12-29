@@ -354,17 +354,12 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     for root in roots:
         if listing_done:
             break
-        if fsops.path_is_link(root) or (skip and skip(root)):
-            continue
-        for dirpath, files, dirs in fsops.walk_files(root, cancel, on_error=unreadable):
+        for dirpath, files, dirs in fsops.walk_files(root, cancel, on_error=unreadable, skip_tree=skip):
             dkey = os.path.normcase(os.path.abspath(dirpath))
             if dkey in seen_dirs:
                 dirs.clear()
                 continue
             seen_dirs.add(dkey)
-            if skip and skip(dirpath):
-                dirs.clear()  # walk_files extends the stack after yield, so this prunes
-                continue
             if paths.sandbox_layout([e.name for e in files], [d.name for d in dirs]):
                 dirs.clear()  # a 演练环境: its look-alike system files are 盘序's own test data, not the user's copies
                 continue

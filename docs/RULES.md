@@ -97,6 +97,12 @@
 
 新实现保留 `eligible + 分数门槛` 的单一自动勾选规则。扫描和清理都遵守用户排除目录；整目录建议不能再覆盖已由规则计入的位置。老版本目录含规则日志时只继续建议未覆盖的子目录，不删除父目录来绕过日志保留期限。
 
+## 盘符根目录中由应用管理的位置
+
+- 盘序保护每个本机盘符根目录下的 `PerfLogs`、`OneDriveTemp`、`$MfeDeepRem` 及其内容。仅匹配完整的首级目录名，工程中同名的子目录和带后缀的备份目录仍按原规则检查。`OneDriveTemp` 视为可能仍在同步的内容，不提供清理规则。
+- [微软的性能监视器说明](https://learn.microsoft.com/en-us/troubleshoot/windows-server/support-tools/troubleshoot-issues-performance-monitor/)使用 `PerfLogs` 保存诊断日志。[Trellix 产品指南](https://help.uis.cam.ac.uk/files/trellix_endpoint_security_ens_10_7_x_product_guide_-_windows_2025-08-28-11-19-29.pdf#page=113)说明 `$MfeDeepRem` 可存放恢复备份。空间分析可显示可读部分的占用和本机说明，保持原有权限。
+- 维护 `paths.MANAGED_DRIVE_FOLDERS` 时，同时核对个人扫描、重复文件、空间分析、AI 复核范围与删除前保护。目录名对识别上级工程仍然有用，遍历器进入目录前要重新判断范围。普通目录的拒绝访问仍计为读取异常。见 `tests/test_personal_scope.py` 与 `tests/test_space.py`。
+
 ## 管理员检查中的系统文件
 
 - **更新下载只解释占用。** 删除旧规则 `wu_download`。超过 24 小时不能说明一个包已经装完。仅当本次空间分析确实读到了目录时显示大小，引导用户先完成更新，再查看 Windows 存储设置。不把[更新故障排查中的重置步骤](https://support.microsoft.com/en-us/windows/deployment/updates-lifecycle/troubleshoot-problems-updating-windows)当作日常清理。

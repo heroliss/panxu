@@ -63,4 +63,19 @@ module.exports = (async () => {
   await buttons('查看报告')[0].listeners.click();
   assert.equal(modal.title, '工程引用补查结果');
   assert.match(read(modal.body), /累计查阅 2 个文件.*app\.js/);
+
+  // Another location may be ready for large texts while a regular batch is paused.
+  // The UI must not promise an unavailable action or discard the active cursor.
+  PX.dupReferences.clear();
+  result.groups.push({ files: [{ path: 'D:\\C\\logo.png', place_root: 'D:\\C', ref_key: 'C',
+    refs: { complete: false, issues: ['large'], inventory: '2:aa', count: 0 } }] });
+  result.stats.reference_locations = 3;
+  PX.dupReferences.workspace(() => refreshes++);
+  assert.equal(buttons('补查较大文本 · 1 个位置').length, 1);
+  await press('补查 2 个位置');
+  assert.equal(buttons('补查较大文本 · 1 个位置').length, 0);
+  assert.match(read(modal.body), /本批还剩 1 个位置.*完成本批后.*1 个位置.*较大文本/);
+  await press('继续补查本批（剩 1 个位置）');
+  assert.equal(buttons('补查较大文本 · 1 个位置').length, 1);
+  assert.deepEqual(calls, ['', 'cursor', '', 'cursor']);
 })();

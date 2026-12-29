@@ -68,6 +68,7 @@ ENTRIES: list[Entry] = [
     Entry('%SystemDrive%\\System Volume Information', 'system', '系统还原点与卷影副本',
           '在「系统属性 > 系统保护 > 配置」里可以删除旧还原点或限制占用。'),
     Entry('%SystemDrive%\\$Recycle.Bin', 'system', '回收站', '可在「垃圾清理」中清空回收站。', rule='recycle_bin'),
+    *(Entry('*:\\' + folder, *info) for folder, info in paths.MANAGED_DRIVE_FOLDERS.items()),
     Entry('*:\\$Recycle.Bin', 'system', '回收站', '可在「垃圾清理」中清空回收站。', rule='recycle_bin'),
     Entry('*:\\System Volume Information', 'system', '系统还原点与卷影副本', '在「系统保护」中管理。'),
     Entry('%SystemDrive%\\Recovery', 'system', '系统恢复环境',

@@ -343,11 +343,13 @@ def remove_link(path: str, stats: DeleteStats) -> bool:
 
 
 def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = frozenset(), skip=None, on_error=None,
-               prune=None, on_omitted=None):
+               prune=None, on_omitted=None, skip_tree=None):
     """Yield (dirpath, files, subdirs) top-down; files/subdirs are DirEntry lists.
 
     Links are reported in neither list, so callers never cross them.
     ``skip_dirs`` holds lower-case folder names that are never entered.
+    skip_tree checks a directory just before entry. Its name stays visible
+    in the parent for project detection, even if its contents must be skipped.
     prune sees direct child names (even excluded markers), a root flag and the
     directory's name before anything is yielded. True protects its subtree.
     on_omitted receives a reason when an evidence search would silently lose
@@ -357,6 +359,8 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
     while stack:
         check_cancel(cancel)
         current = stack.pop()
+        if skip_tree and skip_tree(current):
+            continue
         files, dirs = [], []
         try:
             if skip and skip(current):

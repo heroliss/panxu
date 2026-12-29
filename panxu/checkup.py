@@ -315,11 +315,11 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             return True
         if paths.within_any(path, bases):
             return True
-        _, parts = policy._split_root(path)
+        drive, parts = policy._split_root(path)
         parts = [p.lower().rstrip('. ') for p in parts]
         if parts:
             top = parts[0]
-            if 'appdata' in parts:
+            if 'appdata' in parts or paths.managed_drive_folder(drive, top):
                 return True
             # Skip account hives and their transaction logs before duplicate hashing.
             if parts[-1].startswith(paths.PROFILE_REGISTRY_PREFIXES) and policy._profile_reason(path):

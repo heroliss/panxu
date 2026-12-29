@@ -769,10 +769,10 @@ class DuplicateScopeTest(TempDirTest):
             self.make('pool/' + name, 10)
         walk = fsops.walk_files
 
-        def mixed(folder, cancel, on_error):
+        def mixed(folder, cancel, on_error, skip_tree):
             on_error(os.path.join(folder, 'locked'), PermissionError('no'))
             on_error(os.path.join(folder, 'ignored'), FileNotFoundError('gone'))
-            yield from walk(folder, cancel)
+            yield from walk(folder, cancel, skip_tree=skip_tree)
             os.utime(os.path.join(folder, 'c'), (101000, 101000))
 
         queue = duplicates.DuplicateBacklog(frozenset())
@@ -793,7 +793,7 @@ class DuplicateScopeTest(TempDirTest):
         self.assertFalse(final['groups'])
 
     def test_error_examples_are_bounded_and_only_in_local_result(self):
-        def denied(root, cancel, on_error):
+        def denied(root, cancel, on_error, skip_tree):
             for n in range(64):
                 on_error(os.path.join(root, str(n)), PermissionError('sensitive message'))
             return iter(())
