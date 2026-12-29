@@ -91,8 +91,9 @@
 
   // Only the backend caches previews. Re-entry checks the file on disk before reusing pixels.
   const waiting = new Map();
-  let epoch = 0, currentScan = '', observer, running = false, timer = 0;
-  let detailInFlight = false, nextDetail, opened, scrollRoot, idleAfter = 0;
+  const activeReads = new Set();
+  let epoch = 0, currentScan = '', observer, timer = 0;
+  let nextDetail, opened, scrollRoot, idleAfter = 0;
   function onScroll() { idleAfter = performance.now() + 95; }
   document.addEventListener?.('visibilitychange', () => {
     if (!document.hidden && waiting.size) schedule(75);
@@ -176,19 +177,39 @@
     button.setAttribute('aria-label', button.title);
   }
 
-  async function drain() {
+  // Two native read slots. Keep a single PDF renderer, and let a photo pass a slow PDF.
+  // Never reset activeReads on navigation: old requests still occupy their slots until settled.
+  function startRead(kind, run) {
+    activeReads.add(kind);
+    run().finally(() => {
+      activeReads.delete(kind);
+      resume();
+    });
+  }
+  function resume() {
+    if (nextDetail) {
+      const { kind, run } = nextDetail;
+      if (activeReads.size >= 2 || activeReads.has(kind)) return;
+      nextDetail = null;
+      startRead(kind, run);
+    } else if (waiting.size) schedule(16);
+  }
+  function canLoadThumb() {
+    return !opened && !nextDetail && !activeReads.has('thumb') && !activeReads.has('detail') && !document.hidden;
+  }
+  function drain() {
     timer = 0;
-    if (running || detailInFlight || opened || document.hidden) return;
+    if (!canLoadThumb()) return;
     const delay = idleAfter - performance.now();
     if (delay > 0) { schedule(Math.ceil(delay)); return; }
-    running = true;
-    try {
-      // A cold PDF renderer may take seconds. Show photos and lightweight summaries first.
-      const priority = item => item.info.format === 'pdf' ? 2 : item.info.format === 'image' ? 0 : 1;
-      const queue = [...waiting].sort((a, b) => priority(a[1]) - priority(b[1]));
-      for (const [button, task] of queue) {
-        waiting.delete(button);
-        if (!button.isConnected || task.epoch !== epoch || !task.visible) continue;
+    const priority = item => item.info.format === 'pdf' ? 2 : item.info.format === 'image' ? 0 : 1;
+    const queue = [...waiting].sort((a, b) => priority(a[1]) - priority(b[1]));
+    for (const [button, task] of queue) {
+      const kind = task.info.format === 'pdf' ? 'pdf' : 'thumb';
+      if (activeReads.has(kind)) return; // PDFs are last. The active renderer will wake this queue.
+      waiting.delete(button);
+      if (!button.isConnected || task.epoch !== epoch || !task.visible) continue;
+      startRead(kind, async () => {
         task.loading = true;
         button.setAttribute('aria-busy', 'true');
         try {
@@ -201,15 +222,12 @@
           button.setAttribute('aria-busy', 'false');
           task.loading = false;
         }
-        break;
-      }
-    } finally {
-      running = false;
-      if (waiting.size) schedule(16);
+      });
+      return;
     }
   }
   function schedule(delay) {
-    if (!timer && !running && !detailInFlight && !opened) timer = setTimeout(drain, delay);
+    if (!timer && canLoadThumb()) timer = setTimeout(drain, delay);
   }
   function observe(button, task) {
     if (!observer) {
@@ -261,16 +279,9 @@
     };
   }
 
-  function detailTask(run) {
-    if (detailInFlight) { nextDetail = run; return; }
-    detailInFlight = true;
-    run().finally(() => {
-      detailInFlight = false;
-      const next = nextDetail;
-      nextDetail = null;
-      if (next) detailTask(next);
-      else if (waiting.size) schedule(30);
-    });
+  function detailTask(run, pdf = false) {
+    nextDetail = { kind: pdf ? 'pdf' : 'detail', run };
+    resume();
   }
 
   const guidance = {
@@ -299,7 +310,7 @@
       const info = describe(candidate);
       if (!info.readable || info.format === 'pdf' || !automatic(mode, info.format)) return;
       warmTimer = setTimeout(() => {
-        if (!active() || document.hidden || detailInFlight || running) return;
+        if (!active() || document.hidden || activeReads.size || nextDetail) return;
         // Discard the result at the bridge. Only a validated cache entry can be reused.
         detailTask(async () => {
           try { await PX.api.call('dup_preview', { ...params(scan, candidate, info, true), warm: true }); }
@@ -458,7 +469,8 @@
       }
       stage.setAttribute('aria-busy', 'true');
       status.textContent = '正在核对本机文件…';
-      stage.replaceChildren(h('div.small.muted', '正在准备预览…'));
+      const pdf = info.format === 'pdf';
+      stage.replaceChildren(h('div.small.muted', pdf ? '正在生成 PDF 首页，可以继续翻组。' : '正在准备预览…'));
       const fetchCurrent = () => detailTask(async () => {
         if (!active()) return;
         try {
@@ -496,7 +508,7 @@
             prepareAdjacent(active);
           }
         }
-      });
+      }, pdf);
       // A key held down skips intermediate files. A deliberate first click starts immediately.
       if (explicit) fetchCurrent();
       else detailTimer = setTimeout(fetchCurrent, 65);

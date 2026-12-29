@@ -91,8 +91,8 @@ module.exports = (async () => {
   const group = (id, ext = 'JPEG', size = MB) => ({ id, content_id: 'cid' + id, size,
     files: ['A', 'B'].map(dir => ({ path: 'D:\\' + dir + '\\' + id + '.' + ext })) });
   const done = (data = 'data:image/png;base64,AA==') => finish({ kind: 'image', width: 120, height: 90, data });
-  const finish = async result => {
-    pending.shift()(result);
+  const finish = async (result, index = 0) => {
+    pending.splice(index, 1)[0](result);
     await new Promise(resolve => setImmediate(resolve));
   };
   const pic = b => b.classList.contains('has-photo');
@@ -315,5 +315,62 @@ module.exports = (async () => {
   view.reset(true);
   assert.ok(cleared >= 3);
   assert.equal(max, 1);
+  assert.equal(timers.size, 0);
+
+  // A PDF can take several seconds. A newly visible image can use the second native slot.
+  const files = [group(9000, 'pdf'), group(9001, 'png'), group(9002, 'pdf'), group(9003, 'jpg')];
+  const batch = files.map(view.page('slow', files, 'rich'));
+  const laterPhoto = { kind: 'image', width: 360, height: 240, data: 'data:image/png;base64,AQ==' };
+  io.see(true, batch[0], batch[2]);
+  await tick(200);
+  assert.equal(calls.at(-1).group_id, 9000);
+  assert.equal(pending.length, 1);
+  fired();
+  io.see(true, batch[1], batch[3]);
+  await tick(90);
+  assert.equal(pending.length, 1, 'let scrolling settle even while a PDF is in flight');
+  await tick(40);
+  assert.equal(calls.at(-1).group_id, 9001, 'a cold PDF must not block a photo entering the viewport');
+  assert.equal(pending.length, 2);
+  batch[1].attrs.onclick();
+  assert.equal(pending.length, 2, 'never submit a third read');
+  await finish(laterPhoto, 1);
+  assert.ok(pic(batch[1]));
+  assert.equal(calls.at(-1).detail, true, 'a click takes priority over queued thumbnails');
+  assert.equal(calls.at(-1).group_id, 9001);
+  await finish(laterPhoto, 1);
+  assert.equal(stage().children[0].tag, 'img');
+  arrow();
+  await tick(90);
+  assert.equal(pending.length, 1, 'only one PDF renderer at a time');
+  arrow();
+  await tick(90);
+  assert.equal(calls.at(-1).group_id, 9003, 'the latest browse action replaces a waiting PDF');
+  await finish(laterPhoto, 1);
+  modal.close();
+  io.see(false, batch[0], batch[3]);
+  await tick(500);
+  assert.equal(pending.length, 1);
+  assert.equal(timers.size, 0, 'do not poll while only the next PDF is waiting');
+  await finish(pdf);
+  assert.ok(!pic(batch[0]), 'old offscreen result is not attached');
+  await tick(80);
+  assert.equal(calls.at(-1).group_id, 9002);
+  assert.equal(calls.at(-1).detail, false);
+  batch[2].attrs.onclick();
+  assert.equal(pending.length, 1, 'reuse the PDF thumbnail work before requesting its full view');
+  await finish(pdf);
+  assert.equal(calls.at(-1).detail, true);
+  assert.equal(calls.at(-1).group_id, 9002);
+  arrow();
+  await tick(80);
+  assert.equal(calls.at(-1).group_id, 9003, 'a photo also bypasses an old full-page PDF request');
+  await finish(laterPhoto, 1);
+  await finish(pdf);
+  assert.equal(stage().children[0].attrs.src, laterPhoto.data, 'a late PDF must not replace the current photo');
+  modal.close();
+  view.reset(true);
+  assert.equal(max, 2);
+  assert.equal(inflight, 0);
   assert.equal(timers.size, 0);
 })();
