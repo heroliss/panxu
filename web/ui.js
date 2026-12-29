@@ -272,6 +272,7 @@
     else if (!r.available) {
       if (r.held?.length || r.busy_files) reason = '正在使用或无法确认占用';
       else if (r.needs_admin) reason = '需要管理员权限';
+      else if (r.vanished && r.vanished === r.unreadable && !r.error) reason = '扫描时内容有变化，请重新扫描';
       else if (r.error || r.unreadable) reason = r.error || '部分位置无法读取';
     }
     const visible = !!result && (!!reason || !!r.available);

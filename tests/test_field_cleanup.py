@@ -71,11 +71,64 @@ class FieldCleanupTest(TempDirTest):
             scan = eng.scan(['user_temp'])[0]
             self.assertEqual((scan['busy_files'], scan['unreadable'], scan['size']), (1, 1, 24))
             self.assertFalse(checkup.rule_assessment(scan)['eligible'])
+            # The first two omissions are still excluded after their locks go
+            # away. Only a *new* lock is a failure during actual cleanup.
+            status.clear()
             status['late.tmp'] = False
-            row = eng.clean(['user_temp'])['rules'][0]
-        self.assertEqual((row['freed'], row['in_use'], row['failed']), (12, 2, 3))
+            row = self.engine().clean(['user_temp'], reviews={'user_temp': scan['review']})['rules'][0]
+        self.assertEqual((row['freed'], row['in_use'], row['failed']), (12, 1, 1))
         self.assertTrue(all(os.path.exists(p) for p in files[:3]))
         self.assertFalse(os.path.exists(files[3]))
+
+    def test_vanished_child_is_not_a_permission_error_and_cannot_rejoin_the_clean(self):
+        old = self.make(self.temp + 'ok.tmp', 19, 30)
+        missed = self.make(self.temp + 'session-private/scratch.tmp', 16, 30)
+        original = os.scandir
+
+        def transient(p):
+            if os.path.basename(p) == 'session-private':
+                raise FileNotFoundError
+            return original(p)
+
+        with patch('os.scandir', side_effect=transient):
+            row = self.engine().scan(['user_temp'])[0]
+        self.assertEqual((row['size'], row['vanished'], row['unreadable'], row['error']), (19, 1, 1, ''))
+        self.assertIn('已不存在', row['size_note'])
+        self.assertFalse(checkup.rule_assessment(row)['eligible'])
+        self.assertNotIn('session-private', str(row['review']))
+        # A fresh engine (e.g. after elevation) still respects the omitted subtree.
+        result = self.engine().clean(['user_temp'], reviews={'user_temp': row['review']})
+        self.assertEqual(result['freed'], 19)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.isfile(missed))
+
+    def test_real_read_failure_stays_visible_alongside_a_transient_omission(self):
+        for folder in ('private', 'gone'):
+            self.make(self.temp + folder + '/content.tmp', 8, 3)
+        old = self.make(self.temp + 'old.tmp', 5, 30)
+        original = os.scandir
+
+        def unavailable(p):
+            name = os.path.basename(p)
+            if name == 'private':
+                raise PermissionError
+            if name == 'gone':
+                raise FileNotFoundError
+            return original(p)
+
+        engine = self.engine()
+        with patch('os.scandir', side_effect=unavailable):
+            row = engine.scan(['user_temp'])[0]
+            self.assertEqual((row['vanished'], row['unreadable']), (1, 2))
+            self.assertIn('无法读取', row['error'])
+            self.assertIn('已不存在', row['size_note'])
+            self.assertFalse(checkup.rule_assessment(row)['eligible'])
+            with patch.object(junk, 'MAX_OMISSIONS', 1):
+                over = engine.scan(['user_temp'])[0]
+        self.assertTrue(over['scope_blocked'])
+        self.assertFalse(over['available'])
+        self.assertEqual(engine.clean(['user_temp'])['freed'], 0)
+        self.assertTrue(os.path.isfile(old))
 
     def test_temp_preserves_test_profiles_databases_and_unrelated_documents(self):
         keep = [self.make(self.temp + rel, 18, 10) for rel in (

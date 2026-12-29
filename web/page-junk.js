@@ -202,7 +202,8 @@
       if (res.needs_admin) flags.appendChild(PX.tag('部分需要管理员', 'info', 'lock'));
       if (!bulk) flags.appendChild(PX.manualSelectionTag(res, checked));
       if (res.held?.length || res.busy_files) flags.appendChild(PX.tag('已扣除占用部分', 'info'));
-      if (res.unreadable || res.error) flags.appendChild(PX.tag('部分未查到', 'warn'));
+      if (res.vanished) flags.appendChild(PX.tag('已跳过变动项', 'info'));
+      if (res.unreadable > (res.vanished || 0) || res.error) flags.appendChild(PX.tag('部分未查到', 'warn'));
     }
     if (rule.slow) flags.appendChild(PX.tag('耗时较长'));
     const box = h('input', { type: 'checkbox', checked, disabled: !!blocked || !!busy, 'aria-label': '选择 ' + rule.name,
@@ -237,7 +238,8 @@
           ['为什么不能选', blocked],
           ['正在使用', res.running?.join('、')],
           ['已保留的缓存', (res.held || []).slice(0, 8).map((x) => x.app).join('、')],
-          ['未读取的位置', res.unreadable ? fmt.count(res.unreadable) + ' 处' : ''],
+          ['扫描时已不存在', res.vanished ? fmt.count(res.vanished) + ' 处' : ''],
+          ['未读取的位置', res.unreadable > (res.vanished || 0) ? fmt.count(res.unreadable - (res.vanished || 0)) + ' 处' : ''],
           ['扫描范围', res.error === blocked ? '' : res.error],
           ['占用空间', PX.sizeDifference(res)],
           ['大小说明', res.size_note],

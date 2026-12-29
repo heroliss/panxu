@@ -72,6 +72,9 @@ assert.strictEqual(PX.bulkPlanItem({ action: 'disable', eligible: true }), false
 const cacheRule = { name: '应用缓存' }, cache = { available: true, size: 123, eligible: true };
 const ready = { visible: true, reason: '', ready: true, bulk: true, unknown: false };
 assert.deepStrictEqual(PX.junkStatus(cacheRule, cache, false), ready);
+assert.match(PX.junkStatus(cacheRule, { unreadable: 1, vanished: 1 }, true).reason, /内容有变化/);
+assert.match(PX.junkStatus(cacheRule, { unreadable: 2, vanished: 1 }, true).reason, /无法读取/);
+assert.strictEqual(PX.junkStatus(cacheRule, { unreadable: 1, vanished: 1, error: '拒绝访问' }, true).reason, '拒绝访问');
 assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, review_changed: true }, true), { ...ready, bulk: false });
 assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, held: [{}] }, true), ready);
 for (const row of [{ ...cache, scope_blocked: true }, { ...cache, running: ['app'] }, { busy_files: 1 }, { held: [{}] },

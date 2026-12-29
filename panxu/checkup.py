@@ -552,8 +552,12 @@ def rule_assessment(row: dict) -> dict:
     if rule.id in NEVER_AUTO_RULES:
         hold = hold or '默认不自动勾选，请你决定'
     if row.get('unreadable'):
-        basis.append('部分位置无法读取：大小仅统计已检查的文件')
-        hold = hold or '部分位置无法读取，请查看范围后自行决定'
+        if row.get('vanished') == row['unreadable'] and not row.get('error'):
+            basis.append('部分内容在扫描时已不存在，本次跳过这些位置')
+            hold = hold or '扫描期间内容有变化，请核对后决定'
+        else:
+            basis.append('部分位置无法读取，大小仅统计已检查的文件')
+            hold = hold or '部分位置无法读取，请查看范围后自行决定'
     return {'score': score, 'basis': basis, 'eligible': hold is None,
             'auto_reason': '内置规则确认的可清理数据', 'hold_reason': hold}
 
