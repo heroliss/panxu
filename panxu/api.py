@@ -519,10 +519,13 @@ class Backend:
         except UpdateError as exc:
             raise UserError(str(exc)) from None
 
-    def m_open_update_url(self, kind: str = 'download'):
-        status = self.updater.status()
-        raw = status.get('download_url') if kind == 'download' else status.get('release_url')
-        url = LATEST_RELEASE_URL if kind == 'latest' else safe_github_url(raw) or LATEST_RELEASE_URL
+    def m_open_update_url(self, kind: str = 'latest'):
+        # External links lead to a release page. Only the verified download flow fetches a package.
+        if kind not in ('latest', 'release'):
+            raise UserError('请选择官方发布页')
+        url = LATEST_RELEASE_URL
+        if kind == 'release':
+            url = safe_github_url(self.updater.status()['release_url']) or LATEST_RELEASE_URL
         if self.sandbox is None:
             winapi.open_uri(url)
         return {'url': url, 'simulated': self.sandbox is not None}

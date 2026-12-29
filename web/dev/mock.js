@@ -472,16 +472,15 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.7.1', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: true, ignored: false,
+    ? { state: 'available', current_version: '2.7.1', latest_version: '2.8.0', has_update: true, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.8.0',
-      download_url: 'https://github.com/heroliss/panxu/releases/download/v2.8.0/PanXu-2.8.0-win-x64.zip',
-      asset_name: 'PanXu-2.8.0-win-x64.zip', asset_size: 16254835, size_label: '15.5 MB', published_at: '2026-12-29',
+      published_at: '2026-12-29',
       packages: [{ kind: 'setup', name: 'PanXu-2.8.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
         { kind: 'portable', name: 'PanXu-2.8.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['重复图片自动预览，用方向键连续翻看', '可选加密保存查重进度'], message: '发现新版本 v2.8.0（15.5 MB）' }
-    : { state: 'up_to_date', current_version: '2.8.0', latest_version: '2.8.0', tag_name: 'v2.8.0', has_update: false, ignored: false,
+      notes: ['重复图片自动预览，用方向键连续翻看', '可选加密保存查重进度'], message: '发现新版本 v2.8.0' }
+    : { state: 'up_to_date', current_version: '2.8.0', latest_version: '2.8.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
-      download_url: 'https://github.com/heroliss/panxu/releases/latest', asset_name: '', asset_size: 0, size_label: '', published_at: '', notes: [],
+      packages: [], published_at: '', notes: [],
       message: '当前已是最新版本 v2.8.0' };
 
   const portableUpdate = !location.hash.includes('setup');
@@ -510,7 +509,7 @@
     update_retry: demoUpdate,
     update_resume: () => { mockUpdate = { ...mockUpdate, ignored: false }; return demoUpdate(); },
     update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return demoUpdate(); },
-    open_update_url: ({ kind }) => ({ url: kind === 'download' ? mockUpdate.download_url : mockUpdate.release_url, simulated: true }),
+    open_update_url: ({ kind }) => ({ url: kind === 'release' ? mockUpdate.release_url : 'https://github.com/heroliss/panxu/releases/latest', simulated: true }),
     create_shortcut: ({ where, alternate }) => {
       const key = where + (alternate ? '-alt' : '');
       const alt = sandbox ? '盘序（演练版）.lnk' : location.hash.includes('setup') ? '盘序（安装版）.lnk' : '盘序（免安装版）.lnk';
