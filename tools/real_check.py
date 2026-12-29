@@ -85,9 +85,16 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
         accounted = sum(dup_scope.get(k, 0) for k in ('checked_files', 'candidate_errors', 'deferred_files'))
         if accounted != dup_scope['candidates']:
             add('severe', '已核对、读取异常和待比对的总数与候选数不符')
+        internal = dup_scope.get('deferred_managed_files', 0)
+        if (not 0 <= internal <= dup_scope.get('deferred_files', 0)
+                or not 0 <= dup_scope.get('deferred_managed_bytes', 0) <= dup_scope.get('read_upper_bytes', 0)
+                or dup_scope.get('split_managed') and not internal):
+            add('severe', '程序和工程内部候选的数量或读取上限与待比对清单不符')
     if dup_scope.get('truncated'):
         if dup_scope.get('timed_out'):
             reason = '已达到本次内容比对的时间上限'
+        elif dup_scope.get('split_managed'):
+            reason = f'分步比对，另有 {dup_scope["deferred_managed_files"]:,} 个程序或工程内的候选可按需核对'
         elif dup_scope.get('deferred_files'):
             reason = f'内容读取量受限，尚有 {dup_scope["deferred_files"]:,} 个候选文件未完成比对'
         else:
@@ -98,6 +105,11 @@ def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: l
         add('severe', '查重异常明细与总数不符')
     if dup_scope.get('read_errors'):
         add('warn', f'查重时有 {dup_scope["read_errors"]:,} 处无法读取或文件发生变化，未作为重复依据')
+    if 'reference_finished_with_gaps' in dup_scope:
+        classified = sum(dup_scope.get(k, 0) for k in ('reference_completed', 'reference_finished_with_gaps',
+                                                        'reference_cut_short'))
+        if classified != dup_scope['reference_locations']:
+            add('severe', '工程引用结果与位置总数不符')
     if dup_scope.get('references_complete') is False:
         add('warn', '部分工程引用未核对完。即使文件内容相同，也请先确认工程是否需要这些副本。')
     home = env.get('USERPROFILE', '')
@@ -251,6 +263,10 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                      f'{dups.get("candidate_errors", 0):,} 个已变化或无法读取。')
         lines.append(f'内容比对读取 {dups.get("hashed_bytes", 0) / GB:.2f} GiB，'
                      f'确认 {dups.get("groups", 0):,} 组相同文件。副本占用不计入自动清理。')
+        if dups.get('deferred_managed_files'):
+            inside = dups['deferred_managed_files']
+            lines.append(f'未比对的候选中，{inside:,} 个仅在程序或工程内，'
+                         f'{dups["deferred_files"] - inside:,} 个所在批次含外部文件。')
         if dups.get('reused_digests'):
             lines.append(f'复用 {dups["reused_digests"]:,} 条摘要，少读 {dups.get("saved_reads", 0) / GB:.2f} GiB。')
         managed = dups.get('managed_build_counts', {})
@@ -274,9 +290,11 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
         if dups.get('reference_locations'):
             lines.append(f'为核对工程引用，查阅了 {dups["reference_files"]:,} 个文件，'
                          f'已完成 {dups["reference_completed"]:,} / {dups["reference_locations"]:,} 个位置的限定范围检查。')
-            if dups.get('reference_cut_short') or dups.get('reference_skipped'):
-                lines.append(f'其中 {dups.get("reference_cut_short", 0):,} 个位置因本轮上限或暂停而未查完，'
-                             f'{dups.get("reference_skipped", 0):,} 个位置有跳过项或局部上限，两类可能重叠。')
+            if dups.get('reference_cut_short') or dups.get('reference_finished_with_gaps'):
+                lines.append(f'另有 {dups.get("reference_finished_with_gaps", 0):,} 个位置遍历结束但有跳过项，'
+                             f'{dups.get("reference_cut_short", 0):,} 个位置因上限或暂停未走完。')
+            if dups.get('reference_shared'):
+                lines.append(f'嵌套工程间复用文本核对结果 {dups["reference_shared"]:,} 次。')
             _describe_exclusions(lines, '首轮', dups.get('reference_exclusions'))
         review = dups.get('reference_review')
         if review:
@@ -517,6 +535,10 @@ def main(argv=None) -> int:
     duplicate_mode.add_argument('--no-dups', action='store_true', help='skip the duplicate search')
     duplicate_mode.add_argument('--continue-duplicates', action='store_true',
                                 help='also compare pending batches locally, without the initial read or time limit')
+    parser.add_argument('--fast-references', action='store_true',
+                        help='allow two small sources from one folder at a time within the regular reference limits')
+    parser.add_argument('--all-duplicates', action='store_true',
+                        help='include internal program and project candidates in the bounded first pass')
     parser.add_argument('--continue-references', action='store_true',
                         help='review unfinished project locations locally (40 rounds by default, no AI)')
     parser.add_argument('--large-references', action='store_true',
@@ -533,6 +555,10 @@ def main(argv=None) -> int:
     parser.add_argument('--full-paths', action='store_true', help='do not replace the user name in paths')
     parser.add_argument('--sandbox', help=argparse.SUPPRESS)  # run against a 演练环境 (tests of this tool)
     args = parser.parse_args(argv)
+    if args.fast_references and args.no_dups:
+        parser.error('--fast-references requires duplicate checking')
+    if args.all_duplicates and args.no_dups:
+        parser.error('--all-duplicates requires duplicate checking')
     if args.continue_references and args.no_dups:
         parser.error('--continue-references requires duplicate checking')
     if args.large_references and not args.continue_references:
@@ -575,6 +601,10 @@ def main(argv=None) -> int:
         bridge = Bridge(backend)
         options = {'use_ai': bool(args.ai), 'space_scan': not args.no_space, 'duplicates': not args.no_dups,
                    'auto_threshold': 8 if args.careful else max(0, min(10, args.threshold))}
+        if args.fast_references:
+            options['fast_references'] = True
+        if args.all_duplicates:
+            options['split_managed_duplicates'] = False
         if args.no_other_drives:
             options['selected_drives'] = [d['root'] for d in backend.m_drives() if d.get('system') and d.get('fixed')]
         started = time.time()

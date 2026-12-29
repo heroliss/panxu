@@ -1352,6 +1352,8 @@ def run(backend, job, options: dict | None = None) -> dict:
                                cancel=job.cancel,
                                container_roots=personal_roots(env, {}) + [d['root'] for d in drives]
                                                + [env.get('USERPROFILE'), env.get('PUBLIC')],
+                               split_managed=opts.get('split_managed_duplicates', True) is True,
+                               fast_references=opts.get('fast_references') is True,
                                **DUP_BOUNDS,
                                preview=preview, progress=duplicate_reporter(part))
         for g in dups['groups']:

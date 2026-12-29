@@ -47,6 +47,8 @@ DEFAULTS = {
         'selected_drives': None, # None means all fixed disks, [] means only personal locations
         'duplicates': True,
         'cross_drive_duplicates': True,
+        'split_managed_duplicates': True,
+        'fast_references': False,
         'use_ai': True,          # ask the model when a key is configured
         'other_accounts': False, # also look through other accounts' personal files (administrator only; never auto-ticked)
         'apps_services': True,   # read installed programs and third-party services (nothing is changed by the check-up)

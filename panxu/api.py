@@ -26,7 +26,7 @@ from .analyst import _fmt_size as fmt_size
 from .apps import KIND_LABELS as APP_KINDS
 from .apps import AppManager
 from .duplicate_index import DuplicateIndex
-from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
+from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, update_reference_coverage, verify_group
 from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_large_evidence
 from .jobs import BusyError, JobManager, UserError
 from .live_scan import LiveScan
@@ -313,14 +313,20 @@ class Backend:
                     kept.append(f)
             self.insights['findings'] = kept
         if self.dups:
-            groups = []
+            groups, changed = [], False
             for g in self.dups['groups']:
+                before = len(g['files'])
                 g['files'] = [f for f in g['files'] if alive(f['path'])]
+                changed |= before != len(g['files'])
                 if len(g['files']) > 1:
                     g['wasted'] = sum(f.get('size', g['size']) for f in g['files'][1:])
                     groups.append(g)
             self.dups['groups'] = groups
             self.dups['stats'].update(groups=len(groups), wasted=sum(g['wasted'] for g in groups))
+            if changed:
+                self._reference_session = None
+                self._reference_bases.clear()
+                update_reference_coverage(self.dups['stats'], groups)
 
     def files_for_ai(self, finding_ids: list, include_content: bool, file_paths: list | None = None) -> list[dict]:
         """「我的文件」 findings flattened into what analyst.review_files sends."""
@@ -453,6 +459,8 @@ class Backend:
             stats = self.dups['stats']
             out['dups'] = {'size': stats.get('wasted') or 0, 'count': len(self.dups['groups']),
                            'pending': stats.get('deferred_files') or 0,
+                           'internal': stats.get('deferred_managed_files') or 0,
+                           'split_managed': bool(stats.get('split_managed')),
                            'can_continue': bool(self.dup_backlog and stats.get('continuation_id')),
                            'incomplete': bool(stats.get('file_limit_reached') or stats.get('read_errors'))}
         pending = [i for i in (self.plan or {}).get('items', []) if i['status'] == 'pending']
@@ -1373,8 +1381,13 @@ class Backend:
                 self.forget_paths(done, stats.measured)
                 if after is not None:
                     after(done)
+            # Send only the current coverage, not thousands of groups, after removing copies.
+            coverage = {}
+            if source == 'duplicates' and done and self.dups:
+                coverage['dup_coverage'] = {k: v for k, v in self.dups['stats'].items()
+                                            if k.startswith('reference') or k == 'recovered_reference_keys'}
             # skipped: left because a program has it open (folders went except for those files) -- not failures
-            return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
+            return {**coverage, 'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
                     'cancelled': cancelled, 'incomplete': incomplete, 'removed_files': stats.files,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
                     'entry_id': entry['id'] if entry else None,
@@ -1451,7 +1464,7 @@ class Backend:
             if stats:
                 stats.pop('continuation_id', None)
 
-    def m_dup_continue(self, continuation_id: str):
+    def m_dup_continue(self, continuation_id: str, outside_only: bool = False):
         """Use the private queue, never client-supplied paths or a new search scope."""
         previous, backlog = self.dups, self.dup_backlog
         policy = self.policy()
@@ -1459,6 +1472,10 @@ class Backend:
         if (not previous or not backlog or not backlog.batches or backlog.excluded != excluded
                 or continuation_id != backlog.token or previous['stats'].get('continuation_id') != backlog.token):
             raise UserError('本次待比对清单已失效，请重新查找。')
+        if type(outside_only) is not bool:
+            raise UserError('请确认要继续比对的范围。')
+        if outside_only and previous['stats'].get('deferred_managed_files') == previous['stats']['deferred_files']:
+            raise UserError('剩余候选都在程序或工程内，请重新确认范围。')
         skip = checkup.system_skip(self.env, policy, previous['stats']['roots'])
         ref_skip = checkup.system_skip(self.env, policy)
 
@@ -1469,7 +1486,7 @@ class Backend:
                 memo.recovering_review = backlog.review_ids
             result, pending = continue_duplicates(
                 previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
-                skip=skip, ref_skip=ref_skip, memo=memo, preview=LiveScan(job))
+                skip=skip, ref_skip=ref_skip, memo=memo, preview=LiveScan(job), outside_only=outside_only)
             if self.dup_backlog is not backlog or previous is not self.dups:
                 raise UserError('查找范围已变化，请重新查找。')
             self.preview_cache.clear()
@@ -1722,11 +1739,11 @@ class Backend:
             self._clear_recovery_hints()
         return self.dup_index.configure(remember)
 
-    def m_dup_recover(self, ticket: str):
+    def m_dup_recover(self, ticket: str, fast_references: bool = False):
         """Resume from a reviewed local scope, never restore a trusted list of file paths."""
         info = self.dup_index.info()
         saved = info.get('resume')
-        if not saved or not isinstance(ticket, str) or ticket != saved['id']:
+        if type(fast_references) is not bool or not saved or not isinstance(ticket, str) or ticket != saved['id']:
             raise UserError('查重进度已失效。请核对范围后重新查找。')
         roots = saved['roots']
         volumes = self._cache_volumes(self.m_drives())
@@ -1735,12 +1752,23 @@ class Backend:
         if not self.dup_index.matches(ticket, roots):
             raise UserError('原来的磁盘或文件夹已变化，无法继续上次的查重。请重新选择查找范围。')
         return self._start_dup_scan(roots, saved['min_size'], saved['cross_drives'], recovering=True,
-                                    review_ids=self.dup_index.review_ids(ticket))
+                                    review_ids=self.dup_index.review_ids(ticket),
+                                    split_managed=saved.get('split_managed', False), fast_references=fast_references)
 
-    def m_dup_scan(self, roots: list, min_size_mb: float = 1):
-        return self._start_dup_scan(roots, int(float(min_size_mb) * 1024 * 1024), True)
+    def m_dup_scan(self, roots: list, min_size_mb: float = 1, split_managed: bool | None = None,
+                   fast_references: bool | None = None):
+        prefs = self.settings.get()['checkup']
+        if split_managed is None:
+            split_managed = prefs.get('split_managed_duplicates', True) is True
+        if fast_references is None:
+            fast_references = prefs.get('fast_references') is True
+        if type(split_managed) is not bool or type(fast_references) is not bool:
+            raise UserError('请确认整盘查重方式。')
+        return self._start_dup_scan(roots, int(float(min_size_mb) * 1024 * 1024), True,
+                                    split_managed=split_managed, fast_references=fast_references)
 
-    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False, review_ids=()):
+    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False, review_ids=(),
+                        split_managed=False, fast_references=False):
         if not isinstance(roots, list) or not roots:
             raise UserError('请至少选择一个存在的文件夹')
         if any(not isinstance(r, str) or not r or fsops.has_reparse_ancestor(r) or not os.path.isdir(r) for r in roots):
@@ -1767,6 +1795,7 @@ class Backend:
             result = find_duplicates(ordered, backlog=backlog, min_size=minimum, skip=skip, memo=memo,
                                      drive_roots=[d['root'] for d in drives], cross_drives=cross_drives,
                                      ref_skip=ref_skip, container_roots=containers, preview=LiveScan(job), **bounds,
+                                     split_managed=split_managed, fast_references=fast_references,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
             if recovering:
                 result['stats']['recovered_scope'] = True
@@ -2685,6 +2714,10 @@ class Backend:
         changes = {k: v for k, v in changes.items() if k not in (
             'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
         # Saved scan scopes have a dedicated, serialized opt-in and removal operation.
+        if isinstance(changes.get('checkup'), dict):
+            for key in ('split_managed_duplicates', 'fast_references'):
+                if key in changes['checkup'] and type(changes['checkup'][key]) is not bool:
+                    raise UserError('请选择有效的查重方式。')
         if isinstance(changes.get('duplicates'), dict):
             prefs = changes['duplicates']
             if 'preview_mode' in prefs and prefs['preview_mode'] not in PREVIEW_MODES:
