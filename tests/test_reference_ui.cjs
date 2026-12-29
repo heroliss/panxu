@@ -53,8 +53,13 @@ Object.assign(PX, {
 });
 load('dup-references.js');
 module.exports = (async () => {
+  Object.assign(result.stats, { reference_locations: 3, reference_completed: 1 });
   PX.dupReferences.workspace(() => refreshes++);
+  assert.match(read(modal.body), /全部 3 个位置.*首轮已查完 1 个位置。下方列出其余 2 个位置/);
+  Object.assign(result.stats, { reference_locations: 2, reference_completed: 0 });
   await press('补查 2 个位置');
+  assert.doesNotMatch(read(modal.body), /首轮已查完/);
+  assert.match(read(modal.body), /补查列表 2/);
   assert.match(read(modal.body), /已暂停补查.*还有 1 个位置可继续/);
   assert.equal(buttons('查看报告').length, 2);
   await press('可继续');

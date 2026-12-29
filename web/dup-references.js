@@ -226,7 +226,9 @@
     return h('div.ref-overview',
       h('div.ref-counts', h('b', `${full ? '全部' : '列表内'} ${fmt.count(total)} 个位置`),
         counts.map(([id, label, n]) => h('span.ref-part.' + id, h('i'), label, h('b.num', fmt.count(n))))),
-      h('div.ref-track', { 'aria-hidden': 'true' }, counts.map(([id, , n]) => h('i.' + id, { style: { flex: n } }))));
+      h('div.ref-track', { 'aria-hidden': 'true' }, counts.map(([id, , n]) => h('i.' + id, { style: { flex: n } }))),
+      full && stats.reference_completed ? h('div.small.muted',
+        `首轮已查完 ${fmt.count(stats.reference_completed)} 个位置。下方列出其余 ${fmt.count(total - stats.reference_completed)} 个位置及补查报告。`) : null);
   }
 
   function workspace(refresh, outcome) {
@@ -277,7 +279,7 @@
       }
     }
     const list = body.appendChild(h('div.ref-folders'));
-    const tabs = [['all', `全部记录 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored], ['ready', '待补查', ready], ['resume', '可继续', resuming],
+    const tabs = [['all', `补查列表 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored], ['ready', '待补查', ready], ['resume', '可继续', resuming],
       ['big', '较大文本', larger], ['protected', '按规则跳过', protectedRows], ['check', '需核对', attention],
       ['limits', '其他限制', limited], ['done', '已有报告', rows.filter((r) => reports.has(r.key))]]
       .filter(([key, , items]) => key === 'all' || items.length && (key === 'restored' || items.length < rows.length));
