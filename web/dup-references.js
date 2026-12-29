@@ -205,7 +205,10 @@
     const { ready, resuming, skipped, larger, complete, causes } = state;
     const restarts = ready.filter((r) => reports.has(r.key)).length;
     const actionable = ready.length || session || larger.length;
-    const status = larger.length ? `${fmt.count(larger.length)} 个位置可另查较大文本。补查只在本机进行。`
+    const largeHint = n => session
+      ? `本批还剩 ${fmt.count(session.remaining)} 个位置。完成本批后，可为 ${fmt.count(n)} 个位置批量补查较大文本。`
+      : `${fmt.count(n)} 个位置可另查较大文本。补查只在本机进行。`;
+    const status = larger.length ? largeHint(larger.length)
       : actionable ? '补查只在本机进行，不改动清理方案。'
       : skipped.length ? '当前没有可继续补查的位置，建议保留有跳过项的副本。'
         : complete ? '已查完这些位置的限定范围。' : '当前结果没有可显示的工程位置。';
@@ -250,7 +253,7 @@
       controls(actionable, extra);
       const filtered = search.query || choice !== 'all';
       const filteredHint = !shown.length ? '没有匹配的目录，试试其他名称或清除筛选。'
-        : session ? '继续时仍按原批次查阅。'
+        : session ? (extra.length ? largeHint(extra.length) : '继续时仍按原批次查阅。')
           : actionable.length || extra.length ? [actionable.length && `可补查 ${fmt.count(actionable.length)} 个`,
             extra.length && `可另查较大文本 ${fmt.count(extra.length)} 个`].filter(Boolean).join('，') + '。'
             : '当前筛选内没有可补查的位置。';
