@@ -71,7 +71,9 @@ def removal_score(f: dict, ai: dict | None = None) -> tuple[int, str | None]:
         score, why = 20, f'「{name}」在{place_label(f)}里：程序可能加载它，删掉后可能不能运行'
     elif refs.get('count'):
         more = f' 等 {refs["count"]} 个文件' if refs['count'] > 1 else ''
-        score, why = 20, f'「{name}」被「{refs["found"][0]}」{more}提到：删掉这份，用到它的地方很可能出问题'
+        kind = (refs.get('kinds') or ['name'])[0]
+        how = {'unity': '中匹配到 Unity 资源标识', 'path': '中提到了工程相对路径'}.get(kind, '中提到了同名文件')
+        score, why = 20, f'「{name}」在「{refs["found"][0]}」{more}{how}，请在工程中确认用途并优先保留'
     elif f.get('manual_reason'):
         score, why = 25, f'「{name}」{f["manual_reason"]}'
     elif place in ('project', 'near') and refs.get('complete'):
@@ -195,14 +197,15 @@ def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadli
 # staticFile('mix_master.wav'), a Unity .meta, a Godot .tscn). Searching those for a copy's file name is read-only
 # and local, and tells far better than any guess whether deleting the copy breaks the project. A name built at run
 # time cannot be found, so 「not mentioned」 lowers the risk but does not prove the file unused.
-def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None) -> dict:
+def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None,
+                     memo=None) -> dict:
     """Search once per location. Only publish evidence after a successful pass."""
     targets = {}
     for group in groups:
         for f in group['files']:
             if f.get('place') in ('project', 'near'):
                 targets.setdefault(paths.key(f['place_root']), []).append(f)
-    scan = ReferenceScan(targets)
+    scan = ReferenceScan(targets, memo=memo)
     stats = scan.advance(skip=skip, cancel=cancel, progress=progress, max_bytes=max_bytes, max_seconds=max_seconds,
                          decode=_decode_source)
     for key, files in targets.items():
@@ -700,7 +703,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
     try:
         refs = check_references(added, cancel, lambda p: report(**p, completed_files=reader.completed,
                                 total_files=reader.total, candidate_errors=reader.errors, confirmed=len(added)),
-                                skip=ref_skip,
+                                skip=ref_skip, memo=memo.index.references(memo.volumes) if memo else None,
                                 max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
     except fsops.Cancelled:
         if not resuming:
@@ -747,6 +750,9 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'], references_complete=all(checked.values()),
         reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
         reference_completed=sum(checked.values()),
+        reference_protected=sum(reasons == {'excluded'} for reasons in gap_reasons.values()),
+        reference_reused=stats.get('reference_reused', 0) + refs.get('reused', 0),
+        reference_saved_bytes=stats.get('reference_saved_bytes', 0) + refs.get('saved_bytes', 0),
         reference_issue_counts=dict(Counter(code for reasons in gap_reasons.values() for code in reasons)),
         reference_exclusions=dict(Counter(code for reasons in excluded_by.values() for code in reasons)),
         reference_cut_short=sum(bool(reasons & {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()),

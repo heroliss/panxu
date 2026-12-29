@@ -78,4 +78,42 @@ module.exports = (async () => {
   await press('继续补查本批（剩 1 个位置）');
   assert.equal(buttons('补查较大文本 · 1 个位置').length, 1);
   assert.deepEqual(calls, ['', 'cursor', '', 'cursor']);
+
+  // The opt-in ceiling must come from its own visible action, also on resume.
+  PX.dupReferences.clear();
+  result.groups = [{ files }];
+  result.stats.reference_locations = 2;
+  result.stats.scan_id = 'second';
+  Object.assign(files[0].refs, { issues: ['oversized'], inventory: '3:1' });
+  Object.assign(files[1].refs, { issues: ['excluded'], exclusions: ['private_config'] });
+  const confirmations = [];
+  PX.confirm = async opts => { confirmations.push(opts); return confirmations.length > 1; };
+  let requests = 0;
+  PX.api.run = async (method, args) => {
+    requests++;
+    assert.equal(method, 'dup_references');
+    assert.equal(args.large_only, true);
+    assert.equal(args.extended_size, true);
+    assert.deepEqual([...args.ref_keys], ['A']);
+    assert.equal(args.resume_id, requests > 1 ? 'next' : '');
+    const finished = requests > 1;
+    return { reports: { A: { root: files[0].place_root, complete: finished, finished, searched: 1,
+      large_only: true, extended_size: true, bytes: 56789, copies: { [files[0].path]: {
+        count: 1, kinds: ['unity'], found: ['art.unity'], issues: finished ? [] : ['stopped', 'oversized'] } } } },
+      skipped: [], slices: 1, added_files: 1, added_bytes: 56789, complete: finished,
+      stop_reason: finished ? 'finished' : 'paused', resume_id: finished ? '' : 'next', remaining: finished ? 0 : 1 };
+  };
+  PX.dupReferences.workspace(() => refreshes++);
+  await press('扩大至 128 MiB · 1 个位置');
+  assert.equal(requests, 0);
+  assert.match(read(confirmations[0].body), /128 MiB.*不.*调用 AI/);
+  assert.equal(confirmations[0].ok, '确认查阅至 128 MiB');
+  await press('扩大至 128 MiB · 1 个位置');
+  assert.equal(requests, 1);
+  await press('继续补查较大文本');
+  assert.equal(requests, 2);
+  assert.match(read(modal.body), /Unity 资源标识.*art\.unity/);
+  assert.equal(PX.dupReferences.latest(files[0]).kinds[0], 'unity');
+  assert.equal(PX.dupReferences.progress('second').protectedCount, 1);
+  assert.equal(PX.dupReferences.progress('scan'), null);
 })();

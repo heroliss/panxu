@@ -1,7 +1,9 @@
 """Local, bounded reference searches. A paused search retains paths and counts only."""
 from __future__ import annotations
 
+import codecs
 import os
+import re
 import stat
 import time
 from collections import Counter, deque
@@ -9,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 
 from . import fsops, paths, winapi
+from .reference_match import UNITY_TYPES, Patterns, SourceMatches, UnityLinks, merge_examples, summarize
 
 BUILD_DIRS = {'out', 'dist', 'build', 'target', 'bin', 'obj', 'release', 'debug', '.next', '.nuxt', '.godot', 'coverage'}
 REF_EXTS = {
@@ -17,11 +20,13 @@ REF_EXTS = {
     '.cs', '.csproj', '.vb', '.c', '.cc', '.cpp', '.h', '.hpp', '.go', '.rs', '.swift', '.dart', '.lua', '.gd',
     '.tscn', '.tres', '.godot', '.unity', '.prefab', '.asset', '.mat', '.meta', '.xml', '.yaml', '.yml', '.toml',
     '.ini', '.cfg', '.conf', '.properties', '.plist', '.sh', '.bat', '.cmd', '.ps1', '.sql', '.csv', '.tex', '.svg',
-    '.ass', '.srt', '.vtt', '.cmake', '.mk'}
+    '.ass', '.srt', '.vtt', '.cmake', '.mk'} | UNITY_TYPES
 REF_SKIP_DIRS = {'node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', '.cache'} | BUILD_DIRS
 REF_IGNORE_BIG_FILES = {'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'cargo.lock', 'composer.lock', 'poetry.lock'}
 REF_MAX_FILE = 2 * 1024 * 1024
 REF_LARGE_FILE = 16 * 1024 * 1024  # explicit second pass only, not a larger automatic budget
+REF_EXTENDED_FILE = 128 * 1024 * 1024  # separate explicit consent
+REF_BLOCK = 512 * 1024
 REF_MAX_FILES = 20000
 REF_MAX_BYTES = 200 * 1024 * 1024
 REF_SLICE_SECONDS = 0.15
@@ -43,6 +48,17 @@ def decode_source(raw: bytes) -> str:
         return raw.decode('gb18030', 'ignore')
 
 
+_PRIVATE_FILE = re.compile(
+    r'(?:^|[_.-])(?:secrets?|credentials?|passwords?|tokens?|client[_-]?secret|api[_-]?keys?|'
+    r'auth|service[_-]?account|private[_-]?key|keyfile|local|env)(?:[_.-]|$)', re.I)
+_PRIVATE_TYPES = {'.json', '.yml', '.yaml', '.toml', '.ini', '.cfg', '.conf', '.properties', '.txt', '.csv', '.xml'}
+
+
+def _private(name):
+    return (name.startswith('.') or
+            os.path.splitext(name)[1].lower() in _PRIVATE_TYPES and _PRIVATE_FILE.search(name) is not None)
+
+
 def _eligible(name):
     lower = name.lower()
     return not lower.startswith(paths.PROFILE_REGISTRY_PREFIXES) and os.path.splitext(lower)[1] in REF_EXTS
@@ -52,42 +68,98 @@ def _stamp(st):
     return st.st_size, st.st_mtime_ns
 
 
-def _read_source(path, stamp, cancel):
-    """Return raw bytes for the caller to consume in order. Workers never change the scan."""
+def _encoding(head):
+    if head.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return 'utf-16'
+    if b'\x00' in head[:512]:
+        return 'utf-16-le'
+    try:
+        codecs.getincrementaldecoder('utf-8')().decode(head, final=False)
+        return 'utf-8'
+    except UnicodeDecodeError:
+        return 'gb18030'
+
+
+def _read_chunks(fh, path, size, patterns, cancel):
+    """Carry enough decoded characters across blocks for a path or Unity reference."""
+    match = SourceMatches(path)
+    overlap = min(131072, max(256, patterns.max_length * 2 + 96))
+    decoder, tail, amount = None, '', 0
+    while amount < size:
+        fsops.check_cancel(cancel)
+        block = fh.read(min(REF_BLOCK, size - amount))
+        if not block:
+            return None, 'changed', amount
+        if not decoder:
+            decoder = codecs.getincrementaldecoder(_encoding(block))('strict')
+        first = not amount
+        amount += len(block)
+        try:
+            text = tail + decoder.decode(block, final=amount == size)
+        except UnicodeError:
+            # A partial scan of an undecodable source cannot support a negative result.
+            return None, 'encoding', amount
+        match.feed(patterns, text, cancel, first=first, final=amount == size)
+        tail = text[-overlap:]
+    return match, None, amount
+
+
+def _read_source(path, stamp, cancel, patterns, memo):
+    """Workers never mutate evidence. Large documents are never materialized in memory."""
     fsops.check_cancel(cancel)
+    amount = 0
     try:
         st = os.lstat(fsops.long_path(path))
         if fsops.st_is_link(st):
-            return None, 'link', 0
+            return None, 'link', 0, None
         if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-            return None, 'offline', 0
+            return None, 'offline', 0, None
         if _stamp(st) != stamp:
-            return None, 'changed', 0
+            return None, 'changed', 0, None
         fsops.check_cancel(cancel)
         with open(fsops.long_path(path), 'rb') as fh:
-            raw = fh.read(stamp[0] + 1)
-            stable = _stamp(os.fstat(fh.fileno())) == stamp
+            opened = os.fstat(fh.fileno())
+            if not os.path.samestat(st, opened) or _stamp(opened) != stamp:
+                return None, 'changed', 0, None
+            ticket = memo.probe(path, fh, opened, patterns) if memo else None
+            reused = ticket and ticket[2]
+            if reused:
+                raw = SourceMatches(path)
+            elif stamp[0] > REF_MAX_FILE:
+                raw, issue, amount = _read_chunks(fh, path, stamp[0], patterns, cancel)
+                if issue:
+                    return None, issue, amount, None
+            else:
+                raw = fh.read(stamp[0] + 1)
+                amount = len(raw)
+            end = os.fstat(fh.fileno())
+            stable = (_stamp(end) == stamp and (not ticket or
+                      (end.st_nlink == 1 and winapi.file_revision(fh, end) == ticket[1])))
     except OSError:
-        return None, 'unreadable', 0
-    if not stable or len(raw) != stamp[0]:
-        return None, 'changed', min(len(raw), stamp[0])
-    return raw, None, len(raw)
+        return None, 'unreadable', amount, None
+    if not stable or (not reused and amount != stamp[0]):
+        return None, 'changed', min(amount, stamp[0]), None
+    return raw, None, amount, ticket
 
 
-def combine_large_evidence(original, extra, finished):
+def combine_large_evidence(original, extra, finished, extended_size=False):
     """Join disjoint size ranges without losing earlier hits or other gaps."""
     issues = set(original.get('issues', ())) | set(extra.get('issues', ()))
     if finished:
         issues.discard('large')
+        if extended_size:
+            issues.discard('oversized')
         if not original.get('inventory') or original['inventory'] != extra.get('inventory'):
             issues.add('changed')
-    found = list(dict.fromkeys([*original.get('found', ()), *extra.get('found', ())]))
+    found, kinds = merge_examples(original, extra)
     count = original.get('count', 0) + extra['count']
     if 'changed' in issues:
         # A source could have crossed the size threshold between the two walks.
         count = max(len(found), original.get('count', 0), extra['count'])
     result = {'found': found[:5], 'count': count, 'searched': original.get('searched', 0) + extra['searched'],
               'complete': finished and not issues}
+    if kinds:
+        result['kinds'] = kinds
     if issues:
         result['issues'] = sorted(issues)
     exclusions = set(original.get('exclusions', ())) | set(extra.get('exclusions', ()))
@@ -99,9 +171,12 @@ def combine_large_evidence(original, extra, finished):
 class _Location:
     """Walk one directory at a time. No generator, open handle or source text survives a pause."""
 
-    def __init__(self, root, files, large_only=False):
+    def __init__(self, root, files, unity, large_only=False, extended_size=False, memo=None):
         self.root = root
+        self.explicit = False
         self.large_only = large_only
+        self.extended_size = extended_size
+        self.memo = memo
         self.listed = self.inventory = 0
         self.directories = [root]
         self.sources = deque()
@@ -114,10 +189,10 @@ class _Location:
         self.children = []
         self.parents = ()
         self.pause_reason = 'timeout'
-        # Common suffixes eliminate most substring searches in asset-heavy projects.
-        self.suffixes = {}
-        for name in {os.path.basename(f['path']).lower() for f in files}:
-            self.suffixes.setdefault(os.path.splitext(name)[1], []).append(name)
+        self.patterns = Patterns(root, files)
+        self.paths = {}
+        self.unity = unity
+        self.assets = {paths.key(f['path']): f['unity_token'] for f in files if f.get('unity_token')}
 
     @property
     def finished(self):
@@ -141,13 +216,37 @@ class _Location:
         self.issues.add('excluded')
         explain = getattr(skip, 'explain_exclusion', None)
         code = kind or (explain(path) if explain and path else None)
-        if code in ('excluded_path', 'managed_path', 'dot_path', 'protected_path', 'practice', 'protected_copy'):
+        if code in ('excluded_path', 'managed_path', 'dot_path', 'protected_path', 'practice', 'protected_copy', 'private_config'):
             self.exclusions.add(code)
+
+    @staticmethod
+    def _config(folder):
+        parent, name = os.path.split(folder)
+        name = name.lower()
+        if name in ('.github', '.vscode'):
+            return name
+        if name == 'workflows' and os.path.basename(parent).lower() == '.github':
+            return 'workflows'
+        return None
+
+    def _blocked(self, skip, folder):
+        kind = self._config(folder)
+        if kind:
+            anchor = os.path.dirname(folder) if kind == 'workflows' else folder
+            permitted = getattr(skip, 'reference_config', None)
+            if not permitted or not permitted(anchor) or (kind == 'workflows' and skip(folder)):
+                return True
+            return False if self.explicit else 'project_config'
+        return bool(skip and skip(folder))
 
     def _list(self, skip, cancel, shared):
         folder = self.directories[-1]
         child = shared.get(os.path.normcase(os.path.abspath(folder))) if shared else None
-        if skip and skip(folder):
+        config = self._config(folder)
+        blocked = self._blocked(skip, folder)
+        if blocked == 'project_config':
+            self.issues.add('project_config')
+        elif blocked:
             self.exclude(skip, folder)
         elif child is not None and self in child.parents:
             if fsops.has_reparse_ancestor(folder):
@@ -174,6 +273,14 @@ class _Location:
                         fsops.check_cancel(cancel)
                     if not _eligible(entry.name):
                         continue
+                    name = entry.name.lower()
+                    if _private(name):
+                        self.exclude(kind='dot_path' if name.startswith('.') else 'private_config')
+                        continue
+                    if (config == '.github' or config == '.vscode' and name not in ('tasks.json', 'extensions.json')
+                            or config == 'workflows' and not name.endswith(('.yaml', '.yml'))):
+                        self.exclude(kind='dot_path')
+                        continue
                     path = os.path.join(folder, entry.name)
                     if skip and skip(path):
                         self.exclude(skip, path)
@@ -189,44 +296,50 @@ class _Location:
                     large = st.st_size > REF_MAX_FILE
                     if large and entry.name.lower() in REF_IGNORE_BIG_FILES:
                         continue
-                    if st.st_size > REF_LARGE_FILE:
-                        self.issues.add('oversized')
+                    if st.st_size > REF_EXTENDED_FILE:
+                        self.issues.add('too_large')
                         continue
                     # One session-local change detector over both size ranges. The shared
                     # nested walk can visit files in a different order from the first scan.
                     stamp = _stamp(st)
                     self.listed += 1
                     self.inventory ^= hash((path, stamp))
-                    if large == self.large_only:
+                    if st.st_size > REF_LARGE_FILE and not self.extended_size:
+                        self.issues.add('oversized')
+                    elif large == self.large_only:
                         sources.append((path, stamp))
                     elif large:
                         self.issues.add('large')
                 self.directories.pop()
-                self.directories.extend(os.path.join(folder, d.name) for d in dirs)
+                for d in dirs:
+                    if config and not (config == '.github' and d.name.lower() == 'workflows'):
+                        self.exclude(kind='dot_path')
+                        continue
+                    self.directories.append(os.path.join(folder, d.name))
                 self.sources.extend(sources)
                 return
         self.directories.pop()
 
     def _match(self, path, raw, decode, cancel):
-        fsops.check_cancel(cancel)
-        text = decode(raw).lower()
-        matched = []
-        for suffix, names in self.suffixes.items():
-            if suffix and suffix not in text:
-                continue
-            for i, name in enumerate(names):
-                if not i % 128:
-                    fsops.check_cancel(cancel)
-                if name in text:
-                    matched.append(name)
+        if isinstance(raw, SourceMatches):
+            match = raw
+        else:
+            match = SourceMatches(path)
+            match.feed(self.patterns, decode(raw), cancel)
         self.searched += 1
-        for name in matched:
+        for name in match.names:
             self.hits[name] += 1
             examples = self.examples.setdefault(name, [])
             if len(examples) < 6:
                 examples.append(path)
             if os.path.basename(path).lower() == name:
                 self.self_hits.add(paths.key(path))
+        for target in match.exact:
+            exact = self.paths.setdefault(target, [])
+            if len(exact) < 6:
+                exact.append(path)
+        self.unity.record(self, path, match)
+        return match.negative
 
     def step(self, skip, cancel, decode, allowance, limited, shared, readers, slots):
         if not self.sources:
@@ -243,7 +356,7 @@ class _Location:
         if readers:
             folder = os.path.dirname(path)
             link = fsops.has_reparse_ancestor(folder)
-            if link or (skip and skip(folder)):
+            if link or self._blocked(skip, folder):
                 if link:
                     self.issues.add('link')
                 else:
@@ -258,27 +371,33 @@ class _Location:
                 batch.append(item)
                 left -= item[1][0]
         if len(batch) > 1:
-            results = readers.map(lambda pair: _read_source(*pair, cancel), batch)
+            results = readers.map(lambda pair: _read_source(*pair, cancel, self.patterns, self.memo), batch)
         else:
-            results = (_read_source(path, stamp, cancel),)
-        for raw, issue, amount in results:
+            results = (_read_source(path, stamp, cancel, self.patterns, self.memo),)
+        for raw, issue, amount, ticket in results:
             self.bytes += amount
             if issue:
                 self.issues.add(issue)
             else:
-                self._match(self.sources[0][0], raw, decode, cancel)
+                negative = self._match(self.sources[0][0], raw, decode, cancel)
+                if negative and ticket:
+                    self.memo.accept(ticket, self.sources[0][1][0])
             # Pending or interrupted reads stay queued. Raw data never enters the cursor.
             self.sources.popleft()
         return None
 
     def evidence(self, path):
         name, mine = os.path.basename(path).lower(), paths.key(path)
-        found, issues, count, searched = [], set(), 0, 0
+        examples, exact, issues, count, searched = [], [], set(), 0, 0
         exclusions = set()
         listed = inventory = 0
-        for loc in self.scope():
-            if len(found) < 5:
-                found.extend(p for p in loc.examples.get(name, ()) if paths.key(p) != mine)
+        scope, asset = list(self.scope()), None
+        for loc in scope:
+            if len(examples) < 5:
+                examples.extend(p for p in loc.examples.get(name, ()) if paths.key(p) != mine)
+            if len(exact) < 5:
+                exact.extend(p for p in loc.paths.get(mine, ()) if paths.key(p) != mine)
+            asset = loc.assets.get(mine, asset)
             count += loc.hits[name] - int(mine in loc.self_hits)
             searched += loc.searched
             listed += loc.listed
@@ -287,23 +406,35 @@ class _Location:
             exclusions.update(loc.exclusions)
             if not loc.finished:
                 issues.add(loc.pause_reason)
-        result = {'found': [os.path.relpath(p, self.root) for p in found[:5]],
-                  'count': count, 'searched': searched, 'complete': not issues}
+        added, scenes = self.unity.additional(asset, set(scope), name, mine) if asset else (0, [])
+        found, kinds = summarize((('unity', scenes), ('path', exact), ('name', examples)))
+        result = {'found': [os.path.relpath(p, self.root) for p in found],
+                  'count': count + added, 'searched': searched, 'complete': not issues}
+        if kinds:
+            result['kinds'] = kinds
         if issues:
             result['issues'] = sorted(issues)
         if exclusions:
             result['exclusions'] = sorted(exclusions)
-        if self.large_only or 'large' in issues:
+        if self.large_only or issues.intersection(('large', 'oversized')):
             result['inventory'] = f'{listed}:{inventory:x}'
+            if asset:
+                result['unity_token'] = asset
         return result
 
 
 class ReferenceScan:
     """Shared by the automatic check and explicit follow-up. Only the latter can retain a cursor."""
 
-    def __init__(self, targets, *, large_only=False):
+    def __init__(self, targets, *, large_only=False, extended_size=False, memo=None):
+        if extended_size and not large_only:
+            raise ValueError('extended size requires a separate large text review')
         self.large_only = large_only
-        self.locations = {key: _Location(files[0]['place_root'], files, large_only) for key, files in targets.items()}
+        self.extended_size = extended_size
+        self.memo = memo
+        unity = UnityLinks()
+        self.locations = {key: _Location(files[0]['place_root'], files, unity, large_only, extended_size, memo)
+                          for key, files in targets.items()}
         self.pending = deque(self.locations)
         self.searched = self.bytes = 0
         self.paused = False
@@ -331,8 +462,7 @@ class ReferenceScan:
                 loc.parents = tuple(ancestors)
                 self.shared[root] = loc
                 for ancestor in ancestors:
-                    for suffix, names in ancestor.suffixes.items():
-                        loc.suffixes[suffix] = list(dict.fromkeys([*loc.suffixes.get(suffix, ()), *names]))
+                    loc.patterns.include(ancestor.patterns)
 
     @property
     def unfinished(self):
@@ -344,6 +474,9 @@ class ReferenceScan:
     def advance(self, *, skip=None, cancel=None, progress=None, max_bytes=None, max_files=None,
                 max_seconds=None, follow_up=False, decode=decode_source, concurrent_reads=False):
         self.passes += 1
+        if self.passes == 1:
+            for loc in self.locations.values():
+                loc.explicit = follow_up
         if self.passes == 1 and follow_up and len(self.locations) > 1:
             self._share_nested()
         self.reasons.clear()
@@ -376,7 +509,7 @@ class ReferenceScan:
                     revalidate.remove(key)
                     if loc.sources:
                         folder = os.path.dirname(loc.sources[0][0])
-                        excluded = skip and skip(folder)
+                        excluded = loc._blocked(skip, folder)
                         if excluded or fsops.has_reparse_ancestor(folder):
                             if excluded:
                                 loc.exclude(skip, folder)
@@ -430,5 +563,8 @@ class ReferenceScan:
         for key in self.pending:
             self.locations[key].pause_reason = self.reasons.setdefault(key, reason)
         completed = sum(loc.coverage()['complete'] for loc in self.locations.values())
+        if self.memo:
+            self.memo.save(finish=not self.pending or self.paused or not follow_up)
         return {'bytes': self.bytes, 'searched': self.searched, 'locations': count,
+                'reused': self.memo.hits if self.memo else 0, 'saved_bytes': self.memo.saved_bytes if self.memo else 0,
                 'completed': completed, 'complete': completed == count}

@@ -88,7 +88,17 @@ button.measure:focus-visible { outline-offset: -3px; }
   cursor: pointer; padding-block: 10px; list-style: none; }
 .issue-examples svg { height: 15px; width: 15px; }
 .issue-examples[open] svg { transform: rotate(90deg); }
-.ref-workspace > p:first-child { margin-top: 0; }
+.modal.wide:has(.ref-workspace) { width: min(900px, 100%); }
+.ref-workspace > p { margin: 9px 0 12px; }
+.ref-folders > .confirm-list { overflow: visible; max-height: none; }
+.ref-workspace .ref-filters { position: sticky; top: -6px; z-index: 1; padding-block: 6px; background: var(--raise); }
+.ref-workspace .seg button { padding: 6px 11px; }
+.ref-reasons summary { padding-block: 7px; font-size: 13px; }
+.ref-consent .ref-options { margin-block: 12px; }
+.ref-consent p { margin-block: 8px; }
+@media (max-height: 550px), (max-width: 720px) {
+  .ref-workspace .ref-filters { position: static; }
+}
 .ref-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
 .ref-actions:empty { display: none; }
 .ref-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -116,9 +126,16 @@ button.measure:focus-visible { outline-offset: -3px; }
 .ref-overview .checked { --segment: var(--verdigris); }
 .ref-overview .ready { --segment: var(--cobalt); }
 .ref-overview .waiting { --segment: var(--ink-2); }
+.ref-overview .protected { --segment: var(--ink-3); }
+.ref-overview .larger { --segment: color-mix(in srgb, var(--cobalt) 62%, var(--verdigris)); }
+.ref-overview .attention { --segment: var(--danger); }
+.ref-source { display: flex; align-items: baseline; gap: 8px; margin-top: 3px; min-width: 0; }
+.ref-source .tag { flex: none; }
+.ref-source > span:last-child { overflow-wrap: anywhere; }
 .ref-overview .skipped { --segment: var(--amber); }
 .ref-part i, .ref-track i { background: var(--segment); }
 .ref-part i { width: 8px; height: 8px; border-radius: 50%; }
+.ref-track i { min-width: 3px; }
 .ref-track { display: flex; overflow: hidden; gap: 2px; border-radius: 8px; height: 7px; margin: 10px 0 14px; }
 .ref-update { display: flex; gap: 6px; align-items: center; color: var(--ink-2); }
 .ref-update svg { height: 15px; width: 15px; }

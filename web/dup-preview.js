@@ -471,10 +471,13 @@
         const count = Math.min(offset + 10, g.files.length);
         for (; offset < count; offset++) {
           const file = g.files[offset];
+          const refs = PX.dupReferences?.latest?.(file) || file.refs;
           side.appendChild(h('div.dup-view-copy',
             h('div.dup-copy-head', h('span.small', offset === info.index && info.readable ? '预览来源' : '副本 ' + (offset + 1)),
               h('span.grow'), PX.copyPathButton(file.path), PX.revealButton(file.path)),
-            h('div.dup-copy-path', PX.displayPath(file.path).split(/([\\/])/).map((part, i) => i % 2 ? [part, h('wbr')] : part)), h('span.small.muted', '修改于 ' + fmt.date(file.mtime))));
+            h('div.dup-copy-path', PX.displayPath(file.path).split(/([\\/])/).map((part, i) => i % 2 ? [part, h('wbr')] : part)), h('span.small.muted', '修改于 ' + fmt.date(file.mtime)),
+            refs?.count ? h('div.small.dup-copy-ref', { title: PX.refSources(refs) },
+              PX.icon('folder'), h('span', PX.refKind(refs), ' · ', refs.found[0], refs.count > 1 ? ` 等 ${fmt.count(refs.count)} 处` : '')) : null));
         }
         if (offset < g.files.length) side.appendChild(h('button.btn.small', { type: 'button',
           onclick: e => { e.currentTarget.remove(); paths(); } }, '再看 ' + Math.min(10, g.files.length - offset) + ' 份'));

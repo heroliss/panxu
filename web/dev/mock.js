@@ -358,14 +358,15 @@
 
   function exampleDuplicates() {
     const result = basicDuplicates();
-    const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 2 : 0;
+    const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 4 : 0;
     for (let n = 0; n < pairs; n++) {
       const files = [2 * n, 2 * n + 1].map((index) => {
         const root = `D:\\示例工程\\工作区-${index + 1}`;
-        const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large']][index] || ['budget'];
+        const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large'], ['oversized'], ['project_config'], ['too_large'], ['encoding']][index] || ['budget'];
         return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
           ref_key: 'demo-workspace-' + index,
-          refs: { found: [], count: 0, searched: 12, complete: false, issues, inventory: 'sample',
+          refs: { found: index === 2 ? ['Scenes\\Main.unity'] : [], count: index === 2 ? 1 : 0,
+            kinds: index === 2 ? ['unity'] : [], searched: 12, complete: false, issues, inventory: 'sample',
             exclusions: index === 0 ? ['excluded_path'] : index === 2 ? ['dot_path', 'managed_path'] : [] } };
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
@@ -384,6 +385,7 @@
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
+    if (pairs) result.stats.reference_protected = 1;
     const extraFiles = 2 * (photos + 2 + pairs);
     result.stats.files += extraFiles;
     result.stats.checked_files += extraFiles;
@@ -938,7 +940,7 @@
           const complete = !issues.length;
           const found = p.large_only && finished ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
           reports[file.ref_key] = { root: file.place_root, searched, bytes: volume(searched), complete, finished,
-            large_only: !!p.large_only, copies: { [file.path]: { found, count: found.length,
+            large_only: !!p.large_only, extended_size: !!p.extended_size, copies: { [file.path]: { found, kinds: ['path', 'name'], count: found.length,
               searched: p.large_only ? 312 + searched : searched, complete, issues,
               exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
         }

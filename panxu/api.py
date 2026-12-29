@@ -1460,7 +1460,7 @@ class Backend:
                 omitted[key] = len(copies) - len(rows)
         return targets, omitted, by_key
 
-    def _large_reference_bases(self, targets, by_key):
+    def _large_reference_bases(self, targets, by_key, extended_size=False):
         """Use only finished, same-scan evidence. Never take a previous report from the UI."""
         bases = {}
         for key, files in targets.items():
@@ -1468,15 +1468,16 @@ class Backend:
             if basis is None:
                 basis = {f['path']: f.get('refs') or {} for f in by_key[key]}
             rows = {f['path']: basis.get(f['path']) or {} for f in files}
-            if not rows or any('large' not in row.get('issues', ()) or not row.get('inventory')
-                               or set(row['issues']).intersection(('timeout', 'budget', 'stopped', 'location_limit'))
+            gaps = {'large', 'oversized'} if extended_size else {'large'}
+            if not rows or any(not gaps.intersection(row.get('issues', ())) or not row.get('inventory')
+                               or set(row['issues']).intersection(('timeout', 'budget', 'stopped', 'location_limit', 'project_config'))
                                for row in rows.values()):
-                raise UserError('请先查完普通文本，仅有较大文本待核对的位置可以使用此补查。')
+                raise UserError('请先查完普通文本，并确认该位置有待补查的较大文本。')
             bases[key] = rows
         return bases
 
     def m_dup_references(self, ref_keys: list[str], resume_id: str = '', mode: str = 'once',
-                         slice_limit: int | None = None, large_only: bool = False):
+                         slice_limit: int | None = None, large_only: bool = False, extended_size: bool = False):
         """Read only selected scan IDs. One location and a batch share the same result and limits."""
         result = self.dups
         keys = ref_keys
@@ -1490,26 +1491,35 @@ class Backend:
                 raise UserError('补查轮数不在允许范围内。')
             slices = slice_limit
         if (not result or not isinstance(large_only, bool)
+                or not isinstance(extended_size, bool) or (extended_size and not large_only)
                 or not isinstance(keys, list) or not 1 <= len(keys) <= limit
                 or not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys)
                 or not isinstance(resume_id, str)):
             raise UserError(f'请在本次结果中选择 1 至 {limit} 个不同的工程位置。')
         saved = self._reference_session
         if resume_id and (not saved or saved['token'] != resume_id or saved['keys'] != keys
-                          or saved['large_only'] != large_only):
+                          or saved['large_only'] != large_only or saved['extended_size'] != extended_size):
             raise UserError('这次补查的进度已失效，请重新补查。')
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
         targets, omitted, by_key = self._reference_targets(result, keys, policy, skip)
         if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
             raise UserError('可查范围已变化，请重新补查。')
-        bases = self._large_reference_bases(targets, by_key) if large_only else {}
-        scan = saved['scan'] if resume_id else ReferenceScan(targets, large_only=large_only)
+        bases = self._large_reference_bases(targets, by_key, extended_size) if large_only else {}
+        # Only carry IDs obtained from this scan's own allowed metadata. The host
+        # supplies neither file paths nor Unity identifiers from the UI.
+        inputs = targets
+        if large_only:
+            inputs = {key: [dict(f, unity_token=bases[key][f['path']].get('unity_token')) for f in files]
+                      for key, files in targets.items()}
+        scan = saved['scan'] if resume_id else ReferenceScan(
+            inputs, large_only=large_only, extended_size=extended_size,
+            memo=self.dup_index.references(self._cache_volumes(self.m_drives())))
         for key, count in omitted.items():
             if count:
                 scan.locations[key].exclude(kind='protected_copy')
         session = {'keys': keys, 'excluded': policy.excluded, 'targets': targets, 'scan': scan, 'token': '',
-                   'large_only': large_only}
+                   'large_only': large_only, 'extended_size': extended_size}
 
         def run(job):
             self._reference_session = session
@@ -1542,19 +1552,22 @@ class Backend:
                 else:
                     continue
                 break
+            if scan.memo:
+                scan.memo.save(finish=True)
             reports = {}
             for key, files in targets.items():
                 loc = scan.locations[key]
                 report = {'root': loc.root, **loc.coverage(), 'omitted': omitted[key], 'large_only': large_only,
+                          'extended_size': extended_size,
                           'copies': {f['path']: scan.evidence(key, f['path']) for f in files}}
                 if large_only:
-                    report['copies'] = {p: combine_large_evidence(bases[key][p], evidence, report['finished'])
+                    report['copies'] = {p: combine_large_evidence(bases[key][p], evidence, report['finished'], extended_size)
                                         for p, evidence in report['copies'].items()}
                     report['complete'] = report['complete'] and all(c['complete'] for c in report['copies'].values())
                 else:
                     # An empty value also retires stale evidence from an earlier pass.
                     self._reference_bases[key] = report['copies'] if report['finished'] and any(
-                        'large' in c.get('issues', ()) for c in report['copies'].values()) else {}
+                        {'large', 'oversized'}.intersection(c.get('issues', ())) for c in report['copies'].values()) else {}
                 reports[key] = report
             if large_only:
                 stats['completed'] = sum(r['complete'] for r in reports.values())

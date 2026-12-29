@@ -191,7 +191,8 @@
     if (!file) return '';
     if (file.blocked) return '此项受保护，请勿自行删除。';
     if (file.place === 'program') return '程序可能从此路径加载这份文件。内容一样也要保留，建议通过所属程序管理。';
-    if (file.refs?.count) return '已找到同名引用。请保留并在原工程中确认实际依赖。';
+    if (file.refs?.count) return '已找到' + PX.refKind(file.refs) + '线索。请保留并在原工程中确认实际依赖。';
+    if (PX.onlyProtected(file.refs)) return PX.protectedHint(file.refs);
     if (file.refs?.complete === false) return '工程引用未完整核实。请先保留，未发现同名引用也不能排除动态加载。';
     if (file.manual_reason) return file.manual_reason;
     if (file.place) return '工程或构建过程可能依赖这份文件，建议先在原工程中确认。';
@@ -403,7 +404,8 @@
     const last = loose.length && loose.every((f) => chosen.has(f.path)) && copies.some((f) => !chosen.has(f.path));
     for (const f of copies) {
       if (!chosen.has(f.path)) continue;
-      const why = f.manual_reason || (f.refs?.count ? '有工程文件提到这个名称，建议保留。'
+      const why = f.manual_reason || (f.refs?.count ? '找到' + PX.refKind(f.refs) + '线索，建议保留。'
+        : PX.onlyProtected(f.refs) ? PX.protectedHint(f.refs)
         : f.refs?.complete === false ? '工程引用没有查完，请先保留。'
           : f.place === 'program' ? '程序可能依赖这个位置的副本。'
             : f.place === 'build' ? '属于构建输出，建议通过工程工具清理。'
@@ -555,24 +557,34 @@
     if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(initial) || initial < 0 || initial > total) return null;
     const review = stats.superseded ? null : PX.dupReferences?.progress(stats.scan_id);
     const done = Math.min(total, initial + (review?.complete || 0));
-    return { done, total, reviewed: !!review, partial: review?.partial || 0, waiting: review?.waiting || 0 };
+    const protectedCount = Math.min(total - done, review?.protectedCount ?? stats.reference_protected ?? 0);
+    return { done, total, reviewed: !!review, partial: review?.partial || 0, waiting: review?.waiting || 0,
+      protectedCount, counts: review?.counts };
   };
   PX.referenceNote = (stats) => {
     if (stats?.references_complete !== false) return '';
     const current = PX.referenceProgress(stats);
     if (!current) return '部分工程引用未核对完';
     const scope = current.reviewed ? '工程引用补查后' : '查重时的工程引用检查';
-    const more = current.waiting ? `，${PX.fmt.count(current.waiting)} 个可继续` : current.partial ? `，${PX.fmt.count(current.partial)} 个有跳过项` : '';
-    return `${scope}完成了 ${PX.fmt.count(current.done)} / ${PX.fmt.count(current.total)} 个位置${more}`;
+    const more = current.counts ? current.counts.filter(([id]) => id !== 'checked').map(([, label, n]) => label + ' ' + PX.fmt.count(n))
+      : [current.waiting && `${PX.fmt.count(current.waiting)} 个可继续`, current.protectedCount && `按规则跳过 ${PX.fmt.count(current.protectedCount)}`,
+        current.partial && !current.protectedCount && `${PX.fmt.count(current.partial)} 个有跳过项`].filter(Boolean);
+    return [`${scope}完成了 ${PX.fmt.count(current.done)} / ${PX.fmt.count(current.total)} 个位置`, ...more].join(' · ');
   };
   const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
     excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
     offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MiB，未检查较大文本',
-    oversized: '有文件超过 16 MiB，已跳过',
+    oversized: '有 16 至 128 MiB 的文本可另查', too_large: '有文本超过 128 MiB',
+    project_config: '可另查指定工程配置', unity_limit: '达到 Unity 标识检查上限', encoding: '有文本无法完整解码',
     location_limit: '达到单个位置的读取上限' };
-  const boundaries = { excluded_path: '排除范围', dot_path: '点号开头的文件或目录', managed_path: '工具或应用管理的位置',
+  const boundaries = { private_config: '可能含凭据的配置', excluded_path: '排除范围', dot_path: '点号开头的文件或目录', managed_path: '工具或应用管理的位置',
     protected_path: '系统或账户保护', practice: '演练目录', protected_copy: '受保护的副本' };
   const boundaryCodes = (refs) => [...new Set(refs?.exclusions || [])].filter((key) => Object.hasOwn(boundaries, key));
+  PX.refKind = (refs, index = 0) => ({ unity: 'Unity 资源标识', path: '工程相对路径' })[refs?.kinds?.[index]] || '同名引用';
+  PX.refSources = refs => (refs?.found || []).map((file, i) => PX.refKind(refs, i) + ' · ' + file).join('\n');
+  PX.onlyProtected = refs => !!refs?.issues?.length && refs.issues.every(k => k === 'excluded');
+  PX.protectedHint = refs => '按规则跳过' + (boundaryCodes(refs).length ? '了' + boundaryCodes(refs).map(k => boundaries[k]).join('、') : '了受保护的位置')
+    + '，无需重复补查。请先保留相关副本。';
   PX.referenceGaps = (refs) => {
     const reasons = boundaryCodes(refs);
     return [...(refs?.issues || [])].map((code) => code === 'excluded' && reasons.length
@@ -589,18 +601,24 @@
     offline: '不自动下载云端文件。如需检查，请先在对应服务中确认文件已在本机可用。',
     link: '不会沿链接进入其他位置。请先确认链接实际指向哪里。',
     unreadable: '文件可能正被使用，或盘序没有访问权限。请保留副本，等原因消除后再查。',
-    oversized: '超过 16 MiB 的文本不在补查范围内。如有需要，请在工程工具中查找引用。',
+    oversized: '可单独将查阅上限扩大至 128 MiB。大文本分块读取，可能需要更多时间。',
+    too_large: '单个文本超过 128 MiB，请用工程工具查找引用。',
+    encoding: '有文本的编码无法识别，请在原工程中检查。盘序不会改写文件。',
+    private_config: '已跳过可能存有令牌、密码或本机设置的文件。无需为此重复补查。',
+    unity_limit: '工程中的资源标识较多。可缩小范围，或在 Unity 编辑器中核对资源引用。',
     large: '可单独补查 2 到 16 MiB 的文本。盘序会保留已经找到的线索。',
   })[code];
   PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
-    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'changed', 'unreadable'].includes(code)));
+    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'project_config', 'changed', 'unreadable'].includes(code)));
   PX.canReviewLarge = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
-    && f.refs.inventory && f.refs.issues?.includes('large') && !PX.canReviewRefs(f));
-  const gapLabels = { ...boundaries, excluded: '受保护或已排除', large: '超过 2 MiB', oversized: '超过 16 MiB', link: '链接', offline: '云端或特殊文件',
+    && f.refs.inventory && f.refs.issues?.some(k => k === 'large' || k === 'oversized') && !PX.canReviewRefs(f));
+  const gapLabels = { ...boundaries, excluded: '受保护或已排除', large: '2 至 16 MiB', oversized: '16 至 128 MiB', too_large: '超过 128 MiB',
+    encoding: '无法解码', unity_limit: '资源标识上限', link: '链接', offline: '云端或特殊文件',
     unreadable: '读取失败', changed: '文件已变化', unavailable: '位置不可用', unknown: '其他限制' };
-  // Count locations, not copies. Use the last report instead of repeating an old time limit.
+  // Each root contributes to exactly one bar segment. Reason filters can overlap.
   PX.referenceReview = (rows, reports = new Map(), unavailable = new Set(), resumeKeys = []) => {
-    const ready = [], resuming = [], skipped = [], larger = [], causes = new Map(), cursor = new Set(resumeKeys);
+    const ready = [], resuming = [], skipped = [], larger = [], protectedRows = [], limited = [], attention = [];
+    const causes = new Map(), cursor = new Set(resumeKeys);
     let complete = 0;
     for (const r of rows) {
       const report = reports.get(r.key);
@@ -616,9 +634,14 @@
       }
       skipped.push(r);
       const issues = report ? Object.values(report.copies).flatMap((c) => c.issues || []) : [...r.issues];
-      if (allowed && (report ? report.large_only ? !report.finished : report.finished && issues.includes('large')
-        : r.largeFile)) larger.push(r);
       if (report?.omitted) issues.push('excluded');
+      const canQuery = allowed && (report ? report.large_only
+        ? !report.finished || !report.extended_size && issues.includes('oversized')
+        : report.finished && issues.some(k => k === 'large' || k === 'oversized') : r.largeFile);
+      if (canQuery) larger.push(r);
+      else if (unavailable.has(r.key) || issues.some(k => ['changed', 'unreadable', 'encoding'].includes(k))) attention.push(r);
+      else if (PX.onlyProtected({ issues })) protectedRows.push(r);
+      else limited.push(r);
       const codes = new Set(unavailable.has(r.key) ? ['unavailable'] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
       if (codes.has('excluded')) {
         const reasons = report ? [...new Set(Object.values(report.copies).flatMap(boundaryCodes))] : boundaryCodes(r);
@@ -636,9 +659,12 @@
     const hint = resuming.length ? `${PX.fmt.count(resuming.length)} 个位置可继续`
       : ready.length ? `${PX.fmt.count(ready.length)} 个位置可补查`
         : larger.length ? `${PX.fmt.count(larger.length)} 个位置可另查较大文本`
-          : skipped.length ? `${PX.fmt.count(skipped.length)} 个位置有跳过项 · 查看原因`
-            : complete ? '已补查限定范围 · 查看报告' : '本次没有可补查的位置';
-    return { ready, resuming, skipped, larger, complete, hint, causes: [...causes.values()].sort((a, b) => b.rows.length - a.rows.length) };
+          : attention.length ? `${PX.fmt.count(attention.length)} 个位置需核对 · 查看原因`
+            : limited.length ? `${PX.fmt.count(limited.length)} 个位置有跳过项 · 查看原因`
+              : protectedRows.length ? `${PX.fmt.count(protectedRows.length)} 个位置按规则跳过 · 查看原因`
+                : complete ? '已补查限定范围 · 查看报告' : '本次没有可补查的位置';
+    return { ready, resuming, skipped, larger, complete, protectedRows, limited, attention, hint,
+      causes: [...causes.values()].sort((a, b) => b.rows.length - a.rows.length) };
   };
   PX.referenceBreakdown = (stats, review) => {
     const listed = review.complete + review.ready.length + review.resuming.length + review.skipped.length;
@@ -646,7 +672,9 @@
     const full = Number.isSafeInteger(initial) && initial >= 0 && listed + initial === stats.reference_locations;
     const counts = [
       ['checked', '查完', review.complete + (full ? initial : 0)], ['waiting', '可继续', review.resuming.length],
-      ['ready', '待补查', review.ready.length], ['skipped', '有跳过项', review.skipped.length],
+      ['ready', '待补查', review.ready.length], ['larger', '可另查大文本', review.larger.length],
+      ['protected', '按规则跳过', review.protectedRows.length], ['skipped', '其他限制', review.limited.length],
+      ['attention', '需核对', review.attention.length],
     ].filter(([, , n]) => n);
     return { counts, total: full ? stats.reference_locations : listed, full };
   };
@@ -669,6 +697,7 @@
       : r.complete ? '' : '建议保留相关副本';
     const detail = [
       `本次查阅 ${count(r.added_files)} 个${largeOnly ? '较大文本' : '文件'}（${PX.fmt.bytes(r.added_bytes)}）`,
+      r.reused ? `累计复用 ${count(r.reused)} 个未变化文本，少读 ${PX.fmt.bytes(r.saved_bytes)}` : '',
       r.shared_files ? `嵌套位置累计复用 ${count(r.shared_files)} 次查阅` : '',
     ].filter(Boolean).join(' · ');
     return { reason: title, title: [title, next].filter(Boolean).join('，'), detail,
@@ -881,7 +910,7 @@
     const space = cov.space, dup = cov.duplicates, startup = cov.startup;
     const refNote = PX.referenceNote(dup), limits = PX.duplicateLimits(dup);
     const reference = PX.referenceProgress(dup);
-    const missing = dup?.deferred_files || dup?.candidate_errors || limits || (refNote && (!reference || reference.done < reference.total));
+    const missing = dup?.deferred_files || dup?.candidate_errors || limits || (refNote && (!reference || reference.done + reference.protectedCount < reference.total));
     const personal = plan.personal_scan || {};
     return [
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
@@ -896,7 +925,7 @@
       { page: 'mine', name: '我的文件', status: personal.truncated || personal.accounts_denied?.length ? '部分完成' : '已检查',
         note: `已查看 ${PX.fmt.count(personal.files || plan.stats?.insight_files || 0)} 个文件 · 个人文件由你决定`
           + ((personal.accounts || []).length ? ` · 含其他账户：${personal.accounts.join('、')}` : '') },
-      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : continuing ? '正在比对' : missing ? '部分完成' : '已检查',
+      { page: 'dups', name: '重复文件', status: opts.duplicates === false ? '未检查' : continuing ? '正在比对' : missing ? '部分完成' : reference?.protectedCount ? '有保护项' : '已检查',
         note: opts.duplicates === false ? '本次未启用查重' : continuing
           ? `本轮开始时有 ${PX.fmt.count(dup.deferred_files)} 个候选文件待比对，完成或暂停后更新统计。` : [
           opts.cross_drive_duplicates === false ? '只比较同一磁盘内的副本' : '包括不同磁盘之间的副本',
@@ -1015,6 +1044,7 @@
     if (issues?.changed) count('其中已变化或消失的候选数', issues.changed);
     count('工程引用在限定范围内查完的位置数', coverage?.done ?? stats?.reference_completed);
     count('工程引用涉及位置数', stats?.reference_locations);
+    if (coverage?.protectedCount) count('工程引用仅按规则跳过的位置数', coverage.protectedCount);
     if (coverage?.partial) count('补查后仍有跳过项的位置数', coverage.partial);
     if (coverage?.waiting) count('可继续补查的位置数', coverage.waiting);
     if (Number.isSafeInteger(stats?.wasted) && stats.wasted > 0) {
@@ -1422,10 +1452,12 @@
     if (size) out.push(h('span.small.muted', size));
     const refs = f.refs;
     if (refs && refs.count) {
-      out.push(h('span.tag.warn', { title: '提到它的文件：\n' + refs.found.join('\n') },
-        `被「${refs.found[0]}」${refs.count > 1 ? ` 等 ${refs.count} 个文件` : ''}提到`));
+      out.push(h('span.tag.warn', { title: PX.refSources(refs) },
+        `${PX.refKind(refs)} · ${refs.found[0]}${refs.count > 1 ? ` 等 ${refs.count} 个文件` : ''}`));
+    } else if (PX.onlyProtected(refs)) {
+      out.push(h('span.small.muted', PX.protectedHint(refs)));
     } else if (refs && refs.complete) {
-      out.push(h('span.small.muted', { title: `按文件名搜索了 ${refs.searched} 个代码和设置文件；运行时拼出来的文件名搜不到` }, '已搜索的代码和设置中未找到同名引用，仍需确认'));
+      out.push(h('span.small.muted', { title: `搜索了 ${refs.searched} 个代码和设置文件；运行时拼出来的文件名搜不到` }, '已搜索的代码和设置中未找到引用线索，仍需确认'));
     } else if (refs) {
       const reason = PX.referenceGaps(refs);
       out.push(h('span.small.muted', reason ? `工程引用未查完（${reason}），请先保留`
@@ -1443,7 +1475,7 @@
   const DECISION = /^(自动勾选|没有自动勾选|没有勾选|提权补查)/;
   // reasons that hold an item back or ask for care (checkup.py's guards and duplicates.removal_score), as opposed to
   // evidence for cleaning it (「可能是旧版本留下的」 is evidence)
-  const CAUTION = /还有改动|可能是存档|可能是程序本身|仍在使用|只能由你|由你决定|无法恢复|默认不勾|各自引用|出问题|有文件提到|可能引用|素材来源|请你|不能运行|没有经过|拿不准|不到 ?\d|没有完整|无法读取|很快重建|成本较高|仍可能需要|不能据此|尚未|不代表|失去.*机会|无法重新下载|工程需要它|不等于|不知道最近|一份都不剩|受保护的位置|只看了文件名/;
+  const CAUTION = /优先保留|还有改动|可能是存档|可能是程序本身|仍在使用|只能由你|由你决定|无法恢复|默认不勾|各自引用|出问题|有文件提到|可能引用|素材来源|请你|不能运行|没有经过|拿不准|不到 ?\d|没有完整|无法读取|很快重建|成本较高|仍可能需要|不能据此|尚未|不代表|失去.*机会|无法重新下载|工程需要它|不等于|不知道最近|一份都不剩|受保护的位置|只看了文件名/;
   PX.basisKind = (line) => (CAUTION.test(line) ? 'warn' : /^AI(：|\s*建议)/.test(line) ? 'ai' : 'plus');
   // what a cleanup does, in one line: [icon, what, the one thing to know about it]
   PX.ACTIONS = { delete: ['trash', '永久删除', '不经过回收站'], recycle: ['trash', '移到回收站', '需要时可以还原'],

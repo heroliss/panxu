@@ -311,7 +311,7 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             builds[paths.key(path)] = kind
         return bool(kind)
 
-    def skip(path):
+    def skip(path, *, project_folder=False):
         if policy.allowed_roots and not any(paths.is_within(path, root) for root in policy.allowed_roots):
             return True
         if paths.within_any(path, bases):
@@ -337,7 +337,7 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
         name = ntpath.basename(key)
         if devcache.build_candidate(name) and build(path):
             return True
-        if key not in chosen and managed_dir(name):
+        if key not in chosen and managed_dir(name) and not (project_folder and name in ('.github', '.vscode')):
             return True
         # An explicit subfolder can start below the normal pruning point.
         # Only inspect ancestors of chosen roots, never every file in a drive.
@@ -366,6 +366,14 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             return 'managed_path'
         return 'protected_path'
 
+    def reference_config(path):
+        # This only admits a directory name for *listing* by an explicit reference
+        # review. The walker separately allowlists individual config filenames.
+        return (ntpath.basename(path).lower() in ('.github', '.vscode')
+                and not skip(path, project_folder=True) and not fsops.has_reparse_ancestor(path)
+                and policy.reason(path) is None)
+
+    skip.reference_config = reference_config
     skip.explain_exclusion = explain_exclusion
     skip.managed_builds = builds
     return skip

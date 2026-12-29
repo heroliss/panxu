@@ -220,6 +220,34 @@ class CheckupTest(TempDirTest):
         self.assertFalse(done['complete'])
         self.assertEqual(set(done['copies'][target]['issues']), {'changed', 'oversized'})
 
+    def test_extended_text_range_requires_consent_a_finished_basis_and_the_original_resume_mode(self):
+        from panxu import references
+        root = os.path.join(self.sb.drive_roots[0], 'LargeAssets')
+        os.makedirs(root)
+        path = os.path.join(root, 'logo.bin')
+        copy = {'ref_key': 'data', 'place': 'project', 'place_root': root, 'path': path,
+                'refs': {'count': 0, 'found': [], 'complete': False, 'issues': ['timeout']}}
+        self.backend.dups = {'stats': {'roots': [root]}, 'groups': [{'files': [copy]}]}
+        opts = {'ref_keys': ['data'], 'large_only': True, 'extended_size': True}
+        for name in ('asset.json', 'scene.json'):
+            with open(os.path.join(root, name), 'wb') as f:
+                f.write(b'logo.bin ' * 200)
+        for bad in (opts, {**opts, 'large_only': False}, {**opts, 'extended_size': 1}):
+            self.assertFalse(self.bridge.call('dup_references', bad)['ok'])
+        with patch.multiple(references, REF_MAX_FILE=100, REF_LARGE_FILE=1024):
+            row = self.wait(self.call('dup_references', ref_keys=['data']))['reports']['data']
+            self.assertEqual(row['copies'][path]['issues'], ['oversized'])
+            self.assertFalse(self.bridge.call('dup_references', {**opts, 'extended_size': False})['ok'])
+            with patch('panxu.api.REF_MAX_FILES', 1):
+                cursor = self.wait(self.call('dup_references', **opts))['resume_id']
+                self.assertTrue(cursor)
+                self.assertFalse(self.bridge.call('dup_references', {**opts, 'resume_id': cursor, 'extended_size': False})['ok'])
+                result = self.wait(self.call('dup_references', **opts, resume_id=cursor))
+            self.assertTrue(result['complete'])
+            self.assertEqual(result['reports']['data']['copies'][path]['count'], 2)
+            self.assertTrue(result['reports']['data']['extended_size'])
+            self.assertFalse(self.model.requests)
+
     def test_first_scan_large_gap_can_be_checked_directly_without_reading_small_text_again(self):
         from panxu import duplicates, references
         root = os.path.join(self.sb.drive_roots[0], 'Public')

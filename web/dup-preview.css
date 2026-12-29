@@ -175,6 +175,8 @@
 .dup-view-side { padding: 4px 8px 4px 2px; font-size: 13px; }
 .dup-view-side p { margin: 6px 0; line-height: 1.6; }
 .dup-view-copy { min-width: 0; padding: 12px 0; border-top: 1px solid var(--rule-2); }
+.dup-copy-ref { display: flex; align-items: flex-start; gap: 5px; margin-top: 6px; color: var(--amber); overflow-wrap: anywhere; user-select: text; }
+.dup-copy-ref svg { flex: none; margin-top: 2px; }
 .dup-copy-head { display: flex; align-items: center; gap: 3px; }
 .dup-copy-head .btn { padding: 3px; min-height: 26px; }
 .dup-copy-path { overflow-wrap: anywhere; margin: 3px 0; user-select: text; line-height: 1.5; }
