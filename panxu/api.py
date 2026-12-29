@@ -43,7 +43,7 @@ from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
 from .space_change import SpaceWatch
-from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_LINKS, SpaceScan
+from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
 from .settings import PREVIEW_MODES, Settings
 from .startup import StartupManager
@@ -1071,6 +1071,7 @@ class Backend:
                'files': node.files, 'dirs': node.dirs, 'mtime': node.mtime,
                'has_children': bool(node.children), 'denied': bool(node.flags & FLAG_DENIED),
                'links': bool(node.flags & FLAG_LINKS), 'cloud': bool(node.flags & FLAG_CLOUD),
+               'excluded': bool(node.flags & FLAG_EXCLUDED),
                'note': self.knowledge.annotate(path)}
         if node.id in self.ai_results:
             row['ai'] = self.ai_results[node.id]
@@ -1098,10 +1099,15 @@ class Backend:
             'children': children, 'files': files, 'more_files': max(0, total_files - len(files)), 'more_bytes': rest, **issues,
         }
 
+    def m_space_issues(self, scanned_at: float):
+        scan = self._require_scan()
+        if scanned_at != scan.finished_at:
+            raise UserError('空间扫描结果已更新，请重新查看未读位置')
+        return {'items': scan.read_samples(), 'counts': scan.stats['read_issues']}
+
     def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160):
         scan = self._require_scan()
         node = scan.node(int(node_id))
-        budget = [int(max_items)]
 
         def kind_of(n):
             ai = self.ai_results.get(n.id)
@@ -1110,24 +1116,7 @@ class Backend:
             note = self.knowledge.annotate(scan.path_of(n))
             return note['kind'] if note else 'unknown'
 
-        def build(n, level):
-            item = {'id': n.id, 'name': n.name, 'size': n.size, 'kind': kind_of(n),
-                    'has_children': bool(n.children)}
-            if level < depth and n.children and budget[0] > 0:
-                kids = []
-                shown = 0
-                for c in n.children:
-                    if budget[0] <= 0 or c.size < n.size * 0.004:
-                        break
-                    budget[0] -= 1
-                    kids.append(build(c, level + 1))
-                    shown += c.size
-                if kids:
-                    if n.size - shown > 0:
-                        kids.append({'id': None, 'name': '其他', 'size': n.size - shown, 'other': True})
-                    item['children'] = kids
-            return item
-        return build(node, 0)
+        return scan.treemap(node, kind_of, depth=depth, max_items=max_items)
 
     def m_space_find(self, path: str):
         scan = self._require_scan()

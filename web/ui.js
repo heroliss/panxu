@@ -527,6 +527,9 @@
     return data.unavailable ? `当前文件夹无法列出（${detail}）。已隐藏上次扫描的子目录，请核对位置后重新扫描。`
       : `文件列表未能完整读取（${detail}）。只展示已读到的部分，文件夹大小来自上次扫描。`;
   };
+  PX.spaceIssueLabel = (code) => code === 'unreadable'
+    ? ['未能读完', '未能确定原因。请确认设备仍连接、位置可用，在文件停止变动后重新扫描。']
+    : ISSUE_CAUSE[code] || ['读取受限', '请核对后再处理。'];
   PX.spaceReadNote = (stats, admin) => {
     if (!stats?.denied) return '';
     const reasons = Object.entries(stats.read_issues || {}).filter(([code, n]) =>
@@ -1759,6 +1762,15 @@
     return list.filter((p, i) => keys[i] && !keys.some((r, j) => j !== i && r && inside(keys[i], r) && (keys[i] !== r || j < i)));
   };
 
+  // Limit DOM work even in a folder containing thousands of child directories.
+  // A chart selection jumps straight to the page containing that row.
+  PX.spacePage = (sorted, current, focus, limit = 120) => {
+    const last = Math.max(0, Math.ceil(sorted.length / limit) - 1);
+    const index = focus && last ? sorted.findIndex((r) => r.path === focus) : -1;
+    const page = index >= 0 ? Math.floor(index / limit) : Math.max(0, Math.min(last, current));
+    const start = page * limit;
+    return { page, start, last, items: sorted.slice(start, start + limit) };
+  };
   PX.spaceSelection = (node, search, searching, selected) => {
     const rows = searching ? (search?.items || []) : [...(node?.children || []), ...(node?.files || [])];
     const checked = rows.filter((x) => !x.blocked && selected.has(x.path));

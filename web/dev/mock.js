@@ -68,6 +68,11 @@
     T('hiberfil.sys', 12.7 * GB, 'file'),
     T('pagefile.sys', 16 * GB, 'file'),
   ]);
+  if (location.hash.includes('widespace')) {
+    const extra = Array.from({ length: 1241 }, (_, i) => T('测试子目录 ' + (i + 1), (1241 - i) * MB));
+    tree.children.push(T('很多目录', extra.reduce((sum, c) => sum + c.size, 0), null, null, extra));
+    tree.size += tree.children.at(-1).size;
+  }
   (function logicalSizes(n) {
     for (const child of n.children) logicalSizes(child);
     if (n.logical_size === undefined) n.logical_size = n.size + n.children.reduce((sum, child) => sum + child.logical_size - child.size, 0);
@@ -857,25 +862,32 @@
       });
     },
     space_result: () => ({ root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 }, scanned_at: 1 }),
-    space_scan: ({ root }) => job(6, { root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } },
+    space_scan: ({ root }) => job(6, { root: row(tree), scanned_at: 1, stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } },
       (f) => ({ dirs: Math.round(f * 186204), files: Math.round(f * 1203344), bytes: f * tree.size, elapsed: f * 74 })),
+    space_issues: () => ({ counts: { denied: 400, missing: 9, busy: 3 },
+      items: [{ reason: 'denied', path: 'C:\\System Volume Information' }, { reason: 'denied', path: 'C:\\Windows\\Protected' },
+        { reason: 'missing', path: 'C:\\Temp\\job.tmp', entry: true }, { reason: 'busy', path: 'C:\\Temp\\cache.db', entry: true }] }),
     space_node: ({ node_id }) => {
       const n = nodes[node_id];
       const children = n.children.filter((c) => c.kind !== 'file').map(row);
       const files = n.children.filter((c) => c.kind === 'file').map((c) => ({ name: c.name, path: c.path, size: c.size, logical_size: c.logical_size,
         mtime: now - day, cloud: false, type: 'file', category: 'other', blocked: c.path.endsWith('.sys') ? '这是 Windows 系统文件或目录' : null }));
       const crumbs = []; for (let x = n; x; x = x.parent) crumbs.unshift({ id: x.id, name: x.parent ? x.name : x.path });
-      return { node: row(n), crumbs, children, files, more_files: 23, more_bytes: 140 * MB,
+      const extra = Math.max(0, n.size - n.children.reduce((sum, c) => sum + c.size, 0));
+      return { node: row(n), crumbs, children: children.sort((a, b) => b.size - a.size), files, more_files: extra ? 23 : 0, more_bytes: extra,
         read_issue: location.hash.includes('partialdir') ? 'busy' : '' };
     },
     space_treemap: ({ node_id }) => {
       const build = (n, level) => {
         const kind = aiResults[n.id] && aiResults[n.id].verdict === 'clean' ? 'cache' : n.kind && n.kind !== 'container' && n.kind !== 'file' ? n.kind : 'unknown';
         const item = { id: n.id, name: n.parent ? n.name : n.path, size: n.size, kind, has_children: n.children.length > 0 };
-        if (level < 2 && n.children.length) {
-          item.children = n.children.map((c) => build(c, level + 1));
+        if (level < 2) {
+          item.children = n.children.filter((c) => c.kind !== 'file').map((c) => build(c, level + 1));
           const rest = n.size - item.children.reduce((s, c) => s + c.size, 0);
-          if (rest > 0) item.children.push({ id: null, name: '其他', size: rest, other: true });
+          const known = n.children.filter((c) => c.kind === 'file');
+          if (rest > 0) item.children.push({ id: null, name: '本层文件', size: rest, kind: 'direct',
+            count: known.length + (rest > known.reduce((sum, c) => sum + c.size, 0) ? 23 : 0) });
+          item.children.sort((a, b) => b.size - a.size);
         }
         return item;
       };

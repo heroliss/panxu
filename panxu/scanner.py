@@ -18,6 +18,7 @@ from collections import Counter
 from . import fsops, paths, winapi
 
 TOP_FILES = 5000
+ISSUE_SAMPLES = 60  # per reason, independent of the number of scanned entries
 FLAG_DENIED = 1     # could not list this directory
 FLAG_LINKS = 2      # contains junctions/symlinks that were not followed
 FLAG_CLOUD = 4      # contains cloud-only (online) files
@@ -56,19 +57,25 @@ class Node:
 
 
 class _WorkerState:
-    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues')
+    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues', 'samples')
 
     def __init__(self):
         self.dirs = self.files = self.bytes = self.cloud_bytes = self.cloud_files = self.denied = 0
         self.top: list = []          # min-heap of (occupied bytes, path, mtime, logical bytes)
         self.exts: dict = {}         # ext -> [count, bytes]
         self.issues = Counter()
+        self.samples = {}
 
-    def read_error(self, node, exc):
+    def read_error(self, node, exc, entry=None):
         if not node.flags & FLAG_DENIED:
             node.flags |= FLAG_DENIED
             self.denied += 1
-            self.issues[fsops.read_reason(exc)] += 1
+            reason = fsops.read_reason(exc)
+            self.issues[reason] += 1
+            # One example per affected directory. Do not retain exceptions,
+            # absolute path strings or tracebacks for the entire tree.
+            if self.issues[reason] <= ISSUE_SAMPLES:
+                self.samples.setdefault(reason, []).append((node, entry))
 
 
 class SpaceScan:
@@ -91,6 +98,7 @@ class SpaceScan:
         self.top_files: list[dict] = []
         self.exts: dict = {}
         self.stats: dict = {}
+        self._read_samples: dict = {}
         self.finished_at = 0.0
         self.complete = False
 
@@ -179,7 +187,7 @@ class SpaceScan:
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError as exc:
-                    state.read_error(node, exc)
+                    state.read_error(node, exc, entry.name)
                     continue
                 child_path = os.path.join(path, entry.name)
                 if self.skip and self.skip(child_path):
@@ -256,6 +264,9 @@ class SpaceScan:
         merged = []
         exts: dict = {}
         for s in states:
+            for reason, samples in s.samples.items():
+                group = self._read_samples.setdefault(reason, [])
+                group.extend(samples[:ISSUE_SAMPLES - len(group)])
             merged.extend(s.top)
             for ext, (count, size) in s.exts.items():
                 slot = exts.setdefault(ext, [0, 0])
@@ -278,6 +289,59 @@ class SpaceScan:
         self.complete = True
 
     # -- queries -----------------------------------------------------------------
+    def treemap(self, node, kind_of, *, depth=2, max_items=160) -> dict:
+        """Budget real folders breadth first. Summary tiles conserve bytes at each depth."""
+        def tile(n):
+            return {'id': n.id, 'name': n.name, 'size': n.size, 'kind': kind_of(n),
+                    'has_children': bool(n.children)}
+
+        root = tile(node)
+        layer = [(node, root)]
+        remaining = min(320, max(1, int(max_items)))
+        for level in range(min(3, max(0, int(depth)))):
+            following = []
+            for n, item in layer:
+                if not remaining or not n.size:
+                    continue
+                kids = []
+                own_bytes, own_files = n.size, n.files
+                folded = count = 0
+                for c in n.children or ():
+                    own_bytes -= c.size
+                    own_files -= c.files
+                    if not c.size:
+                        continue
+                    if remaining and ((not level and len(kids) < 12) or c.size >= n.size * 0.004):
+                        remaining -= 1
+                        child = tile(c)
+                        kids.append(child)
+                        following.append((c, child))
+                    else:
+                        folded += c.size
+                        count += 1
+                if own_bytes > 0 and not (self.multiple and n is self.root):
+                    kids.append({'id': None, 'name': '本层文件', 'size': own_bytes,
+                                 'kind': 'direct', 'count': max(0, own_files)})
+                if folded:
+                    kids.append({'id': None, 'name': '其余文件夹', 'size': folded,
+                                 'kind': 'folded', 'count': count})
+                if kids:
+                    item['children'] = sorted(kids, key=lambda k: k['size'], reverse=True)
+            layer = following
+            if not layer or not remaining:
+                break
+        return root
+
+    def read_samples(self) -> list[dict]:
+        """Expand examples only for the local drill-down, never for stats or logs."""
+        rows = []
+        for reason, samples in self._read_samples.items():
+            for node, entry in samples:
+                folder = self.path_of(node)
+                rows.append({'reason': reason, 'path': os.path.join(folder, entry) if entry else folder,
+                             'folder': folder, 'entry': bool(entry)})
+        return sorted(rows, key=lambda row: (row['reason'], row['path'].casefold()))
+
     def node(self, node_id: int) -> Node:
         if not isinstance(node_id, int) or not 0 <= node_id < len(self.nodes):
             raise KeyError(node_id)

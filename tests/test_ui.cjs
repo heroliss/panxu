@@ -593,6 +593,35 @@ assert.deepStrictEqual(PX.topRoots([String.raw`C:\Users\me\Documents`, String.ra
   [String.raw`C:\ `.trim(), String.raw`D:\ `.trim(), String.raw`F:\Docs`]);
 assert.deepStrictEqual(PX.topRoots([String.raw`D:\a`, String.raw`d:\A\ `.trim(), String.raw`D:\ab`]), [String.raw`D:\a`, String.raw`D:\ab`], 'the same folder once; a sibling with a longer name stays');
 
+require('../web/space-chart.js');
+{
+  const { compact, percent } = PX.spaceChart;
+  const blocks = [{ id: 1, size: 801 }, { id: 2, size: 150 }, { id: 3, size: 10 },
+    { id: 4, size: 5 }, { id: null, kind: 'direct', size: 4, count: 3 }, { kind: 'folded', size: 30, count: 50 }];
+  const tiles = compact(blocks, 1000, 10);
+  assert.deepStrictEqual(tiles.map((t) => t.size), [801, 150, 45, 4]);
+  assert.strictEqual(tiles[2].count, 52);
+  assert.strictEqual(tiles[3].kind, 'direct');
+  assert.strictEqual(compact(blocks, 1000, 1)[1].count, 53);
+  assert.deepStrictEqual([percent(0, 0), percent(1, 9500), percent(9999, 10000), percent(3, 3), percent(4, 3)],
+    ['', '<0.1%', '>99.9%', '100%', '']);
+  const folders = Array.from({length: 1241}, (_, i) => ({path: 'folder-' + i, size: i + 1}));
+  const wide = folders.slice().reverse();
+  const sum = wide.reduce((n, r) => n + r.size, 0);
+  const groups = PX.spaceChart.partition([{ id: 0, size: wide[0].size },
+    { kind: 'folded', size: sum - wide[0].size, count: 1240 }], wide, sum);
+  assert.strictEqual(groups.length, 6);
+  assert.deepStrictEqual(groups.flatMap((t) => wide.slice(t.start, t.stop)), wide);
+  assert.strictEqual(groups.reduce((n, g) => n + g.size, 0), sum);
+  const page = PX.spacePage(folders, 0, 'folder-1240');
+  assert.deepStrictEqual([page.items.length, page.start, page.page, page.last], [41, 1200, 10, 10]);
+  assert.strictEqual(PX.spacePage(folders, 5).items.length, 120);
+  assert.strictEqual(PX.spacePage([], 3).page, 0);
+  const checked = new Set(['folder-100', 'folder-1240']);
+  assert.deepStrictEqual(PX.spaceSelection({ children: page.items }, null, false, checked).targets, ['folder-1240']);
+  assert.deepStrictEqual([...checked], ['folder-100', 'folder-1240']);
+}
+
 // treemap: areas proportional, inside bounds, no overlap of total area
 const items = [{ size: 60 }, { size: 25 }, { size: 10 }, { size: 4 }, { size: 1 }, { size: 0 }];
 const rects = PX.treemap(items, 0, 0, 400, 300);
