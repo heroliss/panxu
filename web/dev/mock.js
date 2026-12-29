@@ -475,16 +475,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.8.0', latest_version: '2.9.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.9.0',
+    ? { state: 'available', current_version: '2.9.0', latest_version: '2.9.1', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.9.1',
       published_at: '2026-12-29',
-      packages: [{ kind: 'setup', name: 'PanXu-2.9.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.9.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['工程引用补查显示本次读取量与停止原因', '统一体检、预览与更新设置'], message: '发现新版本 v2.9.0' }
-    : { state: 'up_to_date', current_version: '2.9.0', latest_version: '2.9.0', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.9.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.9.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['生成 PDF 首页时可以继续看照片', '改进彩色和灰度 ICO 图标预览'], message: '发现新版本 v2.9.1' }
+    : { state: 'up_to_date', current_version: '2.9.1', latest_version: '2.9.1', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.9.0' };
+      message: '当前已是最新版本 v2.9.1' };
 
   const portableUpdate = !location.hash.includes('setup');
   function demoUpdate() {

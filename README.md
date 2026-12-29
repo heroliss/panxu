@@ -12,7 +12,7 @@
 
 「分析选项」可以分别设置空间与大文件、应用与服务、查找重复文件和 AI 复核。查重可选择是否跨磁盘比较。AI 复核可以按类别选择发送哪些摘要。已完成的结果保留本次范围，调整选项只影响下次体检。单项工具和主动「问 AI」有独立入口。
 
-> 当前版本 **2.9.0**。[下载正式版](https://heroliss.github.io/liss-works/projects/panxu/) · [更新记录](CHANGELOG.md) · [Windows 验收清单](docs/ACCEPTANCE.md)
+> 当前版本 **2.9.1**。[下载正式版](https://heroliss.github.io/liss-works/projects/panxu/) · [更新记录](CHANGELOG.md) · [Windows 验收清单](docs/ACCEPTANCE.md)
 
 ## 下载和使用
 
@@ -22,9 +22,9 @@
 
 | 适用情况 | 下载文件 | 使用方法 |
 |---|---|---|
-| 平时经常使用 | `PanXu-2.9.0-setup-x64.exe` | 为当前用户安装到 `%LOCALAPPDATA%\Programs\PanXu\app`，自动添加开始菜单入口。可选桌面快捷方式。已有同名入口时会尝试使用「盘序（安装版）」，原入口保留。 |
-| 想自行放置程序 | `PanXu-2.9.0-win-x64.zip` | 完整解压到新文件夹，双击 `PanXu.exe`。移动文件夹后，可在「设置 → 常规与外观」重新生成快捷方式。 |
-| 手动核对下载 | `PanXu-2.9.0-SHA256SUMS.txt` | 在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\PanXu-2.9.0-setup-x64.exe`，或换成 ZIP 文件名，与清单内对应的一行比较。 |
+| 平时经常使用 | `PanXu-2.9.1-setup-x64.exe` | 为当前用户安装到 `%LOCALAPPDATA%\Programs\PanXu\app`，自动添加开始菜单入口。可选桌面快捷方式。已有同名入口时会尝试使用「盘序（安装版）」，原入口保留。 |
+| 想自行放置程序 | `PanXu-2.9.1-win-x64.zip` | 完整解压到新文件夹，双击 `PanXu.exe`。移动文件夹后，可在「设置 → 常规与外观」重新生成快捷方式。 |
+| 手动核对下载 | `PanXu-2.9.1-SHA256SUMS.txt` | 在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\PanXu-2.9.1-setup-x64.exe`，或换成 ZIP 文件名，与清单内对应的一行比较。 |
 
 **运行环境**为 Windows 10 或 11 x64、.NET Framework 4.7.2 或更高版本，以及 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。桌面版已包含 Python 运行环境。
 
@@ -118,7 +118,7 @@ API Key 和订阅授权凭证由当前 Windows 用户的 DPAPI 分别加密保�
 
 **组件存储清理（WinSxS）为什么会显示拒绝访问？** 盘序调用 Windows 自带的 DISM。即使已用管理员身份启动，系统维护仍可能失败。提示 `5` 或 `0x80070005` 时，先查看「Windows 更新」，完成待处理更新，保存工作后重启再扫描。如仍失败，请停止反复尝试，参考同一时段的 `%WINDIR%\Logs\DISM\dism.log` 和 `%WINDIR%\Logs\CBS\CBS.log`。不要接管 WinSxS 权限或手动删除其文件。[微软的组件存储清理说明](https://learn.microsoft.com/zh-cn/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder?view=windows-11)
 
-**Windows 提示「未知发布者」或拦截下载怎么办？** 盘序 2.9.0 的安装程序和主程序均没有 Windows Authenticode 代码签名。发布清单验签通过也不能证明 Windows 发布者身份或保证程序安全。先暂停操作，检查文件来源、版本和 SHA-256，保持系统防护开启。摘要可以发现下载不一致，无法独立证明发布者身份。发现不一致或安全软件报警时请不要运行，附上版本、文件名、摘要和去掉隐私信息的提示到 [Issues](https://github.com/heroliss/panxu/issues) 反馈。
+**Windows 提示「未知发布者」或拦截下载怎么办？** 盘序 2.9.1 的安装程序和主程序均没有 Windows Authenticode 代码签名。发布清单验签通过也不能证明 Windows 发布者身份或保证程序安全。先暂停操作，检查文件来源、版本和 SHA-256，保持系统防护开启。摘要可以发现下载不一致，无法独立证明发布者身份。发现不一致或安全软件报警时请不要运行，附上版本、文件名、摘要和去掉隐私信息的提示到 [Issues](https://github.com/heroliss/panxu/issues) 反馈。
 
 **高分的个人文件为什么没勾选？** 个人文件默认由你决定。首页在「全部」视图清空搜索后，可展开「按分数勾选」，主动打开「包括我的文件」。其他账户、受保护的工程副本、备份和标记为需单独选择的项目仍要逐项决定。
 
@@ -132,7 +132,7 @@ API Key 和订阅授权凭证由当前 Windows 用户的 DPAPI 分别加密保�
 
 **怎么先看看重复文件？** 筛选「图片」会自动进入画廊，每组相同内容只显示一份。点图可放大，用左右方向键在当前筛选和排序中连续跨页浏览。点「定位这组」或「核对副本」可回到列表核对各份文件的位置和修改时间，Esc 返回原处。画廊只用于浏览，预览不影响勾选，也不把内容发给 AI。
 
-列表默认自动显示附近的图片。选择「图片和其他内容」还可查看 PDF 首页、常见 Office 文档摘要、源码和字幕、ZIP 系列目录、WAV 波形、MP3 / FLAC 标签或封面，以及部分视频的时长和画幅。点开后在自动模式下翻组会显示支持的内容。图片可点按放大、拖动查看，竖版 PDF 可按页宽展开。文档只供辨认，不会执行代码、播放媒体或解压目录中的文件。
+列表默认自动显示附近的图片。选择「图片和其他内容」还可查看 PDF 首页、常见 Office 文档摘要、源码和字幕、ZIP 系列目录、WAV 波形、MP3 / FLAC 标签或封面，以及部分视频的时长和画幅。点开后在自动模式下翻组会显示支持的内容。图片可点按放大、拖动查看，竖版 PDF 可按页宽展开。等待 PDF 首页时可以继续翻组，新出现的照片可先显示。文档只供辨认，不会执行代码、播放媒体或解压目录中的文件。
 
 普通图片最多 64 MiB，GIF 和 PDF 最多 32 MiB。动图只显示首帧。超过像素预算或系统缺少解码器时，可点文件卡查看原因。大型 ZIP 和文本可在已确认文件版本的本机磁盘上按需读取。受保护、尚未下载到本机或发生变化的文件不展示内容。文件卡的颜色用来区分类型，不表示是否应该删除。
 

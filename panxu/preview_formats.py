@@ -17,20 +17,29 @@ _WAVE_ERROR = '仅支持未压缩的 PCM WAV 波形。未播放音频。'
 
 
 def largest_icon(data: bytes) -> bytes:
-    """Repack one ICO entry. WIC otherwise decodes the first, often a 16px taskbar icon."""
+    """Give WIC one frame, preferring the largest over the common 16px first entry."""
     count = int.from_bytes(data[4:6], 'little')
     frames = []
-    if not 1 <= count <= 64:
+    if not 1 <= count <= 64 or len(data) < 6 + 16 * count:
         raise UserError('图标目录无法识别。')
     for i in range(count):
         at = 6 + i * 16
         w, h, _, reserved, _, bits, size, start = struct.unpack_from('<4B2H2I', data, at)
         if reserved or start < 6 + count * 16 or size < 16 or start + size > len(data):
             continue
-        frames.append(((w or 256) * (h or 256), bits, at, start, size))
+        width, height = w or 256, h or 256
+        png = data.startswith(b'\x89PNG\r\n\x1a\n', start)
+        if png and (size < 33 or data[start + 12:start + 16] != b'IHDR'
+                    or struct.unpack_from('>II', data, start + 16) != (width, height)):
+            continue
+        frames.append((width * height, bits, at, start, size, png))
     if not frames:
         raise UserError('图标缺少可显示的图像。')
-    _, _, at, start, size = max(frames)
+    _, _, at, start, size, png = max(frames)
+    # The ICO codec rejects some RGB, indexed and grayscale PNGs which the PNG codec reads.
+    if png:
+        return data[start:start + size]
+    # A raw DIB needs the ICO directory to interpret the mask and doubled height.
     return b''.join((b'\0\0\1\0\1\0', data[at:at + 12], struct.pack('<I', 22), memoryview(data)[start:start + size]))
 
 
