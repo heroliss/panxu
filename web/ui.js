@@ -647,11 +647,12 @@
   };
   PX.referenceOutcome = (r, largeOnly) => {
     const count = PX.fmt.count;
+    const covered = Object.keys(r.reports || {}).length;
     const title = ({
       paused: '已暂停补查', stalled: '最后一轮没有进展，已停止重试',
       time_limit: '已到本次时间上限', round_limit: `已到本次 ${count(r.slices)} 轮上限`,
       unavailable: '所选位置已排除、受保护或无法进入',
-      finished: r.complete ? '限定范围已查完' : '已查完可读范围，仍有跳过项',
+      finished: r.complete ? `本批 ${count(covered)} 个位置已查完限定范围` : '本批可读范围已查完，仍有跳过项',
     })[r.stop_reason] || '补查结束';
     const next = r.remaining ? `还有 ${count(r.remaining)} 个位置可继续`
       : r.complete ? '' : '建议保留相关副本';

@@ -350,7 +350,9 @@ assert.strictEqual(PX.referenceNote({ references_complete: true }), '');
     assert.match(outcome.title, message);
     assert.match(outcome.title, /可继续/);
   }
-  assert.match(PX.referenceOutcome({ ...partial, remaining: 0, stop_reason: 'finished' }).title, /跳过项.*保留/);
+  const done = { ...partial, remaining: 0, stop_reason: 'finished', reports: { A: {}, B: {} } };
+  assert.match(PX.referenceOutcome(done).title, /跳过项.*保留/);
+  assert.match(PX.referenceOutcome({ ...done, complete: true }).title, /本批 2 个位置已查完限定范围/);
   assert.match(PX.referenceOutcome({ ...partial, remaining: 0, stop_reason: 'unavailable' }).title, /无法进入/);
 }
 const skippedRef = { ref_key: 'session', place_root: 'D:\\code', refs: { complete: false, issues: ['timeout', 'large'] } };
