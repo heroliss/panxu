@@ -106,6 +106,8 @@ python tools/ui_harness.py --resume-demo                             # 模拟普
 python tools/ui_harness.py --ai-status-demo missing                  # 缺配置提示；error/ready 模拟失败/成功，不联网
 python tools/sandbox_e2e.py                                         # 模拟模型，默认无网络
 python tools/sandbox_e2e.py --live                                  # 仅在获准时，用实际 API 或本机模型处理演练数据
+python tools/real_check.py --all-duplicates                          # 关闭自动分步，首轮仍遵守同一读盘上限
+python tools/real_check.py --fast-references                          # 可选，自动核对引用时允许同目录两份小文本并读
 python tools/real_check.py --continue-duplicates                     # 可选，在同一进程继续比对剩余候选，可能大量读盘
 python tools/real_check.py --continue-duplicates --continue-references --reference-passes 160  # 可选，进一步按批补查工程引用
 python tools/real_check.py --continue-duplicates --continue-references --large-references --reference-passes 200  # 可选，共用轮次上限
@@ -127,7 +129,8 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 - 手选一份副本，改变优先保留方式，再按规则补选。已有选择、工程素材和隐藏组不应被改动。空间分析中搜索后切换关键词，确认底栏只统计当前结果，父子目录不重复计量。
 - 演练体检到达查重上限后，在「重复文件」手选一个副本，暂停再继续，回首页看进度。核对侧栏、首页与查重页的剩余数量、每轮与累计新增、手动勾选及原方案。单独重查时首页应保留旧范围和指向新结果的入口。
 - 用 `--ref-budget-mb 0` 运行演练后端，先暂停一批，再改查另一个位置。检查上一批未完成的位置可从「待补查」重查。重新比对或更改排除时清除旧进度，同一轮结果应在首页、工具页与手动咨询中一致。
-- 真实机器只读验证默认停在首轮。显式加 `--continue-duplicates` 会继续完成已列出且能读取的同大小候选，校验候选守恒和原方案未变。目录扫描遗漏、文件变化和工程引用上限单独统计。私有的路径、待查队列、报告与截图不能入库。
+- 在重复文件预览页加 `#manyrefs`。先看 504 个优先候选和 734 个内部候选，确认只比对第一类后仍能深入比对第二类。关闭分步后确认框默认选全部。用 `#refgaps` 核对「含普通位置」选择的工程、按钮数量和单个确认范围。暂停读盘时保留未完成的整批，移走最后一对中的一份后更新工程位置数。
+- 真实机器只读验证默认停在首轮。显式加 `--continue-duplicates` 会继续完成已列出且能读取的同大小候选，校验已核对、候选内异常和待比对三者之和等于候选总数，并确认原方案未变。目录扫描遗漏、文件变化和工程引用上限单独统计。私有的路径、待查队列、报告与截图不能入库。
 - `--continue-references` 只核对有机会继续的工程，默认总上限 40 轮。可显式传 `--reference-passes 1..240`，每轮不超过 2 万个支持的文件、200 MiB、约 45 秒。没有新进展会停。分别核对完成、仍有跳过、不可访问和剩余数量。嵌套位置的文件计数不能相加。
 - `--large-references` 需要 `--continue-references`，普通文本完成后在剩余轮次内继续核对 2 MiB 以上、16 MiB 以内的受支持文本。只使用同次查重中可补查的位置。两个阶段的记录可能重叠，累计查完位置只加第二阶段新增完成的部分。每轮仍受相同限制。
 - 只有再加 `--extended-references` 才会把单份文本上限扩大到 128 MiB。核对 `final_states` 各状态总和加首轮完成数等于位置总数。各原因可以重叠。日志和真实报告仅留在本机。
@@ -168,7 +171,7 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
 
 ```powershell
-$version = '2.12.1'
+$version = '2.13.0'
 python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
 ```
 
