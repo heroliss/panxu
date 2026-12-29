@@ -741,12 +741,160 @@ class RefreshTest(unittest.TestCase):
         self.service.tick()
         self.transfer.assert_not_called()
 
+    def test_reopening_with_an_hour_old_success_finds_the_new_release_once(self):
+        self.settings.update({'update_mode': 'notify',
+                              'update_state': {'checked_at': self.now - 3600, 'latest_version': CURRENT}})
+        self.restart_service()
+        self.service.tick()
+        self.assertEqual(self.service.status()['check_id'], 0)
+        self.assertEqual(self.service.status()['automatic']['next_check'], self.now + 3)
+        self.now += 2
+        self.service.tick()
+        self.probe.assert_not_called()
+        self.now += 1
+        self.service.tick()
+        self.assertTrue(self.checker.wait()['has_update'])
+        self.service.tick()
+        self.assertEqual(self.service.status()['check_id'], 1)
+        self.assertEqual(self.service.status()['automatic']['next_check'], self.now + 43200)
+        self.probe.assert_called_once()
+        self.transfer.assert_not_called()
+
+    def test_repeated_launch_reuses_success_without_resetting_the_five_minute_clock(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.check()
+        checked = self.now
+        for age in (0, 1, 60, 200, 296):
+            self.now = checked + age
+            self.restart_service()
+            self.service.tick()
+            self.assertEqual(self.service.status()['automatic']['next_check'], checked + 300)
+            self.probe.assert_called_once()
+        self.now = checked + 300
+        self.service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.checker.next_check(), self.now + 43200)
+
+    def test_startup_never_adds_periodic_jitter_and_keeps_the_manual_interval(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.check()
+        self.now += 30
+        self.restart_service()
+        self.service.check(force=True)
+        self.assertEqual(self.service.status()['check_id'], 0)
+        self.probe.assert_called_once()
+        self.now += 30
+        self.service.check(force=True)
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.service.status()['check_id'], 1)
+        self.now += 600
+        service = AutoUpdate(self.checker, clock=lambda: self.now, jitter=lambda a, b: b)
+        service.tick()
+        self.assertEqual(service.status()['automatic']['next_check'], self.now - 600 + 43200 + 300)
+        self.restart_service()
+        service = AutoUpdate(self.checker, clock=lambda: self.now, jitter=lambda a, b: b)
+        service.tick()
+        self.assertEqual(service.status()['automatic']['next_check'], self.now + 8)
+        self.now += 9
+        service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 3)
+
+    def test_reopen_while_limited_or_offline_never_shortens_backoff(self):
+        self.settings.update({'update_mode': 'notify'})
+        for server_limit in (False, True):
+            limit = self.now + (75 if server_limit else 1800)
+            self.probe.side_effect = UpdateError('retry', retry_at=limit if server_limit else 0)
+            self.service.check(force=True)
+            self.checker.wait()
+            self.service.tick()
+            self.assertEqual(self.service.status()['automatic']['next_check'], limit)
+            self.now += 10
+            self.restart_service()
+            self.service.tick()
+            self.assertEqual(self.service.status()['automatic']['next_check'], limit)
+            before = self.probe.call_count
+            if server_limit:
+                self.service.check(force=True)
+            self.now = limit - 1
+            self.service.tick()
+            self.assertEqual(self.probe.call_count, before)
+            self.probe.side_effect = lambda _: updater._VerifiedRelease(
+                updater.verify_stable(self.doc), 'cloud', self.doc['signature'])
+            self.now = limit
+            self.service.tick()
+            self.checker.wait()
+            self.assertEqual(self.probe.call_count, before + 1)
+            self.assertEqual(self.checker.status()['state'], 'available')
+            self.now += 90
+
+    def test_startup_disabled_manual_until_opt_in_and_backwards_clock_does_not_stall(self):
+        self.settings.update({'update_mode': 'manual'})
+        self.service.tick()
+        self.now += 600
+        self.service.tick()
+        self.assertIsNone(self.service.status()['automatic']['next_check'])
+        self.probe.assert_not_called()
+        self.settings.update({'update_mode': 'notify'})
+        self.service.changed()
+        self.service.tick()
+        self.checker.wait()
+        self.probe.assert_called_once()
+        self.restart_service()
+        self.service.tick()
+        self.now -= 3600
+        self.service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_startup_failure_to_persist_cannot_create_a_probe_loop(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.settings.update({'update_state': {'checked_at': self.now - 3600, 'latest_version': CURRENT}})
+        self.now += 10
+        with patch.object(self.settings, 'update', side_effect=OSError('read-only')):
+            self.service.tick()
+            self.assertEqual(self.checker.wait()['state'], 'error')
+            for _ in range(10):
+                self.now += 10
+                self.service.tick()
+        self.probe.assert_called_once()
+        self.now += 1700
+        self.service.tick()
+        self.assertEqual(self.checker.wait()['state'], 'available')
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_waiting_for_fresh_signature_preserves_one_shot_only_on_local_cooldown(self):
+        self.settings.update({'update_mode': 'manual'})
+        self.check()
+        self.now += 10
+        self.restart_service()
+        self.service.prepare_now(NEXT)
+        self.service.tick()
+        info = self.service.status()['automatic']
+        self.assertEqual((info['phase'], info['reason'], info['retry_at']), ('waiting', 'starting', self.now + 50))
+        self.probe.assert_called_once()
+        self.now += 50
+        self.service.tick()
+        self.checker.wait()
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        self.transfer.assert_called_once()
+        self.store.discard(self.store.read())
+        self.restart_service()
+        self.settings.update({'update_state': {'limited_until': self.now + 60}})
+        self.service.prepare_now(NEXT)
+        self.service.tick()
+        self.assertNotEqual(self.service.status()['automatic']['reason'], 'starting')
+
     def test_scheduling_grace_and_periodic_checks_while_running(self):
         self.settings.update({'update_mode': 'notify'})
         self.service.tick()
         self.probe.assert_not_called()
-        self.assertEqual(self.service.status()['automatic']['next_check'], self.now + 12)
-        self.now += 12
+        self.assertEqual(self.service.status()['automatic']['next_check'], self.now + 3)
+        self.now += 3
         self.service.tick()
         self.checker.wait()
         self.service.tick()

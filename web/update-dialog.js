@@ -42,27 +42,27 @@
       picker.append(h('label.update-option', h('input', { type: 'radio', name: 'release-kind', checked: p === selected,
         onchange: () => { selected = p; } }),
       h('span', h('b', downloadLabel(p) + (p.kind === current ? ' · 与当前相同' : '')),
-        h('span.small.muted', p.kind === 'setup' ? '开始菜单启动，可从 Windows 卸载' : '完整解压后使用')),
+        h('span.small.muted', p.kind === 'setup' ? '安装到当前用户' : '完整解压后使用')),
       h('span.small', p.size_label)));
     }
     const stats = meter();
     const caption = h('b', { role: 'status' });
     const step = h('span.update-step');
-    const hero = h('div.release-state', h('div.release-icon', PX.icon('refresh'), PX.icon('check')),
-      h('div.update-info', h('div.update-amount', caption, step), stats));
+    const error = h('div.release-error.small', { role: 'alert', hidden: true });
+    const hero = h('div.release-state', h('div.release-icon', PX.icon('refresh'), PX.icon('check'), PX.icon('warn')),
+      h('div.update-info', h('div.update-amount', caption, step), stats, error));
     const hint = h('div.release-hint.small', { role: 'status' });
     const publisher = h('div.release-publisher.small.muted',
       'Windows 可能提示“未知发布者”。请核对来源和文件名，有疑问可取消。',
       setup?.name ? h('bdi', setup.name) : null);
-    const error = h('div.release-error.small', { role: 'alert', hidden: true });
     const manualButton = h('button.btn.small', { type: 'button', onclick: () => {
       if (manualButton.disabled || !selected) return;
       modal.close();
       download(s, selected).catch(PX.fail);
     } }, '仅下载并校验');
     const manual = h('details.update-more', h('summary', '手动下载安装版或免安装版'), picker,
-      h('p.small.muted', PX.state.init.sandbox ? '模拟下载，不联网、不保存文件。'
-        : '保存到下载目录，只校验文件，不会自动安装。'), manualButton);
+      h('div.release-download', h('span.small.muted', PX.state.init.sandbox ? '模拟下载，不联网、不保存文件。'
+        : '保存到下载目录，不会自动安装。'), manualButton));
     const skip = h('button.btn.small.quiet', { type: 'button', onclick: () => {
       if (!switching) { modal.close(); PX.updater.ignore(version); }
     } }, '跳过此版');
@@ -73,15 +73,16 @@
     const intro = h('div.small.muted.release-current', `当前 v${s.current_version}`,
       s.published_at ? '  ·  ' + s.published_at + ' 发布' : '',
       ['cloud', 'site'].includes(s.source) && !PX.state.init.sandbox ? '  ·  清单签名已验证' : '');
-    const body = h('div.release-body', intro, hero, hint, error, publisher,
+    const body = h('div.release-body', intro, hero, hint, publisher, manual,
       s.state === 'error' ? h('p.small.muted', '上次检查未成功，以下是先前的版本记录。') : null,
       s.notes?.length ? h('div.update-notes-wrap', h('b.small', '主要更新'),
-        h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null, manual,
+        h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null,
       h('div.release-links', release, settings, skip));
-    let state = s, primary, later, armedUntil = 0, switching = false, waiting = false;
+    let state = s, primary, later, armedUntil = 0, switching = false, waiting = false, restartFailed = false;
     const isActive = () => opened === dialog && !document.hidden && !body.closest('[inert]');
     const canRestart = () => !PX.activeJob?.() && !state.automatic?.busy && isActive();
     function fail(err) {
+      restartFailed = switching;
       switching = waiting = false;
       armedUntil = 0;
       error.hidden = false;
@@ -108,6 +109,7 @@
     }
     async function act() {
       if (waiting || switching || primary.disabled || !isActive()) return false;
+      restartFailed = false;
       error.hidden = true;
       const a = state.automatic || {};
       if (state.ignored) { await PX.updater.resume(version); return false; }
@@ -131,7 +133,6 @@
         const next = await PX.api.call('update_prepare', { version, metered });
         waiting = false;
         PX.updater.update(next);
-        if (opened === dialog) render(next);
       } catch (e) { fail(e); }
       return false;
     }
@@ -167,32 +168,37 @@
       const manualOnly = !a.supported || a.reason === 'unsigned';
       const fallback = manualOnly && !next.ignored;
       const checking = next.state === 'checking';
-      if (!waiting && (paused || busy || stale || manualOnly || next.ignored || !isActive()
-          || performance.now() >= armedUntil || (a.retry_at && a.reason !== 'starting'))) armedUntil = 0;
+      if (paused || busy || stale || manualOnly || next.ignored || !isActive()
+          || performance.now() >= armedUntil || (a.retry_at && a.reason !== 'starting')) armedUntil = 0;
+      if (stale || next.ignored) { restartFailed = false; error.hidden = true; }
+      const retryRestart = restartFailed && ready;
       const title = switching ? '正在重启盘序' : stale ? '版本信息已变化' : next.ignored ? '已跳过这个版本'
-        : waiting ? '正在准备更新' : ready ? '更新已就绪' : preparing ? '正在下载和校验'
+        : waiting ? '正在准备更新' : retryRestart ? '未能重启盘序' : ready ? '更新已就绪' : preparing ? '正在下载和校验'
           : metered ? '已暂停下载' : phase === 'blocked' ? '暂时无法更新' : fallback ? '可以手动下载'
             : phase === 'waiting' ? '等待更新' : '可以立即更新';
-      hero.dataset.tone = ready ? 'ok' : paused || stale ? 'warn' : 'info';
-      set(caption, title);
+      hero.dataset.tone = !error.hidden ? 'error' : paused || stale ? 'warn' : ready && !switching ? 'ok' : 'info';
+      stats.hidden = !error.hidden;
+      set(caption, !error.hidden && !retryRestart ? '未能准备更新' : title);
       set(step, switching ? '3 / 3' : ready ? '2 / 3' : preparing ? '1 / 3' : '');
-      const text = stale ? '请关闭后重新检查更新。' : switching ? '正在验证程序目录，Windows 可能要求确认。'
+      const text = stale ? '请关闭后重新检查更新。' : switching ? '正在核对程序并连接 Windows 更新进程，请留意系统提示。'
         : next.ignored ? '取消跳过后可继续更新。' : waiting ? '正在核对正式版清单…'
           : ready ? '下载和校验已完成，重启盘序即可使用新版。'
-            : a.message || (manualOnly ? '此运行位置不支持自动替换。' : '只更新这一次，保留现有设置和操作记录。');
+            : a.message || (manualOnly ? '此运行位置不支持自动替换。'
+              : '本次将下载' + (size ? ' ' + size : '更新包') + '，校验通过后重启盘序。');
       stats.refresh({ ...a, phase: waiting ? 'waiting' : phase,
-        message: text + (a.retry_at && !waiting ? ' · 预计 ' + dateLabel(a.retry_at) + ' 重试' : '') });
+        message: text + (a.retry_at && !waiting ? ' · 预计 ' + dateLabel(a.retry_at, true) + (a.reason === 'starting' ? ' 继续' : ' 重试') : '') });
       const defer = a.mode !== 'auto' ? (a.once ? '直接退出会清除本次下载。' : '不会改变更新偏好。')
         : !ready ? '完成校验后可重启盘序。' : a.admin ? '也可等下次普通启动时更新。' : '也可等完全退出后更新。';
-      set(hint, stale || next.ignored || switching ? '' : fallback
+      set(hint, stale || next.ignored || switching ? '' : retryRestart
+        ? '已保留当前窗口，重试时会重新核对更新包。' + defer : fallback
         ? '手动下载仅保存文件，需自行安装或解压。' : busy ? '当前有任务进行中，完成后才能重启。'
           : armedUntil ? '校验通过后将自动重启盘序。关闭或隐藏弹窗可取消本次重启。'
             : metered ? '可以等到连接非计费网络，或确认使用当前网络。'
               : paused ? '当前版本仍可使用。可以稍后重试或手动下载。'
                 : '重启后需重新检查和勾选，设置和操作记录会保留。' + defer);
       publisher.hidden = !!(PX.state.init.sandbox || fallback || next.ignored || stale || !setup);
-      manual.hidden = !selected || preparing || ready || switching || stale || next.ignored || waiting;
-      if (fallback && !manual.hidden && !manual.dataset.shown) { manual.open = true; manual.dataset.shown = '1'; }
+      manual.hidden = !selected || preparing || (ready && !retryRestart) || switching || stale || next.ignored || waiting || !!armedUntil;
+      if ((fallback || retryRestart) && !manual.hidden && !manual.dataset.shown) { manual.open = true; manual.dataset.shown = '1'; }
       manualButton.hidden = fallback;
       manualButton.disabled = !!(manual.hidden || checking);
       settings.disabled = skip.disabled = release.disabled = !!(switching || waiting);
@@ -200,10 +206,10 @@
       set(later, stale || next.ignored ? '关闭' : armedUntil ? '转到后台，先不重启' : preparing ? '后台下载' : '稍后');
       later.disabled = switching;
       primary.hidden = !!stale;
-      primary.disabled = !!(waiting || switching || stale || checking || (!next.ignored && !fallback && busy));
+      primary.disabled = !!(waiting || switching || stale || (checking && !armedUntil) || (!next.ignored && !fallback && busy));
       set(primary, switching ? '正在重启…' : waiting ? '正在准备…' : next.ignored ? '取消跳过'
         : fallback ? selected ? '下载并校验' : '打开发布页' : armedUntil ? '取消自动重启'
-          : ready ? '重启盘序并更新' : preparing ? '完成后自动重启' : metered ? '继续下载并重启'
+          : retryRestart ? '重试并重启' : ready ? '重启盘序并更新' : preparing ? '完成后自动重启' : metered ? '继续下载并重启'
             : phase === 'blocked' ? '重试并重启' : '立即更新并重启');
       if (armedUntil && ready && !waiting && !checking && canRestart()) restart();
     }

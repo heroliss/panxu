@@ -542,19 +542,20 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.11.0', latest_version: '2.12.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.12.0',
-      published_at: '2026-12-29',
-      packages: [{ kind: 'setup', name: 'PanXu-2.12.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.12.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['占用图和大小排行可互相切换', '按操作批次核对回收站中的文件', '预览重复文件的勾选，逐组选择要保留的副本', '移走文件前可撤回最近一次批选', '撤销设置时复查当前状态'], message: '发现新版本 v2.12.0' }
-    : { state: 'up_to_date', current_version: '2.12.0', latest_version: '2.12.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.12.0', latest_version: '2.12.1', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.12.1',
+      published_at: '2026-12-30',
+      packages: [{ kind: 'setup', name: 'PanXu-2.12.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.12.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['启动后自动检查更新，频繁打开时复用刚检查的结果', '点击左上角版本号可查看上次和下次检查时间', '自动重试尚未就绪的 Windows 桌面连接', '保留重启失败后的手动下载入口'], message: '发现新版本 v2.12.1' }
+    : { state: 'up_to_date', current_version: '2.12.1', latest_version: '2.12.1', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.12.0' };
+      message: '当前已是最新版本 v2.12.1' };
 
   const portableUpdate = !location.hash.includes('setup');
-  let preparingAt = 0;
+  let preparingAt = 0, failRestart = location.hash.includes('setup-admin-retry');
+  let cached = location.hash.includes('recent-check');
   function demoUpdate() {
     const pref = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'];
     const mode = pref === 'default' ? (portableUpdate ? 'notify' : 'auto') : pref;
@@ -565,9 +566,9 @@
     const message = ({ preparing: '正在下载新版', metered: '当前网络按流量计费，已暂停下载',
       blocked: '程序目录中有新增、缺少或改动过的文件，已保留原目录。请核对后手动更新',
       ready: location.hash.includes('admin') ? '更新已校验。下次普通启动时切换版本' : '更新已校验。完全退出盘序后更新，下次打开即生效' })[phase] || '';
-    return { ...mockUpdate, source: 'cloud', automatic: { mode, supported: !sandbox, portable: portableUpdate, phase, message,
+    return { ...mockUpdate, source: 'cloud', check_id: cached ? 0 : 1, automatic: { mode, supported: !sandbox, portable: portableUpdate, phase, message,
       once: !!preparingAt, admin: location.hash.includes('admin'),
-      version: mockUpdate.latest_version, next_check: now + 43200,
+      version: mockUpdate.latest_version, next_check: mode === 'manual' ? null : now + (cached ? 300 : 43200),
       received: preparingAt ? Math.min(20000000, Math.round(elapsed * 20000000 / 6)) : 11754620, total: 20000000 } };
   }
   const handlers = {
@@ -580,11 +581,16 @@
       const file = mockUpdate.packages.find((p) => p.kind === kind);
       return job(8, { ...file, simulated: true }, (p) => ({ stage: 'transfer', received: file.size * p, total: file.size }));
     },
-    update_check: demoUpdate,
+    update_check: () => { cached = false; return demoUpdate(); },
     update_prepare: () => { preparingAt ||= Date.now(); return demoUpdate(); },
     update_restart: () => {
+      if (failRestart) {
+        failRestart = false;
+        throw new Error('暂时无法通过 Windows 资源管理器启动更新。请稍后重试，或选择手动下载。');
+      }
       preparingAt = 0;
-      mockUpdate = { ...mockUpdate, current_version: mockUpdate.latest_version, has_update: false, state: 'up_to_date' };
+      mockUpdate = { ...mockUpdate, current_version: mockUpdate.latest_version, has_update: false, state: 'up_to_date',
+        message: '当前已是最新版本 v' + mockUpdate.latest_version };
       return { simulated: true };
     },
     update_retry: demoUpdate,

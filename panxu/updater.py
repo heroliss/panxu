@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import re
 import threading
 import time
@@ -10,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+log = logging.getLogger(__name__)
 REPO = 'heroliss/panxu'
 RELEASES_URL = f'https://github.com/{REPO}/releases'
 LATEST_RELEASE_URL = f'{RELEASES_URL}/latest'
@@ -25,6 +27,7 @@ RELEASE_PATH = re.compile(rf'/{REPO}/releases(?:/?|/latest|/tag/v?{NUMBER}|/down
                           re.IGNORECASE | re.ASCII)
 DIGEST_RE = re.compile(r'[0-9a-f]{64}')
 MAX_PACKAGE_BYTES = 256 * 1024 * 1024
+STARTUP_INTERVAL = 5 * 60
 AUTO_CHECK_INTERVAL = 12 * 3600
 FAILURE_INTERVAL = 30 * 60
 MANUAL_INTERVAL = 60
@@ -371,6 +374,8 @@ class UpdateChecker:
         self.clock = clock
         self._lock = threading.RLock()
         self._running = False
+        self._attempts = 0
+        self._save_retry = 0
         self._error = ''
         self._verified = None
         self._signed = None
@@ -387,10 +392,11 @@ class UpdateChecker:
         return limit if now < limit <= now + 86400 else 0
 
     def status(self) -> dict:
-        stored = self._stored()
         with self._lock:
+            stored = self._stored()
             running = self._running
             error = self._error
+            attempts = self._attempts
         latest = clean_version(stored.get('latest_version', ''))
         checked_at = _timestamp(stored.get('checked_at'))
         failed_at = _timestamp(stored.get('failed_at'))
@@ -429,6 +435,7 @@ class UpdateChecker:
 
         return {
             'state': state,
+            'check_id': attempts,
             'current_version': self.current_version,
             'latest_version': latest,
             'has_update': has_update,
@@ -444,15 +451,31 @@ class UpdateChecker:
             'message': message,
         }
 
-    def next_check(self, now=None) -> float:
-        """Earliest automatic check. A backward wall-clock change must not freeze checks."""
-        now = self.clock() if now is None else now
+    def _due(self, now, *, force=False):
+        """One policy for scheduling and admission, including manual/worker races."""
         stored = self._stored()
         last = _timestamp(stored.get('checked_at'))
-        retry = _timestamp(stored.get('retry_at'))
         failed = _timestamp(stored.get('failed_at'))
-        return max(now, last + AUTO_CHECK_INTERVAL if 0 < last <= now and not last < failed <= now else 0,
-                   retry if now < retry <= now + 86400 else 0, self._cooldown(stored, now))
+        retry = _timestamp(stored.get('retry_at'))
+        interval = AUTO_CHECK_INTERVAL if self._attempts else STARTUP_INTERVAL
+        if force:
+            interval = MANUAL_INTERVAL
+        due = max(now, self._cooldown(stored, now))
+        # A write failure leaves the old successful check on disk. Do not let its
+        # 12-hour interval hide the in-memory retry after a failed startup check.
+        if not self._save_retry and 0 < last <= now and not last < failed <= now:
+            due = max(due, last + interval)
+        if not force:
+            if now < retry <= now + 86400:
+                due = max(due, retry)
+            if now < self._save_retry <= now + FAILURE_INTERVAL:
+                due = max(due, self._save_retry)
+        return due
+
+    def next_check(self, now=None) -> float:
+        """Earliest automatic check. A backward wall-clock change must not freeze checks."""
+        with self._lock:
+            return self._due(self.clock() if now is None else now)
 
     def signed_release(self):
         """Only an authenticated, recent, in-memory response can start a background transfer."""
@@ -464,26 +487,21 @@ class UpdateChecker:
         return None
 
     def check(self, force: bool = False) -> dict:
-        stored = self._stored()
-        checked_at = _timestamp(stored.get('checked_at'))
-        retry_at = _timestamp(stored.get('retry_at'))
-        now = self.clock()
-        interval = MANUAL_INTERVAL if force else AUTO_CHECK_INTERVAL
-        failed = _timestamp(stored.get('failed_at'))
-        if (self._cooldown(stored, now) or (checked_at > 0 and 0 <= now - checked_at < interval
-                                           and not checked_at < failed <= now)
-                or (not force and now < retry_at <= now + 86400)):
-            return self.status()
         with self._lock:
-            if self._running:
+            now = self.clock()
+            if self._running or self._due(now, force=force) > now:
                 return self.status()
+            reason = 'explicit' if force else 'periodic' if self._attempts else 'startup'
             self._running = True
+            self._attempts += 1
             self._error = ''
+            log.info('Checking PanXu releases (%s)', reason)
             threading.Thread(target=self._run, daemon=True, name='panxu-update-check').start()
         return self.status()
 
     def _run(self) -> None:
         err = ''
+        saved = True
         parsed = None
         retry_at = 0
         try:
@@ -515,6 +533,7 @@ class UpdateChecker:
                     'ignored_version': ignored_ver,
                 }})
             except OSError:
+                saved = False
                 err = '查询成功，但无法保存版本信息，请检查数据文件夹权限'
         else:
             with self._lock:
@@ -529,8 +548,13 @@ class UpdateChecker:
                 self.settings.update({'update_state': {'failed_at': now, 'limited_until': retry_at, 'failures': count,
                                                        'retry_at': retry_at or now + delay}})
             except OSError:
-                pass
+                saved = False
+        if parsed and saved:
+            log.info('Checked PanXu releases via %s, latest %s', parsed['source'], parsed['latest_version'])
+        else:
+            log.warning('PanXu release check deferred (saved=%s, limited=%s)', saved, bool(retry_at))
         with self._lock:
+            self._save_retry = 0 if saved else self.clock() + FAILURE_INTERVAL
             self._error = err
             self._running = False
             self._done.notify_all()
@@ -577,5 +601,5 @@ class UpdateChecker:
         prev = self._stored()
         ver = clean_version(version) or clean_version(prev.get('latest_version', ''))
         if ver:
-            self.settings.update({'update_state': {**prev, 'ignored_version': ver}})
+            self.settings.update({'update_state': {'ignored_version': ver}})
         return self.status()
