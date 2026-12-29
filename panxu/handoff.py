@@ -14,7 +14,7 @@ import stat
 import time
 import uuid
 
-from . import __version__, fsops, paths
+from . import __version__, file_review, fsops, paths
 from .scanner import Node, SpaceScan
 
 MAX_BYTES = 256 * 1024 ** 2
@@ -129,6 +129,7 @@ def save(backend):
     payload = {'version': __version__, 'created': time.time(), 'identity': identity(backend),
                'ui': ui_state(**backend.restart_ui), 'scan': scan_data(backend.scan),
                'results': {k: getattr(backend, k) for k in FIELDS}}
+    payload['file_inventories'] = file_review.export_inventories(payload['results'])
     created = False
     try:
         with gzip.open(filename, 'xt', encoding='utf-8', compresslevel=1) as fh:
@@ -172,6 +173,7 @@ def consume(backend, ticket):
         scan = restore_scan(data['scan'], backend)
         results = {k: data['results'][k] for k in FIELDS}
         results['ai_results'] = {int(k): v for k, v in results['ai_results'].items()}
+        file_review.restore_inventories(results, data.get('file_inventories', {}))
         ui = ui_state(**data['ui'])
         backend.scan = scan
         for k, v in results.items():

@@ -169,6 +169,7 @@ class DeleteStats:
     failed: int = 0
     in_use: int = 0
     failures: list = field(default_factory=list)
+    outside_review: int = 0  # eligible now, but absent or different at scan time
     # Only an explicit result can establish permanent deletion. An absent
     # Windows receipt is ambiguous, and must never count as released space.
     permanent: list = field(default_factory=list)
@@ -213,6 +214,7 @@ class DeleteStats:
         self.dirs += other.dirs
         self.bytes += other.bytes
         self.failed += other.failed
+        self.outside_review += other.outside_review
         self.in_use += other.in_use
         room = MAX_RECORDED_FAILURES - len(self.failures)
         if room > 0:
@@ -272,7 +274,7 @@ def check_cancel(cancel: threading.Event | None):
         raise Cancelled()
 
 
-def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
+def remove_file(path: str, stats: DeleteStats, size: int = 0, *, reviewed=None) -> bool:
     target = long_path(path)
     try:
         # DirEntry.stat() doesn't supply a reliable link count on Windows.
@@ -287,6 +289,9 @@ def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
     except OSError as exc:
         stats.fail(path, exc)
         return False
+    if reviewed is not None and not reviewed(path, st):
+        stats.outside_review += 1
+        return False
     shared = st.st_nlink > 1
     try:
         os.remove(target)
@@ -298,7 +303,9 @@ def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
             stats.fail(path, exc)
             return False
         try:
-            if not os.path.samestat(st, os.lstat(target)):
+            current = os.lstat(target)
+            if (not os.path.samestat(st, current) or current.st_nlink > 1
+                    or (reviewed is not None and not reviewed(path, current))):
                 stats.fail(path, '文件已变化，已保留')
                 return False
             os.chmod(target, stat.S_IWRITE)
@@ -408,7 +415,7 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
 def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_empty_dirs: bool = True,
                     recursive: bool = True, skip_dirs: frozenset = frozenset(), cancel=None,
                     progress=None, stats: DeleteStats | None = None, skip=None, prune=None, accept_path=None,
-                    check_busy=False) -> DeleteStats:
+                    check_busy=False, reviewed=None) -> DeleteStats:
     """Permanently delete files under ``root`` for which ``accept(name)`` is true.
 
     ``root`` itself is never removed. Empty sub-directories older than the age
@@ -418,9 +425,10 @@ def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_emp
     stats = stats if stats is not None else DeleteStats()
     now = time.time()
     visited_dirs = []
+    touched = set()
     for dirpath, files, dirs in walk_files(root, cancel, recursive=recursive, skip_dirs=skip_dirs, skip=skip,
                                           prune=prune):
-        if dirpath != root:
+        if dirpath != root and remove_empty_dirs:
             visited_dirs.append(dirpath)
         for entry in files:
             check_cancel(cancel)
@@ -441,18 +449,33 @@ def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_emp
                 if idle is not True:
                     stats.fail(path, '正在被其他程序使用' if idle is False else '无法确认占用，已保留')
                     continue
-            remove_file(path, stats, file_size(path, st))
+            if not remove_file(path, stats, file_size(path, st), reviewed=reviewed):
+                continue
+            if reviewed is not None and remove_empty_dirs:
+                touched.add(dirpath)
             if progress and stats.files % 200 == 0:
                 progress(stats)
     if remove_empty_dirs:
         for dirpath in sorted(visited_dirs, key=len, reverse=True):
             check_cancel(cancel)
+            # Do not remove unrelated empty directories encountered by a fresh walk.
+            if reviewed is not None and dirpath not in touched:
+                continue
             try:
-                if min_age_seconds and now - age_time(os.stat(long_path(dirpath))) < min_age_seconds:
+                current = os.lstat(long_path(dirpath))
+                if st_is_link(current) or min_age_seconds and now - age_time(current) < min_age_seconds:
                     continue
             except OSError:
                 continue
-            if remove_dir(dirpath):  # fails harmlessly when not empty or in use
+            if reviewed is not None:
+                try:
+                    # Never change attributes on a directory just to remove it.
+                    os.rmdir(long_path(dirpath))
+                except OSError:
+                    continue
+                touched.add(os.path.dirname(dirpath))
+                stats.dirs += 1
+            elif remove_dir(dirpath):
                 stats.dirs += 1
     return stats
 

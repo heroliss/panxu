@@ -473,7 +473,9 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
 .junk-result { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 16px;
   color: var(--ink); border: 1px solid transparent; }
 .junk-result.good .junk-result-head { color: var(--verdigris); }
-.junk-result.warn, .junk-result.bad { background: var(--raise); border-color: var(--rule); }
+.junk-result.info .junk-result-head, .hist-row .junk-history-status.info { color: var(--cobalt); }
+.junk-issue.info { background: var(--cobalt-tint); color: var(--cobalt); }
+.junk-result.info, .junk-result.warn, .junk-result.bad { background: var(--raise); border-color: var(--rule); }
 .junk-result-head b { font-size: 16px; }
 .junk-result-head > .btn, .junk-update { margin-left: auto; }
 .junk-issue .junk-update { color: var(--ink); }

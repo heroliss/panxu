@@ -396,6 +396,29 @@ class CheckupTest(TempDirTest):
         self.assertEqual(current['skipped'], ['0'])
         self.assertNotIn('0', current['reports'])
 
+    def test_execute_does_not_add_new_files_to_the_confirmed_set(self):
+        root = os.path.join(self.backend.env['LOCALAPPDATA'], 'Microsoft', 'Terminal Server Client', 'Cache')
+        self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, 'before.bmc'), 'xb') as fh:
+            fh.write(b'old')
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i.get('rule') == 'rdp_cache')
+        row = next(r for r in self.backend.junk_rows if r['id'] == 'rdp_cache')
+        directory = row['locations'][0]
+        self.assertEqual(os.path.commonpath([self.tmp, directory]), self.tmp)
+        added = os.path.join(directory, 'after-confirmation.bmc')
+        with open(added, 'xb') as fh:
+            fh.write(b'new')
+        report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['outside_review'], 1)
+        self.assertEqual(report['failures'], [])
+        self.assertEqual(report['skipped'], [])
+        self.assertEqual(report['items'][item['id']]['status'], 'partial')
+        self.assertTrue(os.path.isfile(added))
+        self.assertFalse(row['available'])
+        self.assertIn('保留', row['error'])
+
     def test_careful_selection(self):
         plan = self.checkup(auto_threshold=8)
         selected = [i for i in plan['items'] if i['selected']]

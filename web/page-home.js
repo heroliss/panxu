@@ -603,14 +603,18 @@
     const attention = problems.length || uncertain.count || r.restart_required || skipped.length;
     const card = c.appendChild(h('section.result-card' + (attention ? '.has-problems' : ''),
       h('div.rc-head', PX.icon(attention ? 'warn' : 'check'),
-        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : r.restart_required ? '清理完成，需重启 Windows' : skipped.length ? '清理结束，有项目已跳过' : '清理完成'),
+        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : r.restart_required ? '清理完成，需重启 Windows' : skipped.length ? '清理结束，有项目已跳过' : r.outside_review ? '本次清理结束' : '清理完成'),
         h('span.muted', ok ? `处理了 ${ok} 项` : ''), h('span.grow'),
         r.recycled?.count || uncertain.count ? h('button.btn.small', { type: 'button',
           onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站') : null,
         h('button.btn.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录')),
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))
-        : !attention ? h('div.muted', '没有需要处理的内容') : null));
+        : !attention && !r.outside_review ? h('div.muted', '没有需要处理的内容') : null));
+    if (r.outside_review) {
+      card.appendChild(h('div.rc-problems.rc-skipped', h('div.rc-skip-line', PX.icon('info'),
+        h('span', h('b', PX.retainedFiles(r.outside_review)), '。如需处理，请重新体检并确认。'))));
+    }
     if (uncertain.count) {
       card.appendChild(h('div.rc-problems', h('div.dp-label', PX.binCaution),
         (uncertain.paths || []).slice(0, 3).map((p) => h('div.mono-path.small', PX.displayPath(p))),

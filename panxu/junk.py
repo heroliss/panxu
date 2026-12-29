@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import devcache, fsops, paths, winapi
+from .file_review import FileReview, Inventory
 
 HOUR = 3600.0
 DAY = 24 * HOUR
@@ -900,6 +901,20 @@ class JunkEngine:
             result.error = '部分位置无法读取，显示的是已检查到的大小'
 
         seen = set()
+        versions = Inventory() if rule.mode == 'files' else None
+
+        def include(path, st):
+            if versions is not None:
+                added = versions.add(path, st)
+                if added is None:
+                    unreadable(path, None)
+                return added
+            key = paths.key(path)
+            if key in seen:
+                return False
+            seen.add(key)
+            return True
+
         delivery_files = []
         for target in rule.targets:
             if target.admin and not self.admin:
@@ -934,10 +949,8 @@ class JunkEngine:
                     age = now - fsops.age_time(st)
                     if min_age and age < min_age:
                         continue
-                    key = paths.key(root)
-                    if key in seen:
+                    if not include(root, st):
                         continue
-                    seen.add(key)
                     used = fsops.file_size(root, st)
                     result.size += used
                     result.logical_size += st.st_size
@@ -956,17 +969,20 @@ class JunkEngine:
                     for entry in files:
                         if not target.accepts(entry.name):
                             continue
+                        file_path = os.path.join(dirpath, entry.name)
                         try:
-                            st = entry.stat(follow_symlinks=False)
+                            # An uncached identity is required when this file can later be unlinked.
+                            st = os.lstat(fsops.long_path(file_path)) if versions is not None else entry.stat(follow_symlinks=False)
                         except OSError as exc:
-                            unreadable(os.path.join(dirpath, entry.name), exc)
+                            unreadable(file_path, exc)
                             continue
                         if getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                             continue
                         age = now - fsops.age_time(st)
                         if age < min_age or not target.accepts_path(root, dirpath, entry.name, age):
                             continue
-                        file_path = os.path.join(dirpath, entry.name)
+                        if fsops.st_is_link(st):
+                            continue
                         if target.guard_workspaces:
                             idle = winapi.can_open_exclusive(fsops.long_path(file_path))
                             if idle is not True:
@@ -976,13 +992,11 @@ class JunkEngine:
                                 else:
                                     unreadable(file_path, None)
                                 continue
-                        key = paths.key(file_path)
-                        if key in seen:
+                        if not include(file_path, st):
                             continue
-                        seen.add(key)
                         used = fsops.file_size(file_path, st)
                         if rule.id == 'delivery_opt':
-                            delivery_files.append((key, used, st.st_size, st.st_mtime_ns, st.st_ino))
+                            delivery_files.append((paths.key(file_path), used, st.st_size, st.st_mtime_ns, st.st_ino))
                         result.size += used
                         result.logical_size += st.st_size
                         result.count += 1
@@ -996,12 +1010,18 @@ class JunkEngine:
                 known = result.apps.setdefault(app, [0, 0])
                 known[0] += result.size - before[0]
                 known[1] += result.count - before[1]
-        if len(omitted) > MAX_OMISSIONS:
+        if versions is not None and versions.overflow:
+            result.review = {'roots': []}
+            result.scope_blocked = True
+            result.error = '文件过多，无法完整记录本次范围。已保留整项，请缩小范围后重新扫描。'
+        elif len(omitted) > MAX_OMISSIONS:
             result.review = {'roots': []}
             result.scope_blocked = True
             result.error = '本次跳过的位置较多，无法完整记录范围。请在相关程序空闲后重新扫描。'
         elif omitted:
             result.review['omitted'] = sorted(omitted)
+        if versions is not None and not result.scope_blocked:
+            result.review = versions.finish(result.review)
         if result.busy_files:
             result.size_note += f'{result.busy_files} 个临时文件仍在使用，本次保留。'
         if result.vanished:
@@ -1057,7 +1077,8 @@ class JunkEngine:
                 needs_review = (rule.finder or rule.mode == 'recycle_bin' or rule.id == 'delivery_opt'
                                 or any(t.layout for t in rule.targets))
                 if (reviews is not None and rule_id not in reviews) or (needs_review and not review) or (
-                        rule.mode == 'files' and review is not None and not review.get('roots')):
+                        rule.mode == 'files' and review is not None and (
+                            not isinstance(review, FileReview) or not review.get('roots'))):
                     row['skipped'] = '缺少有效的扫描范围，请重新扫描并确认'
                     row['rescan'] = True
                 elif blocking:
@@ -1083,6 +1104,9 @@ class JunkEngine:
                 if row.get('held') or row.get('failed') or row.get('partial_admin'):
                     row['partial_reason'] = ('系统目录需管理员权限' if row.get('partial_admin')
                                              else '部分文件或程序缓存已保留，请重新扫描')
+                if row.get('outside_review'):
+                    note = f"已保留 {row['outside_review']} 个扫描后新增或变化的文件，请重新扫描"
+                    row['partial_reason'] = '。'.join(filter(None, (row.get('partial_reason'), note)))
                 total_freed += row['freed']
         finally:
             # log even when cancelled: whatever was deleted must be on record
@@ -1095,7 +1119,7 @@ class JunkEngine:
                                        'failed': r['failed'], 'skipped': r['skipped'], 'in_use': r.get('in_use', 0),
                                        **{k: r[k] for k in ('error', 'error_code', 'advice', 'restart_required') if r.get(k)},
                                        'held': [h['app'] for h in r.get('held', [])],
-                                       'partial_reason': r.get('partial_reason', ''),
+                                       'partial_reason': r.get('partial_reason', ''), 'outside_review': r.get('outside_review', 0),
                                        **({'recycle': r['recycle']} if 'recycle' in r else {})} for r in outcome],
                                failures=failures, details={'mode': 'permanent', 'cancelled': cancelled}, replaces=pending)
             elif self.oplog is not None:
@@ -1153,6 +1177,13 @@ class JunkEngine:
                 row['restart_required'] = True
             row['freed'] = max(0, disk_free(self.env) - before)
             return
+        # The UI always supplies an explicit review. Internal direct callers
+        # also take a fresh snapshot rather than using an unrestricted walk.
+        if review is None:
+            review = self._scan_rule(rule, cancel).review
+        if not isinstance(review, FileReview):
+            row.update(skipped='无法核对扫描时的文件，请重新扫描', rescan=True)
+            return
         stats = fsops.DeleteStats()
         skip = self._skip()
         if review and review.get('omitted'):
@@ -1200,19 +1231,19 @@ class JunkEngine:
                         size = fsops.file_size(root, st)
                     except OSError:
                         continue
-                    fsops.remove_file(root, stats, size)
+                    fsops.remove_file(root, stats, size, reviewed=review.allows)
                     continue
                 fsops.delete_matching(root, target.accepts, min_age_seconds=target.min_age_hours * HOUR,
                                       recursive=target.recursive, skip_dirs=frozenset(target.skip_dirs),
                                       cancel=cancel, stats=stats, progress=lambda s: progress(s.bytes), skip=skip,
                                       prune=_workspace if target.guard_workspaces else None,
-                                      check_busy=target.guard_workspaces,
+                                      check_busy=target.guard_workspaces, reviewed=review.allows,
                                       remove_empty_dirs=not target.layout,
                                       accept_path=target.accepts_path if target.layout or target.guard_workspaces else None)
                 progress(stats.bytes)
         finally:  # partial results survive a cancel
             row.update(freed=stats.bytes, files=stats.files, failed=stats.failed, in_use=stats.in_use,
-                       failures=stats.failures)
+                       outside_review=stats.outside_review, failures=stats.failures)
 
     def _run_command(self, rule: Rule):
         sim = winapi.simulation()

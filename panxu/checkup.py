@@ -1633,7 +1633,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
               'unconfirmed': {'count': 0, 'bytes': 0, 'paths': []},
               # failures: what went wrong. skipped: left alone because a program has it open -- expected, not an
               # error (close the program and clean again)
-              'failures': [], 'skipped': [], 'items': {}}
+              'failures': [], 'skipped': [], 'outside_review': 0, 'items': {}}
 
     def done(item, status, note='', freed=None):
         """``note``: a few words on how it went; ``freed``: the bytes it gave back (the page writes the unit)."""
@@ -1667,6 +1667,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             else:
                 report['deleted']['count'] += row['files']
                 report['deleted']['bytes'] += row['freed']
+                report['outside_review'] += int(row.get('outside_review', 0))
                 partial = row.get('partial_reason')
                 if row.get('recycle'):
                     report['bin_result'] = row['recycle']

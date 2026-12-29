@@ -340,7 +340,7 @@
       + (sources.length > 2 ? `等 ${sources.length} 项` : '') : '';
     const onlyProblems = !result.freed && summary.tone !== 'good';
     const card = container.appendChild(h('section.result.junk-result.' + summary.tone, { role: 'status' },
-      h('div.junk-result-head', PX.icon(summary.tone === 'good' ? 'check' : 'warn'),
+      h('div.junk-result-head', PX.icon(summary.tone === 'good' ? 'check' : summary.tone === 'info' ? 'info' : 'warn'),
         h('b', summary.title),
         onlyProblems ? null : h('span.junk-freed', '已释放 ', h('strong', fmt.bytes(result.freed))),
         from ? h('span.small.muted.junk-sources', from) : null,

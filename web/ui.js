@@ -306,6 +306,7 @@
   PX.directEstimate = (totals) => totals.unmeasured
     ? totals.direct ? PX.fmt.bytes(totals.direct) + ' + 未知' : '无法估算'
     : PX.fmt.bytes(totals.direct);
+  PX.retainedFiles = (n) => `已保留 ${PX.fmt.count(n)} 个扫描后新增或变化的文件`;
   PX.junkIssue = (row) => {
     if (!row || typeof row !== 'object') return null;
     if (row.error) return { tone: 'bad', text: row.error, code: row.error_code || '', advice: row.advice || '' };
@@ -321,11 +322,13 @@
       const held = row.held.slice(0, 5).map(x => String(x.app || x).split('\\').pop()).join('、');
       notes.push(`${row.held.length} 个程序正在运行或无法确认占用，已保留缓存（${held}${row.held.length > 5 ? ' 等' : ''}）`);
     }
+    const warning = notes.length > 0 || !row.outside_review;
+    if (row.outside_review) notes.push(PX.retainedFiles(row.outside_review) + '。如需处理，请重新扫描并确认');
     if (row.partial_reason && !notes.length) notes.push(row.partial_reason);
-    return notes.length ? { tone: errors ? 'bad' : 'warn', text: notes.join('。') } : null;
+    return notes.length ? { tone: errors ? 'bad' : warning ? 'warn' : 'info', text: notes.join('。') } : null;
   };
   PX.junkIssueLine = (row, issue, action) => h('div.junk-issue.' + issue.tone,
-    PX.icon('warn'), h('div.grow', h('div.junk-issue-title',
+    PX.icon(issue.tone === 'info' ? 'info' : 'warn'), h('div.grow', h('div.junk-issue-title',
       h('strong', row.name), issue.code ? h('code', '错误码 ' + issue.code) : null, action || null),
     h('div.junk-reason', issue.text), issue.advice ? h('div.junk-advice', issue.advice) : null,
     row.freed > 0 ? h('div.small', '本项已释放 ' + PX.fmt.bytes(row.freed)) : null));
@@ -343,6 +346,9 @@
       const noSuccess = !freed && rows.every(row => row.skipped || row.error || (row.failed && !row.files));
       title = noSuccess ? '清理未完成' : `部分完成 · ${errors} 项出错`;
       tone = noSuccess ? 'bad' : 'warn';
+    } else if (issues.length && issues.every(x => x.issue.tone === 'info')) {
+      tone = 'info';
+      title = freed ? '清理完成，已保留变动文件' : '文件有变动，本次已保留';
     } else if (issues.length) {
       tone = 'warn';
       title = none ? '本次未清理' : issues.every(x => x.row.restart_required)
@@ -356,6 +362,7 @@
     const issues = (result.failures?.length || 0) + (result.skipped?.length || 0);
     const parts = [issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
     if (result.restart_required) parts.push('需重启 Windows');
+    if (result.outside_review) parts.push(PX.retainedFiles(result.outside_review));
     if (freed) parts.push('直接释放 ' + PX.fmt.bytes(freed));
     if (bin || result.recycled?.count) parts.push(`移入回收站 ${PX.fmt.bytes(bin)}（尚未释放）`);
     if (result.unconfirmed?.count) parts.push(`${result.unconfirmed.count} 项还原状态待核实`);
