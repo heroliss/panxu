@@ -371,7 +371,7 @@
     const evidence = h('div.dup-proof-slot');
     const status = h('div.small.muted.dup-view-status', { role: 'status' });
     let photo = null, drag = null, pageWidth = false;
-    const zoom = h('button.btn.quiet.small.dup-zoom', { type: 'button', hidden: true,
+    const zoom = h('button.btn.quiet.small.dup-zoom', { type: 'button', hidden: true, disabled: true,
       title: '也可以点图片放大，放大后可拖动或滚动', onclick: () => toggleZoom() });
     function zoomLabel(expanded) {
       zoom.setAttribute('aria-pressed', String(expanded));
@@ -427,12 +427,13 @@
         onclick: e => { if (!drag?.moved) toggleZoom(e); drag = null; } });
       stage.replaceChildren(photo);
       zoomLabel(false);
-      zoom.hidden = false;
+      zoom.disabled = zoom.hidden = false;
     }
     const body = h('div.dup-view', h('div.dup-view-top', heading, h('div.dup-view-nav', prev, position, next), evidence),
-      h('div.dup-view-grid', stage, side), h('div.dup-view-bottom', status, zoom));
+      h('div.dup-view-grid', stage, side), h('div.dup-view-bottom', status));
     const modal = PX.modal({ title: '本机预览', body, wide: true,
-      actions: [{ spacer: true, node: h('span.small.muted.dup-view-safe', PX.icon('shield'), '仅在本机 · 不发送给 AI') },
+      actions: [{ spacer: true, node: h('div.dup-view-tools',
+        h('span.small.muted.dup-view-safe', PX.icon('shield'), '仅在本机 · 不发送给 AI'), zoom) },
         ...(locate ? [{ label: '定位这组', value: 'locate' }] : []),
         { label: '关闭', kind: 'primary' }],
       onClose: value => {
@@ -479,7 +480,7 @@
         evidence.replaceChildren(proof(g));
         evidence.group = g;
       }
-      zoom.hidden = true;
+      zoom.disabled = zoom.hidden = true;
       photo = drag = null;
       stage.classList.remove('magnified');
       stage.replaceChildren();

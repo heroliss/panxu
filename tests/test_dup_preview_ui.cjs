@@ -257,7 +257,9 @@ module.exports = (async () => {
   assert.ok(calls.at(-1).detail);
   await done();
   assert.equal(stage().children[0].tag, 'img');
-  const zoomButton = () => modal.body.children[2].children[1];
+  // Zoom remains reachable in the fixed footer when the evidence or the copies scroll.
+  const zoomButton = () => modal.actions.find(action => action.spacer).node.children[1];
+  assert.equal(zoomButton().disabled, false);
   const photo = stage().children[0];
   Object.assign(photo, { naturalWidth: 1200, naturalHeight: 800, style: {} });
   Object.assign(stage(), { clientWidth: 600, clientHeight: 450 });
@@ -273,6 +275,7 @@ module.exports = (async () => {
   assert.equal(calls.length, beforeZoom, 'zoom never reopens the file');
   arrow();
   assert.equal(zoomButton().hidden, true);
+  assert.equal(zoomButton().disabled, true);
   assert.equal(stage().scrollLeft, 0);
   assert.ok(!stage().classList.contains('magnified'));
   await tick(80);
