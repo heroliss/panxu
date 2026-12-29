@@ -1,55 +1,49 @@
-"""Draw assets/panxu.ico: a cobalt rounded square with three white bars, longest first (盘序: disk space, in order).
+"""Render the shared PanXu mark and its optically adjusted small variant.
 
-Each size is drawn on its own (at 8x, then reduced) so the bars stay crisp at 16 px. Needs Pillow, only for
-this tool: python -m pip install pillow; python tools/make_icon.py
+Developer tool only: python -m pip install resvg-py==0.6.0
+Run python tools/make_icon.py [--check]. Normal builds use the committed ICO.
 """
-import io
-import os
+from __future__ import annotations
+
+import argparse
 import struct
+from pathlib import Path
 
-from PIL import Image, ImageDraw
-
-COBALT = (43, 79, 216, 255)  # --cobalt in web/app.css
-WHITE = (255, 255, 255, 255)
-SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
-OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets', 'panxu.ico')
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'assets' / 'panxu.ico'
+SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
-def draw(size: int) -> Image.Image:
-    k = 8
-    s = size * k
-    img = Image.new('RGBA', (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((0, 0, s - 1, s - 1), radius=round(s * 0.22), fill=COBALT)
-    left = s * 0.22
-    full = s * 0.56
-    bar = s * 0.12
-    gap = s * 0.085
-    top = (s - (3 * bar + 2 * gap)) / 2
-    for i, share in enumerate((1.0, 0.72, 0.44)):
-        y = top + i * (bar + gap)
-        d.rounded_rectangle((left, y, left + full * share, y + bar), radius=bar / 2, fill=WHITE)
-    return img.resize((size, size), Image.LANCZOS)
+def render() -> bytes:
+    import resvg_py
 
-
-def main() -> None:
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    images = []
+    detailed = (ROOT / 'web' / 'mark.svg').read_text(encoding='utf-8')
+    small = (ROOT / 'assets' / 'panxu-small.svg').read_text(encoding='utf-8')
+    directory = bytearray(struct.pack('<HHH', 0, 1, len(SIZES)))
+    data = bytearray()
+    offset = 6 + 16 * len(SIZES)
     for size in SIZES:
-        buf = io.BytesIO()
-        draw(size).save(buf, 'PNG')
-        images.append((size, buf.getvalue()))
-    # ICO with PNG entries (Windows Vista and later), one entry per size.
-    header = struct.pack('<HHH', 0, 1, len(images))
-    offset = 6 + 16 * len(images)
-    entries, data = b'', b''
-    for size, png in images:
-        dim = 0 if size >= 256 else size
-        entries += struct.pack('<BBBBHHII', dim, dim, 0, 0, 1, 32, len(png), offset + len(data))
-        data += png
-    with open(OUT, 'wb') as fh:
-        fh.write(header + entries + data)
-    print('wrote', OUT, len(images), 'sizes')
+        png = resvg_py.svg_to_bytes(svg_string=small if size <= 24 else detailed,
+                                    width=size, height=size, skip_system_fonts=True)
+        if struct.unpack_from('>II', png, 16) != (size, size):
+            raise ValueError(f'Unexpected dimensions for {size}px frame')
+        dim = size if size < 256 else 0
+        directory.extend(struct.pack('<BBBBHHII', dim, dim, 0, 0, 1, 32, len(png), offset + len(data)))
+        data.extend(png)
+    return bytes(directory + data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='fail if the committed icon is out of date')
+    args = parser.parse_args()
+    payload = render()
+    if args.check:
+        if OUT.read_bytes() != payload:
+            raise SystemExit('Stale icon. Run python tools/make_icon.py')
+    else:
+        OUT.write_bytes(payload)
+    print(f'{OUT.name}: {len(SIZES)} sizes, {len(payload)} bytes')
 
 
 if __name__ == '__main__':

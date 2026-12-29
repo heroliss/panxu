@@ -41,6 +41,8 @@ def build(directory: str | None = None, extra_scripts: list[str] | None = None, 
             source = fh.read()
         return preview_script(source) if name == 'dup-preview.js' else source
 
+    if '<!-- build:mark -->' in html:
+        html = html.replace('<!-- build:mark -->', read('mark.svg'))
     html = _LINK.sub(lambda m: '<style>\n' + _CLOSE_STYLE.sub(r'<\\/\1', read(m.group(1))) + '\n</style>', html)
     # '</script' inside inlined code would end the tag early (HTML closes <script> case-insensitively)
     html = _SCRIPT.sub(lambda m: '<script>\n' + _CLOSE_SCRIPT.sub(r'<\\/\1', read(m.group(1))) + '\n</script>', html)

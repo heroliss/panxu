@@ -50,7 +50,7 @@
 
   // --- icons (static, trusted markup) ---
   const P = {
-    mark: '<rect width="24" height="24" rx="6" fill="#315be0" stroke="none"/><path d="M5.5 6.6h13m-13 5.4H16M5.5 17.4H12" stroke="white" stroke-width="2.6"/>',
+    mark: '<use href="#px-mark" width="24" height="24" stroke="none"/>',
     // Type art for unopened files. Static paths only, never the contents of a file.
     coverApp: '<rect x="1.5" y="3" width="21" height="18" rx="3.5" fill="currentColor" stroke="none"/><path fill="#fff" opacity=".22" stroke="none" d="M2 8h20v10a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18Z"/><path stroke="white" stroke-width="1.4" d="M4.4 5.6h.1m2.3 0h.1m2.3 0h.1"/><path fill="white" stroke="none" d="M6 11h5v6H6zm7 0h5v2h-5zm0 4h4v2h-4z"/>',
     coverZip: '<path fill="currentColor" stroke="none" d="M2 6a2 2 0 0 1 2-2h5l2.3 2H20a2 2 0 0 1 2 2v10.5a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18.5Z"/><path fill="white" opacity=".16" stroke="none" d="M2 9h20v9a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"/><path stroke="white" stroke-width="1.4" d="M14 7h1.4m.1 2h1.4M14 11h1.4m.1 2h1.4m-2.5 2h2.4l.5 3h-3.4Z"/>',

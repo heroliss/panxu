@@ -80,9 +80,13 @@ web/dev/mock.js   浏览器预览用的假后端，不会打包
 installer/PanXu.nsi    当前用户安装、升级和卸载
 docs/QuickStart.html   无脚本的离线使用指南
 tools/            开发、检查和打包工具
-assets/panxu.ico  程序图标（打包时嵌进 exe）
+web/mark.svg      应用栏和启动页内联的主图标，也是 Windows 大图标的原稿
+assets/panxu-small.svg  16、20、24 像素专用小图标
+assets/panxu.ico  十档 Windows 图标，程序、托盘、安装器、卸载器和安装侧栏共用
 tests/            单元测试（只用临时目录里的夹具）
 ```
+
+改动图标原稿时，在开发环境安装 `resvg-py==0.6.0`，运行 `python tools/make_icon.py` 并提交更新后的 ICO。`python tools/make_icon.py --check` 会逐字节核对十档输出。普通打包和程序运行都不需要渲染工具。安装侧栏直接读取 ICO 的 256 像素图层。
 
 ## 测试和检查
 

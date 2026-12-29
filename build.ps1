@@ -80,7 +80,7 @@ $bundle = Join-Path $build 'frozen'
 # Stage the UI without development-only files (web\dev holds the browser mock).
 $webStage = Join-Path $build 'web'
 New-Item -ItemType Directory -Path $webStage -Force | Out-Null
-Get-ChildItem -LiteralPath (Join-Path $root 'web') -File | Where-Object { $_.Extension -in '.html', '.css', '.js' } |
+Get-ChildItem -LiteralPath (Join-Path $root 'web') -File | Where-Object { $_.Extension -in '.html', '.css', '.js' -or $_.Name -eq 'mark.svg' } |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $webStage }
 
 $parts = @(($version -split '[^0-9]+' | Where-Object { $_ }) + @('0', '0', '0', '0'))
