@@ -580,7 +580,8 @@
       badge?.focus({ preventScroll: true });
       badge?.closest('.dup-group')?.scrollIntoView({ block: 'center' });
     }
-    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, previewMode(), locate);
+    const headlineFor = (g) => (q && g.files.find(f => PX.matchesFilePath(f, q))) || g.files[0];
+    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, previewMode(), locate, headlineFor);
     const visible = new Set();
     const limit = (g) => dup.expanded.get(g.id) || PX.duplicatePreviewSize;
     const complete = displayed.filter((g) => g.files.length <= limit(g));
@@ -595,7 +596,7 @@
     if (gallery() && displayed.length) {
       list.classList.add('dup-gallery');
       displayed.forEach((g, i) => {
-        const name = fileName(PX.dupPreviews.describe(g).file.path);
+        const name = fileName(headlineFor(g).path);
         const picked = g.files.filter(f => !f.blocked && dup.selected.has(f.path)).length;
         const badge = previewBadge(g);
         const kind = PX.duplicateKind(g);
@@ -639,7 +640,7 @@
       const loose = g.files.filter((f) => !PX.manualFile(f));
       const allPicked = chosen.length === g.files.length;
       const lastLoose = loose.length && loose.every((f) => dup.selected.has(f.path));
-      const headline = q ? g.files.find((f) => PX.matchesFilePath(f, q)) : g.files[0];
+      const headline = headlineFor(g);
       const grp = h('div.dup-group', { dataset: { group: g.id } }, h('div.dup-head', previewBadge(g), h('div.dup-caption',
         h('b', { title: fileName(headline.path) }, fileName(headline.path)),
         h('span.small.muted', `${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`),

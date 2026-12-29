@@ -51,7 +51,7 @@ module.exports = (async () => {
       attrs = {};
     }
     return {
-      tag, attrs, children, isConnected: true,
+      tag, attrs, children, isConnected: true, hidden: !!attrs.hidden,
       classList: { add: c => classes.add(c), contains: c => classes.has(c), remove: c => classes.delete(c) },
       appendChild(item) { this.children.push(item); return item; },
       setAttribute(name, v) { this.attrs[name] = v; },
@@ -63,6 +63,7 @@ module.exports = (async () => {
   const PX = {
     fmt: { count: String, bytes: String, date: String }, icon: String, h,
     displayPath: String, copyPathButton: String, revealButton: String,
+    referenceGaps: refs => refs.issues?.join('、'), refKind: (refs, i) => refs.kinds[i],
     modal(options) {
       return modal = { ...options, box: h('div'), close: options.onClose };
     },
@@ -106,6 +107,14 @@ module.exports = (async () => {
   assert.match(JSON.stringify(view.proof(big)), /仅首尾相同不会/);
   assert.ok(!JSON.stringify(view.proof({ ...big, content_id: small.content_id })).includes(small.content_id));
   assert.ok(!JSON.stringify(view.proof({ ...small, content_id: '<invalid>' })).includes('<invalid>'));
+  const [, , explain, explanation] = smallProof.children;
+  assert.equal(explanation.hidden, true);
+  explain.attrs.onclick();
+  assert.equal(explain.attrs['aria-expanded'], 'true');
+  assert.equal(explanation.hidden, false);
+  explain.attrs.onclick();
+  assert.equal(explain.attrs['aria-expanded'], 'false');
+  assert.equal(explanation.hidden, true);
   smallProof.children[1].children[2].attrs.onclick();
   assert.deepEqual(copied, [small.content_id]);
   assert.equal(calls.length, 0, 'evidence uses the existing scan and never reopens files');
@@ -210,9 +219,13 @@ module.exports = (async () => {
 
   const mixed = [group(7000, 'png', 13 * MB), group(7001, 'md'), group(7002, 'zip'), ...rows.slice(0, 47)];
   mixed[0].content_id = 'f'.repeat(40);
+  // A search can match the last copy while a different file is the source of the pixels.
+  const matched = { path: 'D:\\Assets\\cover.png', refs: { count: 3, complete: false,
+    found: ['Scenes\\Main.unity', 'src\\style.css'], kinds: ['unity', 'path'], issues: ['large'] } };
+  mixed[0].files.push(...Array.from({ length: 18 }, (_, i) => ({ path: 'D:\\copies\\' + i + '.png' })), matched);
   mixed[1].content_id = '8'.repeat(40);
   let located;
-  const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }));
+  const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }, g => g.files.at(-1)));
   io.see(true, badges[1], badges[2]);
   await tick(95);
   assert.equal(calls.at(-1).group_id, 7001);
@@ -228,6 +241,18 @@ module.exports = (async () => {
   const stage = () => modal.body.children[1].children[0];
   const evidence = () => JSON.stringify(modal.body.children[0].children[2].children);
   assert.ok(evidence().includes(mixed[0].content_id));
+  const heading = JSON.stringify(modal.body.children[0].children[0]);
+  assert.match(heading, /cover\.png.*预览取自 7000\.png/);
+  const side = modal.body.children[1].children[1];
+  assert.match(JSON.stringify(side), /当前文件.*3 个文件含引用线索.*unity.*Main\.unity.*style\.css.*仅列出 2 个来源.*large.*预览来源/);
+  assert.equal(side.children.length, 13, 'first 10 copies and the show more button');
+  while (side.children.at(-1).tag === 'button.btn.small') {
+    const button = side.children.pop();
+    button.attrs.onclick({ currentTarget: { remove() {} } });
+  }
+  assert.deepEqual(side.children.slice(2).map(row => row.children[0].children[2]).sort(),
+    mixed[0].files.map(f => f.path).sort());
+  assert.equal(calls.at(-1).index, 0, 'source stays bound to the original group index');
   assert.equal(calls.at(-1).group_id, 7000);
   assert.ok(calls.at(-1).detail);
   await done();

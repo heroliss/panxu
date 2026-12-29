@@ -363,10 +363,10 @@
       const files = [2 * n, 2 * n + 1].map((index) => {
         const root = `D:\\示例工程\\工作区-${index + 1}`;
         const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large'], ['oversized'], ['project_config'], ['too_large'], ['encoding']][index] || ['budget'];
-        return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
+        return { path: root + '\\assets\\' + (index === 3 ? '同图异名.png' : 'cover.png'), place: 'project', place_root: root, mtime: now - day * 60,
           ref_key: 'demo-workspace-' + index,
-          refs: { found: index === 2 ? ['Scenes\\Main.unity'] : [], count: index === 2 ? 1 : 0,
-            kinds: index === 2 ? ['unity'] : [], searched: 12, complete: false, issues, inventory: 'sample',
+          refs: { found: index === 2 ? ['Scenes\\Main.unity', 'src\\' + 'very-long-file-name-'.repeat(4) + '.css'] : [],
+            count: index === 2 ? 2 : 0, kinds: index === 2 ? ['unity', 'path'] : [], searched: 12, complete: false, issues, inventory: 'sample',
             exclusions: index === 0 ? ['excluded_path'] : index === 2 ? ['dot_path', 'managed_path'] : [] } };
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });

@@ -260,16 +260,16 @@
   }
   const automatic = (mode, format) => mode === 'rich' || (mode === 'images' && format === 'image');
 
-  function page(scan, groups, mode, locate) {
+  function page(scan, groups, mode, locate, headlineFor = g => g.files[0]) {
     if (scan !== currentScan) reset(true);
     currentScan = scan;
     return function badge(g) {
       const info = describe(g);
       const note = info.protected ? '受保护，仅显示信息' : info.tooLarge ? '超过 ' + info.limit + ' MiB，仅显示信息' : '';
-      const label = [info.action, nameOf(info.file.path), note].filter(Boolean).join(' · ');
+      const label = [info.action, nameOf(headlineFor(g).path), note].filter(Boolean).join(' · ');
       const title = label + ' · 仅在本机显示';
       const button = h('button.dup-badge.' + info.kind, { type: 'button', title,
-        'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, mode, locate) });
+        'aria-label': label, 'aria-haspopup': 'dialog', onclick: () => viewer(scan, groups, g, mode, locate, headlineFor) });
       fileTile(button, info);
       if (scan && g.content_id && info.readable && automatic(mode, info.format) && window.IntersectionObserver) {
         button.classList.add('auto-preview');
@@ -310,16 +310,35 @@
       h('b', PX.icon('check'), summary), h('span', `每份 ${fmt.count(size)} 字节`));
     const bytes = small ? '这组文件较小，初次计算就覆盖了整个文件。'
       : '先按大小和文件首尾筛选，再比较完整文件的指纹。仅首尾相同不会列为重复。';
-    const detail = h('details.dup-proof-more', h('summary', '如何判重'),
-      h('div', bytes + ' 文件名、位置和日期可以不同。这里显示扫描时的结果，文件版本未变时可复用本机指纹。'
-        + '移到回收站前会重新读取整组文件，包括保留的副本。'));
+    const detail = h('div.dup-proof-note', { hidden: true },
+      bytes + ' 文件名、位置和日期可以不同。这里显示扫描时的结果，文件版本未变时可复用本机指纹。'
+        + '移到回收站前会重新读取整组文件，包括保留的副本。');
+    const toggle = h('button.btn.small.quiet.dup-proof-more', { type: 'button', 'aria-expanded': 'false',
+      onclick() {
+        detail.hidden = !detail.hidden;
+        toggle.setAttribute('aria-expanded', String(!detail.hidden));
+      } }, PX.icon('chev'), '如何判重');
     return h('section.dup-proof', { 'aria-label': '扫描时的判重依据' }, line,
       h('div.dup-proof-digest', h('span', 'BLAKE2b-' + bits), h('code', { dir: 'ltr' }, digest),
         h('button.btn.small.quiet', { type: 'button', title: '复制完整的十六进制指纹',
-          onclick: () => PX.copyText(digest, '已复制完整内容指纹') }, PX.icon('copy'), '复制指纹')), detail);
+          onclick: () => PX.copyText(digest, '已复制完整内容指纹') }, PX.icon('copy'), '复制指纹')), toggle, detail);
   }
 
-  function viewer(scan, groups, first, mode, locate) {
+  function sourceNotes(refs) {
+    if (!refs) return null;
+    const gap = !refs.complete && PX.referenceGaps(refs);
+    if (!refs.count && !gap) return null;
+    const sources = (refs.found || []).slice(0, 5);
+    return h('div.dup-copy-ref.small',
+      refs.count && sources.length ? h('details', { open: sources.length === 1 },
+        h('summary', `${fmt.count(refs.count)} 个文件含引用线索`),
+        sources.map((path, i) => h('div.dup-ref-path', h('b', PX.refKind(refs, i)), h('bdi', path))),
+        refs.count > sources.length ? h('span.muted', `仅列出 ${sources.length} 个来源`) : null)
+        : refs.count ? h('span', '已发现引用线索，建议保留。') : null,
+      gap ? h('div.muted', gap + '，请先保留。') : null);
+  }
+
+  function viewer(scan, groups, first, mode, locate, headlineFor) {
     const enabled = mode === 'images' || mode === 'rich';
     let at = groups.indexOf(first), seq = 0, closed = false;
     let direction = 1, detailTimer = 0, warmTimer = 0;
@@ -444,15 +463,16 @@
       cancelPending();
       const serial = ++seq;
       const g = groups[at], info = describe(g);
-      const name = nameOf(info.file.path);
+      const name = nameOf(info.file.path), headline = headlineFor(g), title = nameOf(headline.path);
       const active = () => !closed && currentScan === scan && seq === serial && stage.isConnected;
       prev.disabled = at === 0;
       next.disabled = at === groups.length - 1;
       if (document.activeElement === prev && prev.disabled) next.focus();
       else if (document.activeElement === next && next.disabled) prev.focus();
       position.textContent = `${fmt.count(at + 1)} / ${fmt.count(groups.length)} 组`;
-      heading.replaceChildren(h('b', { title: name }, name), h('span.small.muted',
-        `${info.label} · ${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`));
+      const source = info.readable && name !== title ? ' · 预览取自 ' + name : '';
+      heading.replaceChildren(h('b', { title }, title), h('span.small.muted', { title: source ? name : '' },
+        `${info.label} · ${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}${source}`));
       if (document.activeElement === zoom || stage.contains(document.activeElement) || side.contains(document.activeElement)
           || evidence.contains(document.activeElement)) modal.box.focus({ preventScroll: true });
       if (evidence.group !== g) {
@@ -465,19 +485,25 @@
       stage.replaceChildren();
       stage.scrollLeft = stage.scrollTop = 0;
       side.replaceChildren(h('b', '副本位置'), h('p.small.muted', '同一内容可能有不同用途，请先核对位置。'));
-      side.scrollTop = 0;
-      let offset = 0;
+      side.scrollTop = side.scrollLeft = 0;
+      // Keep both the matched copy and the real preview source in view, even in a group of thousands.
+      const front = headline === info.file ? [headline] : [headline, info.file];
+      let offset = 0, cursor = 0;
       function paths() {
         const count = Math.min(offset + 10, g.files.length);
         for (; offset < count; offset++) {
-          const file = g.files[offset];
+          let file = front[offset];
+          if (!file) {
+            while (front.includes(g.files[cursor])) cursor++;
+            file = g.files[cursor++];
+          }
           const refs = PX.dupReferences?.latest?.(file) || file.refs;
           side.appendChild(h('div.dup-view-copy',
-            h('div.dup-copy-head', h('span.small', offset === info.index && info.readable ? '预览来源' : '副本 ' + (offset + 1)),
+            h('div.dup-copy-head', h('span.small', file === info.file && info.readable ? '预览来源'
+              : file === headline && source ? '当前文件' : '副本 ' + (offset + 1)),
               h('span.grow'), PX.copyPathButton(file.path), PX.revealButton(file.path)),
             h('div.dup-copy-path', PX.displayPath(file.path).split(/([\\/])/).map((part, i) => i % 2 ? [part, h('wbr')] : part)), h('span.small.muted', '修改于 ' + fmt.date(file.mtime)),
-            refs?.count ? h('div.small.dup-copy-ref', { title: PX.refSources(refs) },
-              PX.icon('folder'), h('span', PX.refKind(refs), ' · ', refs.found[0], refs.count > 1 ? ` 等 ${fmt.count(refs.count)} 处` : '')) : null));
+            sourceNotes(refs)));
         }
         if (offset < g.files.length) side.appendChild(h('button.btn.small', { type: 'button',
           onclick: e => { e.currentTarget.remove(); paths(); } }, '再看 ' + Math.min(10, g.files.length - offset) + ' 份'));

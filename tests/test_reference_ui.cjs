@@ -16,6 +16,7 @@ const files = ['A', 'B'].map(key => ({
 const result = { groups: [{ files }], stats: { scan_id: 'scan', reference_locations: 2, reference_completed: 0 } };
 const read = el => el.flat().map(n => n.textContent).join('');
 let modal, refreshes = 0;
+assert.match(PX.copyFacts({ refs: { count: 2 } }).map(read).join(''), /2 个文件含引用线索/);
 const buttons = name => modal.body.flat().filter(n => n.tag === 'button' && read(n) === name);
 const press = name => {
   const matches = buttons(name);

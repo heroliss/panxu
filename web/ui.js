@@ -1454,7 +1454,8 @@
     const refs = f.refs;
     if (refs && refs.count) {
       out.push(h('span.tag.warn', { title: PX.refSources(refs) },
-        `${PX.refKind(refs)} · ${refs.found[0]}${refs.count > 1 ? ` 等 ${refs.count} 个文件` : ''}`));
+        refs.found?.length ? `${PX.refKind(refs)} · ${refs.found[0]}${refs.count > 1 ? ` 等 ${refs.count} 个文件` : ''}`
+          : `${PX.fmt.count(refs.count)} 个文件含引用线索`));
     } else if (PX.onlyProtected(refs)) {
       out.push(h('span.small.muted', PX.protectedHint(refs)));
     } else if (refs && refs.complete) {
