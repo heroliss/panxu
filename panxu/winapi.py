@@ -139,6 +139,8 @@ if IS_WINDOWS:
     _kernel32.GetVolumeInformationW.restype = wintypes.BOOL
     _kernel32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
     _kernel32.GetVolumePathNameW.restype = wintypes.BOOL
+    _kernel32.GetVolumeNameForVolumeMountPointW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    _kernel32.GetVolumeNameForVolumeMountPointW.restype = wintypes.BOOL
     _kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
     _kernel32.GetDriveTypeW.restype = wintypes.UINT
     _kernel32.GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
@@ -503,6 +505,17 @@ def disk_usage(root: str):
     if _sim is not None:
         return _sim.disk_usage(root)
     return shutil.disk_usage(root)
+
+
+def volume_id(root: str) -> str | None:
+    """Transient identity for two local free-space readings. Never persist the GUID."""
+    if _sim is not None:
+        return next((drive for drive in _sim.drive_roots if os.path.normcase(drive) == os.path.normcase(root)), None)
+    if IS_WINDOWS:
+        name = ctypes.create_unicode_buffer(64)
+        if _kernel32.GetVolumeNameForVolumeMountPointW(root, name, len(name)):
+            return name.value.casefold()
+    return None
 
 
 def volume_label(root: str) -> str:

@@ -171,6 +171,7 @@
         PX.icon('chev', 'row-chev')));
       if (isOpen) {
         const d = list.appendChild(h('div.hist-detail'));
+        if (e.details?.space_change) d.appendChild(PX.spaceChange(e.details.space_change, e.details.mode));
         const listed = new Set(e.details?.unconfirmed || []);
         if (pendingCount(e)) {
           d.appendChild(PX.notice(PX.binCaution, 'warn'));

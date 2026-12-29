@@ -177,12 +177,21 @@
   ].map(([name, display_name, description, st, start, publisher, kind]) => ({ name, display_name, description, status: st,
     status_label: st === 'running' ? '正在运行' : '已停止', start_type: start, start_label: { auto: '自动', manual: '手动', disabled: '禁用', delayed: '自动（延迟启动）' }[start],
     binpath: 'C:\\Program Files\\' + name + '\\service.exe', exe: 'C:\\Program Files\\' + name + '\\service.exe', publisher, kind, editable: kind === 'third_party', needs_admin: true }));
+  function measured(delta, estimate) {
+    const missing = location.hash.includes('partialreading');
+    const extra = delta ? 84 * MB : 0;
+    const c = Math.round(delta) + extra;
+    return { estimate: estimate == null ? null : Math.round(estimate), delta: missing ? null : c - extra, drives: [
+      { drive: 'C:', before: 48 * GB, after: 48 * GB + c, delta: c },
+      { drive: 'D:', before: 72 * GB, after: missing ? null : 72 * GB - extra, delta: missing ? null : -extra },
+    ] };
+  }
   const history = [
     // PanXu was closed (or killed) half way through this one
     { id: 'h0', time: now - 600, kind: 'delete', title: '永久删除 2400 项', freed: 1.6 * GB, items: ['C:\\Users\\demo\\Downloads\\旧素材\\clip_0001.mp4',
       'C:\\Users\\demo\\Downloads\\旧素材\\clip_0002.mp4'], item_count: 2400, failures: [], failure_count: 0, details: { pending: true },
     state: 'interrupted', done_count: 1370 },
-    { id: 'h1', time: now - 3600, kind: 'junk', title: '垃圾清理', freed: 3.2 * GB, items: [{ name: '用户临时文件', freed: 2.1 * GB, files: 4211, failed: 37, skipped: '' }, { name: 'Google Chrome', freed: 1.1 * GB, files: 9120, failed: 0, skipped: '' }], item_count: 2, failures: [], failure_count: 37 },
+    { id: 'h1', time: now - 3600, kind: 'junk', title: '垃圾清理', freed: 3.2 * GB, details: { space_change: measured(3.1 * GB, 3.5 * GB) }, items: [{ name: '用户临时文件', freed: 2.1 * GB, files: 4211, failed: 37, skipped: '' }, { name: 'Google Chrome', freed: 1.1 * GB, files: 9120, failed: 0, skipped: '' }], item_count: 2, failures: [], failure_count: 37 },
     { id: 'h2', time: now - 7200, kind: 'startup', title: '禁用开机启动：Adobe Updater Startup Utility', freed: 0, items: [{ name: 'Adobe Updater', command: 'UpdaterStartupUtility.exe' }], item_count: 1, failures: [], failure_count: 0, revert: { action: 'startup' } },
     { id: 'h3', time: now - 86400, kind: 'recycle', title: '移到回收站 3 项', freed: 9.4 * GB, items: ['C:\\Users\\demo\\Downloads\\ubuntu-24.04-desktop-amd64.iso', 'C:\\Users\\demo\\Downloads\\VSCodeUserSetup-x64.exe'], item_count: 3, failures: [], failure_count: 0 },
     { id: 'h4', time: now - 90000, kind: 'ai', title: 'AI 分析 14 个目录', freed: 0, items: [], item_count: 0, failures: [], failure_count: 0, details: { usage: { requests: 2, input_tokens: 5120, output_tokens: 1430 } } },
@@ -365,6 +374,7 @@
         const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large'], ['oversized'], ['project_config'], ['too_large'], ['encoding']][index] || ['budget'];
         return { path: root + '\\assets\\' + (index === 3 ? '同图异名.png' : 'cover.png'), place: 'project', place_root: root, mtime: now - day * 60,
           ref_key: 'demo-workspace-' + index,
+          ref_boundary: index === 8 ? 'outside_scope' : index === 9 ? 'other_account' : undefined,
           refs: { found: index === 2 ? ['Scenes\\Main.unity', 'src\\' + 'very-long-file-name-'.repeat(4) + '.css'] : [],
             count: index === 2 ? 2 : 0, kinds: index === 2 ? ['unity', 'path'] : [], searched: 12, complete: false, issues, inventory: 'sample',
             exclusions: index === 0 ? ['excluded_path'] : index === 2 ? ['dot_path', 'managed_path'] : [] } };
@@ -716,7 +726,9 @@
         items['dir:unity'] = { status: 'held', note: unity.in_use, freed: null };
         skipped.push({ path: unity.paths[0], title: unity.title, left: 1, by: ['Unity Hub'], reason: '「Unity Hub」正在使用，已整个跳过' });
       }
-      return { deleted: { count: 9000, bytes: del }, recycled: { count: recN, bytes: rec }, disabled: dis, services: svc, failures, skipped, items, summary: plan.summary };
+      return { space_change: del ? measured(del * .98, del) : null, outside_review: del ? 3 : 0,
+        recycle_space: recN ? measured(0) : null,
+        deleted: { count: 9000, bytes: del }, recycled: { count: recN, bytes: rec }, disabled: dis, services: svc, failures, skipped, items, summary: plan.summary };
     }, (f) => ({ stage: 'junk', detail: '用户临时文件', freed: f * 4 * GB })),
     insights_roots: () => personalRoots,
     insights_scan: ({ roots }) => job(6, () => { insights = personalResult(roots); return insights; },
@@ -819,12 +831,27 @@
       locations: ['C:\\Users\\demo\\AppData\\Local\\Temp'], needs_admin: admin, running: id === 'edge' ? ['msedge.exe'] : [], error: '', available: size === null || size > 0 })),
     junk_scan: () => job(4, handlers.junk_rows(),
       (f) => ({ index: Math.round(f * rules.length), total: rules.length, current: rules[Math.min(rules.length - 1, Math.round(f * rules.length))][1] })),
-    junk_clean: ({ rule_ids }) => job(6, { freed: 3.9 * GB, rules: rule_ids.map((id) => ({ id, name: id, freed: 1 * GB, files: 1200, failed: 12, in_use: 12, skipped: '', failures: [],
-      recycle: id === 'recycle_bin' ? { estimate: 1.2 * GB, items: 18, remaining: [0, 0], free_delta: { C: GB }, measured: true } : null,
-      held: id === 'app_web_cache' ? [{ app: 'bilibili', by: ['哔哩哔哩'] }, { app: 'UnityHub', by: ['The Official Unity Hub'] }] : [] })) },
-      (f) => ({ index: Math.round(f * rule_ids.length), total: rule_ids.length, current: '用户临时文件', freed: f * 3.9 * GB })),
-    space_result: () => ({ root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, seconds: 74.2 }, scanned_at: 1 }),
-    space_scan: ({ root }) => job(6, { root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, seconds: 74.2 } },
+    junk_clean: ({ rule_ids }) => {
+      let estimate = 0, unknown = 0, freed = 0;
+      const rows = rule_ids.map((id, i) => {
+        const rule = rules.find(r => r[0] === id);
+        const size = rule?.[6];
+        if (size == null) unknown++; else estimate += size;
+        const bytes = Math.round((size || 0) * .97);
+        freed += bytes;
+        return { id, name: rule?.[1] || id, freed: bytes, files: 1200,
+          outside_review: id === 'user_temp' ? 3 : 0, failed: i === 1 ? 12 : 0, in_use: i === 1 ? 12 : 0, skipped: '', failures: [],
+          recycle: id === 'recycle_bin' ? { estimate: size, items: 18, remaining: [0, 0], free_delta: { C: bytes }, measured: true } : null,
+          held: id === 'app_web_cache' ? [{ app: 'bilibili', by: ['哔哩哔哩'] }, { app: 'UnityHub', by: ['The Official Unity Hub'] }] : [] };
+      });
+      const space_change = { ...measured(freed - Math.min(64 * MB, freed / 20), estimate), unknown };
+      return job(6, { freed, space_change, rules: rows }, (f) => {
+        const index = Math.min(rows.length - 1, Math.floor(f * rows.length));
+        return { index, total: rows.length, current: rows[index]?.name, freed: f * freed };
+      });
+    },
+    space_result: () => ({ root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 }, scanned_at: 1 }),
+    space_scan: ({ root }) => job(6, { root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } },
       (f) => ({ dirs: Math.round(f * 186204), files: Math.round(f * 1203344), bytes: f * tree.size, elapsed: f * 74 })),
     space_node: ({ node_id }) => {
       const n = nodes[node_id];
@@ -869,7 +896,8 @@
     // a folder named Temp is too large for the Recycle Bin here, and the user says yes to Windows' prompt
     delete_paths: ({ items, mode }) => job(12, () => {
       const permanent = mode === 'recycle' ? items.filter((p) => /\\Temp$/i.test(p)) : [];
-      return { done: items, freed: sampleTotal(items), failed: 0, failures: [], mode, permanent, permanent_bytes: sampleTotal(permanent) };
+      return { space_change: measured(sampleTotal(mode === 'recycle' ? permanent : items)),
+        done: items, freed: sampleTotal(items), failed: 0, failures: [], mode, permanent, permanent_bytes: sampleTotal(permanent) };
     }, (f) => ({ total: items.length, done: Math.floor(f * items.length), current: items[Math.min(items.length - 1, Math.floor(f * items.length))], freed: f * items.length * GB })),
     ai_results: () => Object.values(aiResults),
     ai_preview: () => ({ candidates: suggestions().map((s) => ({ id: s.node_id, path: s.path, size: s.size, shown_as: s.path.replace('C:\\Users\\demo\\AppData\\Local', '%LOCALAPPDATA%').replace('C:\\Users\\demo\\AppData\\Roaming', '%APPDATA%'), cached: s.source === 'cache' })), fresh: 4, requests_estimate: 1, remaining: { count: 23, size: 1.6 * GB } }),

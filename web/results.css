@@ -1,3 +1,42 @@
+/* A drive reading is independent of the file accounting above it. */
+.space-change {
+  container-type: inline-size;
+  min-width: 0;
+  padding: 1px 12px;
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-m);
+  background: color-mix(in srgb, var(--raise) 85%, var(--paper));
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.confirm-list + .space-change, .hist-detail .space-change { margin-block: 12px; }
+.space-change > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px;
+  min-height: 39px; padding: 7px 0; cursor: pointer; list-style: none; }
+.space-change > summary::-webkit-details-marker { display: none; }
+.space-change > summary > svg { width: 17px; height: 17px; color: var(--cobalt); }
+.space-change b { color: var(--ink); }
+.space-change .gained { color: var(--verdigris); }
+.measure-estimate { border-left: 1px solid var(--rule); padding-left: 10px; font-size: 12.5px; }
+.measure-toggle { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; color: var(--cobalt); }
+.measure-toggle svg { width: 15px; height: 15px; }
+.space-change[open] .measure-toggle svg { transform: rotate(90deg); }
+.space-change > summary:hover .measure-toggle { text-decoration: underline; }
+.measure-grid { padding: 4px 0; border-block: 1px solid var(--rule-2); }
+.measure-line { display: grid; grid-template-columns: 44px 1fr 1fr 1.25fr; gap: 4px 10px;
+  align-items: baseline; padding: 4px; text-align: right; word-break: normal; }
+.measure-line > :first-child { text-align: left; }
+.measure-head { font-size: 12px; }
+.space-change p { line-height: 1.7; margin-block: 8px; }
+@container (max-width: 460px) {
+  .measure-estimate { order: 1; flex: 1 0 100%; border: 0; padding-left: 26px; }
+  .measure-line { grid-template-columns: 30px 1fr 1fr 1.2fr; gap: 4px; padding-inline: 0; font-size: 12px; }
+}
+@container (max-width: 330px) {
+  .space-change > summary > svg { display: none; }
+  .measure-estimate { padding-left: 0; }
+  .measure-line { overflow-wrap: anywhere; }
+}
+
 /* Check-up results and duplicate evidence use the same visual scale. */
 .result-impact {
   container-type: inline-size;

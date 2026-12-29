@@ -278,7 +278,7 @@
     text(view.title, cleaning ? '正在清理' : '正在扫描');
     text(view.current, p.current || '准备中…');
     const step = p.total ? `第 ${Math.min((p.index || 0) + 1, p.total)} / ${p.total} 项` : '';
-    const meta = [step, cleaning ? '已释放 ' + fmt.bytes(p.freed || 0) : '', '用时 ' + fmt.clock(state.elapsed || 0)];
+    const meta = [step, cleaning && p.freed ? '已处理 ' + fmt.bytes(p.freed) : '', '用时 ' + fmt.clock(state.elapsed || 0)];
     text(view.meta, meta.filter(Boolean).join(' · '));
     const waiting = state.stopping ? '已请求停止，正在等待当前操作结束'
       : system ? PX.componentWait : '';
@@ -342,9 +342,10 @@
     const card = container.appendChild(h('section.result.junk-result.' + summary.tone, { role: 'status' },
       h('div.junk-result-head', PX.icon(summary.tone === 'good' ? 'check' : summary.tone === 'info' ? 'info' : 'warn'),
         h('b', summary.title),
-        onlyProblems ? null : h('span.junk-freed', '已释放 ', h('strong', fmt.bytes(result.freed))),
+        onlyProblems ? null : h('span.junk-freed', result.space_change ? '清理统计 ' : '已释放 ', h('strong', fmt.bytes(result.freed))),
         from ? h('span.small.muted.junk-sources', from) : null,
         h('button.btn.quiet.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录', PX.icon('chev')))));
+    if (result.space_change) card.appendChild(PX.spaceChange(result.space_change));
     for (const { row, issue } of issues) {
       const check = !PX.state.init.sandbox && row.id === 'component_store' && row.error
         && ['5', '0x80070005'].includes(row.error_code);

@@ -36,7 +36,7 @@
   const THRESHOLDS = [9, 8, 7, 6, 5].map((t) => [t, `≥ ${t} 分`]);
   const state = { status: 'idle', plan: null, planId: null, open: new Set(), progress: {}, report: null, jobId: null,
     withMine: false, picked: null, run: { started: Date.now(), stage: null, stageAt: Date.now(), shown: 0, left: null },
-    executing: 0, entering: null, savingOption: null, activeOptions: null, optionsOpen: new Set(),
+    executing: null, stopping: false, entering: null, savingOption: null, activeOptions: null, optionsOpen: new Set(),
     filter: 'all', confirming: false,
     sort: { key: 'score', dir: 'desc' } };
   let root = null;
@@ -237,14 +237,18 @@
     state.status = 'executing';
     state.report = null;
     state.progress = {};
-    state.executing = chosen.reduce((s, it) => s + (it.size || 0), 0);
+    state.executing = impact;
+    state.stopping = false;
     draw();
     try {
       state.report = await PX.api.run('plan_execute', { item_ids: chosen.map((it) => it.id) }, (p) => {
-        const before = state.progress;
         state.progress = p;
-        if (before.detail !== p.detail || before.stage !== p.stage || before.freed !== p.freed) draw(true);
-      }, (id) => { state.jobId = id; });
+        if (root && PX.isCurrent('home')) stepper(root);
+      }, (id) => {
+        state.jobId = id;
+        const stop = root?.querySelector('.stop-plan');
+        if (stop && PX.isCurrent('home')) stop.disabled = false;
+      });
       const fresh = await PX.api.call('plan');
       if (fresh) state.plan = fresh;
       for (const it of items()) if (it.status !== 'pending') PX.sel.set(it, false);
@@ -462,13 +466,30 @@
     const withAI = PX.checkupAIReady(init) && PX.checkupAIEnabled(ck);
     const title = running ? '正在体检' : executing ? '正在处理' : state.plan ? '体检结果' : '磁盘体检';
     const sub = running ? '可以切换页面查看其他工具，停止检查不会删除文件。'
-      : executing ? '只处理已确认的项目。请等待当前操作完成。'
+      : executing ? '停止后将跳过后续操作，已完成的更改不会自动撤销。'
       : state.plan ? [state.plan.created && fmt.datetime(state.plan.created), state.plan.ai?.used ? '含 AI 复核' : '本地检查',
         '结果与各工具页共用'].filter(Boolean).join(' · ')
       : '先查清空间用在哪里。体检不会删除文件或更改系统设置。';
     const actions = h('div.actions.checkup-start');
     if (running) actions.appendChild(h('button.btn', { type: 'button', disabled: !state.jobId, onclick: () => PX.api.cancel(state.jobId) }, '停止体检'));
-    else if (!executing) {
+    else if (executing) actions.appendChild(h('button.btn.stop-plan', { type: 'button', disabled: !state.jobId || state.stopping,
+      onclick: async (event) => {
+        const id = state.jobId;
+        if (!id || state.stopping) return;
+        state.stopping = true;
+        const button = event.currentTarget;
+        button.disabled = true;
+        button.textContent = '正在停止…';
+        stepper(c);
+        try { await PX.api.cancel(id); }
+        catch (err) {
+          if (state.jobId !== id) return;
+          state.stopping = false;
+          draw(true);
+          PX.fail(err);
+        }
+      } }, state.stopping ? '正在停止…' : '停止处理'));
+    else {
       if (withAI) actions.appendChild(h('button.btn.large', { type: 'button', disabled: !!state.savingOption, onclick: () => checkup(true),
         title: '这次不使用 AI 复核，保留已保存的设置。启动连接检测是独立设置。' }, PX.icon('lock'), '仅本地检查'));
       actions.appendChild(h('button.btn.large.primary', { type: 'button', disabled: !!state.savingOption, onclick: () => checkup(),
@@ -510,15 +531,7 @@
     const p = state.progress || {};
     const stages = p.stages || PX.state.init.checkup_stages || [];
     if (state.status === 'executing') {
-      const box = c.appendChild(h('section.working'));
-      // DISM reports no byte total. Earlier cache savings say nothing about its progress.
-      const system = p.stage === 'junk' && PX.componentMaintenance(p.detail);
-      const total = system ? 0 : state.executing || 0;
-      box.appendChild(h('div.line', h('span.big', fmt.bytes(p.freed || 0)),
-        h('span.muted', system ? '已释放 · 正在维护 Windows 组件' : total ? `正在清理，预计共 ${fmt.bytes(total)}` : '正在清理…')));
-      box.appendChild(PX.progressBar(total && p.freed ? Math.min(0.98, p.freed / total) : null, 'execute'));
-      box.appendChild(h('div.cur', p.detail || ''));
-      if (system) box.appendChild(h('div.junk-wait', PX.componentWait));
+      PX.showPlanProgress(c, p, state.executing, state.stopping);
       return;
     }
     const label = p.stage_label || stages[(p.step || 1) - 1]?.label || '准备检查';
@@ -585,7 +598,7 @@
     const r = state.report;
     if (!r) return;
     const figures = [];
-    if (r.deleted.bytes || r.bin_result) figures.push(['good', fmt.bytes(r.deleted.bytes), '已释放',
+    if (r.deleted.bytes || (r.bin_result && r.bin_result.measured)) figures.push(['good', fmt.bytes(r.deleted.bytes), r.space_change ? '清理统计' : '已释放',
       PX.recycleSummary(r.bin_result) || '直接删除的文件和缓存']);
     if (r.recycled.count) figures.push(['', fmt.bytes(r.recycled.bytes), '在回收站', `${r.recycled.count} 项，需要时可以还原；清空回收站后才真正释放`]);
     const nuked = r.permanent || {};
@@ -610,10 +623,14 @@
         h('button.btn.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录')),
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))
-        : !attention && !r.outside_review ? h('div.muted', '没有需要处理的内容') : null));
+        : !attention && !r.outside_review && !r.space_change ? h('div.muted', '没有需要处理的内容') : null));
+    if (r.space_change) card.appendChild(PX.spaceChange(r.space_change));
+    if (r.unmeasured) card.appendChild(PX.notice(`有 ${r.unmeasured} 项没有完整的磁盘读数，未计入释放量。`
+      + (r.bin_result && !r.deleted.bytes ? PX.recycleSummary(r.bin_result) : ''), 'info'));
+    if (r.recycle_space) card.appendChild(PX.spaceChange(r.recycle_space, 'recycle'));
     if (r.outside_review) {
       card.appendChild(h('div.rc-problems.rc-skipped', h('div.rc-skip-line', PX.icon('info'),
-        h('span', h('b', PX.retainedFiles(r.outside_review)), '。如需处理，请重新体检并确认。'))));
+        h('span', h('b', PX.retainedFiles(r.outside_review)), '。如要处理这些变动文件，请重新体检并确认。'))));
     }
     if (uncertain.count) {
       card.appendChild(h('div.rc-problems', h('div.dp-label', PX.binCaution),
@@ -633,7 +650,7 @@
         h('div.rc-skip-line', PX.icon('info'),
           h('span', h('b', `${skipped.length} 项正在被程序使用，已跳过`),
             users.length ? `（${users.slice(0, 4).join('、')}${users.length > 4 ? ' 等' : ''}）` : '',
-            whole ? '　正在使用的文件夹没有动，仍然勾着：关掉这些程序后再点「执行」即可，不用重新体检。' : '　其余照常清理了。'),
+            whole ? '。关闭占用程序后，可对仍勾选的文件夹再次点「核对并处理」。' : '。要处理被占用的文件，请关闭占用程序后重新扫描。'),
           h('button.btn.quiet.small', { type: 'button', 'aria-expanded': String(openList),
             onclick: () => { openList ? state.open.delete('skipped') : state.open.add('skipped'); draw(true); } },
           openList ? '收起' : `看是哪 ${skipped.length} 项`)),
@@ -650,6 +667,7 @@
     if (it.status === 'failed') return [it.result || '处理失败，请查看操作记录', 'bad'];
     if (it.status === 'done') {
       if (it.result?.includes('需重启 Windows')) return [it.result, 'warn'];
+      if (it.result?.includes('未测得完整')) return [it.result, 'info'];
       if (it.result && /^已在|^已处理/.test(it.result)) return [it.result, 'good'];  // handled on a tool page
       if (it.action === 'delete') return [`已清理，释放 ${size}`, 'good'];
       if (it.action === 'recycle') return [`已移到回收站（${size}），需要时可以还原`, 'good'];
@@ -934,7 +952,7 @@
     }
     // the last cleanup left it alone because a running program was using it: close that, then 「执行」 again
     if (it.in_use && it.status === 'pending') {
-      flags.appendChild(h('span.tag.warn', { title: '上次清理时它正在被使用，所以没有动。关掉这个程序后再点「执行」，不用重新体检。' },
+      flags.appendChild(h('span.tag.warn', { title: '上次因占用而跳过。关闭占用程序后可以再次核对并处理。' },
         PX.icon('lock'), '上次跳过：' + it.in_use));
     }
     if (it.ai && it.ai.verdict_label) flags.appendChild(PX.tag('AI：' + it.ai.verdict_label, it.ai.verdict === 'delete' ? 'good' : it.ai.verdict === 'keep' ? 'warn' : 'info', 'spark'));

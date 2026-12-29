@@ -206,9 +206,17 @@ assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释�
   assert.strictEqual(PX.junkIssue({ ...held, failed: 5 }).tone, 'bad');
   assert.match(PX.junkIssue({ held: [{ app: '应用' }, '浏览器'] }).text, /应用、浏览器/);
   assert.strictEqual(PX.junkIssue({ partial_reason: '部分文件保留' }).tone, 'warn');
+  const partialBin = PX.junkIssue({ recycle: {}, partial_reason: '回收站中仍有 1 项', unmeasured: true });
+  assert.strictEqual(partialBin.tone, 'warn');
+  assert.match(partialBin.text, /回收站中仍有 1 项.*未取得完整/);
   assert.match(PX.junkOutcome([{ ...sys, restart_required: true }]).title, /需重启 Windows/);
   assert.match(PX.completedImpact({ restart_required: true }), /需重启 Windows/);
 }
+assert.strictEqual(PX.changeText(0), '未变化');
+assert.strictEqual(PX.changeText(null), '未能完整测量');
+assert.strictEqual(PX.changeText(-2048), '减少 2 KB');
+assert.strictEqual(PX.changeText(4294967296), '增加 4.0 GB');
+assert.match(PX.junkOutcome([{ unmeasured: true }]).title, /未能测量/);
 const uncertainReceipt = PX.completedImpact({ unconfirmed: { count: 2, bytes: 300 } });
 assert.match(uncertainReceipt, /2 项还原状态待核实/);
 assert.doesNotMatch(uncertainReceipt, /直接释放|移入回收站/);

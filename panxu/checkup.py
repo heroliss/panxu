@@ -1662,8 +1662,12 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
     if rules:
         job.update(stage='junk', detail='清理垃圾文件')
         result = backend.junk.clean([i['rule'] for i in rules], cancel=job.cancel,
-                                    reviews={i['rule']: i.get('review') for i in rules},
+                                    reviews={i['rule']: i.get('review') for i in rules}, meter=backend.space_meter,
+                                    estimates={i['rule']: i.get('size') if i['rule'] != 'component_store' else None
+                                               for i in rules},
                                     progress=lambda i, n, name, freed: job.update(detail=name, freed=freed))
+        if result.get('space_change'):
+            report['space_change'] = result['space_change']
         backend._update_junk_rows_after_clean(result['rules'])
         rows = {r['id']: r for r in result['rules']}
         for item in rules:
@@ -1688,6 +1692,9 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                 if row.get('restart_required'):
                     report['restart_required'] = True
                 note = '清理完成，需重启 Windows' if row.get('restart_required') else '已清理'
+                if row.get('unmeasured'):
+                    report['unmeasured'] = report.get('unmeasured', 0) + 1
+                    note += '，未测得完整的空间变化'
                 done(item, 'partial' if partial else 'done', partial or note, freed=row['freed'])
                 if partial and row.get('recycle'):
                     report['failures'].append({'title': item['title'], 'reason': partial})
@@ -1730,7 +1737,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             files = item['dup_files']
             known = {paths.key(f['path']) for f in files}
             keepers = item.get('keeps') or ([item['keep']] if item['keep'] else [])
-            job.update(stage='recycle', detail='核对副本和保留文件的内容：' + item['title'])
+            job.update(stage='recycle', freed=0, detail='核对副本和保留文件的内容：' + item['title'])
             if ({paths.key(p) for p in [*item['paths'], *keepers]} != known
                     or not verify_group(files, item['dup_size'], item.get('content_id'), job.cancel)):
                 reason = '副本或保留文件已变化、缺失或无法读取，请重新体检'
@@ -1752,7 +1759,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
     reviews = {p: item.get('cache_review') for item, p in to_recycle
                if item.get('eligible') and item['kind'] == 'paths' and item['source'] in ('ai', 'heuristic')}
     if reviews:
-        job.update(stage='recycle', detail='重新核对已选缓存目录的范围和文件类型')
+        job.update(stage='recycle', freed=0, detail='重新核对已选缓存目录的范围和文件类型')
         changed = cache_changes(backend, reviews, job.cancel)
         for item, p in to_recycle:
             if p in changed:
@@ -1760,12 +1767,13 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                 report['failures'].append({'title': item['title'], 'path': p, 'reason': changed[p]})
         to_recycle = [(item, p) for item, p in to_recycle if p not in changed]
     if to_recycle:
-        job.update(stage='recycle', detail='移到回收站')
+        job.update(stage='recycle', freed=0, detail='移到回收站')
         unique, taken = [], set()
         for _, p in sorted(to_recycle, key=lambda ip: len(ip[1])):
             if not paths.within_any(p, taken):
                 unique.append(p)
                 taken.add(paths.key(p))
+        watch = backend.space_meter(unique) if backend.space_meter else None
         pending = backend.oplog.begin('recycle', f'清理方案：移到回收站 {len(unique)} 项', items=unique)
 
         def on_progress(s):
@@ -1783,6 +1791,8 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
         except fsops.Cancelled:
             backend.oplog.drop(pending)  # stopped while sizing, before anything moved
             raise
+        if watch and (recycled or stats.partial):
+            report['recycle_space'] = watch.finish()
         cancelled = job.cancel.is_set()
         gone = {paths.key(p) for p in recycled}
         nuked = stats.permanent
@@ -1842,7 +1852,9 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             backend.oplog.add('recycle', title, freed=stats.bytes, items=recycled + list(stats.partial),
                               failures=real_problems + stats.skipped(),
                               details={'source': 'plan', 'mode': 'recycle', 'cancelled': cancelled,
-                                       **stats.recycle_details(200)}, replaces=pending)
+                                       **stats.recycle_details(200),
+                                       **({'space_change': report['recycle_space']} if report.get('recycle_space') else {})},
+                              replaces=pending)
         else:
             backend.oplog.drop(pending)
         backend.forget_paths(recycled, stats.measured)
@@ -1858,6 +1870,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             break
         if item['kind'] != 'startup':
             continue
+        job.update(stage='startup', freed=0, detail=item['title'])
         try:
             backend.startup.set_enabled(item['startup_id'], False)
             report['disabled'].append(item['title'])
@@ -1882,7 +1895,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
     for item in services:
         if job.cancel.is_set():
             break
-        job.update(stage='services', detail=item['title'])
+        job.update(stage='services', freed=0, detail=item['title'])
         if current.get(item['service_name'], 'auto') not in ('auto', 'delayed'):
             # changed elsewhere since the check-up (to manual, or disabled on purpose): leave it as it is
             done(item, 'skipped', '启动方式在体检后已经改过，没有再改')

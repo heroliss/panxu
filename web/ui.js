@@ -178,10 +178,45 @@
     const values = Object.values(bin.free_delta || {});
     const delta = values.reduce((a, b) => a + b, 0);
     const measured = !values.length ? '未能测得可用空间变化'
-      : `${bin.measured ? '' : '部分磁盘'}可用空间${delta < 0 ? '减少' : '增加'} ${PX.fmt.bytes(Math.abs(delta))}`;
+      : `${bin.measured ? '' : '部分磁盘'}可用空间${PX.changeText(delta)}`;
     const status = !bin.remaining ? '未能复核' : bin.remaining[0] || bin.remaining[1]
       ? `仍有 ${PX.fmt.count(bin.remaining[1])} 项` : '已复核为空';
     return `${head}，${measured}，${status}。`;
+  };
+  PX.changeText = (delta) => !Number.isSafeInteger(delta) ? '未能完整测量' : !delta ? '未变化'
+    : (delta > 0 ? '增加 ' : '减少 ') + PX.fmt.bytes(Math.abs(delta));
+
+  // Accounted file bytes, the scan estimate and the drive readings have different meanings.
+  PX.spaceChange = (change, mode = 'junk') => {
+    if (!change || !Array.isArray(change.drives)) return null;
+    const recycled = mode === 'recycle';
+    const heading = recycled ? '移动期间的可用空间' : '清理期间的可用空间';
+    const size = (n) => Number.isSafeInteger(n) && n >= 0
+      ? h('span.num', { title: PX.fmt.count(n) + ' 字节' }, PX.fmt.bytes(n, n >= 1024 ** 2 ? 2 : 0))
+      : h('span.muted', '未测得');
+    const estimate = Number.isSafeInteger(change.estimate)
+      ? PX.directEstimate({ direct: change.estimate, unmeasured: change.unknown }) : '';
+    const rows = change.drives.filter(r => r && /^[A-Z]:$/.test(r.drive));
+    const parts = [recycled ? '移到回收站的文件仍占用空间。'
+      : '按文件统计时，压缩、硬链接和已保留的项目都会影响结果。',
+    change.system ? '系统工具处理的部分按执行期间可用空间的变化估算。' : '',
+    '磁盘读数也包含同期下载、同步和其他程序的写入。',
+    change.delta == null ? '部分读数缺失或磁盘已更换，未合计变化量。' : ''].join('');
+    return h('details.space-change',
+      h('summary', PX.icon('drive'), h('span', heading),
+        h('b.num' + (change.delta > 0 ? '.gained' : ''), PX.changeText(change.delta)),
+        estimate ? h('span.measure-estimate', '扫描预计 ' + estimate) : null,
+        h('span.measure-toggle', '明细', PX.icon('chev'))),
+      rows.length ? h('div.measure-grid', { role: 'table', 'aria-label': heading + '明细' },
+        h('div.measure-line.measure-head', { role: 'row' }, ['磁盘', '之前', '之后', '可用空间变化'].map(s =>
+          h('span', { role: 'columnheader' }, s))),
+        rows.map(row => h('div.measure-line', { role: 'row' },
+          h('b', { role: 'rowheader' }, row.drive),
+          h('span', { role: 'cell' }, size(row.before)), h('span', { role: 'cell' }, size(row.after)),
+          h('b.num' + (row.delta > 0 ? '.gained' : ''), { role: 'cell',
+            title: Number.isSafeInteger(row.delta) ? PX.fmt.count(row.delta) + ' 字节' : '' },
+          PX.changeText(row.delta))))) : null,
+      h('p.small.muted', parts));
   };
   // Duplicate groups match by content length; individual copies can occupy different amounts of disk space.
   PX.copySize = (file, groupSize) => (Number.isFinite(file.size) ? file.size : groupSize);
@@ -322,9 +357,10 @@
       const held = row.held.slice(0, 5).map(x => String(x.app || x).split('\\').pop()).join('、');
       notes.push(`${row.held.length} 个程序正在运行或无法确认占用，已保留缓存（${held}${row.held.length > 5 ? ' 等' : ''}）`);
     }
-    const warning = notes.length > 0 || !row.outside_review;
+    if (row.partial_reason && (row.recycle || (!notes.length && !row.outside_review))) notes.push(row.partial_reason);
+    const warning = notes.length > 0;
+    if (row.unmeasured) notes.push('未取得完整的磁盘读数，此项未计入释放量');
     if (row.outside_review) notes.push(PX.retainedFiles(row.outside_review) + '。如需处理，请重新扫描并确认');
-    if (row.partial_reason && !notes.length) notes.push(row.partial_reason);
     return notes.length ? { tone: errors ? 'bad' : warning ? 'warn' : 'info', text: notes.join('。') } : null;
   };
   PX.junkIssueLine = (row, issue, action) => h('div.junk-issue.' + issue.tone,
@@ -348,7 +384,8 @@
       tone = noSuccess ? 'bad' : 'warn';
     } else if (issues.length && issues.every(x => x.issue.tone === 'info')) {
       tone = 'info';
-      title = freed ? '清理完成，已保留变动文件' : '文件有变动，本次已保留';
+      title = issues.some(x => x.row.unmeasured) ? '清理结束，部分空间变化未能测量'
+        : freed ? '清理完成，已保留变动文件' : '文件有变动，本次已保留';
     } else if (issues.length) {
       tone = 'warn';
       title = none ? '本次未清理' : issues.every(x => x.row.restart_required)

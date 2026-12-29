@@ -626,44 +626,6 @@ def running_process_names() -> set[str]:
     return names
 
 
-def disk_free(env: dict) -> int:
-    try:
-        return winapi.disk_usage(native(env.get('SystemDrive', 'C:') + '\\')).free
-    except OSError:
-        return 0
-
-
-def free_by_drive(roots: list[str] | None = None) -> dict[str, int]:
-    """Free-byte snapshot; explicit roots keep before/after on the same drives.
-
-    Discovery and disk usage can both be injected in tests. In sandbox mode,
-    never enumerate the host's partitions. An unreadable drive is omitted;
-    callers must not replace missing measurements with logical file sizes.
-    """
-    if roots is None:
-        try:
-            sim = winapi.simulation()
-            if sim is not None:
-                roots = [d['root'] for d in sim.drives()]
-            else:
-                import psutil
-                roots = [p.mountpoint for p in psutil.disk_partitions(all=False)
-                         if p.fstype and 'cdrom' not in (p.opts or '')]
-        except Exception:  # noqa: BLE001 - an unavailable snapshot must never prevent cleanup
-            return {}
-    out, seen = {}, set()
-    for root in roots:
-        key = paths.key(root)
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            out[root] = winapi.disk_usage(root).free
-        except OSError:
-            continue
-    return out
-
-
 @dataclass
 class RuleScan:
     id: str
@@ -1042,8 +1004,17 @@ class JunkEngine:
         return result
 
     # -- cleaning ------------------------------------------------------------
-    def clean(self, rule_ids: list[str], cancel=None, progress=None, *, reviews=None) -> dict:
+    def clean(self, rule_ids: list[str], cancel=None, progress=None, *, reviews=None, estimates=None, meter=None) -> dict:
         rule_ids = list(dict.fromkeys(rule_ids))
+        scope = [RULES_BY_ID[k] for k in rule_ids if k in RULES_BY_ID and k in (reviews or {})]
+        system = any(r.mode != 'files' for r in scope)
+        watch = single = None
+        planned = [(estimates or {}).get(r.id) for r in scope]
+        if scope and meter and not (len(scope) == 1 and system):
+            targets = [root for r in scope for root in (reviews[r.id] or {}).get('roots', ())]
+            if any(r.mode in ('cleanmgr', 'command') for r in scope):
+                targets.append(self.env.get('SystemDrive', 'C:') + os.sep)
+            watch = meter(targets, all_drives=any(r.mode == 'recycle_bin' for r in scope))
         outcome = []
         total_freed = 0
         # on record before anything goes (see OperationLog.begin): a PanXu killed half way still left a trace
@@ -1088,8 +1059,10 @@ class JunkEngine:
                 else:
                     base = total_freed
                     try:
-                        self._clean_rule(rule, row, cancel, progress=lambda freed: step(index, rule.name, base + freed),
-                                         review=review)
+                        measured = self._clean_rule(rule, row, cancel, lambda freed: step(index, rule.name, base + freed),
+                                                    review, meter, (estimates or {}).get(rule_id))
+                        if measured and len(scope) == 1:
+                            single = measured
                     except fsops.Cancelled:
                         raise
                     except CleanupCommandError as exc:
@@ -1109,6 +1082,11 @@ class JunkEngine:
                     row['partial_reason'] = '。'.join(filter(None, (row.get('partial_reason'), note)))
                 total_freed += row['freed']
         finally:
+            readings = {}
+            if single:
+                readings['space_change'] = single
+            elif watch and any(not r['skipped'] and not r.get('error') for r in outcome):
+                readings['space_change'] = watch.finish(planned, system=system)
             # log even when cancelled: whatever was deleted must be on record
             if self.oplog is not None and outcome:
                 failures = [f for r in outcome for f in r['failures']]
@@ -1117,19 +1095,29 @@ class JunkEngine:
                                freed=sum(r['freed'] for r in outcome),
                                items=[{'id': r['id'], 'name': r['name'], 'freed': r['freed'], 'files': r['files'],
                                        'failed': r['failed'], 'skipped': r['skipped'], 'in_use': r.get('in_use', 0),
-                                       **{k: r[k] for k in ('error', 'error_code', 'advice', 'restart_required') if r.get(k)},
+                                       **{k: r[k] for k in ('error', 'error_code', 'advice', 'restart_required', 'unmeasured') if r.get(k)},
                                        'held': [h['app'] for h in r.get('held', [])],
                                        'partial_reason': r.get('partial_reason', ''), 'outside_review': r.get('outside_review', 0),
                                        **({'recycle': r['recycle']} if 'recycle' in r else {})} for r in outcome],
-                               failures=failures, details={'mode': 'permanent', 'cancelled': cancelled}, replaces=pending)
+                               failures=failures, details={'mode': 'permanent', 'cancelled': cancelled, **readings}, replaces=pending)
             elif self.oplog is not None:
                 self.oplog.drop(pending)
             with self._lock:
                 for rule_id in rule_ids:
                     self.last_scan.pop(rule_id, None)
-        return {'rules': outcome, 'freed': total_freed}
+        return {'rules': outcome, 'freed': total_freed, **readings}
 
-    def _clean_rule(self, rule: Rule, row: dict, cancel, progress, review=None):
+    def _clean_rule(self, rule: Rule, row: dict, cancel, progress, review, meter, estimate):
+        def system_result(watch):
+            # Use the same volume identities and readings for command totals and
+            # the details panel. A lost or swapped drive invalidates the total.
+            change = watch.finish([estimate], system=True) if watch else None
+            if not change or change['delta'] is None:
+                row['unmeasured'] = True
+            else:
+                row['freed'] = max(0, change['delta'])
+            return change
+
         if self._command_excluded(rule):
             row['skipped'] = '与排除目录重叠，未运行系统清理工具'
             return
@@ -1145,20 +1133,21 @@ class JunkEngine:
                 return
             if current == (0, 0):
                 return
-            before = free_by_drive()
+            watch = meter([], all_drives=True) if meter else None
+            fsops.check_cancel(cancel)
             if winapi.empty_recycle_bin(None):
-                after = free_by_drive(list(before))
+                change = system_result(watch)
                 remaining = winapi.recycle_bin_info(None)
-                changes = {root: after[root] - free for root, free in before.items() if root in after}
-                row['freed'] = max(0, sum(changes.values()))
+                changes = {r['drive']: r['delta'] for r in (change or {}).get('drives', []) if r['delta'] is not None}
                 row['recycle'] = {'estimate': current[0], 'items': current[1], 'remaining': remaining,
-                                  'free_delta': changes, 'measured': bool(before) and len(changes) == len(before)}
+                                  'free_delta': changes, 'measured': not row.get('unmeasured')}
                 if remaining is None:
                     row['partial_reason'] = '已执行清空，但无法确认结果，请重新扫描'
                 elif remaining != (0, 0):
                     row['partial_reason'] = f'回收站中仍有 {remaining[1]} 项，请重新扫描'
                 else:
                     row['files'] = current[1]
+                return change
             else:
                 row['error'] = '回收站未能清空'
             return
@@ -1170,13 +1159,13 @@ class JunkEngine:
                     row['rescan'] = True
                     return
                 fsops.check_cancel(cancel)
-            before = disk_free(self.env)
+            watch = meter([self.env.get('SystemDrive', 'C:') + os.sep]) if meter else None
+            fsops.check_cancel(cancel)
             if rule.mode == 'cleanmgr':
                 self._run_cleanmgr(rule)
             elif self._run_command(rule) == 3010:
                 row['restart_required'] = True
-            row['freed'] = max(0, disk_free(self.env) - before)
-            return
+            return system_result(watch)
         # The UI always supplies an explicit review. Internal direct callers
         # also take a fresh snapshot rather than using an unrestricted walk.
         if review is None:

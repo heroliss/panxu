@@ -118,10 +118,11 @@
       lines.appendChild(h('div.row', h('div', h('b', `永久删除 ${result.done.length} 项`)), h('span.num', fmt.bytes(result.freed))));
     }
     const body = h('div',
-      h('div.summary', (result.mode === 'recycle' ? '已处理 ' : '已释放 ') + fmt.bytes(result.freed)),
+      h('div.summary', (result.mode === 'recycle' ? '已处理 ' : result.space_change ? '删除文件占用 ' : '已释放 ') + fmt.bytes(result.freed)),
       uncertain.length ? PX.notice(PX.binCaution, 'warn') : null,
       nuked.length ? PX.notice(`${nuked.length} 项太大，回收站放不下，你在 Windows 的提示里选了直接删除：已经彻底删除，不能从回收站还原。`, 'warn') : null,
       lines,
+      PX.spaceChange(result.space_change, result.mode),
       skipped.length ? h('div', { style: { marginTop: '10px' } }, h('b', '正在被程序使用，已跳过：'),
         h('span.small.muted', ' 它们没有动；关掉相关程序后可以再处理'),
         h('div.confirm-list', skipped.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null,

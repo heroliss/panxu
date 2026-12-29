@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from helpers import TempDirTest
 from panxu import fsops, junk, sandbox, winapi
+from panxu.space_change import SpaceWatch
 
 
 class FileSizeTest(TempDirTest):
@@ -131,29 +132,33 @@ class RecycleBinSizeTest(TempDirTest):
         self.assertIn('标称', row['size_note'])
 
     def test_cleanup_counts_net_free_space_across_the_same_drives(self):
-        before = {'C:\\': 1000, 'D:\\': 2000}
-        after = {'C:\\': 1700, 'D:\\': 1800, 'E:\\': 999999}
-        with patch.object(junk, 'free_by_drive', side_effect=[before, after]) as snapshot, \
+        readings = [('a', 1000), ('b', 2000), ('a', 1700), ('b', 1800)]
+        with patch('panxu.space_change._local_letters', side_effect=[{'C:', 'D:'}]) as volumes, \
+                patch('panxu.space_change._reading', side_effect=readings) as read, \
                 patch.object(winapi, 'empty_recycle_bin', return_value=True) as empty, \
                 patch.object(winapi, 'recycle_bin_info', side_effect=[(64 * 1024 ** 3, 1), (0, 0)]) as shell:
-            result = self.engine().clean(['recycle_bin'], reviews={'recycle_bin': {'bin': [64 * 1024 ** 3, 1]}})
+            result = self.engine().clean(['recycle_bin'], meter=SpaceWatch, reviews={'recycle_bin': {'bin': [64 * 1024 ** 3, 1]}})
         self.assertEqual(result['freed'], 500)
         row = result['rules'][0]
         self.assertEqual(row['files'], 1)
-        self.assertEqual(row['recycle']['free_delta'], {'C:\\': 700, 'D:\\': -200})
-        self.assertEqual(snapshot.call_args_list[1].args, (list(before),))
+        self.assertEqual(row['recycle']['free_delta'], {'C:': 700, 'D:': -200})
+        self.assertEqual(result['space_change']['delta'], result['freed'])
+        volumes.assert_called_once()
+        self.assertEqual([call.args[0] for call in read.call_args_list], ['C:\\', 'D:\\'] * 2)
         empty.assert_called_once_with(None)
         self.assertEqual(shell.call_count, 2)
 
     def test_missing_snapshots_and_failed_empty_never_use_shell_estimate(self):
-        for snapshots, emptied in (([{}, {}], True), ([{'C:\\': 1000}, {}], True),
-                                    ([{'C:\\': 1000}], False),
-                                    ([{'C:\\': 1000}, {'C:\\': 900}], True)):
-            with self.subTest(snapshots=snapshots, emptied=emptied):
-                with patch.object(junk, 'free_by_drive', side_effect=snapshots), \
+        for readings, emptied in (([None], True), ([('volume', 1000), None], True),
+                                   ([('volume', 1000)], False),
+                                   ([('volume', 1000), ('volume', 900)], True),
+                                   ([('volume', 1000), ('new', 1 << 40)], True)):
+            with self.subTest(readings=readings, emptied=emptied):
+                with patch('panxu.space_change._local_letters', return_value={'C:'}), \
+                        patch('panxu.space_change._reading', side_effect=readings), \
                         patch.object(winapi, 'empty_recycle_bin', return_value=emptied), \
                         patch.object(winapi, 'recycle_bin_info', side_effect=[(64 * 1024 ** 3, 1), (0, 0)]) as shell:
-                    result = self.engine().clean(['recycle_bin'], reviews={'recycle_bin': {'bin': [64 * 1024 ** 3, 1]}})
+                    result = self.engine().clean(['recycle_bin'], meter=SpaceWatch, reviews={'recycle_bin': {'bin': [64 * 1024 ** 3, 1]}})
                 self.assertEqual(result['freed'], 0)
                 self.assertEqual(shell.call_count, 2 if emptied else 1)
 
@@ -171,10 +176,11 @@ class RecycleBinSizeTest(TempDirTest):
     def test_shell_success_without_confirmed_empty_is_partial(self):
         for remaining in (None, (30, 1)):
             with self.subTest(remaining=remaining), \
-                    patch.object(junk, 'free_by_drive', side_effect=[{'C:\\': 15}, {'C:\\': 24}]), \
+                    patch('panxu.space_change._local_letters', return_value={'C:'}), \
+                    patch('panxu.space_change._reading', side_effect=[('a', 15), ('a', 24)]), \
                     patch.object(winapi, 'recycle_bin_info', side_effect=[(80, 2), remaining]), \
                     patch.object(winapi, 'empty_recycle_bin', return_value=True):
-                row = self.engine().clean(['recycle_bin'], reviews={'recycle_bin': {'bin': [80, 2]}})['rules'][0]
+                row = self.engine().clean(['recycle_bin'], meter=SpaceWatch, reviews={'recycle_bin': {'bin': [80, 2]}})['rules'][0]
                 self.assertEqual(row['freed'], 9)
                 self.assertTrue(row['partial_reason'])
                 self.assertEqual(row['files'], 0)
@@ -183,26 +189,28 @@ class RecycleBinSizeTest(TempDirTest):
         with patch.object(winapi, 'recycle_bin_info', return_value=(100, 1)), \
                 patch.object(winapi, 'empty_recycle_bin') as empty:
             for reviews in (None, {}, {'recycle_bin': {}}):
-                row = self.engine().clean(['recycle_bin'], reviews=reviews)['rules'][0]
+                row = self.engine().clean(['recycle_bin'], meter=SpaceWatch, reviews=reviews)['rules'][0]
                 self.assertTrue(row['rescan'])
             empty.assert_not_called()
 
     def test_snapshot_uses_injected_sandbox_drives_and_usage(self):
         first = os.path.join(self.tmp, 'sim', 'C')
         second = os.path.join(self.tmp, 'sim', 'D')
-        sim = SimpleNamespace(drives=lambda: [{'root': first}, {'root': second}])
+        sim = SimpleNamespace(drive_roots=[first, second])
         with patch.object(winapi, 'simulation', return_value=sim), \
+                patch.object(winapi, 'volume_id', side_effect=lambda root: root), \
                 patch.object(winapi, 'disk_usage', side_effect=[SimpleNamespace(free=100), OSError('unreadable')]) as usage, \
                 patch('psutil.disk_partitions', side_effect=AssertionError('queried host drives')):
-            self.assertEqual(junk.free_by_drive(), {first: 100})
+            watch = SpaceWatch([], all_drives=True)
+            self.assertEqual(watch.drives, [('C:', first, (first, 100)), ('D:', second, None)])
         self.assertEqual([call.args[0] for call in usage.call_args_list], [first, second])
 
     def test_snapshot_explicit_roots_skip_discovery_and_duplicates(self):
-        root = os.path.join(self.tmp, 'drive')
-        with patch.object(winapi, 'simulation', side_effect=AssertionError('rediscovered drives')), \
-                patch.object(winapi, 'disk_usage', return_value=SimpleNamespace(free=123)) as usage:
-            self.assertEqual(junk.free_by_drive([root, root]), {root: 123})
-        usage.assert_called_once_with(root)
+        with patch('panxu.space_change._local_letters', side_effect=AssertionError('rediscovered drives')), \
+                patch('panxu.space_change._reading', return_value=('test', 123)) as usage:
+            change = SpaceWatch(['C:', 'c:']).finish()
+            self.assertEqual(change['delta'], 0)
+        self.assertEqual(usage.call_count, 2)
 
 
 @unittest.skipUnless(winapi.IS_WINDOWS, 'Win32 API behavior requires Windows')

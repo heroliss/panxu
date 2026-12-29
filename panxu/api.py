@@ -41,6 +41,7 @@ from .updater import LATEST_RELEASE_URL, UpdateChecker, UpdateError, safe_github
 from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
+from .space_change import SpaceWatch
 from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
 from .settings import PREVIEW_MODES, Settings
@@ -103,6 +104,8 @@ class Backend:
             sandbox_mod.activate(sandbox)
         self.env = env or paths.environment()
         self.admin = winapi.is_admin()
+        # Tests supplying an arbitrary environment must never query host disks.
+        self.space_meter = SpaceWatch if sandbox is not None or env is None else None
         self.settings = Settings(data_dir, session_secrets=sandbox is not None)
         self.oplog = OperationLog(os.path.join(data_dir, 'history.jsonl'))
         self.jobs = JobManager(synchronize=True)
@@ -1009,9 +1012,10 @@ class Backend:
         def run(job):
             def progress(i, total, name, freed):
                 job.update(index=i, total=total, current=name, freed=freed)
+            available = [r for r in self.junk_rows or [] if r.get('available') and not r.get('scope_blocked')]
             result = self.junk.clean([str(r) for r in rule_ids], cancel=job.cancel, progress=progress,
-                                     reviews={r['id']: r.get('review') for r in self.junk_rows or []
-                                              if r.get('available') and not r.get('scope_blocked')})
+                                     reviews={r['id']: r.get('review') for r in available}, meter=self.space_meter,
+                                     estimates={r['id']: r.get('size') for r in available})
             self._update_junk_rows_after_clean(result['rules'])
             if self.scan is not None and self.scan.complete:
                 self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
@@ -1025,6 +1029,8 @@ class Backend:
                         problem += f"（{row['error_code']}）"
                     partial = row.get('partial_reason')
                     note = '清理完成，需重启 Windows' if row.get('restart_required') else '已在「垃圾清理」清理'
+                    if row.get('unmeasured'):
+                        note += '，未测得完整的空间变化'
                     item.update(status='failed' if problem else 'partial' if partial else 'done',
                                 result=problem or partial or note, freed=row.get('freed', 0), selected=False)
             if self.plan:
@@ -1279,6 +1285,7 @@ class Backend:
                 stats.fail(path, reason)
             ready = [p for p in selected if p not in changed]
             total = len(ready)
+            watch = self.space_meter(ready) if ready and self.space_meter else None
             done = []
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
@@ -1310,6 +1317,7 @@ class Backend:
                             if not os.path.lexists(p):
                                 done.append(p)
             finally:
+                readings = {'space_change': watch.finish()} if watch and (done or stats.files or stats.partial) else {}
                 # always record what was actually removed, even when stopped midway
                 cancelled = job.cancel.is_set()
                 if done or stats.failed or stats.partial or stats.held:
@@ -1318,7 +1326,7 @@ class Backend:
                         title = stats.recycle_title(done) + ('（已停止）' if cancelled else '')
                     self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial),
                                    failures=stats.problems() + stats.skipped(),
-                                   details={'source': source, 'mode': mode, 'cancelled': cancelled,
+                                   details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
                                             **stats.recycle_details(200)},
                                    replaces=pending)
                 else:
@@ -1330,7 +1338,7 @@ class Backend:
             problems = stats.problems()
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
-                    'mode': mode, **stats.recycle_details()}
+                    'mode': mode, **stats.recycle_details(), **readings}
         return self.jobs.start('delete', run, group='modify')
 
     # ------------------------------------------------------------------ AI on space
