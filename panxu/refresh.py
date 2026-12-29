@@ -208,13 +208,7 @@ class RefreshStore:
             raise
         return target
 
-    def apply(self, pending, reopen, *, confirmation=None):
-        """Only the normal user's process, at a window boundary, can hand off a signed update."""
-        now = self.clock()
-        if (self.elevated() or self.root.name != self.installation.key or not pending or pending.stage != 'ready'
-                or pending.previous != self.current or pending.prepared > now or self.read() != pending
-                or not (pending.usable(self.current, now) or pending.confirmed(confirmation))):
-            return False
+    def _inspect(self, pending):
         count = self.installation.verify(self.current)
         if (self.installation.snapshot() != json.loads(read_small(self._receipt('ready'))).get('previous_files')
                 or any(os.path.lexists(self.installation.root.parent / f'PanXu-{side}-{pending.token}')
@@ -225,6 +219,29 @@ class RefreshStore:
         target = self._target(pending)
         if fsops.has_reparse_ancestor(str(target)):
             raise UpdateError(_CHANGED)
+        return count, target
+
+    @staticmethod
+    def _verify_target(target, package):
+        if (not downloads._marked(target)
+                or not downloads._content_matches(target, package['size'], package['sha256'])):
+            raise UpdateError(_CHANGED)
+
+    def check_restart(self, pending):
+        if self.root.name != self.installation.key or pending.stage != 'ready' or self.read() != pending:
+            raise UpdateError(_INVALID)
+        _, target = self._inspect(pending)
+        with self.hold(str(target)):
+            self._verify_target(target, pending.package)
+
+    def apply(self, pending, reopen, *, confirmation=None):
+        """Only the normal user's process, at a window boundary, can hand off a signed update."""
+        now = self.clock()
+        if (self.elevated() or self.root.name != self.installation.key or not pending or pending.stage != 'ready'
+                or pending.previous != self.current or pending.prepared > now or self.read() != pending
+                or not (pending.usable(self.current, now) or pending.confirmed(confirmation))):
+            return False
+        count, target = self._inspect(pending)
         params = ['/S', f'/PXUPDATE={self.current}', f'/PXCOUNT={count}', f'/PXPID={os.getpid()}',
                   f'/PXOPEN={int(reopen)}']
         params.append('/PXKIND=portable' if self.installation.portable else '/PXKIND=setup')
@@ -234,9 +251,7 @@ class RefreshStore:
             command += f' /PXPORTABLE="{self.installation.root}"'
         # Keep the Mark of the Web and let Windows decide whether to prompt. Never runas.
         with self.hold(str(target)):
-            if (not downloads._marked(target)
-                    or not downloads._content_matches(target, package['size'], package['sha256'])):
-                raise UpdateError(_CHANGED)
+            self._verify_target(target, pending.package)
             self._move(pending, 'applying')
             if not self.launch(str(target), command):
                 raise UpdateError('Windows 没有启动更新，已保留当前版本。可以手动重试')

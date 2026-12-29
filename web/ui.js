@@ -1294,7 +1294,7 @@
     };
   };
 
-  PX.modal = function ({ title, body, actions, wide, onClose, locked, initialFocus }) {
+  PX.modal = function ({ title, body, actions, wide, onClose, locked, initialFocus, canClose }) {
     const layer = document.getElementById('layer');
     const modalInert = (value) => {
       // Keep the native caption controls usable during a locked progress dialog.
@@ -1337,7 +1337,7 @@
     }
     function onKey(e) {
       if (back.inert || closed || e.isComposing || e.defaultPrevented) return;
-      if (e.key === 'Escape' && !locked && !pending) { e.preventDefault(); close(false); return; }
+      if (e.key === 'Escape' && !locked && !pending && (!canClose || canClose())) { e.preventDefault(); close(false); return; }
       if (e.key !== 'Tab') return;
       const stops = [...box.querySelectorAll('button,input,textarea,select,summary,a[href],[tabindex]')]
         .filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length && !el.closest('[inert]'));
@@ -1348,7 +1348,7 @@
       }
     }
     document.addEventListener('keydown', onKey);
-    back.addEventListener('mousedown', (e) => { if (e.target === back && !locked && !pending) close(false); });
+    back.addEventListener('mousedown', (e) => { if (e.target === back && !locked && !pending && (!canClose || canClose())) close(false); });
     for (const a of actions || []) {
       if (a.spacer) { foot.appendChild(h('div.grow', a.node || null)); continue; }
       const btn = h('button.btn' + (a.kind ? '.' + a.kind : ''), { type: 'button', disabled: !!a.disabled }, a.label);
@@ -1363,6 +1363,7 @@
         finally { pending = false; foot.removeAttribute('aria-busy'); }
       });
       foot.appendChild(btn);
+      a.ref?.(btn);
     }
     layer.appendChild(back);
     // Start on the safe action. Pressing Enter as a confirmation opens must not execute it.

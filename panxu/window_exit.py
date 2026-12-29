@@ -18,6 +18,18 @@ class WindowExit:
         self._pending = None
         self._stopping = False
 
+    def reserve_restart(self):
+        with self._lock:
+            if self._stopping or self._pending or not self.jobs.begin_exit():
+                raise UserError('请等当前任务结束后再重启盘序')
+            self._stopping = True
+
+    def release_restart(self, *, cancel=False):
+        with self._lock:
+            if cancel:
+                self.jobs.abort_exit()
+            self._stopping = False
+
     def closing(self):
         """The WinForms closing callback must return immediately and fail closed on errors."""
         try:

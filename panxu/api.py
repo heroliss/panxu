@@ -519,6 +519,37 @@ class Backend:
         except UpdateError as exc:
             raise UserError(str(exc)) from None
 
+    def m_update_prepare(self, version: str, metered: bool = False):
+        try:
+            return self.update_service.prepare_now(version, metered=metered)
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
+
+    def m_update_restart(self, version: str):
+        from .update_restart import offer
+        if self.sandbox is not None or not self._window or not self.update_service.store:
+            raise UserError('此运行位置不支持重启更新')
+        window = self._window()
+        if not window:
+            raise UserError('当前没有可重启的窗口')
+        with self.jobs.submission():
+            self.window_exit.reserve_restart()
+        accepted = False
+        try:
+            self.update_service.restart(version, offer)
+            self.window_exit.release_restart()
+            window.destroy()
+            accepted = True
+            return True
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
+        except OSError:
+            raise UserError('未能验证程序目录或启动更新，已保留当前版本') from None
+        finally:
+            if not accepted:
+                self.update_service.finish_restart(commit=False)
+                self.window_exit.release_restart(cancel=True)
+
     def m_open_update_url(self, kind: str = 'latest'):
         # External links lead to a release page. Only the verified download flow fetches a package.
         if kind not in ('latest', 'release'):

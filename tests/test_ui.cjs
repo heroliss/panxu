@@ -27,6 +27,7 @@ assert.strictEqual(PX.guide.find('', 'large')[0].page, 'large');
 assert.strictEqual(PX.guide.find('???不存在的主题').length, 0);
 assert.strictEqual(new Set(PX.guide.find('').map((t) => t.page)).size, 10);
 require('./test_activity_ui.cjs');
+const updateDone = require('./test_update_dialog.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 const advisorDone = require('./test_advisor_ui.cjs');
 const dupPreviewDone = require('./test_dup_preview_ui.cjs');
@@ -742,6 +743,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

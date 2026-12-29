@@ -9,6 +9,7 @@ function fixture({ auto = true, page = 'home', modal = false, status = 'unconfig
   const view = { page, modal };
   const banner = withBanner ? { hidden: true, dataset: {}, nodes: [], append(...n) { this.nodes.push(...n); } } : null;
   const PX = { h: (tag, a, ...c) => ({ tag, a, c }), clear: (el) => { el.nodes = []; return el; },
+    releaseDialog: { refresh() {}, open: (state) => prompts.push({ release: state }) },
     state: { init: { settings: { ai_check_on_start: auto } } },
     currentPage: () => view.page, modal: (options) => prompts.push(options), toast: (...a) => toasts.push(a),
     api: { call: async (method, args) => { calls.push([method, args]); return { ...state }; } } };
@@ -113,9 +114,7 @@ module.exports = (async () => {
   assert.match(upChip.textContent, /更新已就绪.*2\.7\.1/);
   assert.match(upChip.title, /完全退出/);
   b.PX.updater.openModal();
-  const buttons = b.prompts.at(-1).actions.map(x => x.label);
-  assert.ok(buttons.includes('跳过此版') && buttons.includes('更新设置'));
-  assert.ok(!buttons.includes('下载并校验'), 'do not start another transfer while an update is ready');
+  assert.strictEqual(b.prompts.at(-1).release, ready, 'pass the live version to the release dialog');
   await b.PX.updater.ignore('2.7.1');
   assert.strictEqual(b.calls.at(-1)[0], 'update_ignore');
   await b.PX.updater.resume('2.7.1');

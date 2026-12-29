@@ -141,6 +141,7 @@ def main(argv=None):
     parser.add_argument('--data-dir')
     parser.add_argument('--debug', action='store_true', help='enable WebView developer tools')
     parser.add_argument('--elevated', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--apply-update', help=argparse.SUPPRESS)
     parser.add_argument('--finish-update', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--resume', help=argparse.SUPPRESS)
     parser.add_argument('--user-env', help=argparse.SUPPRESS)
@@ -148,6 +149,19 @@ def main(argv=None):
                         help=r'演练环境: run against a simulated PC (default %%LOCALAPPDATA%%\PanXu\sandbox)')
     args = parser.parse_args(argv)
 
+    if args.apply_update is not None:
+        if (args.finish_update or args.sandbox is not None or args.data_dir or args.debug
+                or args.elevated or args.user_env or args.resume):
+            return 1
+        from .installation import Installation
+        from .refresh import RefreshStore
+        from .update_restart import accept
+        profile = default_data_dir()
+        install = Installation.detect(profile)
+        args.apply_update = accept(RefreshStore(profile, install, __version__) if install else None,
+                                   args.apply_update)
+        if not args.apply_update:
+            return 1
     if args.user_env:
         try:
             paths.set_env_override(json.loads(base64.b64decode(args.user_env).decode('utf-8')))
@@ -161,10 +175,10 @@ def main(argv=None):
     # One real window (including its UAC hand-off), plus one isolated practice window.
     # Check first: a second launch must not initialize another simulation on disk.
     instance = winapi.SingleInstance(SANDBOX_MUTEX) if demo else winapi.SingleInstance()
-    deadline = time.time() + (15 if args.elevated else 0)
+    deadline = time.time() + (15 if args.elevated or args.apply_update else 0)
     while not instance.acquire():
         if time.time() >= deadline:
-            if args.finish_update:
+            if args.finish_update or args.apply_update:
                 return 0
             if args.resume and not demo:
                 from . import handoff
@@ -207,8 +221,11 @@ def _run_window(args, data_dir, title):
         from .settings import Settings
         from .updater import reconfirm_cached
         if os.path.lexists(store.root.parent) and apply_ready(Settings(data_dir), store, reopen=True,
-                                                              confirm=reconfirm_cached):
+                                                              confirm=reconfirm_cached,
+                                                              ticket=getattr(args, 'apply_update', None)):
             return 0
+        if getattr(args, 'apply_update', None):
+            winapi.message_box('未能切换版本，将重新打开当前版本。请到「设置 → 关于」检查更新状态。', title)
 
     if auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
         return 0
@@ -270,6 +287,8 @@ def _run_window(args, data_dir, title):
             webview.start(storage_path=storage, **options)
     finally:
         stopped = backend.update_service.stop()
+    if backend.update_service.finish_restart(commit=stopped and not backend.jobs.running()):
+        return 0
     if (store and stopped and not backend.restart_ui and not backend.jobs.running()
             and not args.resume and not args.elevated):
         apply_ready(backend.settings, store, reopen=False, confirm=lambda _: backend.updater.signed_release())

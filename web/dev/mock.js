@@ -487,16 +487,21 @@
       message: '当前已是最新版本 v2.9.2' };
 
   const portableUpdate = !location.hash.includes('setup');
+  let preparingAt = 0;
   function demoUpdate() {
     const pref = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'];
     const mode = pref === 'default' ? (portableUpdate ? 'notify' : 'auto') : pref;
-    const phase = !mockUpdate.has_update || mockUpdate.ignored || mode !== 'auto' ? 'idle'
+    const elapsed = (Date.now() - preparingAt) / 1000;
+    const phase = preparingAt ? elapsed < 6 ? 'preparing' : 'ready'
+      : !mockUpdate.has_update || mockUpdate.ignored || mode !== 'auto' ? 'idle'
       : ['preparing', 'metered', 'blocked'].find(x => location.hash.includes(x)) || 'ready';
     const message = ({ preparing: '正在下载新版', metered: '当前网络按流量计费，已暂停下载',
       blocked: '程序目录中有新增、缺少或改动过的文件，已保留原目录。请核对后手动更新',
       ready: location.hash.includes('admin') ? '更新已校验。下次普通启动时切换版本' : '更新已校验。完全退出盘序后更新，下次打开即生效' })[phase] || '';
     return { ...mockUpdate, source: 'cloud', automatic: { mode, supported: !sandbox, portable: portableUpdate, phase, message,
-      version: mockUpdate.latest_version, next_check: now + 43200, received: 11754620, total: 20000000 } };
+      once: !!preparingAt, admin: location.hash.includes('admin'),
+      version: mockUpdate.latest_version, next_check: now + 43200,
+      received: preparingAt ? Math.min(20000000, Math.round(elapsed * 20000000 / 6)) : 11754620, total: 20000000 } };
   }
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
@@ -509,9 +514,15 @@
       return job(8, { ...file, simulated: true }, (p) => ({ stage: 'transfer', received: file.size * p, total: file.size }));
     },
     update_check: demoUpdate,
+    update_prepare: () => { preparingAt ||= Date.now(); return demoUpdate(); },
+    update_restart: () => {
+      preparingAt = 0;
+      mockUpdate = { ...mockUpdate, current_version: mockUpdate.latest_version, has_update: false, state: 'up_to_date' };
+      return { simulated: true };
+    },
     update_retry: demoUpdate,
     update_resume: () => { mockUpdate = { ...mockUpdate, ignored: false }; return demoUpdate(); },
-    update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return demoUpdate(); },
+    update_ignore: ({ version }) => { preparingAt = 0; mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return demoUpdate(); },
     open_update_url: ({ kind }) => ({ url: kind === 'release' ? mockUpdate.release_url : 'https://github.com/heroliss/panxu/releases/latest', simulated: true }),
     create_shortcut: ({ where, alternate }) => {
       const key = where + (alternate ? '-alt' : '');
