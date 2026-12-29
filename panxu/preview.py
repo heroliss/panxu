@@ -15,23 +15,31 @@ import time
 from . import fsops, winapi
 from .duplicates import EDGE
 from .jobs import UserError
-from .preview_formats import BIDI as _BIDI, OFFICE, archive as _archive, waveform
+from .preview_formats import (BIDI as _BIDI, LISTING, OFFICE, archive as _archive,
+                              directory_snapshot, first_gif_frame, largest_icon, waveform)
 
 MB = 1024 * 1024
-PREFETCH_LIMIT = 8 * MB
-SCRATCH_LIMIT = 24 * MB
-THUMB_LIMIT = 24 * MB
-DETAIL_LIMIT = 24 * MB
-IMAGE = {'jpg', 'jpeg', 'jpe', 'jfif', 'png', 'bmp', 'gif', 'webp', 'tif', 'tiff', 'avif', 'heic', 'heif'}
-TEXT = set('txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml yml toml ini html htm css js ts jsx tsx '
-           'py rs c cpp h hpp cs java go sql vue tex'.split())
+PREFETCH_LIMIT = 12 * MB
+SCRATCH_LIMIT = 16 * MB
+SOURCE_LIMIT = 64 * MB
+IMAGE = frozenset('jpg jpeg jpe jfif jif jfi png apng bmp gif webp tif tiff avif heic heif ico jxr wdp hdp'.split())
+TEXT = frozenset(('txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml yml toml ini html htm css js ts '
+                  'jsx tsx py rs c cpp h hpp cs java go sql vue tex ass ssa sub sbv ndjson jsonc geojson cfg '
+                  'conf properties gradle kotlin kt kts dart swift php rb lua r m mm cc cxx hxx cjs mjs less '
+                  'scss sass styl svelte astro graphql proto cmake makefile csproj fsproj sln xaml shader glsl '
+                  'hlsl vert frag diff patch rst adoc org typ sh zsh fish ps1 bat cmd').split())
+FORMATS = {**dict.fromkeys(IMAGE, 'image'), **dict.fromkeys(TEXT, 'text'), **dict.fromkeys(LISTING, 'listing'),
+           **dict.fromkeys(OFFICE, 'office'), 'wav': 'wave', 'pdf': 'pdf', 'svg': 'source'}
+# Long text and classic ZIP directories can use the scanner's validated full digest for a short read.
+LIMITS = {'text': 4096, 'listing': 4096, 'pdf': 32, 'source': 8}
 _UNAVAILABLE = '这份文件受保护、已排除或不在本地，未读取内容。'
 _CHANGED = '文件或查重结果已变化，请重新扫描后查看。'
 _UNSUPPORTED = '无法生成预览。文件可能损坏，或本机缺少对应的图像解码器。'
-_PRIVATE_NAME = re.compile(r'(?:^|[._ -])(?:passwords?|secrets?|credentials?|tokens?|id_rsa|私钥|密码)(?:[._ -]|$)', re.I)
+_PRIVATE_NAME = re.compile(r'(?:^|[._ -])(?:passwords?|passwd|secrets?|credentials?|tokens?|api[._ -]?keys?|private[._ -]?keys?|id_rsa|id_ed25519|cookies?|env|私钥|密码|密钥|凭据)(?:[._ -]|$)', re.I)
 # One native decoder at a time, even during rapid scrolling or a detail request.
 _SLOTS = threading.BoundedSemaphore(2)
 _DECODER = threading.Lock()
+_PDF = threading.Lock()
 _SCRATCH = None  # Reused only under _DECODER, cleared before releasing the lock.
 _DECODED_PIXELS = 0
 
@@ -87,6 +95,7 @@ class PreviewCache:
             # JPEG/PNG data URLs are ASCII. Reserve four bytes per Unicode character elsewhere.
             weight = 1024 + len(row.get('peaks', ())) * 40 + len(row.get('data', '')) + 4 * (len(row.get('text', '')) +
                      sum(len(e['name']) + 100 for e in row.get('entries', ())))
+            weight += len(row.get('thumb', {}).get('data', ''))
             if weight > self.limit:
                 return
             old = self.entries.pop(key, None)
@@ -97,7 +106,7 @@ class PreviewCache:
 
 
 def _raster(data, ext):
-    if ext in ('jpg', 'jpeg', 'jpe', 'jfif'):
+    if ext in ('jpg', 'jpeg', 'jpe', 'jfif', 'jif', 'jfi'):
         return data.startswith(b'\xff\xd8\xff')
     if ext in ('tif', 'tiff'):
         return data.startswith((b'II*\0', b'MM\0*'))
@@ -107,8 +116,12 @@ def _raster(data, ext):
     if ext == 'webp':
         return data.startswith(b'RIFF') and data[8:12] == b'WEBP'
     if ext == 'gif':
-        return data.startswith((b'GIF87a', b'GIF89a')) and len(data) <= 4 * MB
-    return ((ext == 'png' and data.startswith(b'\x89PNG\r\n\x1a\n') and data[12:16] == b'IHDR') or
+        return data.startswith((b'GIF87a', b'GIF89a')) and len(data) >= 14
+    if ext == 'ico':
+        return data.startswith(b'\0\0\1\0') and 0 < int.from_bytes(data[4:6], 'little') <= 64
+    if ext in ('jxr', 'hdp', 'wdp'):
+        return data.startswith(b'II\xbc\x01')
+    return ((ext in ('png', 'apng') and data.startswith(b'\x89PNG\r\n\x1a\n') and data[12:16] == b'IHDR') or
             (ext == 'bmp' and data.startswith(b'BM')))
 
 
@@ -126,10 +139,13 @@ def _windows_image(data: bytes, detail: bool) -> dict:
                                               TransformedBitmap)
 
     global _SCRATCH, _DECODED_PIXELS
-    if len(data) > SCRATCH_LIMIT:
+    if not 0 < len(data) <= SOURCE_LIMIT:
         raise UserError(_UNSUPPORTED)
     buf = _SCRATCH
-    if buf is None or len(buf) < len(data):
+    if len(data) > SCRATCH_LIMIT:
+        # Large inputs get one exact-size buffer. Do not retain a high-water allocation after scrolling.
+        buf = Array.CreateInstance(Byte, len(data))
+    elif buf is None or len(buf) < len(data):
         buf = Array.CreateInstance(Byte, min(SCRATCH_LIMIT, 1 << (len(data) - 1).bit_length()))
         _SCRATCH = buf
     stream = MemoryStream(buf, 0, len(data), False, False)
@@ -142,7 +158,8 @@ def _windows_image(data: bytes, detail: bool) -> dict:
         frame = decoder.Frames[0]
         w, h = int(frame.PixelWidth), int(frame.PixelHeight)
         jpeg = data[:2] == b'\xff\xd8'
-        max_pixels = 50_000_000 if jpeg else 16_000_000
+        # Native JPEG downscaling is cheap. Budget other formats by their decoded pixel depth too.
+        max_pixels = 100_000_000 if jpeg else min(36_000_000, (160 * MB * 8) // max(32, frame.Format.BitsPerPixel))
         if min(w, h) < 1 or max(w, h) > 32768 or w * h > max_pixels:
             raise UserError('图片像素过多，为控制内存占用，未生成预览。')
         # WIC can retain native surfaces even when managed allocations are small.
@@ -163,7 +180,7 @@ def _windows_image(data: bytes, detail: bool) -> dict:
         img.CacheOption = BitmapCacheOption.OnLoad
         img.CreateOptions = options
         img.StreamSource = stream
-        edge = 1200 if detail else 144
+        edge = 1440 if detail else 192
         if w >= h:
             img.DecodePixelWidth = min(w, edge)
         else:
@@ -186,16 +203,16 @@ def _windows_image(data: bytes, detail: bool) -> dict:
         encoder.Frames.Add(BitmapFrame.Create(img, None, None, None))
         encoder.Save(output)
         if output.Length > (2 * MB if detail else 128 * 1024):
-            if not detail:
-                raise UserError(_UNSUPPORTED)
             # High-entropy RGBA files can exceed the bridge budget. Keep transparency and reduce dimensions.
             output.SetLength(0)
-            factor = 600 / max(img.PixelWidth, img.PixelHeight)
+            output.Position = 0
+            fallback_edge = (700 if detail else 172) if img.Format.BitsPerPixel <= 32 else (480 if detail else 112)
+            factor = min(1, fallback_edge / max(img.PixelWidth, img.PixelHeight))
             small = TransformedBitmap(img, MatrixTransform(factor, 0, 0, factor, 0, 0))
             encoder = PngBitmapEncoder()
             encoder.Frames.Add(BitmapFrame.Create(small, None, None, None))
             encoder.Save(output)
-            if output.Length > 2 * MB:
+            if output.Length > (2 * MB if detail else 128 * 1024):
                 raise UserError(_UNSUPPORTED)
             as_jpeg = False
         mime = 'jpeg' if as_jpeg else 'png'
@@ -246,7 +263,7 @@ def _verify_snapshot(filename, previous, revision=None):
         raise UserError(_CHANGED) from None
 
 
-def _read(path, group, item, kind, cache, generation, detail):
+def _read(path, group, item, kind, cache, generation, detail, index):
     size = group['size']
     filename = fsops.long_path(path)
     before = _snapshot(filename)
@@ -261,9 +278,15 @@ def _read(path, group, item, kind, cache, generation, detail):
         key = (group['id'], group['content_id'], path, before.st_dev, before.st_ino, size, before.st_mtime_ns,
                revision, kind, detail and kind == 'image') if cache and revision else None
         cached = cache.lookup(generation, key) if key else None
+        indexed = (cached is None and kind in ('listing', 'text') and index is not None
+                   and index.confirms_full_read(opened, revision, group['content_id']))
         if cached is not None:
             chunk = None
-        elif kind == 'text':
+        elif indexed:
+            chunk = directory_snapshot(fh, size) if kind == 'listing' else fh.read(min(size, 16384))
+        elif size > SOURCE_LIMIT:
+            raise UserError('缺少本次文件版本的完整比对记录。请重新查重后再预览大文件。')
+        elif kind in ('text', 'source'):
             chunk = fh.read(min(size, 16384))
             digest.update(chunk)
             while tail := fh.read(min(256 * 1024, size - fh.tell() + 1)):
@@ -271,10 +294,12 @@ def _read(path, group, item, kind, cache, generation, detail):
                     raise UserError(_CHANGED)
                 digest.update(tail)
         else:
-            chunk = fh.read(size + 1)
+            chunk = fh.read(size)
             digest.update(chunk)
-        if (cached is None and (fh.tell() != size or digest.hexdigest() != group.get('content_id'))
-                or revision and revision != winapi.file_revision(fh, os.fstat(fh.fileno()))):
+        end = os.fstat(fh.fileno())
+        if (end.st_size != size or end.st_mtime_ns != before.st_mtime_ns or end.st_nlink != 1
+                or (cached is None and not indexed and (fh.tell() != size or digest.hexdigest() != group.get('content_id')))
+                or revision and revision != winapi.file_revision(fh, end)):
             raise UserError(_CHANGED)
     return chunk, cached, key, before, revision
 
@@ -296,8 +321,7 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
     path = item['path']
     name = ntpath.basename(path)
     ext = ntpath.splitext(name)[1][1:].lower()
-    kind = ('image' if ext in IMAGE else 'text' if ext in TEXT else 'archive' if ext in OFFICE or ext == 'zip'
-            else 'wave' if ext == 'wav' else None)
+    kind = FORMATS.get(ext)
     if not kind:
         raise UserError('此类型不自动读取内容。')
     if not detail or warm:
@@ -306,12 +330,11 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
             raise UserError('自动预览已关闭。')
         if mode != 'rich' and (mode != 'images' or kind != 'image'):
             raise UserError('此类型不自动读取内容。')
-    if warm and (not detail or group['size'] > PREFETCH_LIMIT):
+    if warm and (not detail or kind == 'pdf' or group['size'] > PREFETCH_LIMIT):
         raise UserError('不预取这份文件。')
-    if ext == 'gif' and group['size'] > 4 * MB:
-        raise UserError('GIF 超过 4 MiB，仅显示文件信息。')
-    if not 0 < group['size'] <= (DETAIL_LIMIT if detail else THUMB_LIMIT):
-        raise UserError('文件超过预览上限，可在资源管理器中查看。' if detail else '较大文件可点开核对详细信息。')
+    limit_mb = 32 if ext == 'gif' else LIMITS.get(kind, SOURCE_LIMIT // MB)
+    if not 0 < group['size'] <= limit_mb * MB:
+        raise UserError('文件超过预览上限，可点开核对详细信息。')
     if (item.get('account') or item.get('blocked') or path.startswith(('\\\\', '//')) or _PRIVATE_NAME.search(name)
             or not backend.local_preview_drive(path) or fsops.has_reparse_ancestor(path)):
         raise UserError(_UNAVAILABLE)
@@ -319,33 +342,51 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
         raise UserError(_UNAVAILABLE)
     if not _SLOTS.acquire(blocking=False):
         raise UserError('正在载入其他预览，请稍后点开查看。')
+    pdf_locked = False
     try:
         cache = getattr(backend, 'preview_cache', None)
         generation = cache.begin(scan_id) if cache else None
-        data, cached, key, before, revision = _read(path, group, item, kind, cache, generation, detail)
+        if kind == 'pdf':
+            # A click while the same cover is still loading should reuse its validated result.
+            pdf_locked = _PDF.acquire()
+        data, cached, key, before, revision = _read(path, group, item, kind, cache, generation, detail,
+                                                    getattr(backend, 'dup_index', None))
         if cached is not None:
             result_row = cached
-        elif kind == 'text':
+        elif kind in ('text', 'source'):
             result_row = _text(data, has_more=len(data) < group['size'])
-        elif kind == 'archive':
+            if kind == 'source':
+                if not re.search(r'<svg(?:\s|>)', result_row['text']):
+                    raise UserError('未能识别 SVG 源码。')
+                result_row['label'] = 'SVG 源码'
+        elif kind in ('listing', 'office'):
             result_row = _archive(data, ext)
+        elif kind == 'pdf':
+            from .pdf_preview import first_page
+            result_row = first_page(data)
         elif kind == 'wave':
             result_row = waveform(data)
         else:
             if not _raster(data, ext):
                 raise UserError(_UNSUPPORTED)
             with _DECODER:
+                if ext == 'gif':
+                    data = first_gif_frame(data)
+                elif ext == 'ico':
+                    data = largest_icon(data)
                 result_row = (decode or _windows_image)(data, detail)
         if (backend.dups is not result or result['stats'].get('scan_id') != scan_id
                 or index >= len(group['files']) or group['files'][index] is not item
                 or len(group['files']) < 2 or item.get('blocked') or item.get('account')
                 or backend.policy().reason(path) or fsops.has_reparse_ancestor(path)):
             raise UserError(_CHANGED)
-        _verify_snapshot(fsops.long_path(path), before, revision if cached is None else None)
+        _verify_snapshot(fsops.long_path(path), before, revision)
         if cache:
             cache.store(generation, key if cached is None else None, result_row)
         if warm:
             return {'prepared': bool(key)}
+        if kind == 'pdf':
+            return ({k: v for k, v in result_row.items() if k != 'thumb'} if detail else result_row['thumb'])
         if not detail and result_row['kind'] == 'text':
             return {**result_row, 'text': result_row['text'][:240]}
         if not detail and result_row['kind'] == 'zip':
@@ -356,4 +397,6 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
     except Exception:  # A parser or codec message can contain file contents or paths.
         raise UserError(_UNSUPPORTED if kind == 'image' else '暂时无法预览这份文件。') from None
     finally:
+        if pdf_locked:
+            _PDF.release()
         _SLOTS.release()

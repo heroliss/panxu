@@ -31,11 +31,14 @@ def _same_file(st, item, size):
 
 
 def _identifier(item, size, full):
+    return _identity_key(item[3], item[4], size, full)
+
+
+def _identity_key(identity, mtime_ns, size, full):
     # The same path can be reused by another file. No filename, path or source data in this key.
-    identity = item[3]
     if not identity or not all(identity):
         return None
-    raw = f'{identity[0]}:{identity[1]}:{size}:{item[4]}:{int(full)}'.encode('ascii')
+    raw = f'{identity[0]}:{identity[1]}:{size}:{mtime_ns}:{int(full)}'.encode('ascii')
     return hashlib.blake2b(raw, digest_size=20, person=b'PanXu-files-v1').digest()
 
 
@@ -221,6 +224,17 @@ class DuplicateIndex:
                 resume.pop('root_ids')
             return {'entries': len(self.rows), 'bytes': self.size, 'remember': self.remember,
                     'resume': resume, 'warning': self.warning, 'allow_disk': self.allow_disk}
+
+    def confirms_full_read(self, st, revision, content_id):
+        """Allow a bounded preview read only for the exact file previously hashed in full."""
+        if not revision or st.st_nlink != 1:
+            return False
+        key = _identity_key((st.st_dev, st.st_ino), st.st_mtime_ns, st.st_size, True)
+        with self.lock:
+            row = self.rows.get(key)
+            now = int(self.clock())
+            return bool(row and row[0] == revision and now - _TTL < row[1] <= now + 300
+                        and len(row[2]) == 20 and row[2].hex() == content_id)
 
     def matches(self, ticket, roots):
         """Check at the time of the confirmed restore, never probe saved locations on page load."""

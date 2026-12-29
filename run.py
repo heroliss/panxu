@@ -28,4 +28,7 @@ def start() -> int:
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--render-pdf-cover']:
+        from panxu.pdf_preview import worker
+        sys.exit(worker())
     sys.exit(start())
