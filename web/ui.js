@@ -478,6 +478,14 @@
     replaced: ['原文件已被替换', '路径相同，但文件标识变了。下次查找会重新核对。'],
     unreadable: ['未能读完', '无法确认内容相同，建议先保留。'],
   };
+  PX.spaceReadNote = (stats, admin) => {
+    if (!stats?.denied) return '';
+    const reasons = Object.entries(stats.read_issues || {}).filter(([code, n]) =>
+      ['denied', 'busy', 'missing', 'unreadable'].includes(code) && Number.isSafeInteger(n) && n > 0);
+    const detail = reasons.map(([code, n]) => ISSUE_CAUSE[code][0] + ' ' + PX.fmt.count(n) + ' 处').join('、');
+    return `${PX.fmt.count(stats.denied)} 个文件夹未能完整读取${detail ? '（' + detail + '）' : ''}。只统计已读到的内容。` +
+      (admin || !stats.read_issues?.denied ? '' : '如需核对权限受限的系统目录，可用管理员模式重新扫描。');
+  };
   PX.readIssues = (stats) => Object.entries(stats?.read_issue_counts || {}).flatMap(([key, n]) => {
     const [stage, code] = key.split(':');
     if (!Object.hasOwn(ISSUE_PHASE, stage) || !Object.hasOwn(ISSUE_CAUSE, code) || !Number.isInteger(n) || n < 1) return [];
@@ -512,6 +520,9 @@
       if (!row.largeFile && PX.canReviewLarge(f)) row.largeFile = f;
       for (const reason of f.refs.issues || []) row.issues.add(reason);
       for (const code of f.refs.exclusions || []) row.exclusions.add(code);
+    }
+    for (const row of locations.values()) {
+      if (row.files.every(f => f.ref_boundary)) row.boundary = row.files[0].ref_boundary;
     }
     return [...locations.values()].sort((a, b) => Number(!!b.file) - Number(!!a.file) || b.files.length - a.files.length);
   };
@@ -581,12 +592,13 @@
   };
   const REF_GAPS = { budget: '达到本轮读取上限', timeout: '达到时间上限', stopped: '提前停止',
     excluded: '跳过了排除或受保护的位置', unreadable: '有文件或目录无法读取', changed: '文件已变化',
+    denied: '系统拒绝访问', busy: '文件正被占用', missing: '位置或文件已不存在',
     offline: '跳过了云端占位或特殊文件', link: '位置经过链接', large: '有文件超过 2 MiB，未检查较大文本',
     oversized: '有 16 至 128 MiB 的文本可另查', too_large: '有文本超过 128 MiB',
     project_config: '可另查指定工程配置', unity_limit: '达到 Unity 标识检查上限', encoding: '有文本无法完整解码',
     location_limit: '达到单个位置的读取上限' };
   const boundaries = { private_config: '可能含凭据的配置', excluded_path: '排除范围', dot_path: '点号开头的文件或目录', managed_path: '工具或应用管理的位置',
-    protected_path: '系统或账户保护', practice: '演练目录', protected_copy: '受保护的副本' };
+    other_account: '其他账户', protected_path: '系统或账户保护', practice: '演练目录', protected_copy: '受保护的副本' };
   const boundaryCodes = (refs) => [...new Set(refs?.exclusions || [])].filter((key) => Object.hasOwn(boundaries, key));
   PX.refKind = (refs, index = 0) => ({ unity: 'Unity 资源标识', path: '工程相对路径' })[refs?.kinds?.[index]] || '同名引用';
   PX.refSources = refs => (refs?.found || []).map((file, i) => PX.refKind(refs, i) + ' · ' + file).join('\n');
@@ -605,6 +617,12 @@
     practice: '演练数据不参与正式检查，不必为了这些目录反复补查。',
     protected_copy: '部分副本受保护，本轮不会读取。请保留这些副本。',
     excluded_path: '位于排除范围内，重复补查仍会跳过。可在「设置 → 排除目录」查看自己的排除列表。',
+    other_account: '工程位于其他账户中，盘序不会跨账户补查。请保留相关副本。',
+    outside_scope: '工程根目录在这次选择的文件夹之外。如需核对，可选择完整工程目录重新查找。',
+    denied: 'Windows 拒绝访问。请保留副本，无需为查重修改目录权限。',
+    busy: '文件正被程序占用，保存工作并正常退出对应应用后再检查。',
+    missing: '可能已移动或清理。请核对工程位置，重新查找后再决定。',
+    unavailable: '暂时无法确认位置，请保留相关副本。',
     changed: '请先等下载、编译或同步结束，再重新查找该工程。',
     offline: '不自动下载云端文件。如需检查，请先在对应服务中确认文件已在本机可用。',
     link: '不会沿链接进入其他位置。请先确认链接实际指向哪里。',
@@ -616,13 +634,20 @@
     unity_limit: '工程中的资源标识较多。可缩小范围，或在 Unity 编辑器中核对资源引用。',
     large: '可单独补查 2 到 16 MiB 的文本。盘序会保留已经找到的线索。',
   })[code];
-  PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
-    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'project_config', 'changed', 'unreadable'].includes(code)));
-  PX.canReviewLarge = (f) => !!(f.ref_key && f.place_root && !f.blocked && !f.account && f.refs?.complete === false
+  PX.canReviewRefs = (f) => !!(f.ref_key && f.place_root && !f.ref_boundary && !f.blocked && !f.account && f.refs?.complete === false
+    && (f.refs.issues || []).some((code) => ['timeout', 'budget', 'location_limit', 'stopped', 'project_config', 'changed', 'unreadable', 'busy'].includes(code)));
+  PX.canReviewLarge = (f) => !!(f.ref_key && f.place_root && !f.ref_boundary && !f.blocked && !f.account && f.refs?.complete === false
     && f.refs.inventory && f.refs.issues?.some(k => k === 'large' || k === 'oversized') && !PX.canReviewRefs(f));
   const gapLabels = { ...boundaries, excluded: '受保护或已排除', large: '2 至 16 MiB', oversized: '16 至 128 MiB', too_large: '超过 128 MiB',
     encoding: '无法解码', unity_limit: '资源标识上限', link: '链接', offline: '云端或特殊文件',
+    outside_scope: '工程超出所选范围', denied: 'Windows 拒绝访问', missing: '位置已不存在', busy: '正在占用',
     unreadable: '读取失败', changed: '文件已变化', unavailable: '位置不可用', unknown: '其他限制' };
+  PX.boundaryLabel = code => Object.hasOwn(gapLabels, code) ? gapLabels[code] : gapLabels.unavailable;
+  PX.reviewBoundary = (row, unavailable) => {
+    if (!unavailable.has(row.key)) return row.boundary;
+    const code = unavailable.get?.(row.key);
+    return Object.hasOwn(gapLabels, code) ? code : 'unavailable';
+  };
   // Each root contributes to exactly one bar segment. Reason filters can overlap.
   PX.referenceReview = (rows, reports = new Map(), unavailable = new Set(), resumeKeys = []) => {
     const ready = [], resuming = [], skipped = [], larger = [], protectedRows = [], limited = [], attention = [];
@@ -631,7 +656,8 @@
     for (const r of rows) {
       const report = reports.get(r.key);
       if (report?.complete) { complete++; continue; }
-      const allowed = !unavailable.has(r.key) && (r.file || r.largeFile);
+      const boundary = PX.reviewBoundary(r, unavailable);
+      const allowed = !boundary && (r.file || r.largeFile);
       if (allowed && cursor.has(r.key) && !report?.finished) {
         resuming.push(r);
         continue;
@@ -647,10 +673,12 @@
         ? !report.finished || !report.extended_size && issues.includes('oversized')
         : report.finished && issues.some(k => k === 'large' || k === 'oversized') : r.largeFile);
       if (canQuery) larger.push(r);
-      else if (unavailable.has(r.key) || issues.some(k => ['changed', 'unreadable', 'encoding'].includes(k))) attention.push(r);
+      else if (boundary && Object.hasOwn(boundaries, boundary)) protectedRows.push(r);
+      else if (boundary && ['outside_scope', 'link', 'offline'].includes(boundary)) limited.push(r);
+      else if (boundary || issues.some(k => ['changed', 'unreadable', 'encoding', 'denied', 'missing', 'busy'].includes(k))) attention.push(r);
       else if (PX.onlyProtected({ issues })) protectedRows.push(r);
       else limited.push(r);
-      const codes = new Set(unavailable.has(r.key) ? ['unavailable'] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
+      const codes = new Set(boundary ? [boundary] : issues.filter((k) => Object.hasOwn(gapLabels, k)));
       if (codes.has('excluded')) {
         const reasons = report ? [...new Set(Object.values(report.copies).flatMap(boundaryCodes))] : boundaryCodes(r);
         if (reasons.length) {
@@ -698,7 +726,8 @@
     const title = ({
       paused: '已暂停补查', stalled: '最后一轮没有进展，已停止重试',
       time_limit: '已到本次时间上限', round_limit: `已到本次 ${count(r.slices)} 轮上限`,
-      unavailable: '所选位置已排除、受保护或无法进入',
+      unavailable: r.skipped?.length === 1 && r.skipped_reasons
+        ? PX.boundaryLabel(r.skipped_reasons[r.skipped[0]]) : '无法进入所选位置，请查看原因',
       finished: r.complete ? `本批 ${count(covered)} 个位置已查完限定范围` : '本批可读范围已查完，仍有跳过项',
     })[r.stop_reason] || '补查结束';
     const next = r.remaining ? `还有 ${count(r.remaining)} 个位置可继续`
@@ -1464,6 +1493,8 @@
       out.push(h('span.tag.warn', { title: PX.refSources(refs) },
         refs.found?.length ? `${PX.refKind(refs)} · ${refs.found[0]}${refs.count > 1 ? ` 等 ${refs.count} 个文件` : ''}`
           : `${PX.fmt.count(refs.count)} 个文件含引用线索`));
+    } else if (f.ref_boundary) {
+      out.push(h('span.small.muted', PX.boundaryLabel(f.ref_boundary) + '，请先保留'));
     } else if (PX.onlyProtected(refs)) {
       out.push(h('span.small.muted', PX.protectedHint(refs)));
     } else if (refs && refs.complete) {

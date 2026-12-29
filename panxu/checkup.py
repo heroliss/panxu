@@ -379,6 +379,20 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
     return skip
 
 
+def apply_copy_policy(file: dict, stats: dict, policy):
+    """Explain a location that cannot even be offered for supplemental review."""
+    file['blocked'] = policy.reason(file['path'])
+    file.pop('ref_boundary', None)
+    if not file.get('ref_key'):
+        return
+    if file.get('account'):
+        file['ref_boundary'] = 'other_account'
+    elif file['blocked']:
+        file['ref_boundary'] = 'excluded_path' if policy.is_excluded(file['path']) else 'protected_copy'
+    elif stats.get('roots') and not any(paths.is_within(file['place_root'], r) for r in stats['roots']):
+        file['ref_boundary'] = 'outside_scope'
+
+
 def _ident(prefix: str, text: str) -> str:
     return prefix + ':' + hashlib.md5(text.lower().encode('utf-8')).hexdigest()[:12]
 
@@ -1342,7 +1356,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                                preview=preview, progress=duplicate_reporter(part))
         for g in dups['groups']:
             for f in g['files']:
-                f['blocked'] = policy.reason(f['path'])
+                apply_copy_policy(f, dups['stats'], policy)
         backend.preview_cache.clear()
         backend.dups = dups
         backend.dup_backlog = backlog if backlog.batches else None

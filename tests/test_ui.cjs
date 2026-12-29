@@ -408,6 +408,22 @@ assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MiB/);
   assert.doesNotMatch(fixed.hint, /补查|可以继续/);
   assert.deepStrictEqual(Object.fromEntries(fixed.causes.map((c) => [c.code, c.rows.length])),
     { large: 1, excluded: 1, link: 1 }, 'one location may have several gaps, never count copies twice');
+  const held = PX.reviewLocations([{ files: [
+    { ...loc('excluded', ['timeout']), ref_boundary: 'excluded_path' },
+    { ...loc('out', ['timeout']), ref_boundary: 'outside_scope' },
+    loc('moved', ['timeout']), loc('locked', ['timeout']), loc('offline', ['timeout'])] }]);
+  const reasons = new Map([['moved', 'missing'], ['locked', 'denied'], ['offline', 'offline']]);
+  const boundary = PX.referenceReview(held, new Map(), reasons);
+  assert.deepStrictEqual(boundary.causes.map(c => c.code).sort(), ['denied', 'excluded_path', 'missing', 'offline', 'outside_scope']);
+  assert.strictEqual(boundary.protectedRows.length, 1);
+  assert.strictEqual(boundary.limited.length, 2);
+  assert.strictEqual(boundary.attention.length, 2);
+  assert.strictEqual(boundary.ready.length, 0);
+  assert.match(PX.referenceOutcome({ skipped: ['a'], skipped_reasons: { a: 'missing' }, stop_reason: 'unavailable' }).title, /不存在/);
+  assert.match(PX.referenceBoundaryHint('denied'), /无需.*修改/);
+  assert.match(PX.referenceBoundaryHint('outside_scope'), /完整工程/);
+  assert.match(PX.spaceReadNote({ denied: 2, read_issues: { denied: 1, missing: 1 } }), /拒绝访问 1 处.*位置已不存在 1 处.*管理员/);
+  assert.doesNotMatch(PX.spaceReadNote({ denied: 1, read_issues: { missing: 1 } }), /管理员|权限/);
   const more = PX.reviewLocations([{ files: [skippedRef, loc('full', ['timeout']), loc('ended', ['budget']),
     loc('stale', ['timeout']), loc('unavailable', ['unreadable']), loc('other', ['budget'])] }]);
   const reports = new Map([['full', { complete: true, finished: true, copies: {} }],

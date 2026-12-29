@@ -1448,14 +1448,21 @@ class Backend:
                     by_key[key].append(f)
         if not all(by_key.values()):
             raise UserError('工程位置已失效，请重新查找。')
-        targets, omitted = {}, {}
+        targets, omitted, skipped = {}, {}, {}
+        excluded = {paths.key(p) for p in policy.excluded}
         for key, copies in by_key.items():
             root = next((f['place_root'] for f in copies if not f.get('account')), None)
             if not root:
-                continue
-            if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
-                    or skip(root) or fsops.has_reparse_ancestor(root) or policy.reason(root)
-                    or not os.path.isdir(fsops.long_path(root))):
+                skipped[key] = 'other_account'
+            elif not any(paths.is_within(root, base) for base in result['stats']['roots']):
+                skipped[key] = 'outside_scope'
+            elif skip(root):
+                skipped[key] = skip.explain_exclusion(root)
+            elif issue := fsops.path_issue(root, directory=True):
+                skipped[key] = issue
+            elif policy.reason(root):
+                skipped[key] = 'protected_path'
+            if key in skipped:
                 continue
             rows = [{'path': f['path'], 'place_root': root} for f in copies
                     if not f.get('account') and paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
@@ -1463,7 +1470,11 @@ class Backend:
             if rows:
                 targets[key] = rows
                 omitted[key] = len(copies) - len(rows)
-        return targets, omitted, by_key
+            elif all(f.get('account') or paths.within_any(f['path'], excluded) for f in copies):
+                skipped[key] = 'excluded_path'
+            else:
+                skipped[key] = 'protected_copy'
+        return targets, omitted, by_key, skipped
 
     def _large_reference_bases(self, targets, by_key, extended_size=False):
         """Use only finished, same-scan evidence. Never take a previous report from the UI."""
@@ -1507,7 +1518,7 @@ class Backend:
             raise UserError('这次补查的进度已失效，请重新补查。')
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
-        targets, omitted, by_key = self._reference_targets(result, keys, policy, skip)
+        targets, omitted, by_key, skipped = self._reference_targets(result, keys, policy, skip)
         if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
             raise UserError('可查范围已变化，请重新补查。')
         bases = self._large_reference_bases(targets, by_key, extended_size) if large_only else {}
@@ -1593,7 +1604,7 @@ class Backend:
                     'slices': batch, 'added_files': scan.searched - before, 'added_bytes': scan.bytes - start_bytes,
                     'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
                     'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
-                    'reports': reports, 'skipped': [k for k in keys if k not in targets]}
+                    'reports': reports, 'skipped': list(skipped), 'skipped_reasons': skipped}
         return self.jobs.start('dup_references', run, group='dups')
 
     def m_dup_result(self):
@@ -1601,7 +1612,7 @@ class Backend:
             policy = self.policy()
             for g in self.dups['groups']:
                 for f in g['files']:
-                    f['blocked'] = policy.reason(f['path'])
+                    checkup.apply_copy_policy(f, self.dups.get('stats', {}), policy)
                     f['ai'] = self.dup_ai.get(f['path'])
         return self.dups
 
@@ -1717,7 +1728,7 @@ class Backend:
                 if any(f['path'] in self.dup_ai for f in g['files']):
                     advice.update(self.analyst.cached_duplicates(g))
                 for f in g['files']:
-                    f['blocked'] = policy.reason(f['path'])
+                    checkup.apply_copy_policy(f, result['stats'], policy)
                     f['ai'] = advice.get(f['path'])
             if review_ids:
                 self.dup_index.mark_recovered(result, review_ids)

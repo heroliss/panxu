@@ -81,6 +81,7 @@ class ScannerAllocationTest(TempDirTest):
             scan.run()
         self.assertEqual((scan.root.files, scan.root.size, scan.stats['denied']), (1, 202, 1))
         self.assertTrue(scan.stats['incomplete'])
+        self.assertEqual(scan.stats['read_issues'], {'denied': 1})
         self.assertTrue(scan.root.flags & scanner.FLAG_DENIED)
         self.assertEqual(scan.exts['.dat'], [1, 202])
 

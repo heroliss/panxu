@@ -149,6 +149,7 @@ class CheckupTest(TempDirTest):
         self.call('exclude_path', path=roots[0])
         blocked = self.wait(self.call('dup_references', ref_keys=[key]))
         self.assertEqual(blocked['skipped'], [key])
+        self.assertEqual(blocked['skipped_reasons'], {key: 'excluded_path'})
         self.assertEqual(blocked['stop_reason'], 'unavailable')
         self.assertFalse(blocked['complete'])
         self.assertFalse(blocked['reports'])
@@ -199,6 +200,44 @@ class CheckupTest(TempDirTest):
         blocked = self.wait(self.call('dup_references', **params))
         self.assertEqual(blocked['skipped'], ['key'])
         self.assertFalse(blocked['reports'])
+
+    def test_skipped_projects_explain_boundaries_without_walking_or_disclosing_them(self):
+        disk = self.sb.drive_roots[0]
+        base = os.path.join(disk, 'Selected')
+        os.makedirs(base)
+        copies = []
+        cases = {'Missing': 'missing', 'Locked': 'denied', 'Offline': 'offline', 'Link': 'link',
+                 'Private': 'other_account', 'External': 'outside_scope'}
+        for name in cases:
+            root = os.path.join(disk if name == 'External' else base, name)
+            copies.append({'place': 'project', 'place_root': root, 'ref_key': name[:2] + 'id',
+                           'path': os.path.join(root, 'private-name.png'), 'refs': {'complete': False, 'issues': ['timeout']},
+                           'account': 'other' if name == 'Private' else ''})
+        self.backend.dups = {'groups': [{'files': copies}], 'stats': {'roots': [base]}}
+        initial = self.call('dup_result')
+        self.assertEqual(initial['groups'][0]['files'][-1]['ref_boundary'], 'outside_scope')
+        self.assertEqual(initial['groups'][0]['files'][-2]['ref_boundary'], 'other_account')
+        real_issue = fsops.path_issue
+        touched = set()
+
+        def status(path, *, directory=False):
+            if not directory:
+                return real_issue(path)
+            name = os.path.basename(path)
+            touched.add(name)
+            return real_issue(path, directory=True) if name == 'Missing' else cases[name]
+
+        expected = {f['ref_key']: cases[os.path.basename(f['place_root'])] for f in copies}
+        with patch.object(fsops, 'path_issue', side_effect=status):
+            checked = self.wait(self.call('dup_references', ref_keys=list(expected)))
+        self.assertEqual(touched, {'Missing', 'Locked', 'Offline', 'Link'})
+        self.assertEqual(checked['skipped_reasons'], expected)
+        self.assertEqual(checked['skipped'], list(expected))
+        self.assertFalse(checked['reports'])
+        self.assertFalse(checked['complete'])
+        self.assertFalse(checked['resume_id'])
+        self.assertEqual(checked['searched'], 0)
+        self.assertNotIn('private-name', json.dumps(checked))
 
     def test_large_reference_review_does_not_claim_coverage_after_change_or_over_limit(self):
         from panxu import references

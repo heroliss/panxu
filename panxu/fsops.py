@@ -78,7 +78,19 @@ def path_is_link(path: str) -> bool:
         return True
 
 
-def has_reparse_ancestor(path: str) -> bool:
+def read_reason(exc: Exception) -> str:
+    """A path-free, stable category for failures reported by Windows or POSIX."""
+    code = getattr(exc, 'winerror', None)
+    if code in (32, 33) or getattr(exc, 'errno', None) == 16:
+        return 'busy'
+    if code == 5 or isinstance(exc, PermissionError):
+        return 'denied'
+    if code in (2, 3) or isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return 'missing'
+    return 'unreadable'
+
+
+def path_issue(path: str, *, directory=False) -> str | None:
     """Check parents first. Never probe a descendant of a junction or placeholder."""
     cur = os.path.abspath(path)
     chain = []
@@ -91,11 +103,21 @@ def has_reparse_ancestor(path: str) -> bool:
     for entry in reversed(chain):
         try:
             st = os.lstat(long_path(entry))
-        except (OSError, ValueError):
-            return True
-        if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-            return True
-    return False
+        except OSError as exc:
+            return read_reason(exc)
+        except ValueError:
+            return 'unreadable'
+        if st_is_link(st):
+            return 'link'
+        if getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            return 'offline'
+        if directory and not stat.S_ISDIR(st.st_mode):
+            return 'missing'
+    return None
+
+
+def has_reparse_ancestor(path: str) -> bool:
+    return path_issue(path) is not None
 
 
 def file_size(path: str, st: os.stat_result | None = None) -> int:

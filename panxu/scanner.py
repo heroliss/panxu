@@ -13,6 +13,7 @@ import queue
 import stat
 import threading
 import time
+from collections import Counter
 
 from . import fsops, paths, winapi
 
@@ -55,12 +56,19 @@ class Node:
 
 
 class _WorkerState:
-    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied')
+    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues')
 
     def __init__(self):
         self.dirs = self.files = self.bytes = self.cloud_bytes = self.cloud_files = self.denied = 0
         self.top: list = []          # min-heap of (occupied bytes, path, mtime, logical bytes)
         self.exts: dict = {}         # ext -> [count, bytes]
+        self.issues = Counter()
+
+    def read_error(self, node, exc):
+        if not node.flags & FLAG_DENIED:
+            node.flags |= FLAG_DENIED
+            self.denied += 1
+            self.issues[fsops.read_reason(exc)] += 1
 
 
 class SpaceScan:
@@ -104,9 +112,8 @@ class SpaceScan:
                 try:
                     if not stop.is_set():
                         self._scan_dir(item[0], item[1], work, state, stop)
-                except Exception:  # noqa: BLE001 - one bad directory must not stop the scan
-                    item[0].flags |= FLAG_DENIED
-                    state.denied += 1
+                except Exception as exc:  # noqa: BLE001 - one bad directory must not stop the scan
+                    state.read_error(item[0], exc)
                 finally:
                     work.task_done()
 
@@ -150,9 +157,8 @@ class SpaceScan:
                 node.flags |= FLAG_CLOUD
                 return
             it = os.scandir(fsops.long_path(path))
-        except OSError:
-            node.flags |= FLAG_DENIED
-            state.denied += 1
+        except OSError as exc:
+            state.read_error(node, exc)
             return
         children = []
         size = logical_size = files = 0
@@ -163,8 +169,8 @@ class SpaceScan:
             # Keep its visible children and bytes, and mark the result incomplete.
             try:
                 yield from iterator
-            except OSError:
-                node.flags |= FLAG_DENIED
+            except OSError as exc:
+                state.read_error(node, exc)
 
         with it as iterator:
             for index, entry in enumerate(entries(iterator)):
@@ -172,8 +178,8 @@ class SpaceScan:
                     break
                 try:
                     st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    node.flags |= FLAG_DENIED
+                except OSError as exc:
+                    state.read_error(node, exc)
                     continue
                 child_path = os.path.join(path, entry.name)
                 if self.skip and self.skip(child_path):
@@ -227,8 +233,6 @@ class SpaceScan:
         node.files = files
         node.mtime = newest
         node.changed = changed
-        if node.flags & FLAG_DENIED:
-            state.denied += 1
 
     def _finish(self, states, started):
         nodes = self.nodes
@@ -265,6 +269,7 @@ class SpaceScan:
             'dirs': len(nodes), 'files': self.root.files, 'bytes': self.root.size,
             'logical_bytes': self.root.logical_size,
             'cloud_files': sum(s.cloud_files for s in states), 'cloud_bytes': sum(s.cloud_bytes for s in states),
+            'read_issues': dict(sum((s.issues for s in states), Counter())),
             'denied': sum(s.denied for s in states), 'seconds': round(time.time() - started, 1),
             'roots': list(self.roots),
             'incomplete': bool(self.root.flags & (FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_EXCLUDED)),

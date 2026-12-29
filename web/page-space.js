@@ -294,8 +294,7 @@
       return;
     }
     if (stats && stats.denied) {
-      container.appendChild(PX.notice(`${fmt.count(stats.denied)} 个文件夹没有权限读取，其大小没有计入。` +
-        (PX.state.init.admin ? '' : '以管理员身份运行可以读取更多系统文件夹。'), 'info'));
+      container.appendChild(PX.notice(PX.spaceReadNote(stats, PX.state.init.admin), 'info'));
     }
     const aiCount = state.ai.result ? state.ai.result.suggestions.filter((s) => !s.expanded).length : 0;
     const tabs = h('div.tabs', { role: 'tablist' },
@@ -316,7 +315,7 @@
       const kind = row.ai.verdict === 'clean' ? 'good' : row.ai.verdict === 'keep' ? '' : 'warn';
       tags.push(PX.tag('AI：' + row.ai.verdict_label, kind, 'spark'));
     }
-    if (row.denied) tags.push(PX.tag('部分无权限读取', 'warn'));
+    if (row.denied) tags.push(PX.tag('未完整读取', 'warn'));
     if (row.cloud) tags.push(PX.tag('含云端文件'));
     if (row.links) tags.push(PX.tag('含链接（未计入）'));
     return tags;
