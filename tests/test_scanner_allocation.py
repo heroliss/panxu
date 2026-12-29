@@ -1,6 +1,8 @@
 import os
 import queue
 import stat
+import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -47,6 +49,95 @@ class ScannerAllocationTest(TempDirTest):
         top = next(f for f in scan.top_files if f['path'] == rows[0]['path'])
         self.assertEqual((top['size'], top['logical_size']), (16, 10000))
 
+    def test_small_window_keeps_ties_order_and_respects_skip_and_ancestry(self):
+        for i in range(75):
+            self.make(f'many/f{i:03}.bin', 1 + (i * 17) % 9)
+        self.make('many/skip.bin', 1024)
+        scan = scanner.SpaceScan(os.path.join(self.tmp, 'many'), skip=lambda path: path.endswith('skip.bin'))
+        rows, count, rest = scan.own_files(scan.root, 10)
+        with os.scandir(scan.root_path) as entries:
+            sizes = [(e.name, e.stat().st_size) for e in entries if e.name != 'skip.bin']
+        ordered = sorted(sizes, key=lambda e: -e[1])
+        self.assertEqual([(r['name'], r['size']) for r in rows], ordered[:10])
+        self.assertEqual((count, rest), (75, sum(size for _, size in ordered[10:])))
+        with mock.patch.object(scanner.fsops, 'path_issue', return_value='link'), \
+                mock.patch.object(scanner.os, 'scandir') as read:
+            issues = {}
+            self.assertEqual(scan.own_files(scan.root, issues=issues), ([], 0, 0))
+            self.assertEqual(issues, {'read_issue': 'link', 'unavailable': True})
+            read.assert_not_called()
+
+    def test_partial_directory_preserves_results_and_flags_error(self):
+        path = self.make('partial/known.dat', 202)
+        scan = scanner.SpaceScan(os.path.dirname(path), threads=1)
+
+        def entries():
+            yield SimpleNamespace(name='known.dat', stat=lambda **kw: os.stat(path))
+            raise PermissionError()
+
+        @contextmanager
+        def interrupted(_):
+            yield entries()
+
+        with mock.patch.object(scanner.os, 'scandir', interrupted):
+            scan.run()
+            issues = {}
+            rows, count, rest = scan.own_files(scan.root, issues=issues)
+        self.assertEqual((len(rows), count, rest), (1, 1, 0))
+        self.assertEqual(issues, {'read_issue': 'denied', 'unavailable': False})
+        self.assertEqual((scan.root.files, scan.root.size, scan.stats['denied']), (1, 202, 1))
+        self.assertTrue(scan.stats['incomplete'])
+        self.assertEqual(scan.stats['read_issues'], {'denied': 1})
+        self.assertTrue(scan.root.flags & scanner.FLAG_DENIED)
+        self.assertEqual(scan.exts['.dat'], [1, 202])
+
+    def test_live_listing_never_returns_stale_children_after_folder_disappears(self):
+        from panxu.api import Backend
+
+        path = self.make('renamed/child/x.txt', 100)
+        parent = os.path.dirname(os.path.dirname(path))
+        backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        backend.scan = scanner.SpaceScan(parent).run()
+        before = backend.m_space_node(backend.scan.root.id)
+        self.assertEqual(len(before['children']), 1)
+        os.rename(parent, parent + '-moved')
+        after = backend.m_space_node(backend.scan.root.id)
+        self.assertEqual(after['read_issue'], 'missing')
+        self.assertTrue(after['unavailable'])
+        self.assertEqual(after['children'] + after['files'], [])
+
+    def test_progress_before_single_folder_finishes_and_failed_callback_stops_workers(self):
+        path = self.make('wide/one.bin', 21)
+        scan = scanner.SpaceScan(os.path.dirname(path), threads=1)
+        cancel = threading.Event()
+        pending = threading.Event()
+        ended = threading.Event()
+        first = SimpleNamespace(name='one.bin', stat=lambda **kw: os.stat(path))
+
+        def entries():
+            yield first
+            pending.set()
+            cancel.wait(timeout=3)
+
+        @contextmanager
+        def wide(_):
+            try:
+                yield entries()
+            finally:
+                ended.set()
+
+        def progress(data):
+            if pending.is_set():
+                self.assertEqual((data['files'], data['bytes']), (1, 21))
+                raise ValueError('consumer stopped')
+
+        with mock.patch.object(scanner.os, 'scandir', wide), self.assertRaisesRegex(ValueError, 'consumer stopped'):
+            scan.run(cancel, progress)
+        self.assertTrue(ended.is_set())
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(scan.complete)
+
     def test_remove_directory_updates_both_ancestor_totals(self):
         scan, _ = self.build()
         scan.remove_path(os.path.join(scan.root_path, 'sparse'), 0, 0)
@@ -73,7 +164,7 @@ class ScannerAllocationTest(TempDirTest):
                              st_file_attributes=winapi.FILE_ATTRIBUTE_OFFLINE)
         entry = SimpleNamespace(name='online.bin', stat=lambda **kw: st)
         iterator = mock.MagicMock()
-        iterator.__iter__.return_value = iter([entry])
+        iterator.__enter__.return_value = iter([entry])
         scan = scanner.SpaceScan(os.path.dirname(path))
         state = scanner._WorkerState()
         with mock.patch.object(scanner.os, 'scandir', return_value=iterator), \

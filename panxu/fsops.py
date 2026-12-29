@@ -78,7 +78,19 @@ def path_is_link(path: str) -> bool:
         return True
 
 
-def has_reparse_ancestor(path: str) -> bool:
+def read_reason(exc: Exception) -> str:
+    """A path-free, stable category for failures reported by Windows or POSIX."""
+    code = getattr(exc, 'winerror', None)
+    if code in (32, 33) or getattr(exc, 'errno', None) == 16:
+        return 'busy'
+    if code == 5 or isinstance(exc, PermissionError):
+        return 'denied'
+    if code in (2, 3) or isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return 'missing'
+    return 'unreadable'
+
+
+def path_issue(path: str, *, directory=False) -> str | None:
     """Check parents first. Never probe a descendant of a junction or placeholder."""
     cur = os.path.abspath(path)
     chain = []
@@ -91,11 +103,21 @@ def has_reparse_ancestor(path: str) -> bool:
     for entry in reversed(chain):
         try:
             st = os.lstat(long_path(entry))
-        except (OSError, ValueError):
-            return True
-        if st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
-            return True
-    return False
+        except OSError as exc:
+            return read_reason(exc)
+        except ValueError:
+            return 'unreadable'
+        if st_is_link(st):
+            return 'link'
+        if getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
+            return 'offline'
+        if directory and not stat.S_ISDIR(st.st_mode):
+            return 'missing'
+    return None
+
+
+def has_reparse_ancestor(path: str) -> bool:
+    return path_issue(path) is not None
 
 
 def file_size(path: str, st: os.stat_result | None = None) -> int:
@@ -169,6 +191,7 @@ class DeleteStats:
     failed: int = 0
     in_use: int = 0
     failures: list = field(default_factory=list)
+    outside_review: int = 0  # eligible now, but absent or different at scan time
     # Only an explicit result can establish permanent deletion. An absent
     # Windows receipt is ambiguous, and must never count as released space.
     permanent: list = field(default_factory=list)
@@ -213,6 +236,7 @@ class DeleteStats:
         self.dirs += other.dirs
         self.bytes += other.bytes
         self.failed += other.failed
+        self.outside_review += other.outside_review
         self.in_use += other.in_use
         room = MAX_RECORDED_FAILURES - len(self.failures)
         if room > 0:
@@ -231,7 +255,7 @@ class DeleteStats:
         out = [{'path': path, 'left': info['left'], 'by': [],
                 'reason': f'{info["left"]} 项正在使用，已跳过。' +
                           ('其余文件还原状态待核实' if info.get('unconfirmed') else '其余已移到回收站')}
-               for path, info in self.partial.items()]
+               for path, info in self.partial.items() if not info.get('stopped')]
         out += [{'path': f['path'], 'left': 1, 'by': f.get('by', []),
                  'reason': f['reason'] if f.get('in_use') else '正在使用，已跳过'} for f in self.failures if _is_in_use(f)]
         return out
@@ -272,7 +296,7 @@ def check_cancel(cancel: threading.Event | None):
         raise Cancelled()
 
 
-def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
+def remove_file(path: str, stats: DeleteStats, size: int = 0, *, reviewed=None) -> bool:
     target = long_path(path)
     try:
         # DirEntry.stat() doesn't supply a reliable link count on Windows.
@@ -287,6 +311,9 @@ def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
     except OSError as exc:
         stats.fail(path, exc)
         return False
+    if reviewed is not None and not reviewed(path, st):
+        stats.outside_review += 1
+        return False
     shared = st.st_nlink > 1
     try:
         os.remove(target)
@@ -298,7 +325,9 @@ def remove_file(path: str, stats: DeleteStats, size: int = 0) -> bool:
             stats.fail(path, exc)
             return False
         try:
-            if not os.path.samestat(st, os.lstat(target)):
+            current = os.lstat(target)
+            if (not os.path.samestat(st, current) or current.st_nlink > 1
+                    or (reviewed is not None and not reviewed(path, current))):
                 stats.fail(path, '文件已变化，已保留')
                 return False
             os.chmod(target, stat.S_IWRITE)
@@ -408,7 +437,7 @@ def walk_files(root: str, cancel=None, recursive=True, skip_dirs: frozenset = fr
 def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_empty_dirs: bool = True,
                     recursive: bool = True, skip_dirs: frozenset = frozenset(), cancel=None,
                     progress=None, stats: DeleteStats | None = None, skip=None, prune=None, accept_path=None,
-                    check_busy=False) -> DeleteStats:
+                    check_busy=False, reviewed=None) -> DeleteStats:
     """Permanently delete files under ``root`` for which ``accept(name)`` is true.
 
     ``root`` itself is never removed. Empty sub-directories older than the age
@@ -418,9 +447,10 @@ def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_emp
     stats = stats if stats is not None else DeleteStats()
     now = time.time()
     visited_dirs = []
+    touched = set()
     for dirpath, files, dirs in walk_files(root, cancel, recursive=recursive, skip_dirs=skip_dirs, skip=skip,
                                           prune=prune):
-        if dirpath != root:
+        if dirpath != root and remove_empty_dirs:
             visited_dirs.append(dirpath)
         for entry in files:
             check_cancel(cancel)
@@ -441,24 +471,40 @@ def delete_matching(root: str, accept, *, min_age_seconds: float = 0, remove_emp
                 if idle is not True:
                     stats.fail(path, '正在被其他程序使用' if idle is False else '无法确认占用，已保留')
                     continue
-            remove_file(path, stats, file_size(path, st))
+            if not remove_file(path, stats, file_size(path, st), reviewed=reviewed):
+                continue
+            if reviewed is not None and remove_empty_dirs:
+                touched.add(dirpath)
             if progress and stats.files % 200 == 0:
                 progress(stats)
     if remove_empty_dirs:
         for dirpath in sorted(visited_dirs, key=len, reverse=True):
             check_cancel(cancel)
+            # Do not remove unrelated empty directories encountered by a fresh walk.
+            if reviewed is not None and dirpath not in touched:
+                continue
             try:
-                if min_age_seconds and now - age_time(os.stat(long_path(dirpath))) < min_age_seconds:
+                current = os.lstat(long_path(dirpath))
+                if st_is_link(current) or min_age_seconds and now - age_time(current) < min_age_seconds:
                     continue
             except OSError:
                 continue
-            if remove_dir(dirpath):  # fails harmlessly when not empty or in use
+            if reviewed is not None:
+                try:
+                    # Never change attributes on a directory just to remove it.
+                    os.rmdir(long_path(dirpath))
+                except OSError:
+                    continue
+                touched.add(os.path.dirname(dirpath))
+                stats.dirs += 1
+            elif remove_dir(dirpath):
                 stats.dirs += 1
     return stats
 
 
 def delete_path(path: str, *, cancel=None, progress=None, stats: DeleteStats | None = None) -> DeleteStats:
     """Permanently delete one file or directory tree (links removed as links)."""
+    check_cancel(cancel)
     stats = stats if stats is not None else DeleteStats()
     if path_is_link(path):
         remove_link(path, stats)
@@ -480,6 +526,7 @@ def delete_path(path: str, *, cancel=None, progress=None, stats: DeleteStats | N
     for dirpath, files, subdirs in walk_files(path, cancel):
         dirs.append(dirpath)
         for entry in files:
+            check_cancel(cancel)
             try:
                 st = entry.stat(follow_symlinks=False)
                 size = file_size(os.path.join(dirpath, entry.name), st)
@@ -488,17 +535,20 @@ def delete_path(path: str, *, cancel=None, progress=None, stats: DeleteStats | N
                 size = file_logical = 0
             if remove_file(os.path.join(dirpath, entry.name), stats, size):
                 logical += file_logical
-            if progress and stats.files % 200 == 0:
+            if progress and stats.files and stats.files % 200 == 0:
                 progress(stats)
+        check_cancel(cancel)
         # Links inside the tree are removed as links so the parent can go.
         try:
             with os.scandir(long_path(dirpath)) as it:
                 for entry in it:
+                    check_cancel(cancel)
                     if is_link(entry):
                         remove_link(os.path.join(dirpath, entry.name), stats)
         except OSError:
             pass
     for dirpath in sorted(dirs, key=len, reverse=True):
+        check_cancel(cancel)
         if remove_dir(dirpath):
             stats.dirs += 1
         elif dirpath == path and os.path.lexists(long_path(path)):
@@ -679,9 +729,11 @@ def programs_using_each(items: list[str], cancel=None) -> dict[str, list[str] | 
     return out
 
 
-def _shell_recycle(items: list[str], hwnd, cancel=None) -> tuple[dict[str, int], bool]:
+def _shell_recycle(items: list[str], hwnd, cancel=None, guard=None) -> tuple[dict[str, int | str], bool]:
     """Recycle ``items``: one call for all, then one each for what that left. ({path still there: the shell's
     code for it}, user aborted)."""
+    if cancel is not None and cancel.is_set():
+        return {p: 1223 for p in items}, True
     try:
         rc, aborted = winapi.recycle_paths(items, hwnd)
     except OSError:
@@ -689,11 +741,14 @@ def _shell_recycle(items: list[str], hwnd, cancel=None) -> tuple[dict[str, int],
     left = [p for p in items if os.path.lexists(long_path(p))]
     if aborted or not left or len(items) == 1:
         return {p: rc for p in left}, aborted
-    still: dict[str, int] = {}
+    still: dict[str, int | str] = {}
     for index, path in enumerate(left):
         if cancel is not None and cancel.is_set():
             still.update({q: rc for q in left[index:]})
             break
+        if guard and (reason := guard(path)):
+            still[path] = reason
+            continue
         try:
             rc, aborted = winapi.recycle_paths([path], hwnd)
         except OSError:
@@ -738,7 +793,7 @@ def _recycle_pieces(folder: str, hwnd, cancel, budget: list, moved: list, depth:
 
 
 def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hwnd=None,
-            piecewise: set | frozenset = frozenset()) -> tuple[DeleteStats, list[str]]:
+            piecewise: set | frozenset = frozenset(), guard=None) -> tuple[DeleteStats, list[str]]:
     """Move paths to the Recycle Bin. Returns (stats, list of paths gone from their place).
 
     Paths must already be validated by the caller's ProtectionPolicy. ``hwnd``
@@ -756,6 +811,9 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
     pending = []
     for path in paths:
         check_cancel(cancel)
+        if guard and (reason := guard(path)):
+            stats.fail(path, reason)
+            continue
         if not os.path.lexists(long_path(path)):
             stats.fail(path, '已不存在')
             continue
@@ -780,9 +838,25 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
         if progress:
             progress(stats)  # what is being moved now: one large folder can take minutes
         # who is using what, before anything moves
-        users = programs_using_each([p[0] for p in chunk], cancel)
+        try:
+            users = programs_using_each([p[0] for p in chunk], cancel)
+        except Cancelled:
+            # Earlier batches may already have moved. Finish their receipts.
+            for path, _, _, _ in pending[start:]:
+                stats.fail(path, '已取消')
+            break
+        if guard:
+            unchanged = []
+            for row in chunk:
+                reason = guard(row[0])
+                if reason:
+                    stats.fail(row[0], reason)
+                    stats.done_items += 1
+                else:
+                    unchanged.append(row)
+            chunk = unchanged
         free = [p for p in chunk if not users[p[0]]]
-        stuck, aborted = _shell_recycle([p[0] for p in free], hwnd, cancel) if free else ({}, False)
+        stuck, aborted = _shell_recycle([p[0] for p in free], hwnd, cancel, guard) if free else ({}, False)
         for path, size, logical, count in free:
             if path in stuck:
                 continue
@@ -798,13 +872,20 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             if aborted or stopped:
                 stats.fail(path, '已取消')
                 continue
+            if isinstance(stuck.get(path), str):
+                stats.fail(path, stuck[path])
+                continue
             folder = os.path.isdir(long_path(path)) and not path_is_link(path)
             if not (folder and path in piecewise):
                 if busy:
                     stats.hold(path, busy)
                 elif stuck[path] in (124, 32):
                     # the shell found it locked although nobody was listed (or that could not be asked)
-                    stats.hold(path, programs_using(path, cancel) or [])
+                    try:
+                        stats.hold(path, programs_using(path, cancel) or [])
+                    except Cancelled:
+                        aborted = True
+                        stats.fail(path, '已取消')
                 else:
                     stats.fail(path, f'移到回收站失败（代码 {stuck[path]}）')
                 continue
@@ -812,8 +893,12 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             if progress:
                 progress(stats)
             pieces[path] = []
-            aborted = _recycle_pieces(path, hwnd, cancel, [PIECE_CALLS], pieces[path])
-            if os.path.lexists(long_path(path)):
+            try:
+                aborted = _recycle_pieces(path, hwnd, cancel, [PIECE_CALLS], pieces[path])
+            except Cancelled:
+                aborted = True
+            aborted = aborted or (cancel is not None and cancel.is_set())
+            if not aborted and os.path.lexists(long_path(path)):
                 remove_dir(path)
             after, _, left = path_sizes(path) if os.path.lexists(long_path(path)) else (0, 0, 0)
             moved, files_moved = max(0, size - after), max(0, count - left)
@@ -825,8 +910,11 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
             elif files_moved and left > 0:
                 stats.files += files_moved
                 stats.bytes += moved
-                stats.in_use += 1
                 stats.partial[path] = {'left': left, 'bytes': moved, 'files': files_moved}
+                if aborted:
+                    stats.partial[path]['stopped'] = True
+                else:
+                    stats.in_use += 1
             elif files_moved:
                 stats.files += files_moved
                 stats.bytes += moved
@@ -840,6 +928,8 @@ def recycle(paths: list[str], *, batch: int = 64, cancel=None, progress=None, hw
         if progress:
             progress(stats)
         if aborted:
+            if cancel is not None:
+                cancel.set()  # a Windows cancellation also stops later plan stages
             for path, _, _, _ in pending[start + batch:]:
                 stats.fail(path, '已取消')
             break

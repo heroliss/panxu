@@ -34,6 +34,7 @@ const advisorDone = require('./test_advisor_ui.cjs');
 const dupPreviewDone = require('./test_dup_preview_ui.cjs');
 const referenceDone = require('./test_reference_ui.cjs');
 const junkDone = require('./test_junk_ui.cjs');
+const deleteDone = require('./test_delete_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
@@ -181,6 +182,16 @@ assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释�
   assert.strictEqual(PX.junkStatus({ ...sys, admin: true }, { ...cache, size: 0 }, true).unknown, true);
   assert.strictEqual(PX.junkIssue(null), null);
   assert.strictEqual(PX.junkIssue(done), null);
+  assert.strictEqual(PX.junkOutcome([done], 15, true).title, '已停止清理');
+  assert.strictEqual(PX.junkOutcome([done], 15, true).tone, 'info');
+  assert.match(PX.junkOutcome([{ error: '失败' }], 0, true).title, /已停止.*出错/);
+  assert.match(PX.completedImpact({ cancelled: true, deleted: { bytes: 30 } }), /已停止处理.*30 B/);
+  const retained = { ...done, outside_review: 3, partial_reason: '保留变动文件' };
+  assert.match(PX.completedImpact(retained), /已保留 3 个扫描后/);
+  assert.strictEqual(PX.junkOutcome([retained]).tone, 'info');
+  assert.strictEqual(PX.junkIssue(retained).tone, 'info');
+  assert.match(PX.junkIssue({ ...retained, failed: 1 }).text, /未能清理.*已保留 3 个/);
+  assert.strictEqual(PX.junkIssue({ ...retained, failed: 1 }).tone, 'bad');
   assert.strictEqual(PX.junkOutcome([done], done.freed).tone, 'good');
   assert.strictEqual(PX.junkOutcome([denied]).title, '清理未完成');
   assert.strictEqual(PX.junkOutcome([partial]).tone, 'bad');
@@ -200,9 +211,17 @@ assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释�
   assert.strictEqual(PX.junkIssue({ ...held, failed: 5 }).tone, 'bad');
   assert.match(PX.junkIssue({ held: [{ app: '应用' }, '浏览器'] }).text, /应用、浏览器/);
   assert.strictEqual(PX.junkIssue({ partial_reason: '部分文件保留' }).tone, 'warn');
+  const partialBin = PX.junkIssue({ recycle: {}, partial_reason: '回收站中仍有 1 项', unmeasured: true });
+  assert.strictEqual(partialBin.tone, 'warn');
+  assert.match(partialBin.text, /回收站中仍有 1 项.*未取得完整/);
   assert.match(PX.junkOutcome([{ ...sys, restart_required: true }]).title, /需重启 Windows/);
   assert.match(PX.completedImpact({ restart_required: true }), /需重启 Windows/);
 }
+assert.strictEqual(PX.changeText(0), '未变化');
+assert.strictEqual(PX.changeText(null), '未能完整测量');
+assert.strictEqual(PX.changeText(-2048), '减少 2 KB');
+assert.strictEqual(PX.changeText(4294967296), '增加 4.0 GB');
+assert.match(PX.junkOutcome([{ unmeasured: true }]).title, /未能测量/);
 const uncertainReceipt = PX.completedImpact({ unconfirmed: { count: 2, bytes: 300 } });
 assert.match(uncertainReceipt, /2 项还原状态待核实/);
 assert.doesNotMatch(uncertainReceipt, /直接释放|移入回收站/);
@@ -402,6 +421,25 @@ assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MiB/);
   assert.doesNotMatch(fixed.hint, /补查|可以继续/);
   assert.deepStrictEqual(Object.fromEntries(fixed.causes.map((c) => [c.code, c.rows.length])),
     { large: 1, excluded: 1, link: 1 }, 'one location may have several gaps, never count copies twice');
+  const held = PX.reviewLocations([{ files: [
+    { ...loc('excluded', ['timeout']), ref_boundary: 'excluded_path' },
+    { ...loc('out', ['timeout']), ref_boundary: 'outside_scope' },
+    loc('moved', ['timeout']), loc('locked', ['timeout']), loc('offline', ['timeout'])] }]);
+  const reasons = new Map([['moved', 'missing'], ['locked', 'denied'], ['offline', 'offline']]);
+  const boundary = PX.referenceReview(held, new Map(), reasons);
+  assert.deepStrictEqual(boundary.causes.map(c => c.code).sort(), ['denied', 'excluded_path', 'missing', 'offline', 'outside_scope']);
+  assert.strictEqual(boundary.protectedRows.length, 1);
+  assert.strictEqual(boundary.limited.length, 2);
+  assert.strictEqual(boundary.attention.length, 2);
+  assert.strictEqual(boundary.ready.length, 0);
+  assert.match(PX.referenceOutcome({ skipped: ['a'], skipped_reasons: { a: 'missing' }, stop_reason: 'unavailable' }).title, /不存在/);
+  assert.match(PX.referenceBoundaryHint('denied'), /无需.*修改/);
+  assert.equal(PX.folderReadNote({}), '');
+  assert.match(PX.folderReadNote({ read_issue: 'busy' }), /正在占用.*只展示已读/);
+  assert.match(PX.folderReadNote({ read_issue: 'link', unavailable: true }), /链接.*隐藏/);
+  assert.match(PX.referenceBoundaryHint('outside_scope'), /完整工程/);
+  assert.match(PX.spaceReadNote({ denied: 2, read_issues: { denied: 1, missing: 1 } }), /拒绝访问 1 处.*位置已不存在 1 处.*管理员/);
+  assert.doesNotMatch(PX.spaceReadNote({ denied: 1, read_issues: { missing: 1 } }), /管理员|权限/);
   const more = PX.reviewLocations([{ files: [skippedRef, loc('full', ['timeout']), loc('ended', ['budget']),
     loc('stale', ['timeout']), loc('unavailable', ['unreadable']), loc('other', ['budget'])] }]);
   const reports = new Map([['full', { complete: true, finished: true, copies: {} }],
@@ -762,6 +800,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

@@ -141,7 +141,9 @@
     try {
       const result = await PX.api.run('junk_clean', { rule_ids: ids }, trackProgress, started);
       state.lastClean = result;
-      state.selected.clear();
+      if (result.cancelled) {
+        for (const row of result.rules) state.selected.delete(row.id);
+      } else state.selected.clear();
       edited();
       state.filter = 'all';
       search.query = '';
@@ -278,7 +280,7 @@
     text(view.title, cleaning ? '正在清理' : '正在扫描');
     text(view.current, p.current || '准备中…');
     const step = p.total ? `第 ${Math.min((p.index || 0) + 1, p.total)} / ${p.total} 项` : '';
-    const meta = [step, cleaning ? '已释放 ' + fmt.bytes(p.freed || 0) : '', '用时 ' + fmt.clock(state.elapsed || 0)];
+    const meta = [step, cleaning && p.freed ? '已处理 ' + fmt.bytes(p.freed) : '', '用时 ' + fmt.clock(state.elapsed || 0)];
     text(view.meta, meta.filter(Boolean).join(' · '));
     const waiting = state.stopping ? '已请求停止，正在等待当前操作结束'
       : system ? PX.componentWait : '';
@@ -333,18 +335,20 @@
   }
 
   function showResult(container, result) {
-    const summary = PX.junkOutcome(result.rules, result.freed);
+    const summary = PX.junkOutcome(result.rules, result.freed, result.cancelled);
     const { issues } = summary;
     const sources = result.rules.filter(r => r.freed > 0 && r.name).map(r => r.name);
     const from = summary.errors && sources.length ? '来自' + sources.slice(0, 2).join('、')
       + (sources.length > 2 ? `等 ${sources.length} 项` : '') : '';
     const onlyProblems = !result.freed && summary.tone !== 'good';
     const card = container.appendChild(h('section.result.junk-result.' + summary.tone, { role: 'status' },
-      h('div.junk-result-head', PX.icon(summary.tone === 'good' ? 'check' : 'warn'),
+      h('div.junk-result-head', PX.icon(summary.tone === 'good' ? 'check' : summary.tone === 'info' ? 'info' : 'warn'),
         h('b', summary.title),
-        onlyProblems ? null : h('span.junk-freed', '已释放 ', h('strong', fmt.bytes(result.freed))),
+        onlyProblems ? null : h('span.junk-freed', result.space_change ? '清理统计 ' : '已释放 ', h('strong', fmt.bytes(result.freed))),
         from ? h('span.small.muted.junk-sources', from) : null,
         h('button.btn.quiet.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录', PX.icon('chev')))));
+    if (result.cancelled) card.appendChild(PX.notice('已处理的内容不会自动恢复。中途停止的项目请重新扫描，尚未开始的项目可再次核对。', 'info'));
+    if (result.space_change) card.appendChild(PX.spaceChange(result.space_change));
     for (const { row, issue } of issues) {
       const check = !PX.state.init.sandbox && row.id === 'component_store' && row.error
         && ['5', '0x80070005'].includes(row.error_code);

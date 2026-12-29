@@ -472,7 +472,7 @@ class DuplicateScopeTest(TempDirTest):
         out = scan.advance(follow_up=True, max_files=1)
         self.assertEqual(out['searched'], 2)
         self.assertIn('changed', scan.evidence('k', f['path'])['issues'])
-        with patch('panxu.references.fsops.has_reparse_ancestor', return_value=True), \
+        with patch('panxu.references.fsops.path_issue', return_value='link'), \
                 patch('builtins.open', side_effect=AssertionError('escaped original scope')):
             out = scan.advance(follow_up=True)
         self.assertFalse(out['complete'])
@@ -576,7 +576,7 @@ class DuplicateScopeTest(TempDirTest):
         scan.advance(follow_up=True, concurrent_reads=True, max_files=2, skip=lambda p: p.endswith('ref-1.js'))
         self.assertNotIn('ref-1.js', scan.evidence('k', item['path'])['found'])
         self.assertFalse(any(path.endswith('ref-1.js') for path, _ in scan.locations['k'].sources))
-        with patch('panxu.references.fsops.has_reparse_ancestor', return_value=True), \
+        with patch('panxu.references.fsops.path_issue', return_value='link'), \
                 patch('panxu.references.open', side_effect=AssertionError('opened a source under a link')):
             result = scan.advance(follow_up=True, concurrent_reads=True)
         self.assertEqual(result['searched'], 2)
@@ -600,7 +600,7 @@ class DuplicateScopeTest(TempDirTest):
         self.assertFalse(scan.pending)
         evidence = scan.evidence('k', item['path'])
         self.assertEqual((result['searched'], result['bytes'], evidence['count']), (5, 45, 5))
-        self.assertEqual(evidence['issues'], ['unreadable'])
+        self.assertEqual(evidence['issues'], ['denied'])
         self.assertNotIn('ref-2.js', evidence['found'])
 
     def test_reference_scope_distinguishes_ignored_dependencies_from_exclusions(self):

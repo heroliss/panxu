@@ -334,10 +334,54 @@ class RecycleInUseTest(TempDirTest):
         self.assertEqual(len(stats.problems()), 1)
         self.assertEqual(stats.skipped(), [])
 
+    def test_retry_after_shell_rejection_rechecks_changed_file(self):
+        a, b = (self.make(f'retry/{x}.tmp', 100) for x in 'ab')
+        calls = []
+        def shell(items, hwnd):
+            calls.append(items)
+            return 32, False
+        def guard(path):
+            if calls and path == b:
+                return '已变化'
+        with patch.object(winapi, 'recycle_paths', side_effect=shell):
+            stats, done = fsops.recycle([a, b], guard=guard)
+        self.assertEqual(calls, [[a, b], [a]])
+        self.assertFalse(done)
+        self.assertTrue(any(x['path'] == b and x['reason'] == '已变化' for x in stats.failures))
+
+    def test_cancel_between_batches_keeps_the_first_receipt(self):
+        import threading
+        a, b = (self.make(f'batch/{x}.tmp', 101) for x in 'ab')
+        cancel = threading.Event()
+        def stop_before_second(stats):
+            if stats.current == b:
+                cancel.set()
+
+        stats, done = fsops.recycle([a, b], batch=1, cancel=cancel, progress=stop_before_second)
+        self.assertEqual((done, stats.bytes, self.calls), ([a], 101, [[a]]))
+        self.assertEqual(stats.unconfirmed, [])
+        self.assertTrue(os.path.isfile(b))
+
+    def test_cancel_during_busy_check_does_not_start_a_shell_batch(self):
+        import threading
+        a = self.make('ready/a.tmp', 44)
+        cancel = threading.Event()
+        def stop(items):
+            cancel.set()
+            return []
+        with patch.object(winapi, 'programs_using', side_effect=stop):
+            stats, done = fsops.recycle([a], cancel=cancel)
+        self.assertEqual((done, self.calls), ([], []))
+        self.assertEqual(stats.failures[0]['reason'], '已取消')
+        self.assertTrue(os.path.isfile(a))
+
     def test_the_users_cancel_in_windows_dialog_stops_everything(self):
         a, b = self.folder('a'), self.folder('b')
+        import threading
+        cancel = threading.Event()
         with patch.object(winapi, 'recycle_paths', lambda items, hwnd=None: (1223, True)):
-            stats, done = fsops.recycle([a, b])
+            stats, done = fsops.recycle([a, b], cancel=cancel)
+        self.assertTrue(cancel.is_set())
         self.assertEqual(done, [])
         self.assertEqual({f['reason'] for f in stats.failures}, {'已取消'})
 

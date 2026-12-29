@@ -7,6 +7,7 @@ from helpers import WIN_ENV, TempDirTest
 
 from panxu import junk, winapi
 from panxu.oplog import OperationLog
+from panxu.space_change import SpaceWatch
 
 
 class CatalogueTest(unittest.TestCase):
@@ -180,8 +181,7 @@ class EngineTest(TempDirTest):
     def test_component_cleanup_denial_is_an_operation_error_not_a_skipped_or_failed_file(self):
         for code in (5, 0x80070005, -2147024891):
             proc = subprocess.CompletedProcess([], code, '拒绝访问。\r\nDISM.log'.encode(), b'')
-            with patch('panxu.junk.winapi.run_hidden', return_value=proc) as run, \
-                    patch('panxu.junk.disk_free', side_effect=[100, 900]):
+            with patch('panxu.junk.winapi.run_hidden', return_value=proc) as run:
                 result = self.engine(admin=True).clean(['component_store'])
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0][1:], ['/Online', '/Cleanup-Image', '/StartComponentCleanup'])
@@ -199,13 +199,13 @@ class EngineTest(TempDirTest):
 
     def test_component_cleanup_distinguishes_restart_success_and_no_permission(self):
         with patch('panxu.junk.winapi.run_hidden', return_value=subprocess.CompletedProcess([], 3010)) as run, \
-                patch('panxu.junk.disk_free', side_effect=[100, 300]):
+                patch('panxu.space_change._reading', side_effect=[('unit', 100), ('unit', 300)]):
             skipped = self.engine().clean(['component_store'])['rules'][0]
             self.assertTrue(skipped['skipped'])
             self.assertNotIn('error', skipped)
             self.assertEqual(self.log.entries()[0]['failure_count'], 0)
             run.assert_not_called()
-            result = self.engine(admin=True).clean(['component_store'])
+            result = self.engine(admin=True).clean(['component_store'], meter=lambda targets: SpaceWatch(['C:']))
             self.assertTrue(result['rules'][0]['restart_required'])
             self.assertEqual(result['freed'], 200)
             self.assertEqual(self.log.entries()[0]['failure_count'], 0)
@@ -213,8 +213,7 @@ class EngineTest(TempDirTest):
 
     def test_failed_system_command_preserves_other_results_and_does_not_retry(self):
         self.make('Users/alice/AppData/Local/Temp/demo.tmp', 1024, age_days=5)
-        with patch('panxu.junk.winapi.run_hidden', side_effect=PermissionError('fixture denied')) as run, \
-                patch('panxu.junk.disk_free', return_value=42):
+        with patch('panxu.junk.winapi.run_hidden', side_effect=PermissionError('fixture denied')) as run:
             result = self.engine(admin=True).clean(['component_store', 'user_temp', 'component_store'])
         run.assert_called_once()
         self.assertIn('fixture denied', result['rules'][0]['error'])

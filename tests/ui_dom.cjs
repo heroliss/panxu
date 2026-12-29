@@ -20,10 +20,12 @@ module.exports = function dom() {
       };
     }
     get firstChild() { return this.children[0]; }
+    get lastChild() { return this.children.at(-1); }
     prepend(...children) { this.children.unshift(...children); }
     appendChild(child) { this.children.push(child); return child; }
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); }
     setAttribute(key, value) { this.attrs[key] = value; }
+    getAttribute(key) { return this.attrs[key] ?? null; }
     removeAttribute(key) { delete this.attrs[key]; }
     querySelector(selector) { return this.flat().find(n => n.classList.contains(selector.slice(1))) || null; }
     scrollIntoView() {}

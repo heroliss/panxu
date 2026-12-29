@@ -11,6 +11,7 @@ import logging
 import ntpath
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -18,7 +19,7 @@ import uuid
 from contextlib import nullcontext
 from functools import lru_cache
 
-from . import APP_NAME, __version__, ai_client, checkup, fsops, insights, itemfacts, paths, winapi
+from . import APP_NAME, __version__, ai_client, checkup, file_review, fsops, insights, itemfacts, paths, winapi
 from .analyst import FILE_BATCH, Analyst, VerdictCache
 from .analyst import _fmt_date as fmt_date
 from .analyst import _fmt_size as fmt_size
@@ -41,6 +42,7 @@ from .updater import LATEST_RELEASE_URL, UpdateChecker, UpdateError, safe_github
 from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
+from .space_change import SpaceWatch
 from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
 from .settings import PREVIEW_MODES, Settings
@@ -103,6 +105,8 @@ class Backend:
             sandbox_mod.activate(sandbox)
         self.env = env or paths.environment()
         self.admin = winapi.is_admin()
+        # Tests supplying an arbitrary environment must never query host disks.
+        self.space_meter = SpaceWatch if sandbox is not None or env is None else None
         self.settings = Settings(data_dir, session_secrets=sandbox is not None)
         self.oplog = OperationLog(os.path.join(data_dir, 'history.jsonl'))
         self.jobs = JobManager(synchronize=True)
@@ -1009,22 +1013,26 @@ class Backend:
         def run(job):
             def progress(i, total, name, freed):
                 job.update(index=i, total=total, current=name, freed=freed)
+            available = [r for r in self.junk_rows or [] if r.get('available') and not r.get('scope_blocked')]
             result = self.junk.clean([str(r) for r in rule_ids], cancel=job.cancel, progress=progress,
-                                     reviews={r['id']: r.get('review') for r in self.junk_rows or []
-                                              if r.get('available') and not r.get('scope_blocked')})
+                                     reviews={r['id']: r.get('review') for r in available}, meter=self.space_meter, keep_partial=True,
+                                     estimates={r['id']: r.get('size') for r in available})
             self._update_junk_rows_after_clean(result['rules'])
             if self.scan is not None and self.scan.complete:
                 self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
             # Mirror tool-page failures on 首页 without calling them completed.
-            cleaned = {r['id']: r for r in result['rules'] if not r['skipped']}
+            cleaned = {r['id']: r for r in result['rules'] if not r['skipped'] or r.get('rescan')}
             for item in (self.plan or {}).get('items', []):
                 if item.get('kind') == 'rule' and item['rule'] in cleaned and item['status'] == 'pending':
                     row = cleaned[item['rule']]
-                    problem = row.get('error')
+                    problem = row.get('error') or row.get('skipped')
                     if problem and row.get('error_code'):
                         problem += f"（{row['error_code']}）"
                     partial = row.get('partial_reason')
                     note = '清理完成，需重启 Windows' if row.get('restart_required') else '已在「垃圾清理」清理'
+                    if row.get('unmeasured'):
+                        note += '，未测得完整的空间变化'
+                    item.pop('review', None)
                     item.update(status='failed' if problem else 'partial' if partial else 'done',
                                 result=problem or partial or note, freed=row.get('freed', 0), selected=False)
             if self.plan:
@@ -1075,8 +1083,9 @@ class Backend:
         except (KeyError, ValueError, TypeError):
             raise UserError('目录已失效，请重新扫描') from None
         policy = self.policy()
-        children = [self._node_row(scan, c) for c in node.children or ()]
-        files, total_files, rest = scan.own_files(node, limit=int(file_limit))
+        issues = {}
+        files, total_files, rest = scan.own_files(node, limit=min(1000, max(0, int(file_limit))), issues=issues)
+        children = [] if issues.get('unavailable') else [self._node_row(scan, c) for c in node.children or ()]
         for f in files:
             f['type'] = 'file'
             f['category'] = paths.category_of(f['name'])
@@ -1086,7 +1095,7 @@ class Backend:
         return {
             'node': self._node_row(scan, node),
             'crumbs': [{'id': n.id, 'name': n.name} for n in scan.ancestors(node)],
-            'children': children, 'files': files, 'more_files': max(0, total_files - len(files)), 'more_bytes': rest,
+            'children': children, 'files': files, 'more_files': max(0, total_files - len(files)), 'more_bytes': rest, **issues,
         }
 
     def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160):
@@ -1223,26 +1232,32 @@ class Backend:
         for path in items or []:
             if not isinstance(path, str):
                 continue
-            node = self.scan.find(path) if self.scan and self.scan.complete else None
+            blocked = policy.reason(path)
+            st, token = file_review.manual_target(path) if not blocked else (None, None)
+            directory = bool(st and stat.S_ISDIR(st.st_mode))
+            node = self.scan.find(path) if directory and self.scan and self.scan.complete else None
             if node is not None and node is not self.scan.root:
                 size, logical_size, count = node.size, node.logical_size, node.files
-            elif os.path.isfile(path):
-                st = os.lstat(fsops.long_path(path))
+            elif st and token and not directory:
                 size, logical_size, count = fsops.file_size(path, st), st.st_size, 1
             else:
                 size, logical_size, count = None, None, None
-            out.append({'path': path, 'exists': os.path.lexists(path), 'size': size,
+            out.append({'path': path, 'exists': st is not None, 'size': size, 'version': token, 'directory': directory,
                         'logical_size': logical_size, 'files': count,
-                        'blocked': policy.reason(path), 'caution': policy.caution(path),
+                        'blocked': blocked or (None if token else '无法确认当前文件或文件夹的身份，请刷新后重试'),
+                        'caution': policy.caution(path),
                         'note': self.knowledge.annotate(path)})
         return out
 
-    def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space'):
+    def m_delete_paths(self, items: list, mode: str = 'recycle', source: str = 'space', versions: dict | None = None):
         if source == 'ai' and mode != 'recycle':
             raise UserError('AI 建议的文件夹只能选择移到回收站')
-        return self._delete(items, mode, 'space' if source not in ('space', 'large_files', 'ai', 'plan', 'leftovers') else source)
+        if versions is not None and not isinstance(versions, dict):
+            raise UserError('确认信息无效，请重新核对')
+        source = source if source in ('space', 'large_files', 'ai', 'plan', 'leftovers') else 'space'
+        return self._delete(items, mode, source, versions=versions)
 
-    def _delete(self, items: list, mode: str, source: str, after=None, before=None):
+    def _delete(self, items: list, mode: str, source: str, after=None, before=None, versions=None):
         if mode not in ('recycle', 'permanent'):
             raise UserError('未知的删除方式')
         items = [p for p in items or [] if isinstance(p, str)]
@@ -1269,17 +1284,33 @@ class Backend:
         reviews.update({paths.key(s['path']): s['cache_review'] for s in self.ai_results.values()
                         if s.get('cache_review')})
         required = {p: reviews[paths.key(p)] for p in selected if paths.key(p) in reviews}
+        # The UI binds the selection when showing the confirmation dialog. Internal
+        # callers without a dialog still pin targets before the job goes into the queue.
+        pinned = {p: versions.get(p) if versions is not None else file_review.manual_target(p)[1] for p in selected}
+
+        def guard(path):
+            token = pinned.get(path)
+            if not token or token != file_review.manual_target(path)[1]:
+                return '确认后位置、类型或文件信息已变化，已保留。请重新核对'
+            return policy.reason(path)
 
         def run(job):
             if before:
                 before(job)
             stats = fsops.DeleteStats()
             changed = checkup.cache_changes(self, required, job.cancel)
-            for path, reason in changed.items():
-                stats.fail(path, reason)
-            ready = [p for p in selected if p not in changed]
+            ready = []
+            for path in selected:
+                fsops.check_cancel(job.cancel)
+                reason = changed.get(path) or guard(path)
+                if reason:
+                    stats.fail(path, reason)
+                else:
+                    ready.append(path)
             total = len(ready)
-            done = []
+            watch = self.space_meter(ready) if ready and self.space_meter else None
+            done, incomplete = [], []
+            stopped = False
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
             pending = self.oplog.begin(kind, f'{verb} {total} 项', items=ready)
@@ -1292,7 +1323,7 @@ class Backend:
                     hwnd = self.window_controls.hwnd() or winapi.find_window(
                         APP_NAME + ('（演练环境）' if self.sandbox is not None else ''))
                     part, recycled = fsops.recycle(ready, cancel=job.cancel, hwnd=hwnd,
-                                                   progress=on_progress)
+                                                   progress=on_progress, guard=guard)
                     done.extend(recycled)
                     stats.merge(part)
                 else:
@@ -1304,21 +1335,40 @@ class Backend:
                         if busy:
                             stats.hold(p, busy)   # a running program is using it: not deleted from under it
                             continue
+                        reason = guard(p)
+                        if reason:
+                            stats.fail(p, reason)
+                            continue
+
+                        def on_removed(s):
+                            job.update(freed=s.bytes, removed_files=s.files)
+                            self.oplog.progress(pending, freed=s.bytes, done=len(done))
+
+                        prior = stats.files, stats.dirs
                         try:
-                            fsops.delete_path(p, cancel=job.cancel, stats=stats)
+                            fsops.delete_path(p, cancel=job.cancel, stats=stats, progress=on_removed)
                         finally:
-                            if not os.path.lexists(p):
+                            if not os.path.lexists(fsops.long_path(p)):
                                 done.append(p)
+                            elif (stats.files, stats.dirs) != prior:
+                                incomplete.append(p)
+            except fsops.Cancelled:
+                stopped = True
             finally:
+                readings = {'space_change': watch.finish()} if watch and (done or incomplete or stats.partial) else {}
                 # always record what was actually removed, even when stopped midway
-                cancelled = job.cancel.is_set()
-                if done or stats.failed or stats.partial or stats.held:
-                    title = f'{verb} {len(done) + len(stats.partial)} 项' + ('（已停止）' if cancelled else '')
-                    if mode == 'recycle':
-                        title = stats.recycle_title(done) + ('（已停止）' if cancelled else '')
-                    self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial),
-                                   failures=stats.problems() + stats.skipped(),
-                                   details={'source': source, 'mode': mode, 'cancelled': cancelled,
+                cancelled = stopped or job.cancel.is_set()
+                problems = [f for f in stats.problems() if f.get('reason') != '已取消']
+                if done or incomplete or problems or stats.partial or stats.held or stats.skipped():
+                    title = stats.recycle_title(done) if mode == 'recycle' else (
+                        f'永久删除 {stats.files} 个文件，{len(incomplete)} 个文件夹仅部分处理' if incomplete
+                        else f'{verb} {len(done)} 项')
+                    if cancelled:
+                        title += '（已停止）'
+                    self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial) + incomplete,
+                                   failures=problems + stats.skipped(),
+                                   details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
+                                            'incomplete_count': len(incomplete), 'removed_files': stats.files,
                                             **stats.recycle_details(200)},
                                    replaces=pending)
                 else:
@@ -1327,10 +1377,10 @@ class Backend:
                 if after is not None:
                     after(done)
             # skipped: left because a program has it open (folders went except for those files) -- not failures
-            problems = stats.problems()
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
+                    'cancelled': cancelled, 'incomplete': incomplete, 'removed_files': stats.files,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
-                    'mode': mode, **stats.recycle_details()}
+                    'mode': mode, **stats.recycle_details(), **readings}
         return self.jobs.start('delete', run, group='modify')
 
     # ------------------------------------------------------------------ AI on space
@@ -1448,14 +1498,21 @@ class Backend:
                     by_key[key].append(f)
         if not all(by_key.values()):
             raise UserError('工程位置已失效，请重新查找。')
-        targets, omitted = {}, {}
+        targets, omitted, skipped = {}, {}, {}
+        excluded = {paths.key(p) for p in policy.excluded}
         for key, copies in by_key.items():
             root = next((f['place_root'] for f in copies if not f.get('account')), None)
             if not root:
-                continue
-            if (not any(paths.is_within(root, base) for base in result['stats']['roots'])
-                    or skip(root) or fsops.has_reparse_ancestor(root) or policy.reason(root)
-                    or not os.path.isdir(fsops.long_path(root))):
+                skipped[key] = 'other_account'
+            elif not any(paths.is_within(root, base) for base in result['stats']['roots']):
+                skipped[key] = 'outside_scope'
+            elif skip(root):
+                skipped[key] = skip.explain_exclusion(root)
+            elif issue := fsops.path_issue(root, directory=True):
+                skipped[key] = issue
+            elif policy.reason(root):
+                skipped[key] = 'protected_path'
+            if key in skipped:
                 continue
             rows = [{'path': f['path'], 'place_root': root} for f in copies
                     if not f.get('account') and paths.key(f['place_root']) == paths.key(root) and paths.is_within(f['path'], root)
@@ -1463,7 +1520,11 @@ class Backend:
             if rows:
                 targets[key] = rows
                 omitted[key] = len(copies) - len(rows)
-        return targets, omitted, by_key
+            elif all(f.get('account') or paths.within_any(f['path'], excluded) for f in copies):
+                skipped[key] = 'excluded_path'
+            else:
+                skipped[key] = 'protected_copy'
+        return targets, omitted, by_key, skipped
 
     def _large_reference_bases(self, targets, by_key, extended_size=False):
         """Use only finished, same-scan evidence. Never take a previous report from the UI."""
@@ -1507,7 +1568,7 @@ class Backend:
             raise UserError('这次补查的进度已失效，请重新补查。')
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
-        targets, omitted, by_key = self._reference_targets(result, keys, policy, skip)
+        targets, omitted, by_key, skipped = self._reference_targets(result, keys, policy, skip)
         if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
             raise UserError('可查范围已变化，请重新补查。')
         bases = self._large_reference_bases(targets, by_key, extended_size) if large_only else {}
@@ -1593,7 +1654,7 @@ class Backend:
                     'slices': batch, 'added_files': scan.searched - before, 'added_bytes': scan.bytes - start_bytes,
                     'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
                     'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
-                    'reports': reports, 'skipped': [k for k in keys if k not in targets]}
+                    'reports': reports, 'skipped': list(skipped), 'skipped_reasons': skipped}
         return self.jobs.start('dup_references', run, group='dups')
 
     def m_dup_result(self):
@@ -1601,7 +1662,7 @@ class Backend:
             policy = self.policy()
             for g in self.dups['groups']:
                 for f in g['files']:
-                    f['blocked'] = policy.reason(f['path'])
+                    checkup.apply_copy_policy(f, self.dups.get('stats', {}), policy)
                     f['ai'] = self.dup_ai.get(f['path'])
         return self.dups
 
@@ -1717,7 +1778,7 @@ class Backend:
                 if any(f['path'] in self.dup_ai for f in g['files']):
                     advice.update(self.analyst.cached_duplicates(g))
                 for f in g['files']:
-                    f['blocked'] = policy.reason(f['path'])
+                    checkup.apply_copy_policy(f, result['stats'], policy)
                     f['ai'] = advice.get(f['path'])
             if review_ids:
                 self.dup_index.mark_recovered(result, review_ids)

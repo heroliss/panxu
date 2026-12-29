@@ -2,10 +2,11 @@ import os
 import re
 import time
 import unittest
+from unittest.mock import patch
 
 from helpers import TempDirTest
 
-from panxu import paths, ui_bundle
+from panxu import fsops, paths, ui_bundle
 from panxu.api import Backend, Bridge
 
 
@@ -90,6 +91,55 @@ class BridgeTest(TempDirTest):
         self.assertEqual(self.backend.scan.root.size, 1000)
         hist = self.bridge.call('history')['data']
         self.assertEqual(hist[0]['kind'], 'delete')
+
+    def test_manual_confirmation_rejects_same_name_replacement_and_changed_directory(self):
+        target = self.make('review/pick.bin', 1024)
+        folder = os.path.dirname(self.make('review/folder/old.bin', 51))
+        stable = self.make('review/stable.bin', 73)
+        checks = self.backend.m_check_paths([target, folder, stable])
+        versions = {row['path']: row['version'] for row in checks}
+        self.assertTrue(all(versions.values()))
+        self.assertTrue(checks[1]['directory'])
+        original = os.stat(target)
+        os.rename(target, target + '.before')
+        self.make('review/pick.bin', 1024)
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.rename(folder, folder + '-before')
+        inside = self.make('review/folder/new.bin', 51)
+        with patch.object(fsops, 'programs_using', return_value=[]):
+            job = self.backend.m_delete_paths([target, folder, stable], mode='permanent', versions=versions)
+            result = wait(self.bridge, job)['result']
+        self.assertEqual(result['done'], [stable])
+        self.assertEqual(result['failed'], 2)
+        self.assertTrue(all('已保留' in failure['reason'] for failure in result['failures']))
+        self.assertTrue(os.path.isfile(target) and os.path.isfile(inside))
+
+    def test_manual_move_or_delete_rechecks_immediately_after_waiting_on_apps(self):
+        for mode in ('permanent', 'recycle'):
+            target = self.make(f'after/{mode}.bin', 5)
+            checked = self.backend.m_check_paths([target])[0]
+            def changed(*args):
+                with open(target, 'ab') as f:
+                    f.write(b'changed')
+                return [] if mode == 'permanent' else {target: []}
+            method = 'programs_using' if mode == 'permanent' else 'programs_using_each'
+            with patch.object(fsops, method, side_effect=changed), \
+                    patch('panxu.winapi.recycle_paths', side_effect=AssertionError('called the shell')):
+                job = self.backend.m_delete_paths([target], mode=mode, versions={target: checked['version']})
+                result = wait(self.bridge, job)['result']
+            self.assertEqual(result['done'], [])
+            self.assertEqual(result['failed'], 1)
+            self.assertTrue(os.path.isfile(target))
+
+    def test_missing_manual_target_and_incomplete_confirmation_fail_closed(self):
+        root = self.make('manual/still-here', 80)
+        rows = self.backend.m_check_paths([root, root + '.missing'])
+        self.assertFalse(rows[1]['exists'])
+        self.assertTrue(rows[1]['blocked'])
+        job = self.backend.m_delete_paths([root], mode='permanent', versions={})
+        result = wait(self.bridge, job)['result']
+        self.assertEqual((result['done'], result['failed']), ([], 1))
+        self.assertTrue(os.path.isfile(root))
 
     def test_delete_refuses_protected_paths(self):
         r = self.bridge.call('delete_paths', {'items': ['/'], 'mode': 'permanent'})

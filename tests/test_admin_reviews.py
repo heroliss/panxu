@@ -85,7 +85,7 @@ class AdminReviewTest(TempDirTest):
 
     def test_delivery_cache_command_requires_current_unchanged_review(self):
         self.make(self.delivery + 'one/a', 52, 3)
-        with patch.object(self.engine, '_run_command') as run, patch('panxu.junk.disk_free', return_value=0):
+        with patch.object(self.engine, '_run_command') as run:
             self.assertTrue(self.engine.clean(['delivery_opt'])['rules'][0]['skipped'])
             row = self.engine.scan(['delivery_opt'])[0]
             self.assertTrue(row['available'])

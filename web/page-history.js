@@ -156,7 +156,7 @@
       const cut = e.state === 'interrupted' ? '没有完成：盘序在进行中被关闭。' +
         (e.done_count ? `被打断前已处理约 ${e.done_count} 项` + (e.freed ? `、${fmt.bytes(e.freed)}` : '') : '被打断前处理了一部分') +
         '；已经删除的不会恢复，移到回收站的可以在回收站里找回。' : '';
-      const cleanup = e.kind === 'junk' && !e.state ? PX.junkOutcome(e.items, e.freed) : null;
+      const cleanup = e.kind === 'junk' && !e.state ? PX.junkOutcome(e.items, e.freed, e.details?.cancelled) : null;
       const issue = cleanup?.issues.length ? cleanup : null;
       const autoOpen = !!q && entryInnerHit(e, q);
       const isOpen = open.has(e.id) || autoOpen;
@@ -171,6 +171,7 @@
         PX.icon('chev', 'row-chev')));
       if (isOpen) {
         const d = list.appendChild(h('div.hist-detail'));
+        if (e.details?.space_change) d.appendChild(PX.spaceChange(e.details.space_change, e.details.mode));
         const listed = new Set(e.details?.unconfirmed || []);
         if (pendingCount(e)) {
           d.appendChild(PX.notice(PX.binCaution, 'warn'));

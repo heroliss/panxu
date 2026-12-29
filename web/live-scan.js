@@ -112,6 +112,31 @@
 
   // The native bridge and the activity poll can both report the same progress.
   // Keep controls and animated bars mounted through the whole stage.
+  // A stage can change without remounting the card or restarting its animation.
+  PX.showPlanProgress = (root, p, impact, stopping) => {
+    let box = root.querySelector('.plan-progress');
+    if (!box) {
+      box = root.appendChild(h('section.working.plan-progress',
+        h('div.line', h('span.big'), h('span.muted')), PX.progressBar(null),
+        h('div.cur'), h('div.junk-wait')));
+    }
+    const junk = p.stage === 'junk', bin = p.stage === 'recycle';
+    const system = junk && PX.componentMaintenance(p.detail);
+    const current = junk || bin ? p.freed || 0 : 0;
+    const total = bin ? impact.bin : junk && !impact.unmeasured && !system ? impact.direct : 0;
+    const label = bin ? '正在移入回收站' : system ? '正在维护 Windows 组件' : junk ? '正在清理'
+      : p.stage === 'startup' ? '正在禁用开机启动' : p.stage === 'services' ? '正在调整服务' : '准备处理';
+    const summary = bin ? `计划移入 ${fmt.bytes(impact.bin)}，暂不释放空间`
+      : junk ? `预计直接释放 ${PX.directEstimate(impact)}` : '只处理已确认的项目';
+    PX.workText(box, '.big', label);
+    PX.workText(box, '.muted', (current ? `已处理 ${fmt.bytes(current)} · ` : '') + summary);
+    PX.workText(box, '.cur', p.detail ? PX.displayPath(p.detail) : '');
+    const note = box.querySelector('.junk-wait');
+    text(note, stopping ? '已请求停止，正在等待当前操作结束。已完成的操作会保留记录。' : system ? PX.componentWait : '');
+    note.hidden = !note.textContent;
+    PX.workBar(box.querySelector('.progress'), total && current ? Math.min(.98, current / total) : null);
+  };
+
   PX.workText = (root, selector, value) => {
     const field = root.querySelector(selector);
     if (field) text(field, value);

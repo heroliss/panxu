@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -149,6 +150,7 @@ class CheckupTest(TempDirTest):
         self.call('exclude_path', path=roots[0])
         blocked = self.wait(self.call('dup_references', ref_keys=[key]))
         self.assertEqual(blocked['skipped'], [key])
+        self.assertEqual(blocked['skipped_reasons'], {key: 'excluded_path'})
         self.assertEqual(blocked['stop_reason'], 'unavailable')
         self.assertFalse(blocked['complete'])
         self.assertFalse(blocked['reports'])
@@ -199,6 +201,44 @@ class CheckupTest(TempDirTest):
         blocked = self.wait(self.call('dup_references', **params))
         self.assertEqual(blocked['skipped'], ['key'])
         self.assertFalse(blocked['reports'])
+
+    def test_skipped_projects_explain_boundaries_without_walking_or_disclosing_them(self):
+        disk = self.sb.drive_roots[0]
+        base = os.path.join(disk, 'Selected')
+        os.makedirs(base)
+        copies = []
+        cases = {'Missing': 'missing', 'Locked': 'denied', 'Offline': 'offline', 'Link': 'link',
+                 'Private': 'other_account', 'External': 'outside_scope'}
+        for name in cases:
+            root = os.path.join(disk if name == 'External' else base, name)
+            copies.append({'place': 'project', 'place_root': root, 'ref_key': name[:2] + 'id',
+                           'path': os.path.join(root, 'private-name.png'), 'refs': {'complete': False, 'issues': ['timeout']},
+                           'account': 'other' if name == 'Private' else ''})
+        self.backend.dups = {'groups': [{'files': copies}], 'stats': {'roots': [base]}}
+        initial = self.call('dup_result')
+        self.assertEqual(initial['groups'][0]['files'][-1]['ref_boundary'], 'outside_scope')
+        self.assertEqual(initial['groups'][0]['files'][-2]['ref_boundary'], 'other_account')
+        real_issue = fsops.path_issue
+        touched = set()
+
+        def status(path, *, directory=False):
+            if not directory:
+                return real_issue(path)
+            name = os.path.basename(path)
+            touched.add(name)
+            return real_issue(path, directory=True) if name == 'Missing' else cases[name]
+
+        expected = {f['ref_key']: cases[os.path.basename(f['place_root'])] for f in copies}
+        with patch.object(fsops, 'path_issue', side_effect=status):
+            checked = self.wait(self.call('dup_references', ref_keys=list(expected)))
+        self.assertEqual(touched, {'Missing', 'Locked', 'Offline', 'Link'})
+        self.assertEqual(checked['skipped_reasons'], expected)
+        self.assertEqual(checked['skipped'], list(expected))
+        self.assertFalse(checked['reports'])
+        self.assertFalse(checked['complete'])
+        self.assertFalse(checked['resume_id'])
+        self.assertEqual(checked['searched'], 0)
+        self.assertNotIn('private-name', json.dumps(checked))
 
     def test_large_reference_review_does_not_claim_coverage_after_change_or_over_limit(self):
         from panxu import references
@@ -395,6 +435,148 @@ class CheckupTest(TempDirTest):
         current = self.wait(self.call('dup_references', ref_keys=keys))
         self.assertEqual(current['skipped'], ['0'])
         self.assertNotIn('0', current['reports'])
+
+    def test_execute_does_not_add_new_files_to_the_confirmed_set(self):
+        root = os.path.join(self.backend.env['LOCALAPPDATA'], 'Microsoft', 'Terminal Server Client', 'Cache')
+        self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, 'before.bmc'), 'xb') as fh:
+            fh.write(b'old')
+        plan = self.checkup(use_ai=False)
+        item = next(i for i in plan['items'] if i.get('rule') == 'rdp_cache')
+        row = next(r for r in self.backend.junk_rows if r['id'] == 'rdp_cache')
+        directory = row['locations'][0]
+        self.assertEqual(os.path.commonpath([self.tmp, directory]), self.tmp)
+        added = os.path.join(directory, 'after-confirmation.bmc')
+        with open(added, 'xb') as fh:
+            fh.write(b'new')
+        report = self.wait(self.call('plan_execute', item_ids=[item['id']]))
+        self.assertEqual(report['outside_review'], 1)
+        self.assertEqual(report['space_change']['estimate'], item['size'])
+        self.assertEqual(report['space_change']['delta'], report['deleted']['bytes'])
+        self.assertEqual(report['space_change']['drives'][0]['drive'], 'C:')
+        self.assertEqual(report['failures'], [])
+        self.assertEqual(report['skipped'], [])
+        self.assertEqual(report['items'][item['id']]['status'], 'partial')
+        self.assertTrue(os.path.isfile(added))
+        self.assertFalse(row['available'])
+        self.assertIn('保留', row['error'])
+
+    def _stop_during_file_cleanup(self, home):
+        root = os.path.join(self.backend.env['LOCALAPPDATA'], 'Microsoft', 'Terminal Server Client', 'Cache')
+        self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
+        os.makedirs(root, exist_ok=True)
+        for i in range(3):
+            with open(os.path.join(root, f'stop-{i}.bmc'), 'xb') as fh:
+                fh.write(b'fixture')
+        plan = self.checkup(use_ai=False, space_scan=False, duplicates=False)
+        rules = {i['rule']: i for i in plan['items'] if i.get('rule')}
+        first = rules['rdp_cache']['id']
+        later = rules['user_temp']['id']
+        started, resume = threading.Event(), threading.Event()
+        original = fsops.remove_file
+
+        def after_one(path, stats, *args, **kwargs):
+            changed = original(path, stats, *args, **kwargs)
+            if changed:
+                started.set()
+                if not resume.wait(10):
+                    raise AssertionError('did not receive cancel')
+            return changed
+
+        with patch.object(fsops, 'remove_file', side_effect=after_one):
+            job = self.call('plan_execute', item_ids=[first, later]) if home else self.call(
+                'junk_clean', rule_ids=['rdp_cache', 'user_temp'])
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertTrue(self.call('cancel_job', job_id=job))
+            finally:
+                resume.set()
+            report = self.wait(job)
+        self.assertTrue(report['cancelled'])
+        self.assertEqual(len(os.listdir(root)), 2)
+        if home:
+            self.assertEqual(report['deleted']['count'], 1)
+            self.assertNotIn(later, report['items'])
+            size = report['deleted']['bytes']
+        else:
+            self.assertEqual(len(report['rules']), 1)
+            self.assertEqual(report['rules'][0]['files'], 1)
+            size = report['freed']
+        self.assertGreater(size, 0)
+        self.assertLess(size, report['space_change']['estimate'])
+        entry = self.backend.oplog.entries()[0]
+        self.assertTrue(entry['details']['cancelled'])
+        self.assertEqual(entry['freed'], size)
+        self.assertEqual(entry['details']['space_change'], report['space_change'])
+        current = {it['id']: it for it in self.call('plan')['items']}
+        self.assertEqual(current[first]['status'], 'partial')
+        self.assertIn('已停止', current[first]['result'])
+        self.assertFalse(current[first]['selected'])
+        self.assertNotIn('review', current[first])
+        self.assertEqual(current[later]['status'], 'pending')
+        rows = {r['id']: r for r in self.call('junk_result')}
+        self.assertFalse(rows['rdp_cache']['available'])
+        self.assertTrue(rows['rdp_cache']['scope_blocked'])
+        self.assertTrue(rows['user_temp']['available'])
+        old = self.wait(self.call('junk_clean', rule_ids=['rdp_cache']))
+        self.assertTrue(old['rules'][0]['rescan'])
+        self.assertEqual(len(os.listdir(root)), 2)
+
+    def test_stop_mid_file_cleanup_from_plan_keeps_completed_work_and_pauses_remaining_stages(self):
+        self._stop_during_file_cleanup(True)
+
+    def test_stop_mid_file_cleanup_from_junk_updates_the_plan_and_invalidates_touched_review(self):
+        self._stop_during_file_cleanup(False)
+
+    def test_stopping_permanent_delete_inside_one_directory_returns_and_logs_progress(self):
+        root = os.path.join(self.backend.env['USERPROFILE'], 'Downloads', 'stop-mid-directory')
+        self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
+        os.makedirs(root)
+        for i in range(8):
+            with open(os.path.join(root, f'example-{i}.tmp'), 'xb') as fh:
+                fh.write(b'fixture')
+        original = fsops.remove_file
+        started, resume = threading.Event(), threading.Event()
+        def after_one(*args, **kwargs):
+            result = original(*args, **kwargs)
+            started.set()
+            if not resume.wait(10):
+                raise AssertionError('cancel was never requested')
+            return result
+
+        with patch.object(fsops, 'remove_file', side_effect=after_one):
+            job = self.call('delete_paths', items=[root], mode='permanent')
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertTrue(self.call('cancel_job', job_id=job))
+            finally:
+                resume.set()
+            report = self.wait(job)
+        self.assertTrue(report['cancelled'])
+        self.assertEqual((report['done'], report['incomplete'], report['removed_files']), ([], [root], 1))
+        self.assertEqual(len(os.listdir(root)), 7)
+        self.assertEqual(report['failed'], 0)
+        self.assertGreater(report['freed'], 0)
+        entry = self.backend.oplog.entries()[0]
+        self.assertTrue(entry['details']['cancelled'])
+        self.assertEqual(entry['details']['incomplete_count'], 1)
+        self.assertIn('已停止', entry['title'])
+        self.assertEqual(entry['items'], [root])
+        self.assertEqual(entry['freed'], report['freed'])
+
+    def test_stop_during_recycle_validation_keeps_the_previous_stage(self):
+        plan = self.checkup(use_ai=False)
+        cache = next(i for i in plan['items'] if i.get('rule') == 'user_temp')
+        directory = next(i for i in plan['items'] if i['kind'] == 'paths' and i.get('eligible')
+                         and i['source'] in ('ai', 'heuristic') and not i.get('blocked'))
+        with patch('panxu.checkup.cache_changes', side_effect=fsops.Cancelled):
+            result = self.wait(self.call('plan_execute', item_ids=[cache['id'], directory['id']]))
+        self.assertTrue(result['cancelled'])
+        self.assertGreater(result['deleted']['bytes'], 0)
+        self.assertNotIn(directory['id'], result['items'])
+        self.assertIn(cache['id'], result['items'])
+        self.assertTrue(os.path.isdir(directory['paths'][0]))
 
     def test_careful_selection(self):
         plan = self.checkup(auto_threshold=8)

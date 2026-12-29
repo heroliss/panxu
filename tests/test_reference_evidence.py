@@ -262,7 +262,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(row['complete'])
         self.assertEqual(row['issues'], ['changed'])
         self.assertEqual(stats['reused'], 0)
-        with patch('panxu.references.fsops.has_reparse_ancestor', return_value=True):
+        with patch('panxu.references.fsops.path_issue', return_value='link'):
             stats, row = run()
         self.assertEqual(row['issues'], ['link'])
         self.assertEqual(stats['reused'], 0)

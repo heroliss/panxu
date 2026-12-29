@@ -92,7 +92,7 @@ a { color: var(--cobalt); }
 /* This remains readable even if the browser engine cannot load the app scripts. */
 #launch { position: fixed; inset: 0; z-index: 2000; overflow: auto; padding: 18vh 24px 20px; background: var(--paper); }
 #launch > div { margin: auto; max-width: 480px; }
-#launch strong { color: var(--cobalt); font-size: 18px; }
+#launch strong { display: flex; align-items: center; gap: 12px; color: var(--ink); font-size: 22px; letter-spacing: .06em; }
 #launch h1 { font-size: 25px; margin: 12px 0 18px; }
 #launch p { color: var(--ink-2); line-height: 1.8; overflow-wrap: anywhere; }
 #launch:not(.failed) #launch-help { animation: launch-help 0s 9s backwards; }
@@ -103,7 +103,7 @@ a { color: var(--cobalt); }
 .appbar { background: var(--raise); border-bottom: 1px solid var(--rule-2); grid-column: 1 / -1; display: flex; align-items: stretch; min-width: 0; user-select: none; }
 .appbar-drag { flex: 1; display: flex; align-items: center; min-width: 0; }
 .appbar-brand { display: flex; gap: 9px; align-items: center; padding-left: 22px; white-space: nowrap; }
-.appbar-brand svg { width: 27px; height: 27px; }
+.appbar-brand svg { width: 30px; height: 30px; }
 .appbar-brand b { font-size: 18px; font-weight: 700; letter-spacing: .06em; }
 .appbar-brand span { font-size: 12px; color: var(--ink-3); margin-top: 3px; }
 .appbar-activity { align-self: center; max-width: 360px; margin: 0 8px 0 4px; padding: 4px 10px; border: 0; border-radius: var(--r-m); background: var(--cobalt-tint); color: var(--cobalt); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
@@ -473,7 +473,9 @@ input[type=checkbox]:disabled { cursor: not-allowed; }
 .junk-result { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 16px;
   color: var(--ink); border: 1px solid transparent; }
 .junk-result.good .junk-result-head { color: var(--verdigris); }
-.junk-result.warn, .junk-result.bad { background: var(--raise); border-color: var(--rule); }
+.junk-result.info .junk-result-head, .hist-row .junk-history-status.info { color: var(--cobalt); }
+.junk-issue.info { background: var(--cobalt-tint); color: var(--cobalt); }
+.junk-result.info, .junk-result.warn, .junk-result.bad { background: var(--raise); border-color: var(--rule); }
 .junk-result-head b { font-size: 16px; }
 .junk-result-head > .btn, .junk-update { margin-left: auto; }
 .junk-issue .junk-update { color: var(--ink); }

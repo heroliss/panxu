@@ -157,7 +157,9 @@ def summary(plan: dict) -> dict:
         c['count'] += 1
         c['size'] += item['size'] or 0
     duplicates = (plan.get('coverage') or {}).get('duplicates') or {}
+    space = (plan.get('coverage') or {}).get('space') or {}
     return {'time': time.time(), 'categories': cats,
+            'space': {k: space[k] for k in ('files', 'dirs', 'denied', 'read_issues', 'seconds', 'bytes') if k in space},
             'duplicates': {k: v for k, v in duplicates.items()
                            if isinstance(v, (bool, int, float))
                            or k in ('managed_build_counts', 'read_issue_counts', 'reference_issue_counts',
@@ -188,7 +190,10 @@ def _pts(item: dict) -> str:
 def _describe_exclusions(lines, phase, counts):
     labels = {'dot_path': '点号开头的文件或目录', 'managed_path': '工具或应用管理的位置',
               'protected_path': '系统或账户保护', 'excluded_path': '排除范围',
-              'practice': '演练目录', 'protected_copy': '受保护的副本', 'private_config': '可能含凭据的配置'}
+              'practice': '演练目录', 'protected_copy': '受保护的副本', 'private_config': '可能含凭据的配置',
+              'other_account': '其他账户', 'outside_scope': '超出所选范围', 'link': '链接',
+              'offline': '云端占位', 'missing': '已移动或不存在', 'busy': '占用中',
+              'denied': '拒绝访问', 'unreadable': '读取失败', 'unknown': '其他限制'}
     parts = [f'{label} {counts[code]:,} 个' for code, label in labels.items() if counts and counts.get(code)]
     if parts:
         lines.append(phase + '跳过的位置可能有多种原因。' + '，'.join(parts) + '。')
@@ -207,6 +212,10 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     if space:
         lines.append('空间扫描：' + '、'.join(show(r) for r in space.get('roots', []))
                      + f'；{space.get("files", 0):,} 个文件，{space.get("dirs", 0):,} 个目录。')
+        if space.get('read_issues'):
+            counts = space['read_issues']
+            labels = {'denied': '拒绝访问', 'busy': '占用中', 'missing': '已移动或不存在', 'unreadable': '其他读取错误'}
+            lines.append('空间统计不完整。' + '、'.join(f'{v} {counts[k]:,} 处' for k, v in labels.items() if counts.get(k)))
     dups = coverage.get('duplicates') or {}
     if dups:
         lines.append(f'查重列出 {dups.get("files", 0):,} 个文件，其中 {dups.get("candidates", 0):,} 个大小相同。'
@@ -248,6 +257,8 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                          f'受保护或无法进入 {review["skipped"]:,} 个。')
             lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有引用线索。'
                          '仅作本地提示，原体检判断和勾选不变。')
+            _describe_exclusions(lines, '初始范围', review.get('unavailable_reasons'))
+            _describe_exclusions(lines, '未能开始补查', review.get('skipped_reasons'))
             _describe_exclusions(lines, '常规补查', review.get('exclusions'))
             if review.get('shared_files'):
                 lines.append(f'嵌套位置共享了 {review["shared_files"]:,} 次文件查阅，'
@@ -260,6 +271,7 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
                              f'待继续 {larger["pending"]:,} 个，受保护或无法进入 {larger["skipped"]:,} 个。')
                 lines.append(f'另读 {larger["files"]:,} 份较大文本，{larger["added_hits"]:,} 份副本新增引用线索。'
                              '两次补查的位置可能重叠。')
+                _describe_exclusions(lines, '未能开始较大文本补查', larger.get('skipped_reasons'))
                 _describe_exclusions(lines, '较大文本补查', larger.get('exclusions'))
             reasons = {'round_limit': '已到设定轮数上限', 'time_limit': '已到本次时间上限',
                        'paused': '已暂停', 'stalled': '最后一轮没有进展，已停止重试',
@@ -303,6 +315,19 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     return '\n'.join(lines)
 
 
+PROTECTED_REASONS = frozenset(('other_account', 'excluded_path', 'protected_copy', 'protected_path',
+                               'dot_path', 'managed_path', 'practice', 'private_config'))
+READ_REASONS = frozenset(('denied', 'busy', 'missing', 'unreadable'))
+
+
+def _skipped_state(reason):
+    if reason in PROTECTED_REASONS:
+        return 'protected'
+    if reason in ('outside_scope', 'link', 'offline'):
+        return 'limited'
+    return 'unavailable'
+
+
 def _reference_state(issues, complete, available=True):
     """One final state per project root. Detailed reasons may still overlap."""
     if complete:
@@ -311,7 +336,7 @@ def _reference_state(issues, complete, available=True):
         return 'unavailable'
     if issues & {'timeout', 'budget', 'stopped', 'location_limit', 'project_config'}:
         return 'pending'
-    if issues & {'changed', 'unreadable', 'encoding'}:
+    if issues & (READ_REASONS | {'changed', 'encoding'}):
         return 'attention'
     if issues & {'large', 'oversized'}:
         return 'larger'
@@ -326,18 +351,21 @@ def follow_references(bridge, groups, max_passes=40, *, include_large=False, ext
         raise ValueError('reference passes must be 1..240')
     if extended_size and not include_large:
         raise ValueError('extended text requires large references')
-    retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed', 'project_config'}
+    retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed', 'busy', 'project_config'}
+    unavailable = {}
     by_key, initial, states = {}, {}, {}
     for group in groups:
         for f in group['files']:
             if key := f.get('ref_key'):
                 initial.setdefault(key, set()).update((f.get('refs') or {}).get('issues', ()))
-                if not f.get('blocked') and not f.get('account'):
+                if f.get('ref_boundary') or f.get('account') or f.get('blocked'):
+                    unavailable[key] = f.get('ref_boundary') or ('other_account' if f.get('account') else 'protected_copy')
+                else:
                     by_key.setdefault(key, {})[f['path']] = f.get('refs') or {}
     keys, bases = [], {}
     sizes = {'large', 'oversized'} if extended_size else {'large'}
     for key, issues in initial.items():
-        states[key] = _reference_state(issues, False, key in by_key)
+        states[key] = _reference_state(issues, False) if key in by_key else _skipped_state(unavailable[key])
 
     def remember(key, copies):
         if include_large and copies and all(r.get('inventory') and sizes.intersection(r.get('issues', ()))
@@ -356,6 +384,7 @@ def follow_references(bridge, groups, max_passes=40, *, include_large=False, ext
                                               extended_size=extended_size, states=states)
         if regular['pending'] and bases:
             regular['larger']['stop_reason'] = 'waiting_for_regular'
+    regular['unavailable_reasons'] = dict(Counter(reason for k, reason in unavailable.items() if k not in by_key))
     regular['final_states'] = dict(Counter(states.values()))
     return regular
 
@@ -371,7 +400,7 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
         total['max_mib'] = 128 if extended_size else 16
     kinds = Counter()
     stopped = ''
-    gaps, exclusions = Counter(), Counter()
+    gaps, exclusions, skipped_reasons = Counter(), Counter(), Counter()
     for i in range(0, len(keys), 256):
         if total['passes'] >= max_passes:
             break
@@ -416,9 +445,11 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
         total['shared_bytes'] += current.get('shared_bytes', 0)
         total['skipped'] += len(current['skipped'])
         total['pending'] -= len(chosen) - current['remaining']
-        if states is not None:
-            for key in current['skipped']:
-                states[key] = 'unavailable'
+        for key in current['skipped']:
+            reason = current['skipped_reasons'][key]
+            skipped_reasons[reason] += 1
+            if states is not None:
+                states[key] = _skipped_state(reason)
         for key, row in current['reports'].items():
             labels = {v for c in row['copies'].values() for v in c.get('issues', ())}
             if states is not None:
@@ -439,6 +470,7 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
             break
     if total['pending']:
         total['stop_reason'] = stopped or 'round_limit'
+    total['skipped_reasons'] = dict(skipped_reasons)
     total['issues'] = dict(gaps)
     total['hit_kinds'] = dict(kinds)
     if exclusions:

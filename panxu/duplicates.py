@@ -288,17 +288,6 @@ class DuplicateBacklog:
     token: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
-def _read_reason(exc: OSError) -> str:
-    code = getattr(exc, 'winerror', None)
-    if code in (32, 33) or exc.errno == 16:
-        return 'busy'
-    if code == 5 or isinstance(exc, PermissionError):
-        return 'denied'
-    if code in (2, 3) or isinstance(exc, FileNotFoundError):
-        return 'missing'
-    return 'unreadable'
-
-
 def _mismatch_reason(st, size):
     if (not stat.S_ISREG(st.st_mode) or fsops.st_is_link(st)
             or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES):
@@ -356,7 +345,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
 
     def unreadable(path, exc):
         if not skip or not skip(path):
-            issues.add('directory', path, _read_reason(exc))
+            issues.add('directory', path, fsops.read_reason(exc))
 
     for root in roots:
         if listing_done:
@@ -384,7 +373,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError as exc:
-                    issues.add('entry', file_path, _read_reason(exc))
+                    issues.add('entry', file_path, fsops.read_reason(exc))
                     continue
                 if not stat.S_ISREG(st.st_mode) or st.st_size < min_size:
                     continue
@@ -417,7 +406,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
                     continue
                 ident = (st.st_dev, st.st_ino) if st.st_ino else None
             except OSError as exc:
-                issues.add('identity', item[0], _read_reason(exc))
+                issues.add('identity', item[0], fsops.read_reason(exc))
                 continue
             if ident and ident in ids:
                 continue
@@ -497,12 +486,12 @@ def _candidate_issue(item, size, resuming, skip):
             try:
                 os.lstat(fsops.long_path(path))
             except OSError as exc:
-                return _read_reason(exc)
+                return fsops.read_reason(exc)
         return 'protected'
     try:
         st = os.lstat(fsops.long_path(path))
     except OSError as exc:
-        return _read_reason(exc)
+        return fsops.read_reason(exc)
     if fsops.st_is_link(st) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
         return 'protected'
     if identity is not None and identity != (st.st_dev, st.st_ino):

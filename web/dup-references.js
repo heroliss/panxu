@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const { h, fmt } = PX;
-  const reports = new Map(), unavailable = new Set();
+  const reports = new Map(), unavailable = new Map();
   const heading = (root) => h('div.mono-path.dup-ref-root', PX.displayPath(root));
   const caution = '找到线索时请先保留。动态加载的文件可能搜不到。';
   let session = null, revision = 0, scanId, progressView = null, tally;
@@ -198,9 +198,10 @@
     scanId = PX.dupsResult()?.stats.scan_id;
     const outcome = PX.referenceOutcome(result, largeOnly);
     for (const [key, report] of Object.entries(result.reports)) {
+      unavailable.delete(key);
       reports.set(key, report.finished ? report : { ...report, stop: outcome.reason });
     }
-    for (const key of result.skipped) { reports.delete(key); unavailable.add(key); }
+    for (const key of result.skipped) { reports.delete(key); unavailable.set(key, result.skipped_reasons[key]); }
     session = result.resume_id ? { keys, files, token: result.resume_id, remaining: result.remaining, mode, largeOnly, extendedSize } : null;
     const latest = PX.dupsResult();
     tally = PX.referenceBreakdown(latest?.stats, review(PX.reviewLocations(latest?.groups || [])));
@@ -225,7 +226,9 @@
     return h('div.ref-overview',
       h('div.ref-counts', h('b', `${full ? '全部' : '列表内'} ${fmt.count(total)} 个位置`),
         counts.map(([id, label, n]) => h('span.ref-part.' + id, h('i'), label, h('b.num', fmt.count(n))))),
-      h('div.ref-track', { 'aria-hidden': 'true' }, counts.map(([id, , n]) => h('i.' + id, { style: { flex: n } }))));
+      h('div.ref-track', { 'aria-hidden': 'true' }, counts.map(([id, , n]) => h('i.' + id, { style: { flex: n } }))),
+      full && stats.reference_completed ? h('div.small.muted',
+        `首轮已查完 ${fmt.count(stats.reference_completed)} 个位置。下方列出其余 ${fmt.count(total - stats.reference_completed)} 个位置及补查报告。`) : null);
   }
 
   function workspace(refresh, outcome) {
@@ -276,7 +279,7 @@
       }
     }
     const list = body.appendChild(h('div.ref-folders'));
-    const tabs = [['all', `全部记录 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored], ['ready', '待补查', ready], ['resume', '可继续', resuming],
+    const tabs = [['all', `补查列表 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored], ['ready', '待补查', ready], ['resume', '可继续', resuming],
       ['big', '较大文本', larger], ['protected', '按规则跳过', protectedRows], ['check', '需核对', attention],
       ['limits', '其他限制', limited], ['done', '已有报告', rows.filter((r) => reports.has(r.key))]]
       .filter(([key, , items]) => key === 'all' || items.length && (key === 'restored' || items.length < rows.length));
@@ -320,7 +323,9 @@
       }
       const hint = choice === 'restored' ? '目录身份与上次相符。已重新检查范围，请核对本次找到的副本后再补查。'
         : PX.referenceBoundaryHint(choice);
-      if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint));
+      const mixed = byReason && extra.length && !['large', 'oversized'].includes(byReason.code);
+      if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint
+        + (mixed ? '「只查较大文本」仅检查这些工程中符合条件的其他文本。' : '')));
       if (focus) {
         const target = typeof focus === 'string' ? list.querySelectorAll('.ref-causes button')[causes.findIndex((c) => c.code === focus)]
           : list.querySelector('.seg .on');
@@ -328,7 +333,8 @@
       }
       if (rows.length === 1 && !byReason) {
         const single = rows[0], r = reports.get(single.key);
-        const facts = r ? summarizeReport(r) : single;
+        const boundary = PX.reviewBoundary(single, unavailable);
+        const facts = boundary ? { issues: [boundary] } : r ? summarizeReport(r) : single;
         const hints = [...new Set([...(facts.issues || []), ...(facts.exclusions || [])])].map(PX.referenceBoundaryHint).filter(Boolean);
         if (hints.length) list.appendChild(h('p.small.muted', hints.join(' ')));
       }
@@ -336,9 +342,10 @@
       list.appendChild(PX.reviewList(shown, (r) => {
         const report = reports.get(r.key);
         const facts = report && summarizeReport(report);
+        const boundary = PX.reviewBoundary(r, unavailable);
         const note = report ? [report.large_only ? `另查 ${fmt.count(report.searched)} 个较大文本` : `已查阅 ${fmt.count(report.searched)} 个文件`, `${fmt.count(facts.hits)} 份有引用线索`,
           report.complete ? '限定范围已查完' : PX.referenceGaps(facts)].filter(Boolean).join(' · ')
-          : unavailable.has(r.key) ? '位置受保护、已排除或不可访问'
+          : boundary ? PX.boundaryLabel(boundary)
             : PX.referenceGaps(r) || '覆盖不足';
         return h('div.row.dup-ref-result',
           h('div.cell-main', h('div.mono-path', PX.displayPath(r.root)),
@@ -376,6 +383,12 @@
     },
     workspace,
     render(file, refresh) {
+      const boundary = unavailable.get(file.ref_key) || file.ref_boundary;
+      if (boundary) {
+        const facts = PX.copyFacts({ ...file, ref_boundary: boundary });
+        facts.push(h('span.small.muted', PX.referenceBoundaryHint(boundary)));
+        return facts;
+      }
       const largeOnly = PX.canReviewLarge(file);
       if (!PX.canReviewRefs(file) && !largeOnly) return PX.copyFacts(file);
       const report = reports.get(file.ref_key);
@@ -385,8 +398,8 @@
       const facts = PX.copyFacts(shown);
       facts.push(h('button.btn.quiet.small.dup-ref-action', { type: 'button', title: PX.displayPath(file.place_root),
         onclick: () => latest ? showReport(report, file, refresh) : canResume(file.ref_key)
-          ? run(session.files, refresh, { resume: true }) : run([file], refresh, { largeOnly, extendedSize }),
-        disabled: unavailable.has(file.ref_key) }, latest ? '查看补查结果' : unavailable.has(file.ref_key) ? '无法补查'
+          ? run(session.files, refresh, { resume: true }) : run([file], refresh, { largeOnly, extendedSize }) },
+        latest ? '查看补查结果'
           : canResume(file.ref_key) ? resumeLabel() : extendedSize ? '扩大至 128 MiB' : largeOnly ? '只查较大文本' : '补查这个位置'));
       return facts;
     },

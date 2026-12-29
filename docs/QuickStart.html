@@ -67,8 +67,32 @@
 </head>
 <body id="top">
 <header>
-  <svg width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="2.8" aria-hidden="true">
-    <circle cx="15" cy="15" r="12"/><path d="M15 3v12h12M8 21l7-6"/>
+  <svg width="30" height="30" aria-hidden="true" id="px-mark" viewBox="0 0 256 256" stroke="none">
+  <defs>
+    <linearGradient id="px-base" x1=".12" y1="0" x2=".86" y2="1">
+      <stop stop-color="#1FADFF"/><stop offset=".5" stop-color="#245AEF"/><stop offset="1" stop-color="#2523A9"/>
+    </linearGradient>
+    <linearGradient id="px-rim" x1=".2" y1="0" x2=".65" y2="1">
+      <stop stop-color="#DAF9FF"/><stop offset=".52" stop-color="#8EC5FF" stop-opacity=".17"/><stop offset="1" stop-color="#667FFF" stop-opacity=".4"/>
+    </linearGradient>
+    <linearGradient id="px-shell" x1=".24" y1="0" x2=".6" y2="1">
+      <stop stop-color="#FFFFFF"/><stop offset=".56" stop-color="#F5FBFF"/><stop offset="1" stop-color="#ADCDFE"/>
+    </linearGradient>
+    <linearGradient id="px-mint" x1=".15" y1=".1" x2=".9" y2=".8">
+      <stop stop-color="#B8FFF0"/><stop offset=".5" stop-color="#46F8E2"/><stop offset="1" stop-color="#00D6CC"/>
+    </linearGradient>
+    <path id="px-p" d="M48 213l15-106C69 68 102 39 145 39s73 29 67 68c-6 40-40 70-83 70h-26l5-37h27c20 0 36-14 39-33s-10-32-32-32-38 14-41 33l-11 81q-4 24-29 24Z"/>
+    <path id="px-disk" d="M101 190h25c31 0 57-11 76-31l-1 7c-5 29-43 47-80 47H97Z"/>
+  </defs>
+  <path fill="url(#px-base)" d="M128 3C178 3 203 3 222 16C242 30 253 47 253 111V145C253 209 242 226 222 240C203 253 178 253 128 253C78 253 53 253 34 240C14 226 3 209 3 145V111C3 47 14 30 34 16C53 3 78 3 128 3Z"/>
+  <path fill="#130777" opacity=".16" d="M4 165C66 219 202 172 252 76Q253 93 253 111V145C253 209 242 226 222 240C203 253 178 253 128 253C78 253 53 253 34 240C16 227 6 211 4 165Z"/>
+  <path d="M128 5C178 5 202 5 221 18C240 31 251 48 251 111V145C251 208 240 225 221 238C202 251 178 251 128 251C78 251 54 251 35 238C16 225 5 208 5 145V111C5 48 16 31 35 18C54 5 78 5 128 5Z" fill="none" stroke="url(#px-rim)" stroke-width="3"/>
+  <g fill="#13185B" opacity=".26" transform="translate(0 6)">
+    <use href="#px-p"/><use href="#px-disk"/>
+  </g>
+  <use href="#px-p" fill="url(#px-shell)"/>
+  <circle fill="url(#px-mint)" cx="137" cy="107" r="14"/>
+  <use href="#px-disk" fill="url(#px-mint)"/>
   </svg>
   <b>盘序</b><span>Windows · 离线使用指南</span>
 </header>
@@ -100,7 +124,8 @@
     <div class="direct"><b>1 GB</b><br>预计直接释放</div>
     <div class="bin"><b>2 GB</b><br>移入回收站，仍占空间</div>
   </div>
-  <p>执行后以实际结果为准。文件占用、硬链接和稀疏文件都可能影响释放量。设置变更单独计数。<strong class="warn">永久清理和清空回收站无法通过盘序撤销。</strong></p>
+  <p>清理后展开「清理期间的可用空间」，看各盘之前和之后的读数。比如处理了 1 GB 缓存，同时下载了 300 MB 文件，磁盘可能只多出约 700 MB。读数不完整时不合计。</p>
+  <p>文件规则会保留扫描后新增或检测到变化的文件。手选文件夹时只核对目录本身，深层文件变化可能无法发现。点击「停止处理」不会撤销已完成的操作。<strong class="warn">永久清理和清空回收站无法通过盘序撤销。</strong></p>
   <p>默认门槛为 7 分。想少勾一些，可到「设置 → 体检与文件」选「稳妥」。个人文件需要自己决定，分数再高也不会自动勾选。</p>
 </section>
 <section id="duplicates">
@@ -109,7 +134,7 @@
   <p>列表默认自动显示附近的图片。选「图片和其他内容」还可看 PDF 首页、文档与代码摘录、ZIP 目录、WAV 波形、音视频信息和内嵌封面。在自动模式下翻组会直接显示支持的内容。点图片放大后可拖动，竖版 PDF 可按页宽展开。选「仅手动」会停止自动加载并清空内存中的预览。</p>
   <p>普通图片最多 64 MiB，GIF 和 PDF 最多 32 MiB。动画只看首帧。文件卡片用颜色和图形区分格式，点开可核对文件位置和无法预览的原因。不会运行程序、播放媒体或解压目录中的文件。</p>
   <p>同样大小的文件只是候选。「重复文件」页若还有待比对项，可在同一窗口点「继续比对」。先完成内容比对，再补查工程引用，避免分组变化后重做。</p>
-  <p>工程引用的进度条按位置计算。遇到大工程，可查看本次读取量和最近查阅的文件数。暂停后可在同一窗口继续。完成本批后，可再批量补查较大文本。若整轮没有进展，盘序会停止重试，请先查看跳过原因。</p>
+  <p>工程引用的进度条包含首轮已查完的位置，补查列表只列出其余位置。展开「按跳过原因筛选」了解限制。排除目录和受保护的配置仍会跳过。遇到大工程，可查看本次读取量和最近查阅的文件数。暂停后可在同一窗口继续。完成本批后，可再批量补查较大文本。若整轮没有进展，盘序会停止重试，请先查看跳过原因。</p>
   <p>想下次接着查，可在「查找范围」开启「记住查重进度」。下次打开后点「核对范围并继续」。盘序会重新列出文件，复用本机未变文件的摘要。摘要有效期 14 天，按 Windows 账户加密，不含图片、正文或勾选。可在同一处清除缓存。</p>
   <p>查看每份文件的位置、用途和引用线索。已排除、无权限或受工具管理的目录可能无法查完。即使没有找到引用，程序也可能在运行时加载文件。拿不准时保留，尤其是项目资源、程序组件和唯一的备份。</p>
 </section>

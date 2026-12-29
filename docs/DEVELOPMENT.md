@@ -36,6 +36,8 @@ panxu/
   reference_match.py  文件名、相对路径和 Unity 资源引用的匹配与去重
   duplicate_index.py  已核对文件的摘要、工程文本未命中记录和加密的中断范围
   live_scan.py    只读阶段预览，限制条数和发送频率
+  file_review.py  文件规则的私有版本索引与用户确认的目标标记
+  space_change.py 清理前后按本机卷核对可用空间
   update_restart.py   普通权限进程接收本次更新，等待旧窗口退出
   startup.py      开机启动项
   services.py     服务
@@ -80,11 +82,17 @@ web/dev/mock.js   浏览器预览用的假后端，不会打包
 installer/PanXu.nsi    当前用户安装、升级和卸载
 docs/QuickStart.html   无脚本的离线使用指南
 tools/            开发、检查和打包工具
-assets/panxu.ico  程序图标（打包时嵌进 exe）
+web/mark.svg      应用栏和启动页内联的主图标，也是 Windows 大图标的原稿
+assets/panxu-small.svg  16、20、24 像素专用小图标
+assets/panxu.ico  十档 Windows 图标，程序、托盘、安装器、卸载器和安装侧栏共用
 tests/            单元测试（只用临时目录里的夹具）
 ```
 
+改动图标原稿时，在开发环境安装 `resvg-py==0.6.0`，运行 `python tools/make_icon.py` 并提交更新后的 ICO 和离线指南。`python tools/make_icon.py --check` 会核对十档输出和离线指南中的内嵌图标。普通打包和程序运行都不需要渲染工具。安装侧栏直接读取 ICO 的 256 像素图层。
+
 ## 测试和检查
+
+大目录回归可以分别运行 `python -B -m tools.benchmark_workspace folder` 和 `python -B -m tools.benchmark_workspace inventory`。默认各生成 100 万条虚构元数据，支持 `--items 10000` 快速验证。前者核对前 200 名、同大小顺序和剩余容量，后者核对索引体积、界面序列化量及替换检测。分别启动新进程，避免前一次运行的内存高峰影响读数。耗时仅含合成数据处理，真实扫描还受磁盘和系统调用影响。
 
 ```powershell
 python -W error::ResourceWarning -m unittest discover -s tests -q   # 后端
@@ -160,7 +168,7 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
 
 ```powershell
-$version = '2.10.0'
+$version = '2.11.0'
 python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
 ```
 

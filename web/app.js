@@ -196,7 +196,7 @@
     }, 'home'],
     plan_execute: [PX.completedImpact, 'home'],
     junk_scan: [() => '垃圾扫描完成', 'junk'],
-    junk_clean: [(r) => PX.junkOutcome(r.rules, r.freed).title + (r.freed ? ' · 已释放 ' + bytes(r.freed) : ''), 'junk'],
+    junk_clean: [(r) => PX.junkOutcome(r.rules, r.freed, r.cancelled).title + (r.freed ? ' · 清理统计 ' + bytes(r.freed) : ''), 'junk'],
     space_scan: [(r) => `空间分析完成：${PX.displayPath(r.root.path)} 共 ${bytes(r.root.size)}`, 'space'],
     ai_analyze: [(r) => `AI 分析完成：${r.suggestions.filter((s) => !s.expanded).length} 个文件夹有了建议`, 'space'],
     insights_scan: [(r) => (r.findings.length ? `我的文件整理完成：${r.findings.length} 类文件值得看看` : '我的文件整理完成：没有发现需要注意的文件'), 'mine'],

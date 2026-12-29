@@ -136,8 +136,8 @@ def _read_source(path, stamp, cancel, patterns, memo):
             end = os.fstat(fh.fileno())
             stable = (_stamp(end) == stamp and (not ticket or
                       (end.st_nlink == 1 and winapi.file_revision(fh, end) == ticket[1])))
-    except OSError:
-        return None, 'unreadable', amount, None
+    except OSError as exc:
+        return None, fsops.read_reason(exc), amount, None
     if not stable or (not reused and amount != stamp[0]):
         return None, 'changed', min(amount, stamp[0]), None
     return raw, None, amount, ticket
@@ -251,18 +251,18 @@ class _Location:
         elif blocked:
             self.exclude(skip, folder)
         elif child is not None and self in child.parents:
-            if fsops.has_reparse_ancestor(folder):
-                self.issues.add('link')
+            if issue := fsops.path_issue(folder, directory=True):
+                self.issues.add(issue)
             else:
                 self.children.append(child)
-        elif fsops.has_reparse_ancestor(os.path.dirname(os.path.abspath(folder))):
-            self.issues.add('link')
+        elif issue := fsops.path_issue(os.path.dirname(os.path.abspath(folder)), directory=True):
+            self.issues.add(issue)
         else:
             # Check exclusions on directories before descent and on eligible
             # files before opening. Dependencies and build output are outside
             # the documented scope; don't turn .git into a user exclusion.
-            def denied(_path, _exc):
-                self.issues.add('unreadable')
+            def denied(_path, exc):
+                self.issues.add(fsops.read_reason(exc))
 
             for _, files, dirs in fsops.walk_files(folder, cancel, recursive=False, skip_dirs=REF_SKIP_DIRS,
                                                    on_error=denied, on_omitted=self.issues.add):
@@ -289,8 +289,8 @@ class _Location:
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        self.issues.add('unreadable')
+                    except OSError as exc:
+                        self.issues.add(fsops.read_reason(exc))
                         continue
                     if not stat.S_ISREG(st.st_mode) or getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                         self.issues.add('offline')
@@ -361,10 +361,10 @@ class _Location:
         batch = []
         if readers:
             folder = os.path.dirname(path)
-            link = fsops.has_reparse_ancestor(folder)
-            if link or self._blocked(skip, folder):
-                if link:
-                    self.issues.add('link')
+            issue = fsops.path_issue(folder, directory=True)
+            if issue or self._blocked(skip, folder):
+                if issue:
+                    self.issues.add(issue)
                 else:
                     self.exclude(skip, folder)
                 self.sources.clear()
@@ -519,11 +519,12 @@ class ReferenceScan:
                     if loc.sources:
                         folder = os.path.dirname(loc.sources[0][0])
                         excluded = loc._blocked(skip, folder)
-                        if excluded or fsops.has_reparse_ancestor(folder):
+                        issue = None if excluded else fsops.path_issue(folder, directory=True)
+                        if excluded or issue:
                             if excluded:
                                 loc.exclude(skip, folder)
                             else:
-                                loc.issues.add('link')
+                                loc.issues.add(issue)
                             loc.sources.clear()
                             loc.directories.clear()
                 if progress and now >= next_report:
