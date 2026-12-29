@@ -34,11 +34,39 @@ sys.path.insert(0, ROOT)
 from panxu import paths  # noqa: E402
 from panxu.checkup import DEFAULT_THRESHOLD, NEVER_AUTO_RULES, points  # noqa: E402
 from panxu.insights import DISK_IMAGES, managed_dir  # noqa: E402
+from panxu.scanner import ISSUE_SAMPLES  # noqa: E402
 
 GB = 1024 ** 3
 HUGE_ITEM = 20 * GB          # one item bigger than this is suspicious (130 GB of "temp files" was a bug)
 MANY_IN_CATEGORY = 100       # a review category this long is probably catching the wrong things
 MANY_VERSION_GROUPS = 30
+
+
+def check_space(tree: dict, stats: dict, issues: dict) -> list[dict]:
+    """Audit the same bounded map as the UI. Never copy local samples to the report."""
+    problems = []
+    ids = set()
+
+    def valid(node):
+        if node.get('id') is not None:
+            if node['id'] in ids:
+                return False
+            ids.add(node['id'])
+        elif node.get('kind') not in ('direct', 'folded') or node.get('count', 0) <= 0:
+            return False
+        children = node.get('children') or []
+        return (not children or (sum(child['size'] for child in children) == node['size']
+                                 and all(child['size'] > 0 and valid(child) for child in children)))
+
+    if tree['size'] != stats['bytes'] or not valid(tree):
+        problems.append({'level': 'severe', 'text': '空间图与扫描占用不一致，或目录重复统计'})
+    breakdown = stats['read_issues']
+    samples = Counter(row['reason'] for row in issues['items'])
+    expected = {reason: min(ISSUE_SAMPLES, n) for reason, n in breakdown.items()}
+    if (sum(breakdown.values()) != stats['denied'] or issues['counts'] != breakdown
+            or dict(samples) != expected or len({r['folder'] for r in issues['items']}) != len(issues['items'])):
+        problems.append({'level': 'severe', 'text': '未读位置的原因、受影响目录数与抽样数量不一致'})
+    return problems
 
 
 def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: list | None = None) -> list[dict]:
@@ -635,6 +663,10 @@ def main(argv=None) -> int:
             plan['coverage']['duplicates']['reference_review'] = review
         env = backend.env
         findings = check_plan(plan, env, backend.insights, backend.junk_rows)
+        if backend.scan is not None and backend.scan.complete:
+            scan = backend.scan
+            findings.extend(check_space(backend.m_space_treemap(scan.root.id), scan.stats,
+                                        backend.m_space_issues(scan.finished_at)))
         drive = next((d for d in bridge.call('drives')['data'] if d['system']), None)
         report = render(plan, findings, env, time.time() - started, args.full_paths, drive, bool(plan['ai'].get('used')))
         if args.compare:
