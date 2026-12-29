@@ -299,6 +299,53 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(UserError):
             self.read(detail=True)
 
+    def test_media_headers_are_bounded_and_cover_art_is_reencoded_only(self):
+        from panxu.preview_media import metadata
+        def box(tag, raw):
+            return struct.pack('>I4s', len(raw) + 8, tag) + raw
+        def meta(tag, raw):
+            return struct.pack('>4sIH', tag, len(raw), 0) + raw
+        header = b'\0' * 12 + struct.pack('>II', 100, 7130) + b'\0' * 12
+        track = b'\0' * 40 + struct.pack('>II', 0, 65536) + b'\0' * 28 + struct.pack('>II', 1920 << 16, 1080 << 16)
+        movie = (box(b'ftyp', b'isom') + box(b'mdat', b'\0' * 500000) +
+                 box(b'moov', box(b'mvhd', header) + box(b'trak', box(b'tkhd', track))))
+        class Meter(io.BytesIO):
+            total = 0
+            def read(self, n=-1):
+                self.total += n
+                return super().read(n)
+        stream = Meter(movie)
+        info, art = metadata(stream, len(movie), 'mp4')
+        self.assertIsNone(art)
+        self.assertLess(stream.total, 256)
+        self.assertEqual((info['title'], info['text']), ('1:11', '1080 × 1920'))
+        self.pair('mov', movie)
+        with self.assertRaises(UserError):
+            self.read()
+        self.assertEqual(self.read(detail=True)['kind'], 'media')
+        payload = (meta(b'TIT2', b'\3<title>\xe2\x80\xae') + meta(b'TPE1', b'\3Artist')
+                   + meta(b'APIC', b'\0image/png\0\3\0' + png()))
+        size = bytes((len(payload) >> n) & 127 for n in (21, 14, 7, 0))
+        self.pair('mp3', b'ID3\3\0\0' + size + payload)
+        self.server.settings.get.return_value['duplicates']['preview_mode'] = 'rich'
+        result = self.read()
+        self.assertEqual((result['title'], result['text'], result['data']), ('<title>', 'Artist', 'bounded'))
+        self.codec.assert_called_once_with(png(), False)
+        self.codec.side_effect = RuntimeError('private')
+        self.assertNotIn('data', self.read(detail=True))
+        raw = b'fLaC\x80\0\0"\0' + b'\0' * 9 + struct.pack('>Q', (48000 << 44) | (1 << 41) | (23 << 36) | 96000)
+        self.pair('flac', raw + b'\0' * 16)
+        info = self.read()
+        self.assertEqual((info['title'], info['text']), ('0:02', '48 kHz · 24 位\n2 声道'))
+
+    def test_malformed_media_is_not_played_or_forwarded(self):
+        for ext, raw in [('mov', b'\0\0\0\1moov'), ('m4a', b'\0\0\0\7mdat'),
+                         ('flac', b'fLaC' + b'\xff' * 600), ('mp3', b'ID3\3\0\0\xff\xff\xff\xff')]:
+            self.pair(ext, raw)
+            with self.assertRaises(UserError):
+                self.read(detail=True)
+        self.assertFalse(self.codec.called)
+
     def test_ico_uses_the_largest_valid_frame_without_passing_other_entries(self):
         sizes = (16, 256, 32)
         rows, images = [], b''

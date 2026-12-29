@@ -5,6 +5,7 @@ import codecs
 from collections import OrderedDict
 import ctypes
 import hashlib
+import io
 import ntpath
 import os
 import re
@@ -15,6 +16,7 @@ import time
 from . import fsops, winapi
 from .duplicates import EDGE
 from .jobs import UserError
+from .preview_media import MEDIA, metadata
 from .preview_formats import (BIDI as _BIDI, LISTING, OFFICE, archive as _archive,
                               directory_snapshot, first_gif_frame, largest_icon, waveform)
 
@@ -29,9 +31,9 @@ TEXT = frozenset(('txt md markdown log csv tsv srt vtt lrc json jsonl xml yaml y
                   'scss sass styl svelte astro graphql proto cmake makefile csproj fsproj sln xaml shader glsl '
                   'hlsl vert frag diff patch rst adoc org typ sh zsh fish ps1 bat cmd').split())
 FORMATS = {**dict.fromkeys(IMAGE, 'image'), **dict.fromkeys(TEXT, 'text'), **dict.fromkeys(LISTING, 'listing'),
-           **dict.fromkeys(OFFICE, 'office'), 'wav': 'wave', 'pdf': 'pdf', 'svg': 'source'}
+           **dict.fromkeys(OFFICE, 'office'), **dict.fromkeys(MEDIA, 'media'), 'wav': 'wave', 'pdf': 'pdf', 'svg': 'source'}
 # Long text and classic ZIP directories can use the scanner's validated full digest for a short read.
-LIMITS = {'text': 4096, 'listing': 4096, 'pdf': 32, 'source': 8}
+LIMITS = {'text': 4096, 'listing': 4096, 'media': 8 * 1024 * 1024, 'pdf': 32, 'source': 8}
 _UNAVAILABLE = '这份文件受保护、已排除或不在本地，未读取内容。'
 _CHANGED = '文件或查重结果已变化，请重新扫描后查看。'
 _UNSUPPORTED = '无法生成预览。文件可能损坏，或本机缺少对应的图像解码器。'
@@ -95,7 +97,7 @@ class PreviewCache:
             # JPEG/PNG data URLs are ASCII. Reserve four bytes per Unicode character elsewhere.
             weight = 1024 + len(row.get('peaks', ())) * 40 + len(row.get('data', '')) + 4 * (len(row.get('text', '')) +
                      sum(len(e['name']) + 100 for e in row.get('entries', ())))
-            weight += len(row.get('thumb', {}).get('data', ''))
+            weight += 4 * len(row.get('title', '')) + len(row.get('thumb', {}).get('data', ''))
             if weight > self.limit:
                 return
             old = self.entries.pop(key, None)
@@ -278,10 +280,12 @@ def _read(path, group, item, kind, cache, generation, detail, index):
         key = (group['id'], group['content_id'], path, before.st_dev, before.st_ino, size, before.st_mtime_ns,
                revision, kind, detail and kind == 'image') if cache and revision else None
         cached = cache.lookup(generation, key) if key else None
-        indexed = (cached is None and kind in ('listing', 'text') and index is not None
+        indexed = (cached is None and kind in ('listing', 'text', 'media') and index is not None
                    and index.confirms_full_read(opened, revision, group['content_id']))
         if cached is not None:
             chunk = None
+        elif indexed and kind == 'media':
+            chunk = metadata(fh, size, ntpath.splitext(path)[1][1:].lower())
         elif indexed:
             chunk = directory_snapshot(fh, size) if kind == 'listing' else fh.read(min(size, 16384))
         elif size > SOURCE_LIMIT:
@@ -302,6 +306,19 @@ def _read(path, group, item, kind, cache, generation, detail, index):
                 or revision and revision != winapi.file_revision(fh, end)):
             raise UserError(_CHANGED)
     return chunk, cached, key, before, revision
+
+
+def _media(data, ext, decode):
+    summary, art = metadata(io.BytesIO(data), len(data), ext) if isinstance(data, bytes) else data
+    if art and (_raster(art, 'jpg') or _raster(art, 'png')):
+        try:
+            with _DECODER:
+                summary['data'] = (decode or _windows_image)(art, False)['data']
+        except Exception:
+            pass  # A missing or unsupported picture should not discard usable tags.
+    if not any(summary.get(k) for k in ('title', 'text', 'data')):
+        raise UserError('没有可显示的媒体信息。未播放文件。')
+    return summary
 
 
 def preview(backend, scan_id, group_id, content_id, index, detail=False, *, decode=None, warm=False):
@@ -364,6 +381,8 @@ def preview(backend, scan_id, group_id, content_id, index, detail=False, *, deco
         elif kind == 'pdf':
             from .pdf_preview import first_page
             result_row = first_page(data)
+        elif kind == 'media':
+            result_row = _media(data, ext, decode)
         elif kind == 'wave':
             result_row = waveform(data)
         else:
