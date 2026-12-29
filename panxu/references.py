@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 
 from . import fsops, paths, winapi
+from .live_scan import ReferencePreview
 from .reference_match import UNITY_TYPES, Patterns, SourceMatches, UnityLinks, merge_examples, summarize
 
 BUILD_DIRS = {'out', 'dist', 'build', 'target', 'bin', 'obj', 'release', 'debug', '.next', '.nuxt', '.godot', 'coverage'}
@@ -186,6 +187,7 @@ class _Location:
         self.hits = Counter()
         self.examples = {}
         self.self_hits = set()
+        self.preview = None
         self.children = []
         self.parents = ()
         self.pause_reason = 'timeout'
@@ -327,12 +329,16 @@ class _Location:
             match = SourceMatches(path)
             match.feed(self.patterns, decode(raw), cancel)
         self.searched += 1
+        source = os.path.basename(path)
+        own_name = source.lower()
+        if self.preview and any(name != own_name for name in match.names):
+            self.preview.add(source)
         for name in match.names:
             self.hits[name] += 1
             examples = self.examples.setdefault(name, [])
             if len(examples) < 6:
                 examples.append(path)
-            if os.path.basename(path).lower() == name:
+            if own_name == name:
                 self.self_hits.add(paths.key(path))
         for target in match.exact:
             exact = self.paths.setdefault(target, [])
@@ -442,6 +448,7 @@ class ReferenceScan:
         self.passes = 0
         self.visited = 0
         self.shared = {}
+        self.preview = ReferencePreview()
 
     def _share_nested(self):
         # Explicit reviews have one global per-round budget. Keep first-pass
@@ -477,6 +484,8 @@ class ReferenceScan:
         if self.passes == 1:
             for loc in self.locations.values():
                 loc.explicit = follow_up
+                if follow_up and progress:
+                    loc.preview = self.preview
         if self.passes == 1 and follow_up and len(self.locations) > 1:
             self._share_nested()
         self.reasons.clear()
@@ -519,7 +528,8 @@ class ReferenceScan:
                             loc.directories.clear()
                 if progress and now >= next_report:
                     progress({'phase': 'refs', 'done': count - self.unfinished, 'total': count,
-                              'current': loc.root, 'searched': self.searched, 'bytes': self.bytes, 'steps': self.visited})
+                              'current': loc.root, 'searched': self.searched, 'bytes': self.bytes, 'steps': self.visited,
+                              'mentions': self.preview.snapshot(now)})
                     fsops.check_cancel(cancel)
                     next_report = now + REF_SLICE_SECONDS
                 if not rotate_at:

@@ -18,6 +18,26 @@ def _label(text):
     return (name[:44] + '…' + name[-20:] if len(name) > 65 else name) or '未命名'
 
 
+class ReferencePreview:
+    """First few filename mentions, not a verdict or a count of confirmed dependencies."""
+    def __init__(self):
+        self.names = []
+        self.published = ()
+        self.until = 0
+
+    def add(self, basename):
+        if len(self.names) < 3:
+            label = _label(basename)
+            if label not in self.names:
+                self.names.append(label)
+
+    def snapshot(self, now):
+        if now >= self.until and len(self.names) != len(self.published):
+            self.published = tuple(self.names)
+            self.until = now + INTERVAL
+        return self.published
+
+
 class LiveScan:
     """One producer per job. Copy at most five examples per section, once per interval."""
     def __init__(self, job, clock=time.monotonic):

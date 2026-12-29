@@ -34,7 +34,11 @@ Object.assign(PX, {
     calls.push(args.resume_id);
     const resumed = !!args.resume_id;
     started('job');
-    progress({ batch: 1, batches: 12, searched: 2, bytes: 640, steps: 4, total: 2, done: 1, current: 'D:\\B' });
+    progress({ batch: 1, batches: 12, searched: 2, bytes: 640, steps: 4, total: 2, done: 1, current: 'D:\\B',
+      mentions: ['app.js', 'wall.html', 'menu.yml', 'too-many.txt'] });
+    assert.match(read(modal.body), /文件名线索见 app\.js、wall\.html、menu\.yml · 以报告为准/);
+    assert.doesNotMatch(read(modal.body), /too-many\.txt/);
+    assert.equal(buttons('查看报告').length, 0);
     assert.match(read(modal.body), /已遍历 1 \/ 2.*640 B/);
     const reports = {};
     for (const f of files) {

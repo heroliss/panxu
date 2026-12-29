@@ -27,6 +27,31 @@ class EvidenceTests(unittest.TestCase):
     def target(self, name='Assets/Art/coin.png'):
         return {'path': str(self.project / name), 'place_root': str(self.project), 'place': 'project'}
 
+    def test_preview_is_throttled_bounded_and_omits_self_and_source_content(self):
+        preview = references.ReferencePreview()
+        preview.add('one.py')
+        self.assertEqual(preview.snapshot(3), ('one.py',))
+        for name in ('one.py', 'two\u202e.py', 'three.py', 'four.py'):
+            preview.add(name)
+        self.assertEqual(preview.snapshot(3.5), ('one.py',))
+        self.assertEqual(preview.snapshot(5), ('one.py', 'two.py', 'three.py'))
+        asset = self.target('icon.js')
+        self.source('icon.js', 'icon.js')
+        self.source('unrelated.txt', 'sample')
+        self.source('build/me.py', 'icon.js')
+        self.source('src/read.py', 'icon.js and PRIVATE_CONTENT')
+        self.source('src/settings.txt', 'icon.js')
+        self.source('src/secrets.yml', 'icon.js')
+        updates = []
+        scan = ReferenceScan({'k': [asset]})
+        with patch.object(references, 'REF_SLICE_SECONDS', 0):
+            scan.advance(follow_up=True, progress=updates.append)
+        names = scan.preview.snapshot(float('inf'))
+        self.assertEqual(set(names), {'read.py', 'settings.txt'})
+        self.assertTrue(any(r['mentions'] for r in updates))
+        self.assertNotIn('PRIVATE_CONTENT', str(updates))
+        self.assertEqual(scan.evidence('k', asset['path'])['count'], 2)
+
     def test_path_and_name_examples_stay_distinct_for_equal_basenames(self):
         left, right = self.target(), self.target('Other/coin.png')
         self.source('a.py', 'load("coin.png")')

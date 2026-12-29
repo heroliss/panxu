@@ -951,6 +951,7 @@
         const done = Math.floor(current(f) / perRoot), files = current(f) - previous;
         const folder = rows.find(file => file.ref_key === keys[done])?.place_root;
         return { phase: 'refs', current: folder, searched: files, steps: files + 36,
+          mentions: f > .1 ? (p.large_only ? ['large.json'] : ['style.css']) : [],
           large_only: !!p.large_only, bytes: volume(files), total, done,
           batch: 1, batches: { extended: 160, continuous: 12, once: 1 }[p.mode] };
       });

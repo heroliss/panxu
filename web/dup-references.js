@@ -120,6 +120,7 @@
     const phase = h('b', { role: 'status' }, '准备核对所选位置');
     const round = h('span.small.muted.num');
     const location = h('div.ref-current.small.muted', { hidden: true });
+    const mentions = h('div.ref-current.small.muted', '找到文件名线索时会在这里举例，详情以报告为准。');
     const pace = PX.referencePace(performance.now());
     const activity = h('div.ref-pace.small.num', '正在检查可读取范围…');
     const filesRead = h('b.num', '0'), volume = h('b.num', '0 B'), elapsed = h('b.num', '0:00');
@@ -128,7 +129,7 @@
     const body = h('div.ref-progress', single ? heading(files[0].place_root) : null,
       h('div.ref-counts', phase, round), meter,
       h('dl.ref-metrics', stat('本次查阅文件', filesRead), stat('本次读取量', volume), stat('本次用时', elapsed)),
-      activity, location,
+      activity, location, mentions,
       !single ? h('p.small.muted', '进度条只计算位置。检查大工程时，文件数和读取量会继续变化。') : null,
       h('p.small.muted', PX.state?.init?.settings?.duplicates?.remember_progress
         ? '收起后仍会继续。重开时可核对已保存范围，重新检查未完成的位置。'
@@ -166,6 +167,13 @@
         volume.textContent = fmt.bytes(p.bytes || 0);
         elapsed.textContent = time;
         activity.textContent = recent || (p.steps ? `已检查 ${fmt.count(p.steps)} 个目录或文件` : '正在检查可读取范围…');
+        if (p.mentions?.length) {
+          const label = '文件名线索见 ' + p.mentions.slice(0, 3).join('、') + ' · 以报告为准';
+          if (label !== mentions.textContent) {
+            mentions.title = label;
+            mentions.textContent = label;
+          }
+        }
         if (!single && !!p.current) {
           const path = PX.displayPath(p.current);
           location.hidden = false;
