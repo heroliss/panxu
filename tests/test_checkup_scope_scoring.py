@@ -350,6 +350,50 @@ class DuplicateScopeTest(TempDirTest):
         self.assertEqual(combined['exclusions'], ['dot_path', 'excluded_path', 'managed_path', 'protected_copy'])
         self.assertFalse(combined['complete'])
 
+    def test_only_explicit_walk_can_enter_allowlisted_local_config_and_respects_private_files(self):
+        sample = self.reference_project('repo', 1)
+        root = sample['place_root']
+        allowed = ['.github/workflows/check.yml', '.vscode/tasks.json', '.vscode/extensions.json']
+        protected = ['.vscode/launch.json', '.vscode/settings.json', '.idea/workspace.xml', '.github/owners.yml',
+                     '.github/workflows/secrets.yaml', '.github/workflows/sub/a.yml', 'credentials.json',
+                     'private-key.txt', 'client_secret.json', '.env.json', '.git/config.json']
+        for path in allowed + protected:
+            with open(self.make('repo/' + path), 'wb') as f:
+                f.write(b'asset.bin')
+        env = self.posix_env()
+        skip = checkup.system_skip(env, paths.ProtectionPolicy(env))
+        self.assertTrue(skip(os.path.join(root, '.vscode')))
+        from panxu.references import ReferenceScan
+        real_open, seen = open, []
+
+        def record(path, *a, **kw):
+            seen.append(os.path.relpath(path, root).replace('\\', '/'))
+            return real_open(path, *a, **kw)
+
+        with patch('panxu.references.open', record):
+            scan = ReferenceScan({'k': [sample]})
+            scan.advance(skip=skip)
+            row = scan.evidence('k', sample['path'])
+            self.assertIn('project_config', row['issues'])
+            self.assertEqual(seen, ['ref-0.js'])
+            seen.clear()
+            scan = ReferenceScan({'k': [sample]})
+            while scan.pending:
+                scan.advance(skip=skip, follow_up=True, concurrent_reads=True, max_files=1)
+            row = scan.evidence('k', sample['path'])
+            self.assertEqual(set(seen), set(allowed) | {'ref-0.js'})
+            self.assertEqual(row['count'], 4)
+            self.assertEqual(row['issues'], ['excluded'])
+            self.assertIn('private_config', row['exclusions'])
+            for path in protected:
+                self.assertNotIn(os.path.basename(path), str(row))
+            excluded = [os.path.join(root, '.vscode'), os.path.join(root, '.github', 'workflows')]
+            seen.clear()
+            scan = ReferenceScan({'k': [sample]})
+            scan.advance(skip=checkup.system_skip(env, paths.ProtectionPolicy(env, excluded=excluded)), follow_up=True)
+            self.assertEqual(seen, ['ref-0.js'])
+            self.assertIn('excluded_path', scan.evidence('k', sample['path'])['exclusions'])
+
     def test_explicit_reference_scan_continues_after_budgets_without_reopening_sources(self):
         from panxu.references import ReferenceScan, decode_source
         a, b = self.reference_project('small', 2), self.reference_project('big', 9)

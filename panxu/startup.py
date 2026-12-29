@@ -282,11 +282,13 @@ class StartupManager:
         return (source[5] and not self.admin) or (source[1] == HKCU and not self.hkcu_ok)
 
     def _item(self, source_id, label, needs_admin, name, command, exe, flag, location=None) -> dict:
-        info = winapi.file_version_info(exe) if exe and os.path.isfile(exe) else {}
+        sim = winapi.simulation()
+        present = bool(exe and (sim.has_program(exe) if sim is not None else os.path.isfile(exe)))
+        info = winapi.file_version_info(exe) if present else {}
         display = info.get('FileDescription') or ntpath.splitext(name)[0]
         return {
             'id': f'{source_id}:{name}', 'source': source_id, 'source_label': label, 'name': name,
-            'display_name': display, 'command': command, 'exe': exe, 'exists': bool(exe and os.path.exists(exe)),
+            'display_name': display, 'command': command, 'exe': exe, 'exists': present if sim is not None else bool(exe and os.path.exists(exe)),
             'publisher': info.get('CompanyName', ''), 'enabled': approval_enabled(flag if isinstance(flag, bytes) else None),
             'needs_admin': self._locked(source_id), 'location': location or exe,
         }

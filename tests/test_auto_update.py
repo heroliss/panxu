@@ -107,6 +107,137 @@ class RefreshTest(unittest.TestCase):
         self.service = AutoUpdate(self.checker, store=self.store, clock=lambda: self.now,
                                   network=lambda: True, jitter=lambda a, b: a, **options)
 
+    def test_one_click_manual_scope_and_ticket_must_match(self):
+        self.settings.update({'update_mode': 'manual'})
+        self.check()
+        with self.assertRaises(UpdateError):
+            self.service.prepare_now('9.9.9')
+        self.assertEqual(self.service.prepare_now(NEXT)['automatic']['phase'], 'waiting')
+        self.service.tick()
+        pending = self.store.read()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        self.assertEqual(self.settings.get()['update_mode'], 'manual')
+        self.service.prepare_now(NEXT)
+        self.service.tick()
+        self.assertEqual(self.transfer.call_count, 1)
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True))
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=True, ticket='bad'))
+        self.assertFalse(apply_ready(self.settings, self.store, reopen=False, ticket=pending.token))
+        self.launch.assert_not_called()
+        signal = Mock()
+        self.service.restart(NEXT, lambda store, receipt: signal)
+        self.assertEqual(self.service.status()['automatic']['phase'], 'restarting')
+        self.service.tick()
+        self.assertTrue(self.service.stop())
+        signal.send.assert_not_called()
+        self.assertTrue(self.service.finish_restart(commit=True))
+        self.assertFalse(self.service.finish_restart(commit=True))
+        signal.send.assert_called_once()
+        signal.close.assert_called_once()
+        self.assertTrue(apply_ready(self.settings, self.store, reopen=True, ticket=pending.token))
+        self.assertIn('/PXOPEN=1', self.launch.call_args.args[1])
+
+    def test_one_click_keeps_metered_guard_and_respects_skip_and_busy(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.check()
+        self.service.network = lambda: False
+        self.service.prepare_now(NEXT)
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'metered')
+        self.transfer.assert_not_called()
+        self.service.prepare_now(NEXT, metered=True)
+        self.service.tick()
+        self.assertEqual(self.service.status()['automatic']['phase'], 'ready')
+        self.service.busy = lambda: True
+        offer = Mock()
+        with self.assertRaises(UpdateError):
+            self.service.restart(NEXT, offer)
+        self.service.busy = lambda: False
+        self.checker.ignore(NEXT)
+        self.service.changed()
+        for action in (lambda: self.service.prepare_now(NEXT), lambda: self.service.restart(NEXT, offer)):
+            with self.assertRaises(UpdateError):
+                action()
+        self.service.tick()
+        self.assert_clean()
+        self.launch.assert_not_called()
+        offer.assert_not_called()
+
+    def test_prepare_during_transfer_joins_and_is_cleared_on_normal_exit(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.check()
+        self.service.prepare_now(NEXT)
+        original = self.transfer.side_effect
+
+        def joining(root, package, job):
+            self.assertEqual(self.service.prepare_now(NEXT)['automatic']['phase'], 'preparing')
+            return original(root, package, job)
+
+        self.transfer.side_effect = joining
+        self.service.tick()
+        self.service.tick()
+        self.assertTrue(self.service.status()['automatic']['once'])
+        self.service.stop()
+        self.assert_clean()
+        self.assertEqual(self.transfer.call_count, 1)
+        self.launch.assert_not_called()
+
+    def test_restart_preflight_preserves_window_when_the_package_changed(self):
+        pending = self.ready()
+        self.store._target(pending).write_bytes(b'changed')
+        offer = Mock()
+        with self.assertRaises(UpdateError):
+            self.service.restart(NEXT, offer)
+        offer.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertEqual(self.store.read(), pending)
+
+    def test_restart_failure_and_closed_window_do_not_commit(self):
+        pending = self.ready()
+        with self.assertRaises(UpdateError):
+            self.service.restart(NEXT, Mock(side_effect=UpdateError('no desktop')))
+        self.assertEqual(self.store.read(), pending)
+        signal = Mock()
+        self.service.restart(NEXT, Mock(return_value=signal))
+        self.service.finish_restart(commit=False)
+        signal.close.assert_called_once()
+        signal.send.assert_not_called()
+        self.service.tick()
+        self.assertEqual(self.store.read(), pending)
+        self.now += MAX_AGE
+        with self.assertRaises(UpdateError):
+            self.service.restart(NEXT, Mock())
+        self.launch.assert_not_called()
+
+    @unittest.skipUnless(winapi.IS_WINDOWS, 'Windows named event handshake')
+    def test_restart_requires_desktop_ack_and_explicit_release(self):
+        from panxu import update_restart as restart
+        import threading
+        pending = self.ready()
+        accepted, threads = [], []
+
+        def start(store, ticket):
+            self.assertFalse(restart.accept(store, 'wrong'))
+            self.assertFalse(restart.accept(store, ticket.split('.')[0] + '.' + '0' * 32, timeout_ms=1))
+            store.elevated = lambda: True
+            self.assertFalse(restart.accept(store, ticket, timeout_ms=1))
+            store.elevated = lambda: False
+            threads.append(threading.Thread(target=lambda: accepted.append(
+                restart.accept(store, ticket, timeout_ms=3000))))
+            threads[-1].start()
+
+        with self.assertRaises(UpdateError):
+            restart.offer(self.store, pending, start=lambda *_: None, timeout=.01)
+        go = restart.offer(self.store, pending, start=start)
+        try:
+            self.assertEqual(accepted, [])
+            go.send()
+            threads[-1].join(5)
+            self.assertEqual(accepted, [pending.token])
+        finally:
+            go.close()
+        self.launch.assert_not_called()
+
     def test_weekly_admin_user_reconfirms_before_elevation_without_redownloading(self):
         self.service.admin = True
         self.store.elevated = lambda: True

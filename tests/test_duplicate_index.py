@@ -303,3 +303,41 @@ class IndexTests(unittest.TestCase):
         self.assertFalse(Path(other.dup_index.path).exists())
         self.assertTrue(other.m_dup_result()['groups'])
         self.assertFalse(other.m_dup_cache_configure(False)['remember'])
+
+    def test_reference_restore_keeps_candidate_queue_and_ignores_replaced_or_blocked_locations(self):
+        from panxu.references import ReferenceScan
+        project = self.folder / 'private-project'
+        project.mkdir()
+        candidate = {'place_root': str(project), 'path': str(project / 'sensitive-name.png'), 'ref_key': 'old'}
+        index = DuplicateIndex(self.data, True, protect=lambda s: (s, 'dpapi'), unprotect=lambda s, _: s)
+        scan = ReferenceScan({'old': [candidate]}, memo=index.references(self.roots))
+        stats = {'min_size': 1000, 'roots': self.roots, 'cross_drives': False, 'deferred_files': 27}
+        self.assertEqual(index.review_checkpoint(scan, stats), 1)
+        state = index.info()['resume']
+        self.assertEqual((state['pending'], state['references']), (27, 1))
+        opaque = index.review_ids(state['id'])
+        self.assertTrue(opaque)
+        self.assertNotIn(opaque[0], str(state))
+        for private in (project.name, 'sensitive-name.png'):
+            self.assertNotIn(private.encode(), Path(index.path).read_bytes())
+        self.assertFalse(index.review_ids('stale'))
+        def restore(**updates):
+            fresh = {'stats': {'deferred_files': 27}, 'groups': [{'files': [dict(candidate, **updates)]}]}
+            index.mark_recovered(fresh, opaque)
+            return fresh['stats']['recovered_reference_keys']
+
+        self.assertEqual(restore(ref_key='fresh'), ['fresh'])
+        self.assertEqual(restore(blocked='protected'), [])
+        self.assertEqual(restore(account='other'), [])
+        # Hold the original directory open under its new name to prevent identity reuse.
+        project.rename(project.with_name('original-project'))
+        project.mkdir()
+        self.assertEqual(restore(ref_key='replaced'), [])
+        scan.advance(follow_up=True)
+        self.assertFalse(index.review_checkpoint(scan, stats))
+        self.assertEqual(index.info()['resume']['pending'], 27)
+        self.assertNotIn('references', index.info()['resume'])
+        # A later configure/clear must retire even an in-memory ticket.
+        index.clear()
+        self.assertEqual(index.review_checkpoint(scan, stats), 0)
+        self.assertFalse(index.info()['resume'])

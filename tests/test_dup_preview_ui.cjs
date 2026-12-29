@@ -51,7 +51,7 @@ module.exports = (async () => {
       attrs = {};
     }
     return {
-      tag, attrs, children, isConnected: true,
+      tag, attrs, children, isConnected: true, hidden: !!attrs.hidden,
       classList: { add: c => classes.add(c), contains: c => classes.has(c), remove: c => classes.delete(c) },
       appendChild(item) { this.children.push(item); return item; },
       setAttribute(name, v) { this.attrs[name] = v; },
@@ -63,6 +63,7 @@ module.exports = (async () => {
   const PX = {
     fmt: { count: String, bytes: String, date: String }, icon: String, h,
     displayPath: String, copyPathButton: String, revealButton: String,
+    referenceGaps: refs => refs.issues?.join('、'), refKind: (refs, i) => refs.kinds[i],
     modal(options) {
       return modal = { ...options, box: h('div'), close: options.onClose };
     },
@@ -95,6 +96,28 @@ module.exports = (async () => {
     pending.splice(index, 1)[0](result);
     await new Promise(resolve => setImmediate(resolve));
   };
+  const copied = [];
+  PX.copyText = value => copied.push(value);
+  const small = { ...group(91, 'txt', 131072), content_id: 'a'.repeat(32) };
+  const big = { ...group(92, 'zip', 131073), content_id: 'b'.repeat(40) };
+  const smallProof = view.proof(small);
+  assert.match(JSON.stringify(smallProof), /BLAKE2b-128/);
+  assert.match(JSON.stringify(smallProof), /131072 字节/);
+  assert.match(JSON.stringify(view.proof(big)), /BLAKE2b-160/);
+  assert.match(JSON.stringify(view.proof(big)), /仅首尾相同不会/);
+  assert.ok(!JSON.stringify(view.proof({ ...big, content_id: small.content_id })).includes(small.content_id));
+  assert.ok(!JSON.stringify(view.proof({ ...small, content_id: '<invalid>' })).includes('<invalid>'));
+  const [, , explain, explanation] = smallProof.children;
+  assert.equal(explanation.hidden, true);
+  explain.attrs.onclick();
+  assert.equal(explain.attrs['aria-expanded'], 'true');
+  assert.equal(explanation.hidden, false);
+  explain.attrs.onclick();
+  assert.equal(explain.attrs['aria-expanded'], 'false');
+  assert.equal(explanation.hidden, true);
+  smallProof.children[1].children[2].attrs.onclick();
+  assert.deepEqual(copied, [small.content_id]);
+  assert.equal(calls.length, 0, 'evidence uses the existing scan and never reopens files');
   const pic = b => b.classList.contains('has-photo');
   const rows = Array.from({ length: 6000 }, (_, i) => group(i));
   const extra = ['zip', 'md', 'exe', 'svg', 'PDF', 'mp3', 'mp4', 'unknown'].map((ext, i) => group(6000 + i, ext));
@@ -195,8 +218,14 @@ module.exports = (async () => {
   assert.equal(view.describe(group(2, 'tiff')).readable, true);
 
   const mixed = [group(7000, 'png', 13 * MB), group(7001, 'md'), group(7002, 'zip'), ...rows.slice(0, 47)];
+  mixed[0].content_id = 'f'.repeat(40);
+  // A search can match the last copy while a different file is the source of the pixels.
+  const matched = { path: 'D:\\Assets\\cover.png', refs: { count: 3, complete: false,
+    found: ['Scenes\\Main.unity', 'src\\style.css'], kinds: ['unity', 'path'], issues: ['large'] } };
+  mixed[0].files.push(...Array.from({ length: 18 }, (_, i) => ({ path: 'D:\\copies\\' + i + '.png' })), matched);
+  mixed[1].content_id = '8'.repeat(40);
   let located;
-  const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }));
+  const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }, g => g.files.at(-1)));
   io.see(true, badges[1], badges[2]);
   await tick(95);
   assert.equal(calls.at(-1).group_id, 7001);
@@ -210,11 +239,27 @@ module.exports = (async () => {
   const navigation = key => modal.box.onkeydown({ key, preventDefault() {} });
   const arrow = () => navigation('ArrowRight');
   const stage = () => modal.body.children[1].children[0];
+  const evidence = () => JSON.stringify(modal.body.children[0].children[2].children);
+  assert.ok(evidence().includes(mixed[0].content_id));
+  const heading = JSON.stringify(modal.body.children[0].children[0]);
+  assert.match(heading, /cover\.png.*预览取自 7000\.png/);
+  const side = modal.body.children[1].children[1];
+  assert.match(JSON.stringify(side), /当前文件.*3 个文件含引用线索.*unity.*Main\.unity.*style\.css.*仅列出 2 个来源.*large.*预览来源/);
+  assert.equal(side.children.length, 13, 'first 10 copies and the show more button');
+  while (side.children.at(-1).tag === 'button.btn.small') {
+    const button = side.children.pop();
+    button.attrs.onclick({ currentTarget: { remove() {} } });
+  }
+  assert.deepEqual(side.children.slice(2).map(row => row.children[0].children[2]).sort(),
+    mixed[0].files.map(f => f.path).sort());
+  assert.equal(calls.at(-1).index, 0, 'source stays bound to the original group index');
   assert.equal(calls.at(-1).group_id, 7000);
   assert.ok(calls.at(-1).detail);
   await done();
   assert.equal(stage().children[0].tag, 'img');
-  const zoomButton = () => modal.body.children[2].children[1];
+  // Zoom remains reachable in the fixed footer when the evidence or the copies scroll.
+  const zoomButton = () => modal.actions.find(action => action.spacer).node.children[1];
+  assert.equal(zoomButton().disabled, false);
   const photo = stage().children[0];
   Object.assign(photo, { naturalWidth: 1200, naturalHeight: 800, style: {} });
   Object.assign(stage(), { clientWidth: 600, clientHeight: 450 });
@@ -230,6 +275,7 @@ module.exports = (async () => {
   assert.equal(calls.length, beforeZoom, 'zoom never reopens the file');
   arrow();
   assert.equal(zoomButton().hidden, true);
+  assert.equal(zoomButton().disabled, true);
   assert.equal(stage().scrollLeft, 0);
   assert.ok(!stage().classList.contains('magnified'));
   await tick(80);
@@ -237,6 +283,8 @@ module.exports = (async () => {
   assert.equal(calls.at(-1).warm, undefined);
   await finish({ kind: 'text', text: '<b>not HTML</b>' });
   assert.equal(stage().children[0].children[0], '<b>not HTML</b>');
+  assert.ok(evidence().includes(mixed[1].content_id));
+  assert.ok(!evidence().includes(mixed[0].content_id));
   arrow();
   await tick(80);
   await finish({ kind: 'zip', count: 1, entries: [{ name: 'book.md', size: 300 }] });

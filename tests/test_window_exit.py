@@ -1,6 +1,8 @@
 """Exercise the same closing handler that pywebview calls for Alt+F4 and the caption."""
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from panxu.jobs import JobManager, UserError
 from panxu.tray import caption
@@ -46,6 +48,37 @@ class WindowExitTest(unittest.TestCase):
         self.assertFalse(self.exit.closing())
         self.assertEqual(self.exit.pending(), request)
         return request['ticket']
+
+    def test_update_restart_requires_idle_and_does_not_cancel_work(self):
+        from panxu.api import Backend
+        from panxu.updater import UpdateError
+        window, service = Mock(), Mock()
+        owner = SimpleNamespace(sandbox=None, _window=lambda: window, jobs=self.jobs, window_exit=self.exit,
+                                update_service=service)
+        for kind in ('checkup', 'ai_ask', 'plan_execute'):
+            job = self.start(kind)
+            with self.assertRaises(UserError):
+                Backend.m_update_restart(owner, '2.10.0')
+            self.assertFalse(job.cancel.is_set())
+            self.jobs.stop()
+        service.restart.assert_not_called()
+        service.restart.side_effect = UpdateError('交接未完成')
+        with self.assertRaisesRegex(UserError, '交接未完成'):
+            Backend.m_update_restart(owner, '2.10.0')
+        service.finish_restart.assert_called_once_with(commit=False)
+        window.destroy.assert_not_called()
+        self.start()
+        self.jobs.stop()
+
+        def offer(*_):
+            self.assertFalse(self.exit.closing())
+            with self.assertRaises(UserError):
+                self.jobs.start('ai_ask', lambda j: None)
+
+        service.restart.side_effect = offer
+        window.destroy.side_effect = lambda: self.assertTrue(self.exit.closing())
+        self.assertTrue(Backend.m_update_restart(owner, '2.10.0'))
+        window.destroy.assert_called_once()
 
     def test_idle_close_reserves_exit(self):
         self.assertTrue(self.exit.closing())

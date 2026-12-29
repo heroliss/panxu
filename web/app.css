@@ -116,6 +116,33 @@ a { color: var(--cobalt); }
 .update-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--r-s); background: var(--tint); color: var(--ink-2); font-size: 12px; }
 .update-badge.has-update { background: var(--cobalt-tint); color: var(--cobalt); font-weight: 600; }
 .update-badge.is-error { background: var(--amber-tint); color: var(--amber); }
+.modal:has(.release-body) { width: min(540px, 100%); }
+.release-current { margin: 0 0 14px; }
+.release-state { border-radius: var(--r-m); padding: 14px; display: flex; gap: 12px; align-items: center;
+  background: var(--cobalt-tint); color: var(--cobalt); line-height: 1.55; }
+.release-state[data-tone="ok"] { background: var(--verdigris-tint); color: var(--verdigris); }
+.release-state[data-tone="warn"] { background: var(--amber-tint); color: var(--amber); }
+.release-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%;
+  background: var(--raise); }
+.release-icon svg { width: 20px; height: 20px; }
+.release-state[data-tone="ok"] svg:first-child, .release-state:not([data-tone="ok"]) svg:last-child { display: none; }
+.release-state .update-stats { color: var(--ink-2); }
+.update-stats, .release-hint, .release-error { font-size: 13px; line-height: 1.6; }
+.update-stats .progress { height: 5px; margin-top: 7px; }
+.update-amount { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.update-size, .update-step { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.update-step { font-size: 12px; }
+.release-hint:not(:empty), .release-error { margin-top: 10px; }
+.release-hint { color: var(--ink-2); }
+.release-publisher { margin-top: 6px; line-height: 1.55; }
+.release-publisher bdi { white-space: nowrap; display: inline-block; font-variant-numeric: tabular-nums; }
+.release-error { color: var(--danger); font-weight: 600; }
+.release-links { display: flex; flex-wrap: wrap; gap: 2px 6px; margin: 8px -8px 0; }
+.release-links button:last-child { margin-left: auto; }
+.release-body .update-more summary { width: fit-content; padding: 4px 0; }
+.release-body .update-more[open] { padding-bottom: 6px; }
+.release-body .update-picker { margin: 6px 0; }
+.release-body .update-notes-wrap { margin-top: 14px; }
 .update-notes-wrap { margin: 10px 0; padding: 10px 14px; border-radius: var(--r-m); background: var(--tint); }
 .update-notes { margin: 6px 0 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; }
 .update-notes li + li { margin-top: 4px; }

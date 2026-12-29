@@ -95,8 +95,31 @@
   const jobs = {};
   function job(steps, result, progressFn) {
     const id = 'j' + Math.random().toString(36).slice(2, 8);
-    jobs[id] = { i: 0, steps, result, progressFn };
+    jobs[id] = { i: 0, steps: location.hash.includes('slowscan') ? steps * 5 : steps, result, progressFn };
     return id;
+  }
+  // Local browser fixtures exercise the same bounded, read-only shape as LiveScan.
+  function sampleProgress(j) {
+    const p = j.progressFn ? j.progressFn(j.i / j.steps) : {};
+    const items = {
+      junk: [['浏览器缓存', 924], ['系统临时文件', 571], ['图形着色器缓存', 107], ['过期日志', 34]],
+      space: [['城市夜景原片.mov', 4820], ['存档备份.zip', 2310], ['设计资料.psd', 1040], ['演示视频.mp4', 970]],
+      mine: [['视频', 14731, 31], ['图片', 5400, 2412], ['文档', 430, 274], ['压缩包', 280, 3]],
+      dups: [['项目资料-final.zip', 1434, 2], ['IMG_2041.MOV', 640, 3], ['WeChatSetup.exe', 46, 2]],
+      apps: [['剪辑工具', 1470], ['办公套件', 600], ['照片查看器', 91]],
+    };
+    const current = { junk_scan: 'junk', space_scan: 'space', insights_scan: 'mine', apps_measure: 'apps',
+      app_residues_scan: 'space', dup_scan: 'dups', dup_continue: 'dups' }[j.kind];
+    const ids = j.kind === 'checkup' ? p.stages.slice(0, p.step).map(x => x.id === 'insights' ? 'mine' : x.id)
+      : ['listing', 'quick'].includes(p.phase) ? [] : [current];
+    const sections = ids.filter(key => items[key]).map(kind => {
+      const rows = items[kind].slice(0, kind === ids.at(-1) ? 1 + Math.floor(j.i / 3) : 5)
+        .map(([name, size, count = 1]) => ({ name, count, size: Math.round(size * MB) }));
+      return { kind, rows, size: rows.reduce((n, r) => n + r.size, 0),
+        count: kind === 'mine' ? rows.reduce((n, r) => n + r.count, 0) : rows.length };
+    });
+    if (sections.length) p.preview = { seq: j.i, sections };
+    return p;
   }
   function status(id) {
     const j = jobs[id];
@@ -107,7 +130,7 @@
       return j.snapshot = { id, kind: j.kind, status: 'done', result: j.result((j.i - 1) / j.steps) };
     }
     if (j.cancel) return j.snapshot = { id, kind: j.kind, status: 'cancelled' };
-    if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: j.progressFn ? j.progressFn(j.i / j.steps) : {} };
+    if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: sampleProgress(j) };
     return j.snapshot = { id, kind: j.kind, status: 'done', result: typeof j.result === 'function' ? j.result() : j.result };
   }
 
@@ -229,7 +252,7 @@
       why: '和「毕业论文_最终版.docx」内容完全相同', paths: [U + '\\Documents\\毕业论文_最终版 - 副本.docx'] }),
     P({ id: 'dup:1', category: '重复文件', title: '截图 2026-03-01 101530.png 等 3 份', size: 3 * MB, count: 1, source: 'dup', confidence: 0.9, personal: true,
       why: '保留「Desktop」里的那份，其余 1 份移到回收站', keep: U + '\\Desktop\\截图 2026-03-01 101530.png',
-      paths: [U + '\\Pictures\\截图 2026-03-01 101530.png'], dup_size: 3 * MB,
+      paths: [U + '\\Pictures\\截图 2026-03-01 101530.png'], dup_size: 3 * MB, content_id: 'b3c2da736bb6d79c3660e38c413af8587082b036',
       dup_files: [{ path: U + '\\Desktop\\截图 2026-03-01 101530.png', mtime: now - 40 * day }, { path: U + '\\Pictures\\截图 2026-03-01 101530.png', mtime: now - 30 * day },
         { path: U + '\\Downloads\\截图 2026-03-01 101530 (1).png', mtime: now - 20 * day }] }),
     P({ id: 'startup:qv', category: '开机启动', title: '快看图大师 资讯助手', action: 'disable', source: 'ai', confidence: 0.7, what: '看图软件附带的资讯弹窗程序',
@@ -335,14 +358,15 @@
 
   function exampleDuplicates() {
     const result = basicDuplicates();
-    const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 2 : 0;
+    const pairs = location.hash.includes('manyrefs') ? 90 : location.hash.includes('refgaps') ? 4 : 0;
     for (let n = 0; n < pairs; n++) {
       const files = [2 * n, 2 * n + 1].map((index) => {
         const root = `D:\\示例工程\\工作区-${index + 1}`;
-        const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large']][index] || ['budget'];
-        return { path: root + '\\assets\\cover.png', place: 'project', place_root: root, mtime: now - day * 60,
+        const issues = [['excluded', 'large'], ['link'], ['excluded'], ['large'], ['oversized'], ['project_config'], ['too_large'], ['encoding']][index] || ['budget'];
+        return { path: root + '\\assets\\' + (index === 3 ? '同图异名.png' : 'cover.png'), place: 'project', place_root: root, mtime: now - day * 60,
           ref_key: 'demo-workspace-' + index,
-          refs: { found: [], count: 0, searched: 12, complete: false, issues, inventory: 'sample',
+          refs: { found: index === 2 ? ['Scenes\\Main.unity', 'src\\' + 'very-long-file-name-'.repeat(4) + '.css'] : [],
+            count: index === 2 ? 2 : 0, kinds: index === 2 ? ['unity', 'path'] : [], searched: 12, complete: false, issues, inventory: 'sample',
             exclusions: index === 0 ? ['excluded_path'] : index === 2 ? ['dot_path', 'managed_path'] : [] } };
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
@@ -361,6 +385,7 @@
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
+    if (pairs) result.stats.reference_protected = 1;
     const extraFiles = 2 * (photos + 2 + pairs);
     result.stats.files += extraFiles;
     result.stats.checked_files += extraFiles;
@@ -369,6 +394,10 @@
       // Show an incremental pass so the many-photo fixture also fits the first-pass read limit.
       result.stats.reused_digests = photos * 4;
       result.stats.saved_reads = result.groups.slice(-photos - 2).reduce((bytes, g) => bytes + 2 * g.size, 0);
+    }
+    for (const group of result.groups) {
+      group.size = Math.round(group.size);
+      group.content_id = ('e2b0f940b88603c4605733c25ced26590' + group.id.toString(16).padStart(7, '0')).slice(-40);
     }
     updateDupCache(result.stats);
     return result;
@@ -475,28 +504,33 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.9.1', latest_version: '2.9.2', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.9.2',
+    ? { state: 'available', current_version: '2.9.2', latest_version: '2.10.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.10.0',
       published_at: '2026-12-29',
-      packages: [{ kind: 'setup', name: 'PanXu-2.9.2-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.9.2-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['保护盘符根目录的性能日志、同步暂存和安全软件恢复目录', '说明批量补查较大文本的时机'], message: '发现新版本 v2.9.2' }
-    : { state: 'up_to_date', current_version: '2.9.2', latest_version: '2.9.2', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.10.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.10.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['更新弹窗显示下载进度，可选择重启盘序并更新', '扫描时先看部分结果，可暂停预览刷新', '重复文件详情可核对大小和内容指纹', '区分工程引用线索、可补查范围与保护项'], message: '发现新版本 v2.10.0' }
+    : { state: 'up_to_date', current_version: '2.10.0', latest_version: '2.10.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.9.2' };
+      message: '当前已是最新版本 v2.10.0' };
 
   const portableUpdate = !location.hash.includes('setup');
+  let preparingAt = 0;
   function demoUpdate() {
     const pref = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'];
     const mode = pref === 'default' ? (portableUpdate ? 'notify' : 'auto') : pref;
-    const phase = !mockUpdate.has_update || mockUpdate.ignored || mode !== 'auto' ? 'idle'
+    const elapsed = (Date.now() - preparingAt) / 1000;
+    const phase = preparingAt ? elapsed < 6 ? 'preparing' : 'ready'
+      : !mockUpdate.has_update || mockUpdate.ignored || mode !== 'auto' ? 'idle'
       : ['preparing', 'metered', 'blocked'].find(x => location.hash.includes(x)) || 'ready';
     const message = ({ preparing: '正在下载新版', metered: '当前网络按流量计费，已暂停下载',
       blocked: '程序目录中有新增、缺少或改动过的文件，已保留原目录。请核对后手动更新',
       ready: location.hash.includes('admin') ? '更新已校验。下次普通启动时切换版本' : '更新已校验。完全退出盘序后更新，下次打开即生效' })[phase] || '';
     return { ...mockUpdate, source: 'cloud', automatic: { mode, supported: !sandbox, portable: portableUpdate, phase, message,
-      version: mockUpdate.latest_version, next_check: now + 43200, received: 11754620, total: 20000000 } };
+      once: !!preparingAt, admin: location.hash.includes('admin'),
+      version: mockUpdate.latest_version, next_check: now + 43200,
+      received: preparingAt ? Math.min(20000000, Math.round(elapsed * 20000000 / 6)) : 11754620, total: 20000000 } };
   }
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
@@ -509,9 +543,15 @@
       return job(8, { ...file, simulated: true }, (p) => ({ stage: 'transfer', received: file.size * p, total: file.size }));
     },
     update_check: demoUpdate,
+    update_prepare: () => { preparingAt ||= Date.now(); return demoUpdate(); },
+    update_restart: () => {
+      preparingAt = 0;
+      mockUpdate = { ...mockUpdate, current_version: mockUpdate.latest_version, has_update: false, state: 'up_to_date' };
+      return { simulated: true };
+    },
     update_retry: demoUpdate,
     update_resume: () => { mockUpdate = { ...mockUpdate, ignored: false }; return demoUpdate(); },
-    update_ignore: ({ version }) => { mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return demoUpdate(); },
+    update_ignore: ({ version }) => { preparingAt = 0; mockUpdate = { ...mockUpdate, ignored: version === mockUpdate.latest_version }; return demoUpdate(); },
     open_update_url: ({ kind }) => ({ url: kind === 'release' ? mockUpdate.release_url : 'https://github.com/heroliss/panxu/releases/latest', simulated: true }),
     create_shortcut: ({ where, alternate }) => {
       const key = where + (alternate ? '-alt' : '');
@@ -584,7 +624,7 @@
         count: [`${Math.round(part * 44)} / 44 条规则`, `已统计 ${Math.round(part * 412000).toLocaleString()} 个文件`,
           `已看过 ${Math.round(part * 18233).toLocaleString()} 个文件`, '已找到 3,120 个文件',
           `已读取 ${apps.length} 个程序`, `已问 ${Math.round(part * 6)} 次`, ''][index] || '',
-        detail: [U + '\\AppData\\Local\\Temp', roots.join('、'), U + '\\Documents', '逐字节比对内容',
+        detail: [U + '\\AppData\\Local\\Temp', roots.join('、'), U + '\\Documents', '正在核对完整内容指纹',
           '开机启动项与第三方服务', '空间分析', ''][index] || '' };
     });
     },
@@ -764,7 +804,8 @@
     job: ({ job_id }) => status(job_id),
     job_received: ({ job_id }) => { delete jobs[job_id]; return true; },
     cancel_job: ({ job_id }) => { if (jobs[job_id]) jobs[job_id].cancel = true; return true; },
-    junk_result: () => plan ? handlers.junk_rows() : null,
+    junk_result: () => plan || Object.values(jobs).some(j => j.kind === 'checkup' && j.snapshot?.status === 'running'
+      && j.snapshot.progress.completed.includes('junk')) ? handlers.junk_rows() : null,
     junk_rows: () => rules.map(([id, , , , , admin, size]) => ({ id, size: admin ? 0 : size,
       score: SCORES['rule:' + id] || 70, eligible: !['wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
       selected: !admin && !['edge', 'wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)
@@ -899,7 +940,7 @@
           const complete = !issues.length;
           const found = p.large_only && finished ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
           reports[file.ref_key] = { root: file.place_root, searched, bytes: volume(searched), complete, finished,
-            large_only: !!p.large_only, copies: { [file.path]: { found, count: found.length,
+            large_only: !!p.large_only, extended_size: !!p.extended_size, copies: { [file.path]: { found, kinds: ['path', 'name'], count: found.length,
               searched: p.large_only ? 312 + searched : searched, complete, issues,
               exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
         }
@@ -910,12 +951,13 @@
         const done = Math.floor(current(f) / perRoot), files = current(f) - previous;
         const folder = rows.find(file => file.ref_key === keys[done])?.place_root;
         return { phase: 'refs', current: folder, searched: files, steps: files + 36,
+          mentions: f > .1 ? (p.large_only ? ['large.json'] : ['style.css']) : [],
           large_only: !!p.large_only, bytes: volume(files), total, done,
           batch: 1, batches: { extended: 160, continuous: 12, once: 1 }[p.mode] };
       });
     },
     dup_continue: () => job(12, () => {
-      duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
+      duplicateResult.groups.push({ id: 6, content_id: '9782fa62c4e9bb4158130996edbe8466065a9afb', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
         { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
       const stats = duplicateResult.stats;

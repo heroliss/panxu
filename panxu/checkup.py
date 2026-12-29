@@ -31,6 +31,7 @@ from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
 from .analyst import DUP_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
+from .live_scan import LiveScan
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
 from .review_budget import ReviewBudget, request_limit
@@ -310,7 +311,7 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             builds[paths.key(path)] = kind
         return bool(kind)
 
-    def skip(path):
+    def skip(path, *, project_folder=False):
         if policy.allowed_roots and not any(paths.is_within(path, root) for root in policy.allowed_roots):
             return True
         if paths.within_any(path, bases):
@@ -336,7 +337,7 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
         name = ntpath.basename(key)
         if devcache.build_candidate(name) and build(path):
             return True
-        if key not in chosen and managed_dir(name):
+        if key not in chosen and managed_dir(name) and not (project_folder and name in ('.github', '.vscode')):
             return True
         # An explicit subfolder can start below the normal pruning point.
         # Only inspect ancestors of chosen roots, never every file in a drive.
@@ -365,6 +366,14 @@ def system_skip(env: dict, policy, roots: list[str] | None = None, accounts: lis
             return 'managed_path'
         return 'protected_path'
 
+    def reference_config(path):
+        # This only admits a directory name for *listing* by an explicit reference
+        # review. The walker separately allowlists individual config filenames.
+        return (ntpath.basename(path).lower() in ('.github', '.vscode')
+                and not skip(path, project_folder=True) and not fsops.has_reparse_ancestor(path)
+                and policy.reason(path) is None)
+
+    skip.reference_config = reference_config
     skip.explain_exclusion = explain_exclusion
     skip.managed_builds = builds
     return skip
@@ -543,8 +552,12 @@ def rule_assessment(row: dict) -> dict:
     if rule.id in NEVER_AUTO_RULES:
         hold = hold or '默认不自动勾选，请你决定'
     if row.get('unreadable'):
-        basis.append('部分位置无法读取：大小仅统计已检查的文件')
-        hold = hold or '部分位置无法读取，请查看范围后自行决定'
+        if row.get('vanished') == row['unreadable'] and not row.get('error'):
+            basis.append('部分内容在扫描时已不存在，本次跳过这些位置')
+            hold = hold or '扫描期间内容有变化，请核对后决定'
+        else:
+            basis.append('部分位置无法读取，大小仅统计已检查的文件')
+            hold = hold or '部分位置无法读取，请查看范围后自行决定'
     return {'score': score, 'basis': basis, 'eligible': hold is None,
             'auto_reason': '内置规则确认的可清理数据', 'hold_reason': hold}
 
@@ -1248,6 +1261,7 @@ def run(backend, job, options: dict | None = None) -> dict:
     total = len(stages)
     timings = {}
     completed = []
+    preview = LiveScan(job)
     job.update(completed=[])
 
     def ready(*pages):
@@ -1274,7 +1288,7 @@ def run(backend, job, options: dict | None = None) -> dict:
     whole_drives = [d['root'] for d in selected_drives(drives, opts)]
 
     stage('junk')
-    junk_rows = backend.junk.scan(cancel=job.cancel,
+    junk_rows = backend.junk.scan(cancel=job.cancel, preview=preview,
                                   progress=lambda i, n, name: part(i / n if n else None, detail=name, done=i, total=n))
     backend.junk_rows = junk_rows
     ready('junk')
@@ -1285,7 +1299,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         roots = space_roots(env, settings, drives, whole_drives=whole_drives)
         used = sum(d.get('used', 0) for d in drives if any(paths.key(d['root']) == paths.key(r) for r in roots))
         scan = SpaceScan(roots, skip=space_skip(env, policy, getattr(backend, 'app_dirs', ())))
-        scan.run(cancel=job.cancel, progress=lambda p: part(
+        scan.run(cancel=job.cancel, preview=preview, progress=lambda p: part(
             min(0.98, p.get('bytes', 0) / used) if used else None, detail='、'.join(roots),
             count=f'已统计 {p.get("files", 0):,} 个文件'))
         backend.scan = scan
@@ -1303,7 +1317,7 @@ def run(backend, job, options: dict | None = None) -> dict:
     ins = Insights(env, settings, apps=backend.apps).collect(
         mine_roots, skip=system_skip(env, policy, mine_roots, accounts), cancel=job.cancel,
         container_roots=personal_roots(env, {}) + [d['root'] for d in drives] + account_containers(accounts),
-        accounts=accounts,
+        accounts=accounts, preview=preview,
         progress=lambda p: part(None, detail=p.get('current', ''), count=f'已看过 {p.get("files", 0):,} 个文件'))
     findings = ins.findings()
     backend.insights = {'findings': findings, 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
@@ -1325,7 +1339,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                                container_roots=personal_roots(env, {}) + [d['root'] for d in drives]
                                                + [env.get('USERPROFILE'), env.get('PUBLIC')],
                                **DUP_BOUNDS,
-                               progress=duplicate_reporter(part))
+                               preview=preview, progress=duplicate_reporter(part))
         for g in dups['groups']:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
@@ -1343,6 +1357,10 @@ def run(backend, job, options: dict | None = None) -> dict:
         part(0.1, detail='已安装的应用')
         try:
             apps_list = backend.apps.list(fresh=True)
+            for app in apps_list:
+                if app.get('size'):
+                    preview.app(app['name'], app['size'])
+            preview.flush('apps')
         except OSError as exc:
             apps_error = str(exc)
         part(0.5, detail='第三方服务', count=f'{len(apps_list)} 个程序')
@@ -1517,6 +1535,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                          'stats': {'insight_files': ins.stats.get('files', 0),
                                    'scanned_bytes': scan.stats.get('bytes') if scan else None}})
     plan['summary'] = summarize(plan)
+    fsops.check_cancel(job.cancel)
     backend.plan = plan
     ready('apps', 'startup')
     starts = sorted(timings.items(), key=lambda kv: kv[1]) + [('', time.time())]

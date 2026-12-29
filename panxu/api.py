@@ -28,6 +28,7 @@ from .duplicate_index import DuplicateIndex
 from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
 from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_large_evidence
 from .jobs import BusyError, JobManager, UserError
+from .live_scan import LiveScan
 from .windowing import WindowControls
 from .window_exit import WindowExit
 from .ai_health import AIHealth
@@ -519,6 +520,37 @@ class Backend:
         except UpdateError as exc:
             raise UserError(str(exc)) from None
 
+    def m_update_prepare(self, version: str, metered: bool = False):
+        try:
+            return self.update_service.prepare_now(version, metered=metered)
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
+
+    def m_update_restart(self, version: str):
+        from .update_restart import offer
+        if self.sandbox is not None or not self._window or not self.update_service.store:
+            raise UserError('此运行位置不支持重启更新')
+        window = self._window()
+        if not window:
+            raise UserError('当前没有可重启的窗口')
+        with self.jobs.submission():
+            self.window_exit.reserve_restart()
+        accepted = False
+        try:
+            self.update_service.restart(version, offer)
+            self.window_exit.release_restart()
+            window.destroy()
+            accepted = True
+            return True
+        except UpdateError as exc:
+            raise UserError(str(exc)) from None
+        except OSError:
+            raise UserError('未能验证程序目录或启动更新，已保留当前版本') from None
+        finally:
+            if not accepted:
+                self.update_service.finish_restart(commit=False)
+                self.window_exit.release_restart(cancel=True)
+
     def m_open_update_url(self, kind: str = 'latest'):
         # External links lead to a release page. Only the verified download flow fetches a package.
         if kind not in ('latest', 'release'):
@@ -871,9 +903,17 @@ class Backend:
 
     def m_junk_scan(self):
         def run(job):
+            previous = self.junk.snapshot()
+            try:
+                return scan(job)
+            except Exception:
+                self.junk.restore(previous)
+                raise
+
+        def scan(job):
             def progress(i, total, name):
                 job.update(index=i, total=total, current=name)
-            rows = self.junk.scan(cancel=job.cancel, progress=progress)
+            rows = self.junk.scan(cancel=job.cancel, progress=progress, preview=LiveScan(job))
             fsops.check_cancel(job.cancel)
             threshold = (self.plan or {}).get('threshold', self.settings.get()['checkup']['auto_threshold'])
             builder = checkup.PlanBuilder(self.policy(), threshold=threshold)
@@ -1009,7 +1049,7 @@ class Backend:
 
         def run(job):
             scan = SpaceScan(root, skip=checkup.space_skip(self.env, self.policy(), self.app_dirs))
-            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p))
+            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p), preview=LiveScan(job))
             self.scan = scan
             self.ai_results = {}
             self.large_ai = {}
@@ -1377,9 +1417,11 @@ class Backend:
         def run(job):
             stats = previous['stats']
             memo = self.duplicate_pass(stats['roots'], stats['min_size'], stats['cross_drives'], self.m_drives())
+            if memo and memo.index.remember:
+                memo.recovering_review = backlog.review_ids
             result, pending = continue_duplicates(
                 previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
-                skip=skip, ref_skip=ref_skip, memo=memo)
+                skip=skip, ref_skip=ref_skip, memo=memo, preview=LiveScan(job))
             if self.dup_backlog is not backlog or previous is not self.dups:
                 raise UserError('查找范围已变化，请重新查找。')
             self.preview_cache.clear()
@@ -1390,7 +1432,10 @@ class Backend:
             if (coverage.get('duplicates') or {}).get('continuation_id') == continuation_id:
                 # Only coverage changes. Confirmed additions stay in the tool for manual review.
                 coverage['duplicates'] = result['stats']
-            return self.m_dup_result()
+            self.m_dup_result()
+            if memo and memo.recovering_review:
+                self.dup_index.mark_recovered(result, memo.recovering_review)
+            return result
         return self.jobs.start('dup_continue', run, group='dups')
 
     def _reference_targets(self, result, keys, policy, skip):
@@ -1420,7 +1465,7 @@ class Backend:
                 omitted[key] = len(copies) - len(rows)
         return targets, omitted, by_key
 
-    def _large_reference_bases(self, targets, by_key):
+    def _large_reference_bases(self, targets, by_key, extended_size=False):
         """Use only finished, same-scan evidence. Never take a previous report from the UI."""
         bases = {}
         for key, files in targets.items():
@@ -1428,15 +1473,16 @@ class Backend:
             if basis is None:
                 basis = {f['path']: f.get('refs') or {} for f in by_key[key]}
             rows = {f['path']: basis.get(f['path']) or {} for f in files}
-            if not rows or any('large' not in row.get('issues', ()) or not row.get('inventory')
-                               or set(row['issues']).intersection(('timeout', 'budget', 'stopped', 'location_limit'))
+            gaps = {'large', 'oversized'} if extended_size else {'large'}
+            if not rows or any(not gaps.intersection(row.get('issues', ())) or not row.get('inventory')
+                               or set(row['issues']).intersection(('timeout', 'budget', 'stopped', 'location_limit', 'project_config'))
                                for row in rows.values()):
-                raise UserError('请先查完普通文本，仅有较大文本待核对的位置可以使用此补查。')
+                raise UserError('请先查完普通文本，并确认该位置有待补查的较大文本。')
             bases[key] = rows
         return bases
 
     def m_dup_references(self, ref_keys: list[str], resume_id: str = '', mode: str = 'once',
-                         slice_limit: int | None = None, large_only: bool = False):
+                         slice_limit: int | None = None, large_only: bool = False, extended_size: bool = False):
         """Read only selected scan IDs. One location and a batch share the same result and limits."""
         result = self.dups
         keys = ref_keys
@@ -1450,30 +1496,42 @@ class Backend:
                 raise UserError('补查轮数不在允许范围内。')
             slices = slice_limit
         if (not result or not isinstance(large_only, bool)
+                or not isinstance(extended_size, bool) or (extended_size and not large_only)
                 or not isinstance(keys, list) or not 1 <= len(keys) <= limit
                 or not all(isinstance(k, str) and k for k in keys) or len(set(keys)) != len(keys)
                 or not isinstance(resume_id, str)):
             raise UserError(f'请在本次结果中选择 1 至 {limit} 个不同的工程位置。')
         saved = self._reference_session
         if resume_id and (not saved or saved['token'] != resume_id or saved['keys'] != keys
-                          or saved['large_only'] != large_only):
+                          or saved['large_only'] != large_only or saved['extended_size'] != extended_size):
             raise UserError('这次补查的进度已失效，请重新补查。')
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy)
         targets, omitted, by_key = self._reference_targets(result, keys, policy, skip)
         if resume_id and (saved['targets'] != targets or saved['excluded'] != policy.excluded):
             raise UserError('可查范围已变化，请重新补查。')
-        bases = self._large_reference_bases(targets, by_key) if large_only else {}
-        scan = saved['scan'] if resume_id else ReferenceScan(targets, large_only=large_only)
+        bases = self._large_reference_bases(targets, by_key, extended_size) if large_only else {}
+        # Only carry IDs obtained from this scan's own allowed metadata. The host
+        # supplies neither file paths nor Unity identifiers from the UI.
+        inputs = targets
+        if large_only:
+            inputs = {key: [dict(f, unity_token=bases[key][f['path']].get('unity_token')) for f in files]
+                      for key, files in targets.items()}
+        scan = saved['scan'] if resume_id else ReferenceScan(
+            inputs, large_only=large_only, extended_size=extended_size,
+            memo=self.dup_index.references(self._cache_volumes(self.m_drives())))
         for key, count in omitted.items():
             if count:
                 scan.locations[key].exclude(kind='protected_copy')
         session = {'keys': keys, 'excluded': policy.excluded, 'targets': targets, 'scan': scan, 'token': '',
-                   'large_only': large_only}
+                   'large_only': large_only, 'extended_size': extended_size}
 
         def run(job):
             self._reference_session = session
             before, steps, start_bytes = scan.searched, scan.visited, scan.bytes
+            # A running job may be interrupted by Windows logoff. A marker
+            # restores the search range, never a trusted list of files.
+            self.dup_index.review_checkpoint(scan, result['stats'])
 
             def progress(p):
                 # Location coverage spans resumes. Counters next to the timer describe this run alone.
@@ -1502,29 +1560,36 @@ class Backend:
                 else:
                     continue
                 break
+            if scan.memo:
+                scan.memo.save(finish=True)
             reports = {}
             for key, files in targets.items():
                 loc = scan.locations[key]
                 report = {'root': loc.root, **loc.coverage(), 'omitted': omitted[key], 'large_only': large_only,
+                          'extended_size': extended_size,
                           'copies': {f['path']: scan.evidence(key, f['path']) for f in files}}
                 if large_only:
-                    report['copies'] = {p: combine_large_evidence(bases[key][p], evidence, report['finished'])
+                    report['copies'] = {p: combine_large_evidence(bases[key][p], evidence, report['finished'], extended_size)
                                         for p, evidence in report['copies'].items()}
                     report['complete'] = report['complete'] and all(c['complete'] for c in report['copies'].values())
                 else:
                     # An empty value also retires stale evidence from an earlier pass.
                     self._reference_bases[key] = report['copies'] if report['finished'] and any(
-                        'large' in c.get('issues', ()) for c in report['copies'].values()) else {}
+                        {'large', 'oversized'}.intersection(c.get('issues', ())) for c in report['copies'].values()) else {}
                 reports[key] = report
             if large_only:
                 stats['completed'] = sum(r['complete'] for r in reports.values())
                 stats['complete'] = stats['completed'] == len(targets)
+            saved_count = self.dup_index.review_checkpoint(scan, result['stats'])
+            if self.dup_backlog:
+                self.dup_backlog.review_ids = ()
             if scan.pending:
                 session['token'] = uuid.uuid4().hex
             else:
                 self._reference_session = None
             return {**stats, 'complete': stats['complete'] and len(targets) == len(keys),
                     'stop_reason': reason, 'resume_id': session['token'], 'remaining': scan.unfinished,
+                    'saved_locations': saved_count,
                     'slices': batch, 'added_files': scan.searched - before, 'added_bytes': scan.bytes - start_bytes,
                     'shared_files': max(0, sum(r['searched'] for r in reports.values()) - scan.searched),
                     'shared_bytes': max(0, sum(r['bytes'] for r in reports.values()) - scan.bytes),
@@ -1577,7 +1642,14 @@ class Backend:
     def m_dup_cache_info(self):
         return self.dup_index.info()
 
+    def _clear_recovery_hints(self):
+        if self.dup_backlog:
+            self.dup_backlog.review_ids = ()
+        if self.dups:
+            self.dups['stats'].pop('recovered_reference_keys', None)
+
     def m_dup_cache_clear(self):
+        self._clear_recovery_hints()
         self.preview_cache.clear()
         return self.dup_index.clear()
 
@@ -1587,6 +1659,8 @@ class Backend:
         if not self.dup_index.allow_disk:
             raise UserError('请在自己的 Windows 账户下管理查重进度。')
         self.settings.update({'duplicates': {'remember_progress': remember}})
+        if not remember:
+            self._clear_recovery_hints()
         return self.dup_index.configure(remember)
 
     def m_dup_recover(self, ticket: str):
@@ -1601,12 +1675,13 @@ class Backend:
             raise UserError('上次的本机磁盘现不可用。请重新选择查找范围。')
         if not self.dup_index.matches(ticket, roots):
             raise UserError('原来的磁盘或文件夹已变化，无法继续上次的查重。请重新选择查找范围。')
-        return self._start_dup_scan(roots, saved['min_size'], saved['cross_drives'], recovering=True)
+        return self._start_dup_scan(roots, saved['min_size'], saved['cross_drives'], recovering=True,
+                                    review_ids=self.dup_index.review_ids(ticket))
 
     def m_dup_scan(self, roots: list, min_size_mb: float = 1):
         return self._start_dup_scan(roots, int(float(min_size_mb) * 1024 * 1024), True)
 
-    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False):
+    def _start_dup_scan(self, roots, minimum, cross_drives, recovering=False, review_ids=()):
         if not isinstance(roots, list) or not roots:
             raise UserError('请至少选择一个存在的文件夹')
         if any(not isinstance(r, str) or not r or fsops.has_reparse_ancestor(r) or not os.path.isdir(r) for r in roots):
@@ -1628,9 +1703,11 @@ class Backend:
         def run(job):
             backlog = DuplicateBacklog(frozenset(paths.key(p) for p in policy.excluded))
             memo = self.duplicate_pass(ordered, minimum, cross_drives, drives)
+            if memo and review_ids:
+                memo.recovering_review = backlog.review_ids = review_ids
             result = find_duplicates(ordered, backlog=backlog, min_size=minimum, skip=skip, memo=memo,
                                      drive_roots=[d['root'] for d in drives], cross_drives=cross_drives,
-                                     ref_skip=ref_skip, container_roots=containers, **bounds,
+                                     ref_skip=ref_skip, container_roots=containers, preview=LiveScan(job), **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
             if recovering:
                 result['stats']['recovered_scope'] = True
@@ -1642,6 +1719,8 @@ class Backend:
                 for f in g['files']:
                     f['blocked'] = policy.reason(f['path'])
                     f['ai'] = advice.get(f['path'])
+            if review_ids:
+                self.dup_index.mark_recovered(result, review_ids)
             self._forget_dup_backlog()
             original = ((self.plan or {}).get('coverage') or {}).get('duplicates')
             if original:
@@ -1786,7 +1865,7 @@ class Backend:
             roots += [a['location'] for a in self.apps.removed_apps() if a['location'] and os.path.isdir(a['location'])]
             roots = [r for r in dict.fromkeys(roots) if not any(paths.key(r) != paths.key(p) and paths.is_within(r, p) for p in roots)]
             scan = SpaceScan(roots, skip=checkup.space_skip(self.env, policy, self.app_dirs))
-            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p))
+            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p), preview=LiveScan(job))
             builder = checkup.PlanBuilder(policy, self.knowledge, threshold=self.settings.get()['checkup']['auto_threshold'])
             builder.reserve_rule_locations(self.env)
             stats = builder.add_removed_apps(self.apps, scan)
@@ -1852,11 +1931,13 @@ class Backend:
         def run(job):
             todo = [a for a in self.apps.list() if a['location_exists'] and a['size_source'] != 'measured' and not a['size']]
             out = {}
+            preview = LiveScan(job)
             for i, a in enumerate(todo):
                 fsops.check_cancel(job.cancel)
                 job.update(done=i, total=len(todo), current=a['name'])
                 try:
                     out[a['id']] = self.apps.measure(a['id'])['size']
+                    preview.app(a['name'], out[a['id']])
                 except (ValueError, OSError):
                     continue
             return out
@@ -1948,7 +2029,7 @@ class Backend:
                 roots, skip=checkup.system_skip(self.env, policy, roots, accounts), cancel=job.cancel,
                 container_roots=checkup.personal_roots(self.env, {}) + [d['root'] for d in drives]
                                 + checkup.account_containers(accounts),
-                accounts=accounts, progress=lambda p: job.update(**p))
+                accounts=accounts, progress=lambda p: job.update(**p), preview=LiveScan(job))
             self.insights = {'findings': ins.findings(), 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
             self.file_ai = {}
             return self.m_insights_result()
@@ -2028,18 +2109,20 @@ class Backend:
             raise UserError('清理正在进行，完成后再体检')
 
         def run(job):
-            old_plan, old_rows = self.plan, self.junk_rows
-            old_duplicates = self.dups, self.dup_ai, self.dup_backlog
+            # Completed stages can be browsed. Until a new plan commits, keep the matching
+            # execution scopes, coverage, and advice together if a run is cancelled or fails.
+            fields = ('plan', 'junk_rows', 'scan', 'insights', 'dups', 'dup_backlog', 'app_residues',
+                      'ai_results', 'file_ai', 'large_ai', 'dup_ai', 'startup_ai', 'app_ai', 'service_ai')
+            previous = {key: getattr(self, key) for key in fields}
+            old_rules = self.junk.snapshot()
             try:
                 return checkup.run(self, job, options if isinstance(options, dict) else {})
             finally:
-                # A stopped run may have published its junk stage but never replaced
-                # the plan. Do not let old ticks refer to that intermediate scope.
-                if self.plan is old_plan and (old_rows is not None or old_plan is not None):
-                    self.junk_rows = old_rows
-                if self.plan is old_plan and (old_plan or old_duplicates[0]):
-                    self.dups, self.dup_ai, self.dup_backlog = old_duplicates
-                if self.dups is not old_duplicates[0]:
+                if self.plan is previous['plan']:
+                    for key, value in previous.items():
+                        setattr(self, key, value)
+                    self.junk.restore(old_rules)
+                if self.dups is not previous['dups']:
                     self._reference_session = None
                     self._reference_bases.clear()
         return self.jobs.start('checkup', run, group='checkup')

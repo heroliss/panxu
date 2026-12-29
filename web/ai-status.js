@@ -210,8 +210,8 @@
     if (el.dataset.rendered === key || el.dataset.saving) return;
     el.dataset.rendered = key;
     const choices = [
-      ['auto', '自动更新', '后台准备，下次打开生效'],
-      ['notify', '仅提醒', '自动检查，自己下载'],
+      ['auto', '自动更新', '后台准备，可立即重启更新'],
+      ['notify', '仅提醒', '自动检查，确认后下载'],
       ['manual', '手动检查', '自己决定何时检查'],
     ];
     const group = h('div.update-modes', { role: 'radiogroup', 'aria-label': '更新方式' });
@@ -234,7 +234,7 @@
         checked: value === auto.mode, onchange: onChange }), h('b', title), h('span.small.muted', hint)));
     }
     const detail = auto.mode === 'auto'
-      ? '空闲时通过非计费网络下载。通过校验后，完全退出或下次普通启动时更新。收起到托盘仍在运行。'
+      ? '空闲时通过非计费网络下载。可在弹窗中选择重启更新，也可等完全退出或下次普通启动时更新。收起到托盘仍在运行。'
       : auto.mode === 'notify' ? '只检查版本，有新版时在顶栏提醒。不会自动下载或切换版本。'
         : '不在后台检查或下载。随时可以点上方的“检查更新”。';
     PX.clear(el).append(h('div.update-preferences', group, h('div.small.muted.update-help', detail),
@@ -254,16 +254,18 @@
     const kind = success ? '.ok' : problem ? '.warn' : '';
     if (s.ignored) return h('div.update-notice', h('span', '已跳过 v' + s.latest_version),
       h('button.btn.small', { type: 'button', onclick: () => PX.updater.resume(s.latest_version) }, '取消跳过'));
-    if (!a.message || !a.phase || a.phase === 'idle' || (a.mode !== 'auto' && a.phase !== 'blocked')) return null;
+    if (!a.message || !a.phase || a.phase === 'idle' || (a.mode !== 'auto' && !a.once && a.phase !== 'blocked')) return null;
     const title = ({ ready: '准备就绪', updated: '更新完成', waiting: '等候更新', metered: '等待非计费网络',
       preparing: '正在准备更新', blocked: '自动更新已暂停' })[a.phase];
-    const moving = busy && a.total > 0 && a.received > 0;
+    const stats = PX.releaseDialog.meter();
+    stats.refresh(a);
     const retry = problem && a.mode === 'auto' && s.has_update && a.version === s.latest_version;
     return h('div.update-notice' + kind, h('div.update-info',
       h('b', title, a.version ? ' · v' + a.version : ''),
-      h('div.small', a.message + (moving ? ' · ' + PX.fmt.bytes(a.received) + ' / ' + PX.fmt.bytes(a.total) : '')),
-      busy ? PX.progressBar(moving ? Math.min(1, a.received / a.total) : null, 'update-auto') : null,
+      stats,
       a.retry_at ? h('div.small', '预计 ' + dateLabel(a.retry_at) + ' 重试') : null),
+    s.has_update && (busy || a.phase === 'ready') ? h('button.btn.small.primary', { type: 'button',
+      onclick: () => PX.updater.openModal() }, busy ? '查看进度' : '重启更新') : null,
     retry ? h('button.btn.small', { type: 'button', onclick: () => PX.updater.retry(s) },
       a.phase === 'metered' ? '仍要下载' : '重试') : null,
     s.has_update && a.mode === 'auto' ? h('button.btn.quiet.small', { type: 'button',
@@ -273,13 +275,15 @@
   function renderUpdate() {
     if (!upState) return;
     const auto = upState.automatic || {};
-    const ready = auto.phase === 'ready' && auto.mode === 'auto';
+    PX.releaseDialog.refresh(upState);
+    const ready = auto.phase === 'ready' && auto.version === upState.latest_version;
     for (const el of document.querySelectorAll('[data-update-modes]')) renderModes(el, auto);
     if (upChip) {
       const show = !!(upState.has_update && !upState.ignored);
       upChip.hidden = !show;
       if (show) {
-        upChip.textContent = (ready ? '更新已就绪' : auto.phase === 'preparing' ? '正在准备' : '有新版本') + ' v' + upState.latest_version;
+        const pct = auto.total > 0 && auto.received > 0 ? ' ' + Math.min(100, Math.floor(auto.received / auto.total * 100)) + '%' : '';
+        upChip.textContent = (ready ? '更新已就绪' : auto.phase === 'preparing' ? '正在准备' + pct : '有新版本') + ' v' + upState.latest_version;
         upChip.title = ready ? auto.message : `发现盘序 v${upState.latest_version}，点击查看更新内容与下载`;
       }
     }
@@ -294,9 +298,7 @@
       const notice = el.querySelector('[data-auto-notice]');
       const signature = JSON.stringify({ ...upState, automatic: { ...auto, received: 0, total: 0, message: '' } });
       if (notice && el.rendered === signature) {
-        const next = automaticNotice(upState);
-        PX.clear(notice);
-        if (next) notice.append(next);
+        notice.querySelector('.update-stats')?.refresh(auto);
         continue;
       }
       el.rendered = signature;
@@ -307,7 +309,7 @@
           h('button.btn.small', { type: 'button', 'data-update-check': '', disabled: checking || limited,
             onclick: () => PX.updater.check() }, checking ? '检查中…' : limited ? '稍后再试' : '检查更新'),
           upState.has_update ? h('button.btn.primary.small', { type: 'button', disabled: checking,
-            onclick: () => PX.updater.openModal() }, failed ? '查看上次发现的版本' : '查看更新内容') : null,
+            onclick: () => PX.updater.openModal() }, failed ? '查看上次发现的版本' : ready || auto.phase === 'preparing' ? '更新说明' : auto.supported && !upState.ignored ? '立即更新…' : '查看更新内容') : null,
           h('button.btn.small.quiet', { type: 'button', onclick: () => PX.updater.openUrl('latest') }, '官方发布页')),
         upState.checked_at ? h('div.small.muted.update-time', '上次成功检查 ' + dateLabel(upState.checked_at)
           + (source ? ' · ' + source : '')
@@ -332,44 +334,7 @@
     files() { const el = h('div', { 'data-update-files': '' }, '正在检查…'); setTimeout(refreshFiles); return el; },
     refreshFiles,
     openModal() {
-      const s = upState;
-      if (!s || !s.has_update) return;
-      const automatic = s.automatic?.mode === 'auto' && !s.ignored;
-      const pending = automatic && ['preparing', 'ready'].includes(s.automatic.phase);
-      const options = (s.packages || []).filter((p) => p.sha256);
-      const current = PX.state.init.package?.kind;
-      let selected = options.find((p) => p.kind === current) || options[0];
-      const picker = h('div.update-picker', { role: 'radiogroup', 'aria-label': '选择要下载的文件' });
-      for (const p of options) {
-        const setup = p.kind === 'setup';
-        picker.append(h('label.update-option', h('input', { type: 'radio', name: 'release-kind', checked: p === selected,
-          onchange: () => { selected = p; } }),
-        h('span', h('b', downloadLabel(p) + (p.kind === current ? ' · 与当前相同' : '')),
-          h('span.small.muted', setup ? '开始菜单启动，可从 Windows 卸载' : '解压即可用，可自行选择放置位置')),
-        h('span.small', p.size_label)));
-      }
-      const actions = [{ label: '关闭' }];
-      if (s.ignored) actions.push({ label: '取消跳过', onClick: () => PX.updater.resume(s.latest_version) });
-      else actions.push({ label: '跳过此版', onClick: () => PX.updater.ignore(s.latest_version) });
-      actions.push({ label: '官方发布页', onClick: () => PX.updater.openUrl('release') });
-      if (pending) actions.push({ label: '更新设置', kind: 'primary', onClick: () => PX.go('settings', { section: 'about' }) });
-      else if (selected) actions.push({ label: '下载并校验', kind: 'primary', onClick: () => { download(s, selected).catch(PX.fail); } });
-      PX.modal({
-        title: `发现新版本 v${s.latest_version}`,
-        body: h('div',
-          h('p', `当前版本 v${s.current_version}，最新正式版 v${s.latest_version}`
-            + (s.published_at ? `（发布于 ${s.published_at}）` : '') + '。'),
-          s.state === 'error' ? h('p.small.muted', '上次检查未成功，此处显示较早的记录。下载前会重新核对。') : null,
-          s.notes?.length ? h('div.update-notes-wrap', h('b.small', '主要更新'),
-            h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null,
-          automatic && s.automatic.message ? h('p.update-summary', s.automatic.message) : null,
-          pending ? null : selected ? picker : null,
-          pending ? h('p.small.muted', '无需重复下载。可在设置中查看状态或更改更新方式。') : h('p.small.muted', !selected ? '没有适合在盘序内校验的文件。请查看官方发布页。' : PX.state.init.sandbox
-            ? '仅模拟下载，不联网、不保存文件。'
-            : (['cloud', 'site'].includes(s.source) ? '清单签名已验证。优先从盘序下载站获取，连接失败时改用 GitHub。' : '从 GitHub 正式版获取。')
-              + '手动下载的文件只做校验，不自动运行。两种版本共用已有设置和记录。')),
-        actions,
-      });
+      PX.releaseDialog.open(upState, { download, downloadLabel, dateLabel });
     },
     async openUrl(kind) {
       try {
@@ -411,6 +376,7 @@
       const changed = JSON.stringify(upState) !== JSON.stringify(next);
       upState = next;
       if (changed) renderUpdate();
+      else PX.releaseDialog.refresh(next);
       if (upManual && next.state !== 'checking') {
         upManual = false;
         if (next.has_update && next.state !== 'error') PX.updater.openModal();

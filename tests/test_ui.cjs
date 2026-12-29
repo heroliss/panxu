@@ -27,6 +27,8 @@ assert.strictEqual(PX.guide.find('', 'large')[0].page, 'large');
 assert.strictEqual(PX.guide.find('???不存在的主题').length, 0);
 assert.strictEqual(new Set(PX.guide.find('').map((t) => t.page)).size, 10);
 require('./test_activity_ui.cjs');
+require('./test_live_scan_ui.cjs');
+const updateDone = require('./test_update_dialog.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 const advisorDone = require('./test_advisor_ui.cjs');
 const dupPreviewDone = require('./test_dup_preview_ui.cjs');
@@ -70,6 +72,9 @@ assert.strictEqual(PX.bulkPlanItem({ action: 'disable', eligible: true }), false
 const cacheRule = { name: '应用缓存' }, cache = { available: true, size: 123, eligible: true };
 const ready = { visible: true, reason: '', ready: true, bulk: true, unknown: false };
 assert.deepStrictEqual(PX.junkStatus(cacheRule, cache, false), ready);
+assert.match(PX.junkStatus(cacheRule, { unreadable: 1, vanished: 1 }, true).reason, /内容有变化/);
+assert.match(PX.junkStatus(cacheRule, { unreadable: 2, vanished: 1 }, true).reason, /无法读取/);
+assert.strictEqual(PX.junkStatus(cacheRule, { unreadable: 1, vanished: 1, error: '拒绝访问' }, true).reason, '拒绝访问');
 assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, review_changed: true }, true), { ...ready, bulk: false });
 assert.deepStrictEqual(PX.junkStatus(cacheRule, { ...cache, held: [{}] }, true), ready);
 for (const row of [{ ...cache, scope_blocked: true }, { ...cache, running: ['app'] }, { busy_files: 1 }, { held: [{}] },
@@ -415,20 +420,35 @@ assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MiB/);
   assert(PX.canReviewLarge(large));
   assert(!PX.canReviewLarge({ ...large, account: 'other' }));
   assert(!PX.canReviewLarge({ ...large, blocked: '已排除' }));
-  assert(!PX.canReviewLarge({ ...large, refs: { ...large.refs, issues: ['oversized'] } }));
+  assert(PX.canReviewLarge({ ...large, refs: { ...large.refs, issues: ['oversized'] } }));
+  assert(!PX.canReviewLarge({ ...large, refs: { ...large.refs, issues: ['too_large'] } }));
+  assert(PX.canReviewRefs({ ...large, refs: { ...large.refs, issues: ['project_config'] } }));
   assert.match(PX.referenceReview(only).hint, /可另查较大文本/);
   const largeReports = new Map([['assets', { finished: false, large_only: true, copies: {} }]]);
   assert.strictEqual(PX.referenceReview(only, largeReports, new Set(), ['assets']).resuming.length, 1);
   assert.strictEqual(PX.referenceReview(only, largeReports).larger.length, 1);
   largeReports.set('assets', { finished: true, large_only: true, copies: { a: { issues: ['excluded'] } } });
   assert.strictEqual(PX.referenceReview(only, largeReports).larger.length, 0);
-  assert.match(PX.referenceReview(only, largeReports).hint, /跳过项.*查看原因/);
+  assert.match(PX.referenceReview(only, largeReports).hint, /按规则跳过.*查看原因/);
+  const protectedStats = { reference_locations: 192, reference_completed: 88, reference_protected: 104, references_complete: false };
+  assert.match(PX.referenceNote(protectedStats), /88 \/ 192.*按规则跳过 104/);
+  assert.equal(PX.checkupCoverage({ coverage: { duplicates: protectedStats } }).find(r => r.page === 'dups').status, '有保护项');
+  assert.equal(PX.referenceReview(only, largeReports).protectedRows.length, 1);
+  const supplemental = { copies: { a: { issues: ['oversized', 'excluded'] } }, large_only: true, finished: true };
+  largeReports.set('assets', supplemental);
+  assert.equal(PX.referenceReview(only, largeReports).larger.length, 1);
+  supplemental.extended_size = true;
+  assert.equal(PX.referenceReview(only, largeReports).larger.length, 0);
+  const evidence = { count: 2, found: ['scene.unity', 'art.json'], kinds: ['unity', 'path'] };
+  assert.match(PX.refSources(evidence), /Unity 资源标识.*scene.unity\n工程相对路径.*art.json/);
+  assert.match(PX.fileRiskNote({ refs: evidence }), /Unity 资源标识/);
   assert.match(PX.referenceReview(more).hint, /6 个位置可补查/);
   assert.match(PX.referenceReview(more.filter((r) => r.key === 'full'), reports).hint, /已补查.*查看报告/);
   const tally = PX.referenceBreakdown({ reference_completed: 7, reference_locations: 13 }, batch);
   assert.strictEqual(tally.total, 13);
   assert.strictEqual(tally.full, true);
-  assert.deepStrictEqual(tally.counts.map(([, , n]) => n), [8, 1, 2, 2]);
+  assert.deepStrictEqual(tally.counts.map(([id, , n]) => [id, n]), [['checked', 8], ['waiting', 1],
+    ['ready', 2], ['larger', 1], ['attention', 1]]);
   assert.strictEqual(PX.referenceBreakdown({ reference_completed: 7, reference_locations: 14 }, batch).total, 6);
   const filtered = PX.filterReferenceRows(more, batch.ready, ' d:/STALE ');
   assert.deepStrictEqual(filtered.shown.map((r) => r.key), ['stale']);
@@ -742,6 +762,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

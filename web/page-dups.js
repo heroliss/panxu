@@ -75,9 +75,9 @@
     const clearing = remember === undefined;
     const title = clearing ? '清除查重缓存' : remember ? '在本机记住查重进度' : '关闭进度保存并清除缓存';
     const body = remember ? h('div',
-      h('p', '盘序将按当前 Windows 账户加密保存查重摘要。还有候选未完成时，同时保存查找范围、最小文件大小和待查数量。'),
+      h('p', '盘序将按当前 Windows 账户加密保存查重摘要和未命中文本的校验记录。候选比对或工程补查未完成时，还会保存查找范围、最小大小、待查数量和未完工程的目录标识。'),
       h('p', '仅复用本机固定 NTFS 或 ReFS 磁盘上可验证的文件。摘要有效期 14 天，缓存文件上限 6 MiB。不会保存图片、正文、逐个文件的路径或勾选状态。'),
-      h('p.small.muted', '重新打开后由你确认范围。会重新枚举目录和检查工程引用，处理前仍会完整复核文件内容。'))
+      h('p.small.muted', '重新打开后由你确认范围。会重新枚举目录并检查引用。文件名集合和文本版本都没变时，部分未命中文本无需重读。处理前仍会完整复核文件内容。'))
       : h('div', h('p', '清除本次内存中的查重摘要和已保存的查重进度。当前结果、勾选、历史和原文件都会保留。'),
         h('p.small.muted', clearing && dup.cache?.remember ? '已开启记住进度，下次查找会重新建立缓存。' : '下次查重需要重新读取文件内容。'));
     if (!await PX.confirm({ title, body, ok: remember ? '开启保存' : clearing ? '清除缓存' : '关闭并清除' })) return;
@@ -85,6 +85,7 @@
     try {
       dup.cache = await PX.api.call(clearing ? 'dup_cache_clear' : 'dup_cache_configure', clearing ? {} : { remember });
       PX.state.init.settings.duplicates.remember_progress = dup.cache.remember;
+      if ((clearing || !remember) && dup.result?.stats) delete dup.result.stats.recovered_reference_keys;
       PX.toast(dup.cache.warning || (clearing ? '已清除查重缓存' : remember ? '已开启进度保存' : '进度保存已关闭，查重缓存已清除'), !!dup.cache.warning);
     } catch (e) { PX.fail(e); }
     finally {
@@ -99,7 +100,8 @@
     if (!info) return;
     const { remember, entries, bytes, warning, resume } = info;
     const status = remember ? '本机加密保存' : '仅本次运行';
-    const more = [entries ? `${fmt.count(entries)} 条摘要` : '', bytes ? fmt.bytes(bytes) : ''].filter(Boolean);
+    const more = [entries ? `${fmt.count(entries)} 条记录` : '',
+      info.reference_entries ? `含 ${fmt.count(info.reference_entries)} 条引用检查记录` : '', bytes ? fmt.bytes(bytes) : ''].filter(Boolean);
     scope.appendChild(h('div.dup-index-options', PX.icon('shield'),
       h('div.grow', h('b', '查重缓存 · ' + status),
         h('div.small.muted', more.length ? more.join(' · ') : '复用未变化文件的摘要，处理前仍会核对内容。')),
@@ -109,8 +111,10 @@
       entries || bytes || resume || warning ? h('button.btn.small.quiet', { type: 'button', disabled: dup.savingCache,
         onclick: () => changeCache() }, '清除缓存') : null));
     if (warning) c.appendChild(PX.notice(warning, 'warn'));
-    if (resume && !dup.result?.stats.continuation_id && !warning) {
-      scope.before(h('section.dup-return', PX.icon('scan'), h('div.grow', h('b', '上次查重还有 ' + fmt.count(resume.pending) + ' 个候选待核对'),
+    if (resume && !dup.result?.stats.continuation_id && !warning && (!resume.references || !dup.result)) {
+      const pending = [resume.pending && fmt.count(resume.pending) + ' 个候选',
+        resume.references && fmt.count(resume.references) + ' 个工程位置'].filter(Boolean).join('、');
+      scope.before(h('section.dup-return', PX.icon('scan'), h('div.grow', h('b', '上次查重还有 ' + pending + ' 待核对'),
         h('div.small.muted', `${fmt.date(resume.saved)} · ${resume.roots.length} 个位置 · 确认范围后复用仍有效的摘要`)),
       h('button.btn.primary', { type: 'button', onclick: () => scanDups(false, resume) }, '核对范围并继续')));
     }
@@ -126,6 +130,7 @@
         h('p', `将重新列出以下位置的文件，最小 ${fmt.bytes(saved.min_size)}，${saved.cross_drives ? '包含跨盘比对' : '只在同一磁盘内比对'}。`),
         PX.reviewList(saved.roots, path => h('div.row.mono-path', PX.displayPath(path))),
         h('p', '会应用当前排除和保护规则，重新检查工程引用。文件变动后数量可能不同，整盘仍有首轮读盘上限。'),
+        saved.references ? PX.notice(`重新列出文件后，会标出仍匹配的 ${fmt.count(saved.references)} 个未完工程中的可查位置。需再次确认补查，不会自动读取较大文本。`, 'info') : null,
         h('p.small.muted', '不会恢复旧勾选或自动删除文件。只在本机执行。')) });
       if (!allow || dup.cache?.resume?.id !== saved.id || dup.result !== previous || PX.workBlocked()) return;
     } else if (continuing) {
@@ -157,8 +162,13 @@
       const request = saved ? { ticket: saved.id } : continuing ? { continuation_id: previous.stats.continuation_id }
         : { roots: dup.roots, min_size_mb: dup.min };
       dup.result = await PX.api.run(saved ? 'dup_recover' : continuing ? 'dup_continue' : 'dup_scan', request, (p) => {
-        dup.progress = PX.duplicateProgress(p, dup.progress.fraction, continuing);
-        drawDups(true);
+        const before = dup.progress;
+        dup.progress = PX.duplicateProgress(p, before.fraction, continuing);
+        if (!dupRoot || !PX.isCurrent('dups')) return;
+        const box = dupRoot.querySelector('.dup-working');
+        if (!box || (continuing && !!before.references !== !!dup.progress.references)) { drawDups(true); return; }
+        PX.workBar(box.querySelector('.progress'), dup.progress.fraction);
+        PX.workText(box, '.work-count', dup.progress.text);
       }, (id) => { dup.jobId = id; drawDups(true); });
       if (saved) {
         dup.roots = PX.topRoots(dup.result.stats.roots);
@@ -301,7 +311,10 @@
       h('div.grow', h('h2', title), h('div.small.muted', subtitle || '仅确认完整内容一致的副本')),
       resume ? h('button.btn.primary', { type: 'button', onclick: () => scanDups(true) }, PX.icon('scan'), label)
         : n || stats.file_limit_reached ? h('button.btn.small', { type: 'button', onclick: () => onlyFolder(false) }, '改为单个文件夹') : null));
-    const notes = [stats.recovered_scope ? '已按上次范围重新核对' : '',
+    const recovered = PX.dupReferences.restoredCount(stats);
+    const notes = [recovered ? `找到 ${fmt.count(recovered)} 个上次未完的工程位置，可在「工程引用」中核对` : '',
+      stats.reference_reused ? `复用 ${fmt.count(stats.reference_reused)} 个已核对文本，少读 ${fmt.bytes(stats.reference_saved_bytes)}` : '',
+      stats.recovered_scope ? '已按上次范围重新核对' : '',
       n && dup.cache?.remember && !dup.cache?.warning ? (dup.cache?.resume ? '本机进度已加密保存' : '当前范围不支持重启后恢复') : '',
       n && !resume ? '待比对清单已失效，需重新查找' : '',
       stats.file_limit_reached ? '文件数量已达上限，可缩小范围补查' : '',
@@ -315,10 +328,11 @@
     if (groups.length) action('drive', `副本占用 ${fmt.bytes(stats.wasted)}`, '按每组留一份估算 · 看分布', () => distribution(groups));
     if (stats.reference_locations || refMissing) {
       const total = stats.reference_locations || 0;
-      const done = PX.referenceProgress(stats)?.done || 0;
+      const progress = PX.referenceProgress(stats);
+      const done = progress?.done || 0;
       const reviewButton = action('folder', total ? `工程引用 ${fmt.count(done)} / ${fmt.count(total)}` : '工程引用待核实',
         refMissing ? PX.dupReferences.hint(groups) : '已检查限定范围',
-        refMissing ? () => PX.dupReferences.workspace(() => drawDups(true)) : null, refMissing && (!total || done < total));
+        refMissing ? () => PX.dupReferences.workspace(() => drawDups(true)) : null, refMissing && (!total || done + (progress?.protectedCount || 0) < total));
       if (refMissing) {
         const caption = reviewButton.querySelector('.small');
         caption.dataset.reviewHint = caption.textContent;
@@ -490,6 +504,7 @@
           ? '即使停止核对引用，内容比对结果也会保留。未查完的位置会明确标注。' : dup.resuming
           ? '暂停后保留已完成的批次。未完成的批次下次会重新核对，工程引用未查完时仍需人工确认。'
           : '只在本机检查。停止后仍保留之前的结果。')));
+      PX.scanFeed.mount(c);
       return;
     }
 
@@ -565,7 +580,8 @@
       badge?.focus({ preventScroll: true });
       badge?.closest('.dup-group')?.scrollIntoView({ block: 'center' });
     }
-    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, previewMode(), locate);
+    const headlineFor = (g) => (q && g.files.find(f => PX.matchesFilePath(f, q))) || g.files[0];
+    const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, previewMode(), locate, headlineFor);
     const visible = new Set();
     const limit = (g) => dup.expanded.get(g.id) || PX.duplicatePreviewSize;
     const complete = displayed.filter((g) => g.files.length <= limit(g));
@@ -580,7 +596,7 @@
     if (gallery() && displayed.length) {
       list.classList.add('dup-gallery');
       displayed.forEach((g, i) => {
-        const name = fileName(PX.dupPreviews.describe(g).file.path);
+        const name = fileName(headlineFor(g).path);
         const picked = g.files.filter(f => !f.blocked && dup.selected.has(f.path)).length;
         const badge = previewBadge(g);
         const kind = PX.duplicateKind(g);
@@ -604,6 +620,7 @@
     // One checkbox need not rebuild the many other groups, their actions and icons.
     // In the selected view the visible rows and pagination may change, so rebuild it.
     function pick(g, grp, path, checked) {
+      if (PX.resultLocked?.()) return;
       if (checked) dup.selected.add(path); else dup.selected.delete(path);
       if (dup.filter === 'selected') { drawDups(true, path); return; }
       const count = matches.reduce((n, group) => n + (group.files.some((f) => !f.blocked && dup.selected.has(f.path)) ? 1 : 0), 0);
@@ -623,7 +640,7 @@
       const loose = g.files.filter((f) => !PX.manualFile(f));
       const allPicked = chosen.length === g.files.length;
       const lastLoose = loose.length && loose.every((f) => dup.selected.has(f.path));
-      const headline = q ? g.files.find((f) => PX.matchesFilePath(f, q)) : g.files[0];
+      const headline = headlineFor(g);
       const grp = h('div.dup-group', { dataset: { group: g.id } }, h('div.dup-head', previewBadge(g), h('div.dup-caption',
         h('b', { title: fileName(headline.path) }, fileName(headline.path)),
         h('span.small.muted', `${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`),
@@ -643,7 +660,7 @@
       for (const f of copies.slice(0, limit(g))) {
         visible.add(f.path);
         const checked = !f.blocked && dup.selected.has(f.path);
-        const box = h('input', { type: 'checkbox', checked, disabled: !!f.blocked, 'aria-label': '选择 ' + f.path,
+        const box = h('input', { type: 'checkbox', checked, disabled: !!f.blocked || PX.resultLocked?.(), 'aria-label': '选择 ' + f.path,
           onchange: (e) => pick(g, grp, f.path, e.target.checked) });
         if (f.path === focus) focusBox = box;
         grp.appendChild(h('div.row.dup-file' + (checked ? '' : '.keep'), box,
@@ -677,6 +694,7 @@
   function updateChoices(c, visible, complete, anyAI) {
     c.querySelector('.dup-batch')?.remove();
     c.querySelector('.actionbar')?.remove();
+    if (PX.resultLocked?.()) return;
     const KEEP_LABELS = { oldest: '最早的', newest: '最新的', shortest: '路径最短的' };
     const eligible = PX.suggestCopies(complete, dup.selected, dup.keep).length;
     const unclear = PX.duplicateReviewGroups(complete);

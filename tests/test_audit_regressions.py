@@ -5,6 +5,7 @@ import zipfile
 from unittest.mock import patch
 
 from helpers import WIN_ENV, TempDirTest
+from tools.sandbox_fixtures import FullSandbox
 
 from panxu import ai_client, analyst, apps, checkup, duplicates, insights, junk, oplog, paths, sandbox, scanner, services
 from panxu.api import Backend, Bridge, UserError
@@ -187,7 +188,7 @@ class DomainAuditTest(TempDirTest):
 class ApiAndConcurrencyAuditTest(TempDirTest):
     def setUp(self):
         super().setUp()
-        self.sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        self.sb = FullSandbox(os.path.join(self.tmp, 'sb'))
         sandbox.activate(self.sb)
         self.addCleanup(sandbox.deactivate)
         self.backend = Backend(os.path.join(self.sb.root, 'data'), sandbox=self.sb)

@@ -22,7 +22,24 @@ def item(**kw):
     return {**base, **kw}
 
 
-class PackageTest(unittest.TestCase):
+class PackageTest(TempDirTest):
+    def test_download_smoke_requires_the_actual_window_and_unchanged_files(self):
+        from pathlib import Path
+        from tools.package_smoke import WINDOW_TITLE, digest, ready
+        folder = Path(self.tmp)
+        program, other = folder / 'PanXu.exe', folder / 'Readme.txt'
+        for p in (program, other):
+            p.write_bytes(b'only a fixture')
+        hashes = {p.name: digest(p) for p in (program, other)}
+        self.assertTrue(ready([WINDOW_TITLE], folder, hashes))
+        for titles in ([], ['盘序'], ['dialog: ' + WINDOW_TITLE], [WINDOW_TITLE, 'dialog: 盘序']):
+            self.assertFalse(ready(titles, folder, hashes))
+        other.write_bytes(b'altered')
+        self.assertFalse(ready([WINDOW_TITLE], folder, hashes))
+        program.unlink()
+        with self.assertRaises(FileNotFoundError):
+            ready([WINDOW_TITLE], folder, hashes)
+
     def test_the_package_ships_the_config_that_lets_a_downloaded_copy_start(self):
         # 2.2.0 started from the build folder but not from the downloaded zip: its files carry the
         # "from the internet" mark, and .NET then refuses to load Python.Runtime.dll without this setting
@@ -256,7 +273,7 @@ class SandboxRunTest(TempDirTest):
                              '--threshold', '8'])
         self.assertIn('和上次相比', again.getvalue())
         self.assertIn('勾选门槛：8 分', again.getvalue())
-        self.assertTrue(os.path.exists(os.path.join(self.tmp, 'sb', 'C', 'Users', 'demo', 'Downloads', 'SteamSetup.exe')),
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, 'sb', 'C', 'Users', 'demo', 'Downloads', '发票.pdf')),
                         'nothing was deleted')
 
 

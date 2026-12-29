@@ -188,7 +188,7 @@ def _pts(item: dict) -> str:
 def _describe_exclusions(lines, phase, counts):
     labels = {'dot_path': '点号开头的文件或目录', 'managed_path': '工具或应用管理的位置',
               'protected_path': '系统或账户保护', 'excluded_path': '排除范围',
-              'practice': '演练目录', 'protected_copy': '受保护的副本'}
+              'practice': '演练目录', 'protected_copy': '受保护的副本', 'private_config': '可能含凭据的配置'}
     parts = [f'{label} {counts[code]:,} 个' for code, label in labels.items() if counts and counts.get(code)]
     if parts:
         lines.append(phase + '跳过的位置可能有多种原因。' + '，'.join(parts) + '。')
@@ -246,7 +246,7 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
             lines.append(f'另行补查 {review["requested"]:,} 个位置。范围内查完 {review["complete"]:,} 个，'
                          f'有跳过项 {review["partial"]:,} 个，仍可继续 {review["pending"]:,} 个，'
                          f'受保护或无法进入 {review["skipped"]:,} 个。')
-            lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有同名引用线索。'
+            lines.append(f'补查共读 {review["files"]:,} 个文件，{review["hits"]:,} 份副本有引用线索。'
                          '仅作本地提示，原体检判断和勾选不变。')
             _describe_exclusions(lines, '常规补查', review.get('exclusions'))
             if review.get('shared_files'):
@@ -255,10 +255,10 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
             completed = dups.get('reference_completed', 0) + review['complete']
             if (larger := review.get('larger')) is not None:
                 completed += larger['complete']
-                lines.append(f'对仍有大文本缺口的 {larger["requested"]:,} 个位置另查 2 至 16 MiB 的文本，'
+                lines.append(f'对仍有大文本缺口的 {larger["requested"]:,} 个位置另查 2 至 {larger.get("max_mib", 16)} MiB 的文本，'
                              f'新增查完 {larger["complete"]:,} 个，仍有跳过项 {larger["partial"]:,} 个，'
                              f'待继续 {larger["pending"]:,} 个，受保护或无法进入 {larger["skipped"]:,} 个。')
-                lines.append(f'另读 {larger["files"]:,} 份较大文本，{larger["added_hits"]:,} 份副本新增同名线索。'
+                lines.append(f'另读 {larger["files"]:,} 份较大文本，{larger["added_hits"]:,} 份副本新增引用线索。'
                              '两次补查的位置可能重叠。')
                 _describe_exclusions(lines, '较大文本补查', larger.get('exclusions'))
             reasons = {'round_limit': '已到设定轮数上限', 'time_limit': '已到本次时间上限',
@@ -271,6 +271,12 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
             if total:
                 lines.append(f'合计在限定范围内查完 {completed:,} / {total:,} 个位置，'
                              f'其余 {total - completed:,} 个位置有跳过项或尚未查完。')
+            if states := review.get('final_states'):
+                labels = {'complete': '补查完整', 'pending': '仍可继续', 'larger': '可另查大文本',
+                          'protected': '仅保护或排除', 'limited': '其他检查边界',
+                          'unavailable': '无法进入', 'attention': '变化或读取异常'}
+                lines.append('首轮未完整的位置按最终状态各计一次。' + '、'.join(
+                    f'{label} {states[k]:,} 个' for k, label in labels.items() if states.get(k)))
     titles = {'safe': '会自动勾选（执行前请核对）', 'review': '建议你看看', 'info': '仅供了解'}
     for n, (group, title) in enumerate(titles.items(), 1):
         rows = [i for i in plan['items'] if i['group'] == group]
@@ -297,20 +303,45 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     return '\n'.join(lines)
 
 
-def follow_references(bridge, groups, max_passes=40, *, include_large=False) -> dict:
+def _reference_state(issues, complete, available=True):
+    """One final state per project root. Detailed reasons may still overlap."""
+    if complete:
+        return 'complete'
+    if not available:
+        return 'unavailable'
+    if issues & {'timeout', 'budget', 'stopped', 'location_limit', 'project_config'}:
+        return 'pending'
+    if issues & {'changed', 'unreadable', 'encoding'}:
+        return 'attention'
+    if issues & {'large', 'oversized'}:
+        return 'larger'
+    if issues == {'excluded'}:
+        return 'protected'
+    return 'limited'
+
+
+def follow_references(bridge, groups, max_passes=40, *, include_large=False, extended_size=False) -> dict:
     """Exercise the same bounded, cancellable review used by the UI. Never log source text or paths."""
     if type(max_passes) is not int or not 1 <= max_passes <= 240:
         raise ValueError('reference passes must be 1..240')
-    retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed'}
-    by_key = {}
+    if extended_size and not include_large:
+        raise ValueError('extended text requires large references')
+    retry = {'timeout', 'budget', 'location_limit', 'stopped', 'unreadable', 'changed', 'project_config'}
+    by_key, initial, states = {}, {}, {}
     for group in groups:
         for f in group['files']:
-            if f.get('ref_key') and not f.get('blocked') and not f.get('account'):
-                by_key.setdefault(f['ref_key'], {})[f['path']] = f.get('refs') or {}
+            if key := f.get('ref_key'):
+                initial.setdefault(key, set()).update((f.get('refs') or {}).get('issues', ()))
+                if not f.get('blocked') and not f.get('account'):
+                    by_key.setdefault(key, {})[f['path']] = f.get('refs') or {}
     keys, bases = [], {}
+    sizes = {'large', 'oversized'} if extended_size else {'large'}
+    for key, issues in initial.items():
+        states[key] = _reference_state(issues, False, key in by_key)
 
     def remember(key, copies):
-        if include_large and copies and all(r.get('inventory') and 'large' in r.get('issues', ()) for r in copies.values()):
+        if include_large and copies and all(r.get('inventory') and sizes.intersection(r.get('issues', ()))
+                                           for r in copies.values()):
             bases[key] = {path: r.get('count', 0) for path, r in copies.items()}
 
     for key, copies in by_key.items():
@@ -318,16 +349,18 @@ def follow_references(bridge, groups, max_passes=40, *, include_large=False) -> 
             keys.append(key)
         else:
             remember(key, copies)
-    regular = _review_locations(bridge, keys, max_passes, remember=remember)
+    regular = _review_locations(bridge, keys, max_passes, remember=remember, states=states)
     if include_large:
         remaining = max_passes - regular['passes'] if not regular['pending'] else 0
-        regular['larger'] = _review_locations(bridge, list(bases), remaining, large_bases=bases)
+        regular['larger'] = _review_locations(bridge, list(bases), remaining, large_bases=bases,
+                                              extended_size=extended_size, states=states)
         if regular['pending'] and bases:
             regular['larger']['stop_reason'] = 'waiting_for_regular'
+    regular['final_states'] = dict(Counter(states.values()))
     return regular
 
 
-def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=None):
+def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=None, extended_size=False, states=None):
     from panxu.api import REF_CONTINUOUS_SLICES, REF_EXTENDED_SLICES
     large_only = large_bases is not None
     label = '大文本补查' if large_only else '工程补查'
@@ -335,6 +368,8 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
                  hits=0, copies=0, bytes=0, passes=0, omitted=0, shared_files=0, shared_bytes=0)
     if large_only:
         total['added_hits'] = 0
+        total['max_mib'] = 128 if extended_size else 16
+    kinds = Counter()
     stopped = ''
     gaps, exclusions = Counter(), Counter()
     for i in range(0, len(keys), 256):
@@ -346,7 +381,8 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
             remaining = max_passes - total['passes']
             mode = 'extended' if remaining > REF_CONTINUOUS_SLICES else 'continuous'
             job = bridge.call('dup_references', {'ref_keys': chosen, 'resume_id': cursor, 'mode': mode,
-                              'large_only': large_only, 'slice_limit': min(REF_EXTENDED_SLICES, remaining)})
+                              'large_only': large_only, 'extended_size': extended_size,
+                              'slice_limit': min(REF_EXTENDED_SLICES, remaining)})
             if not job['ok']:
                 raise RuntimeError('无法启动工程引用补查')
             last_progress = 0.0
@@ -372,13 +408,22 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
                 stopped = current['stop_reason']
             if not cursor or stopped or total['passes'] >= max_passes:
                 break
+        total['reused'] = total.get('reused', 0) + current.get('reused', 0)
+        total['saved_bytes'] = total.get('saved_bytes', 0) + current.get('saved_bytes', 0)
         total['files'] += current['searched']
         total['bytes'] += current['bytes']
         total['shared_files'] += current.get('shared_files', 0)
         total['shared_bytes'] += current.get('shared_bytes', 0)
         total['skipped'] += len(current['skipped'])
         total['pending'] -= len(chosen) - current['remaining']
+        if states is not None:
+            for key in current['skipped']:
+                states[key] = 'unavailable'
         for key, row in current['reports'].items():
+            labels = {v for c in row['copies'].values() for v in c.get('issues', ())}
+            if states is not None:
+                states[key] = _reference_state(labels, row['complete']) if row['finished'] else 'pending'
+            kinds.update(c['kinds'][0] for c in row['copies'].values() if c.get('kinds'))
             if remember and row['finished']:
                 remember(key, row['copies'])
             if large_only:
@@ -395,6 +440,7 @@ def _review_locations(bridge, keys, max_passes, *, remember=None, large_bases=No
     if total['pending']:
         total['stop_reason'] = stopped or 'round_limit'
     total['issues'] = dict(gaps)
+    total['hit_kinds'] = dict(kinds)
     if exclusions:
         total['exclusions'] = dict(exclusions)
     return total
@@ -415,6 +461,8 @@ def main(argv=None) -> int:
                         help='review unfinished project locations locally (40 rounds by default, no AI)')
     parser.add_argument('--large-references', action='store_true',
                         help='also review texts over 2 MiB up to 16 MiB within the same --reference-passes budget')
+    parser.add_argument('--extended-references', action='store_true',
+                        help='explicitly raise the second pass ceiling from 16 to 128 MiB, still within all round caps')
     parser.add_argument('--reference-passes', type=int, metavar='N',
                         help='maximum 45-second rounds for --continue-references (1..240)')
     parser.add_argument('--exclude', action='append', default=[], metavar='DIR',
@@ -429,6 +477,8 @@ def main(argv=None) -> int:
         parser.error('--continue-references requires duplicate checking')
     if args.large_references and not args.continue_references:
         parser.error('--large-references requires --continue-references')
+    if args.extended_references and not args.large_references:
+        parser.error('--extended-references requires --large-references')
     if args.reference_passes is not None and (not args.continue_references or not 1 <= args.reference_passes <= 240):
         parser.error('--reference-passes requires --continue-references and a value in 1..240')
 
@@ -540,9 +590,12 @@ def main(argv=None) -> int:
         if args.continue_references:
             before = json.dumps(plan, sort_keys=True)
             review = follow_references(bridge, bridge.call('dup_result')['data']['groups'], args.reference_passes or 40,
-                                       include_large=args.large_references)
+                                       include_large=args.large_references, extended_size=args.extended_references)
             checks = [review, review['larger']] if args.large_references else [review]
+            check_counts = plan['coverage'].get('duplicates') or {}
+            checked = check_counts.get('reference_completed', 0) + sum(review['final_states'].values())
             if (json.dumps(bridge.call('plan')['data'], sort_keys=True) != before or
+                    checked != check_counts.get('reference_locations', 0) or
                     any(sum(c[k] for k in ('complete', 'partial', 'skipped', 'pending')) != c['requested'] for c in checks)
                     or sum(c['passes'] for c in checks) > (args.reference_passes or 40)):
                 print('严重异常，引用补查修改了原体检或统计不匹配。', file=sys.stderr)

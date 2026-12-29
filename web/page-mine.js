@@ -25,7 +25,7 @@
     try {
       const r = await PX.api.call('insights_result');
       // the check-up on 首页 fills the same results, so pick up whatever is newest
-      if (r && state.status !== 'scanning') { state.result = r; state.status = 'done'; }
+      if (state.status !== 'scanning') { state.result = r; state.status = r ? 'done' : 'idle'; }
     } catch (e) { /* none yet */ }
     draw();
   }
@@ -39,7 +39,13 @@
     draw();
     try {
       const params = Array.isArray(roots) ? { roots } : {};
-      state.result = await PX.api.run('insights_scan', params, (p) => { state.progress = p; draw(true); }, (id) => { state.jobId = id; });
+      state.result = await PX.api.run('insights_scan', params, (p) => {
+        state.progress = p;
+        if (!root || !PX.isCurrent('mine')) return;
+        PX.workText(root, '.working .big', fmt.count(p.files || 0));
+        PX.workText(root, '.working .small', `已查看 ${fmt.count(p.dirs || 0)} 个文件夹`);
+        PX.workText(root, '.working .cur', PX.displayPath(p.current || ''));
+      }, (id) => { state.jobId = id; });
       state.status = 'done';
     } catch (e) {
       state.status = state.result ? 'done' : 'idle';
@@ -60,7 +66,7 @@
   async function reload() {
     const previous = state.result ? state.result.findings.flatMap((f) => f.files.map((x) => x.path)) : [];
     try { state.result = await PX.api.call('insights_result'); } catch (e) { PX.fail(e); }
-    for (const p of previous) {
+    if (!PX.resultLocked?.()) for (const p of previous) {
       if (!state.result || !state.result.findings.some((f) => f.files.some((x) => x.path === p))) state.selected.delete(p);
     }
     draw(true);
@@ -173,7 +179,7 @@
   }
 
   function fileRow(list, f, x) {
-    const box = h('input', { type: 'checkbox', checked: state.selected.has(x.path), disabled: !!x.blocked, 'aria-label': '选择 ' + x.name,
+    const box = h('input', { type: 'checkbox', checked: state.selected.has(x.path), disabled: !!x.blocked || PX.resultLocked?.(), 'aria-label': '选择 ' + x.name,
       onchange: (e) => { e.target.checked ? state.selected.add(x.path) : state.selected.delete(x.path); draw(true); } });
     const tags = h('span.inline-tags');
     if (x.account) tags.appendChild(PX.accountTag(x.account));
@@ -336,6 +342,7 @@
       c.appendChild(h('section.working', h('div.line', h('span.big', fmt.count(p.files || 0)), h('span.muted', '个文件已查看')),
         h('div.small.muted', `已查看 ${fmt.count(p.dirs || 0)} 个文件夹`),
         PX.progressBar(null), h('div.cur', PX.displayPath(p.current || ''))));
+      PX.scanFeed.mount(c);
       return;
     }
     if (!r) {
@@ -385,7 +392,7 @@
       // the backend's order of kinds; each kind is one card
       for (const kind of kinds) kindCard(c, kind, filteredFindings.filter((f) => f.kind === kind), q || state.selectedOnly);
     }
-    if (chosen.length) {
+    if (chosen.length && !PX.resultLocked?.()) {
       const size = chosen.reduce((sum, x) => sum + x.size, 0);
       const hidden = r.findings.reduce((n, f) => n + f.files.filter((x) => !x.blocked && state.selected.has(x.path) && !PX.matchesFilePath(x, q)).length, 0);
       c.appendChild(h('div.actionbar.review-bar', h('div.grow', h('b', `已选 ${chosen.length} 项`),

@@ -24,6 +24,8 @@ from .references import BUILD_DIRS, REF_MAX_FILE, ReferenceScan, decode_source a
 
 CHUNK = 1024 * 1024
 EDGE = 64 * 1024
+SAMPLE_BYTES = 16  # BLAKE2b digest length, also the whole-file digest for files <= 2 * EDGE
+FULL_BYTES = 20
 # A rebuild may wipe build outputs. Never rely on one as the only durable copy.
 PLACE_RANK = {'program': 0, 'project': 1, 'near': 2, None: 3, 'build': 4}
 IN_USE = ('program', 'project', 'build')  # inside a program's folder or a project: the copy it may load
@@ -69,7 +71,9 @@ def removal_score(f: dict, ai: dict | None = None) -> tuple[int, str | None]:
         score, why = 20, f'「{name}」在{place_label(f)}里：程序可能加载它，删掉后可能不能运行'
     elif refs.get('count'):
         more = f' 等 {refs["count"]} 个文件' if refs['count'] > 1 else ''
-        score, why = 20, f'「{name}」被「{refs["found"][0]}」{more}提到：删掉这份，用到它的地方很可能出问题'
+        kind = (refs.get('kinds') or ['name'])[0]
+        how = {'unity': '中匹配到 Unity 资源标识', 'path': '中提到了工程相对路径'}.get(kind, '中提到了同名文件')
+        score, why = 20, f'「{name}」在「{refs["found"][0]}」{more}{how}，请在工程中确认用途并优先保留'
     elif f.get('manual_reason'):
         score, why = 25, f'「{name}」{f["manual_reason"]}'
     elif place in ('project', 'near') and refs.get('complete'):
@@ -146,7 +150,7 @@ def place_of(path: str, homes: dict, near: dict | None = None) -> dict | None:
 def _hash_partial(path: str, size: int, *, handle=None) -> bytes | None:
     try:
         with (nullcontext(handle) if handle is not None else open(fsops.long_path(path), 'rb')) as fh:
-            h = hashlib.blake2b(digest_size=16)
+            h = hashlib.blake2b(digest_size=SAMPLE_BYTES)
             if size <= 2 * EDGE:
                 block = fh.read(size + 1)
                 if len(block) != size:
@@ -168,7 +172,7 @@ def _hash_partial(path: str, size: int, *, handle=None) -> bytes | None:
 def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadline=None, *, handle=None) -> bytes | None:
     try:
         with (nullcontext(handle) if handle is not None else open(fsops.long_path(path), 'rb')) as fh:
-            h = hashlib.blake2b(digest_size=20)
+            h = hashlib.blake2b(digest_size=FULL_BYTES)
             read = 0
             while True:
                 fsops.check_cancel(cancel)
@@ -193,14 +197,15 @@ def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadli
 # staticFile('mix_master.wav'), a Unity .meta, a Godot .tscn). Searching those for a copy's file name is read-only
 # and local, and tells far better than any guess whether deleting the copy breaks the project. A name built at run
 # time cannot be found, so 「not mentioned」 lowers the risk but does not prove the file unused.
-def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None) -> dict:
+def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None,
+                     memo=None) -> dict:
     """Search once per location. Only publish evidence after a successful pass."""
     targets = {}
     for group in groups:
         for f in group['files']:
             if f.get('place') in ('project', 'near'):
                 targets.setdefault(paths.key(f['place_root']), []).append(f)
-    scan = ReferenceScan(targets)
+    scan = ReferenceScan(targets, memo=memo)
     stats = scan.advance(skip=skip, cancel=cancel, progress=progress, max_bytes=max_bytes, max_seconds=max_seconds,
                          decode=_decode_source)
     for key, files in targets.items():
@@ -279,6 +284,7 @@ class DuplicateBacklog:
     near: dict = field(default_factory=dict)
     containers: set = field(default_factory=set)
     paired_assets: set = field(default_factory=set)
+    review_ids: tuple = ()
     token: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -319,7 +325,8 @@ class _ReadIssues:
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
-                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None, memo=None) -> dict:
+                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None, memo=None,
+                    preview=None) -> dict:
     """Return {'groups': [...], 'stats': {...}}.
 
     ``skip(path) -> bool`` excludes directories (system folders, user exclusions).
@@ -444,7 +451,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
              'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
     result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
                       ref_skip, max_reference_bytes, max_reference_seconds,
-                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues, memo=memo)
+                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues, memo=memo, preview=preview)
     if backlog is None:
         result['stats'].pop('continuation_id', None)
     result['stats']['seconds'] = round(time.time() - started, 1)
@@ -452,14 +459,14 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
 
 
 def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=None, ref_skip=None,
-                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None):
+                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None, preview=None):
     """Compare only outstanding batches. Publish fresh results and a new token atomically."""
     stats = previous['stats'].copy()
     if not backlog.batches or stats.get('continuation_id') != backlog.token:
         raise ValueError('重复文件结果已变化，请重新查找')
     started = time.time()
     remaining = DuplicateBacklog(backlog.excluded, homes=backlog.homes, near=backlog.near,
-                                 containers=backlog.containers, paired_assets=backlog.paired_assets)
+                                 containers=backlog.containers, paired_assets=backlog.paired_assets, review_ids=backlog.review_ids)
 
     def report(phase, **extra):
         if progress:
@@ -467,7 +474,8 @@ def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=N
 
     issues = _ReadIssues(Counter(stats.get('read_issue_counts', {})), list(previous.get('read_examples', ())))
     result = _compare(backlog.batches, remaining, stats, previous['groups'], cancel, report,
-                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues, memo=memo)
+                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues, memo=memo,
+                      preview=preview)
     stats['seconds'] = round(stats['seconds'] + time.time() - started, 1)
     return result, remaining if remaining.batches else None
 
@@ -652,14 +660,18 @@ class _Comparison:
 
 def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_reference_bytes,
              max_reference_seconds, *, issues, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None,
-             memo=None):
+             memo=None, preview=None):
     reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds, memo)
     timed_out = paused = False
     for index, (size, items) in enumerate(batches):
         try:
             if memo:
                 memo.checkpoint(reader.total - reader.completed)
+            before = len(reader.groups)
             reader.compare(size, items)
+            if preview and len(reader.groups) != before:
+                # Only committed batches. A same-size bucket or a quick hash is not a match.
+                preview.duplicates(reader.groups[before:])
         except _BudgetChanged:
             queue.batches.append((size, items))
         except (_HashDeadline, fsops.Cancelled) as exc:
@@ -677,6 +689,8 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         memo.checkpoint(sum(len(items) for _, items in queue.batches), finish=True)
         stats['reused_digests'] = stats.get('reused_digests', 0) + memo.hits
         stats['saved_reads'] = stats.get('saved_reads', 0) + memo.saved_bytes
+    if preview:
+        preview.flush('dups')
     added = sorted(reader.groups, key=lambda g: g['wasted'], reverse=True)
     first_id = max((g['id'] for g in existing), default=-1) + 1
     for index, group in enumerate(added, start=first_id):
@@ -690,7 +704,7 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
     try:
         refs = check_references(added, cancel, lambda p: report(**p, completed_files=reader.completed,
                                 total_files=reader.total, candidate_errors=reader.errors, confirmed=len(added)),
-                                skip=ref_skip,
+                                skip=ref_skip, memo=memo.index.references(memo.volumes) if memo else None,
                                 max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
     except fsops.Cancelled:
         if not resuming:
@@ -737,6 +751,9 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'], references_complete=all(checked.values()),
         reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
         reference_completed=sum(checked.values()),
+        reference_protected=sum(reasons == {'excluded'} for reasons in gap_reasons.values()),
+        reference_reused=stats.get('reference_reused', 0) + refs.get('reused', 0),
+        reference_saved_bytes=stats.get('reference_saved_bytes', 0) + refs.get('saved_bytes', 0),
         reference_issue_counts=dict(Counter(code for reasons in gap_reasons.values() for code in reasons)),
         reference_exclusions=dict(Counter(code for reasons in excluded_by.values() for code in reasons)),
         reference_cut_short=sum(bool(reasons & {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()),

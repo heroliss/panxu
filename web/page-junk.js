@@ -60,6 +60,7 @@
 
   function adopt(rows) {
     state.results = Object.fromEntries(rows.map((row) => [row.id, row]));
+    if (PX.resultLocked?.()) { state.status = 'done'; return; }
     if (!state.touched) {
       PX.sel.replace(state.selected, rules().filter((r) => state.results[r.id]?.selected && status(r).bulk && (state.results[r.id].size || 0) > 0).map((r) => r.id));
     } else {
@@ -201,7 +202,8 @@
       if (res.needs_admin) flags.appendChild(PX.tag('部分需要管理员', 'info', 'lock'));
       if (!bulk) flags.appendChild(PX.manualSelectionTag(res, checked));
       if (res.held?.length || res.busy_files) flags.appendChild(PX.tag('已扣除占用部分', 'info'));
-      if (res.unreadable || res.error) flags.appendChild(PX.tag('部分未查到', 'warn'));
+      if (res.vanished) flags.appendChild(PX.tag('已跳过变动项', 'info'));
+      if (res.unreadable > (res.vanished || 0) || res.error) flags.appendChild(PX.tag('部分未查到', 'warn'));
     }
     if (rule.slow) flags.appendChild(PX.tag('耗时较长'));
     const box = h('input', { type: 'checkbox', checked, disabled: !!blocked || !!busy, 'aria-label': '选择 ' + rule.name,
@@ -236,7 +238,8 @@
           ['为什么不能选', blocked],
           ['正在使用', res.running?.join('、')],
           ['已保留的缓存', (res.held || []).slice(0, 8).map((x) => x.app).join('、')],
-          ['未读取的位置', res.unreadable ? fmt.count(res.unreadable) + ' 处' : ''],
+          ['扫描时已不存在', res.vanished ? fmt.count(res.vanished) + ' 处' : ''],
+          ['未读取的位置', res.unreadable > (res.vanished || 0) ? fmt.count(res.unreadable - (res.vanished || 0)) + ' 处' : ''],
           ['扫描范围', res.error === blocked ? '' : res.error],
           ['占用空间', PX.sizeDifference(res)],
           ['大小说明', res.size_note],
@@ -355,7 +358,7 @@
   function draw(container) {
     progressView = null;
     const init = PX.state.init;
-    const busy = state.status === 'scanning' || state.status === 'cleaning';
+    const busy = state.status === 'scanning' || state.status === 'cleaning' || PX.resultLocked?.();
     const hasResults = Object.keys(state.results).length > 0;
     const available = rules().filter(ready), chosen = selected();
     const summary = estimate(available);
@@ -375,7 +378,11 @@
         h('button.btn.small', { type: 'button', disabled: busy, onclick: PX.restartAsAdmin }, '以管理员身份重启')));
     }
     if (state.lastClean) showResult(container, state.lastClean);
-    if (state.status === 'scanning') showProgress(container, false);
+    if (state.status === 'scanning') {
+      showProgress(container, false);
+      PX.scanFeed?.mount(container);
+      return;
+    }
     if (state.status === 'idle' && !Object.keys(state.results).length) {
       container.appendChild(PX.toolIntro('broom', '先扫描，再决定清理哪些内容',
         '扫描只读取本机信息。你可以查看每项的路径、评分依据和清理影响。',

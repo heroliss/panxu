@@ -31,9 +31,10 @@ def _key(store):
     return 'portable_update_prepare' if store and store.installation.portable else 'update_prepare'
 
 
-def _eligible(settings, store, version):
+def _eligible(settings, store, version, once=''):
     state = settings.get('update_state', {})
-    return (_mode(settings, store) == 'auto' and state.get('ignored_version') != version
+    return (bool(version) and (_mode(settings, store) == 'auto' or version == once)
+            and state.get('ignored_version') != version
             and state.get('latest_version') == version and updater.is_newer(version, store.current))
 
 
@@ -45,7 +46,7 @@ def _record(settings, store, version='', message='', *, retry_at=0, attempt=0):
         settings.update({key: row})
 
 
-def apply_ready(settings, store, *, reopen, confirm=None):
+def apply_ready(settings, store, *, reopen, confirm=None, ticket=''):
     """Run before UAC or after a normal quit, never on restart-for-elevation or inside a scan."""
     if not store or store.elevated():
         return False
@@ -54,6 +55,9 @@ def apply_ready(settings, store, *, reopen, confirm=None):
         if reopen:
             store.maintain()
         pending = store.read()
+        if ticket and (not reopen or not pending or pending.token != ticket or pending.stage != 'ready'):
+            return False
+        once = pending.version if ticket else ''
         if reopen and pending and pending.stage == 'applying':
             if pending.version == store.current:
                 store.finish(attempts=4)
@@ -65,7 +69,7 @@ def apply_ready(settings, store, *, reopen, confirm=None):
         row = prefs.get(_key(store), {})
         now = store.clock()
         if (pending and pending.stage == 'ready' and pending.previous == store.current and pending.prepared <= now
-                and _eligible(prefs, store, pending.version)
+                and _eligible(prefs, store, pending.version, once)
                 and not (row.get('version') == pending.version and row.get('blocked'))):
             document = None
             if not pending.usable(store.current, now):
@@ -77,7 +81,7 @@ def apply_ready(settings, store, *, reopen, confirm=None):
                     document = confirm(store.current)
                 except (OSError, UpdateError):
                     return False
-                if not _eligible(settings.get(), store, pending.version):
+                if not _eligible(settings.get(), store, pending.version, once):
                     return False
             return store.apply(pending, reopen, confirmation=document)
     except (OSError, UpdateError, ValueError) as exc:
@@ -108,6 +112,9 @@ class AutoUpdate:
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.RLock()
+        self._gate = threading.Lock()
+        self._handoff = None
+        self._once = ''
         self._job = None
         self._requested = ''
         self._state = {}
@@ -116,6 +123,7 @@ class AutoUpdate:
         self._not_before = 0
         self._recheck = 0
         self._request_until = 0
+        self._allow_metered = False
 
     def start(self):
         if not self._thread:
@@ -129,6 +137,8 @@ class AutoUpdate:
             self._thread.join(timeout=1.5)
             if self._thread.is_alive():
                 return False
+        if self._handoff:
+            return True
         # A mode change / skip immediately followed by closing the window must also drop a prepared file.
         if self.store:
             try:
@@ -146,7 +156,7 @@ class AutoUpdate:
         with self._lock:
             if self._job:
                 self._job.cancel.set()
-            self._requested = ''
+            self._requested = self._once = ''
             self._grace = 0
             self._recheck = 0
         self._wake.set()
@@ -163,10 +173,80 @@ class AutoUpdate:
             if self._job:
                 return self.status()
             self._requested = version
+            self._allow_metered = True
             self._request_until = self.clock() + 120
             self._grace = self._recheck = 0
         self._wake.set()
         return self.status()
+
+    def prepare_now(self, version, *, metered=False):
+        """Opt in for this version and window only. Never turn on unattended updates."""
+        with self._lock:
+            if (not self.store or not isinstance(version, str) or self._handoff or self._stop.is_set()
+                    or not _eligible(self.settings.get(), self.store, version, version)):
+                raise UpdateError('此版本已变化或不可用，请重新检查更新')
+            if self._job:
+                if version != self._state.get('version') or self._job.cancel.is_set():
+                    raise UpdateError('正在结束上一次下载，请稍后重试')
+                return self.status()
+            if self._state.get('phase') == 'ready' and version == self._state.get('version'):
+                return self.status()
+            self._once = self._requested = version
+            self._request_until = self.clock() + 120
+            self._allow_metered = metered is True
+            self._grace = self._recheck = 0
+            self._show('waiting', version, '正在核对更新条件', reason='starting')
+        self._wake.set()
+        return self.status()
+
+    def restart(self, version, offer):
+        """Reserve a ready receipt. The desktop process still needs an explicit exit signal."""
+        if not self._gate.acquire(timeout=.3):
+            raise UpdateError('正在核对更新状态，请稍后重试')
+        try:
+            with self._lock:
+                if (not self.store or self._handoff or self._stop.is_set() or self.busy()
+                        or not isinstance(version, str) or self._state.get('phase') != 'ready'
+                        or version != self._state.get('version')):
+                    raise UpdateError('目前无法重启，请等任务完成并检查更新状态')
+                prefs = self.settings.get()
+                if not _eligible(prefs, self.store, version, self._once) or self._blocked(prefs, version):
+                    raise UpdateError('版本或更新偏好已更改，请重新检查')
+            pending = self.store.read()
+            if (not pending or pending.version != version or pending.stage != 'ready'
+                    or not pending.retained(self.store.current, self.clock())
+                    or not (pending.usable(self.store.current, self.clock())
+                            or pending.confirmed(self.checker.signed_release()))):
+                self._wake.set()
+                raise UpdateError('更新包需要重新核对，请检查更新')
+            # Verify before launching even our own installed binary. The ordinary
+            # process repeats inventory, package and signature checks before swapping.
+            self.store.check_restart(pending)
+            signal = offer(self.store, pending)
+            with self._lock:
+                if (self._stop.is_set() or self.busy()
+                        or not _eligible(self.settings.get(), self.store, version, self._once)):
+                    signal.close()
+                    raise UpdateError('状态已变化，未重启盘序')
+                self._handoff = signal
+                self._show('restarting', version, '正在重启盘序并切换版本')
+        finally:
+            self._gate.release()
+
+    def finish_restart(self, *, commit):
+        with self._lock:
+            signal, self._handoff = self._handoff, None
+            if not signal:
+                return False
+            try:
+                if commit:
+                    signal.send()
+                else:
+                    self._show()
+                    self._wake.set()
+            finally:
+                signal.close()
+            return True
 
     def _show(self, phase='idle', version='', message='', **extra):
         with self._lock:
@@ -182,7 +262,9 @@ class AutoUpdate:
                 progress = self._job.snapshot()['progress']
                 info.update(received=progress.get('received', 0), total=progress.get('total', 0),
                             message=progress.get('stage_label', '') or '正在准备更新')
-            info.update(supported=bool(self.store), portable=bool(self.store and self.store.installation.portable),
+            info.update(busy=bool(self.busy()) if result.get('has_update') else False,
+                        once=bool(self._once and self._once == result.get('latest_version')),
+                        supported=bool(self.store), portable=bool(self.store and self.store.installation.portable),
                         mode=mode, admin=self.admin, next_check=self._deadline if mode != 'manual' else None)
         result['automatic'] = info
         return result
@@ -232,7 +314,7 @@ class AutoUpdate:
             if pending.previous == self.store.current:
                 _record(self.settings, self.store, pending.version, _FAILED)
         if (pending.stage == 'ready' and pending.retained(self.store.current, now)
-                and _eligible(prefs, self.store, pending.version)
+                and _eligible(prefs, self.store, pending.version, self._once)
                 and not self._blocked(prefs, pending.version)):
             if not pending.usable(self.store.current, now):
                 document = self.checker.signed_release()
@@ -245,8 +327,11 @@ class AutoUpdate:
                     else:
                         self._show('waiting', pending.version, '更新包已保留，等待重新核对正式版清单')
                     return True
-            self._show('ready', pending.version, '更新已校验。下次普通启动时切换版本' if self.admin
-                       else '更新已校验。完全退出盘序后更新，下次打开即生效')
+            message = ('更新已校验。可立即重启盘序，或在下次普通启动时更新' if self.admin
+                       else '更新已校验。可立即重启盘序，或在完全退出后更新')
+            if _mode(prefs, self.store) != 'auto':
+                message = '更新已校验。可在本次使用期间重启更新，直接退出会清除下载'
+            self._show('ready', pending.version, message)
             return True
         self.store.discard(pending)
         self._show()
@@ -258,6 +343,12 @@ class AutoUpdate:
 
     def tick(self):
         """One iteration. All downloads and file cleanup run serially on this worker."""
+        with self._gate:
+            if self._handoff:
+                return 300
+            return self._tick()
+
+    def _tick(self):
         now = self.clock()
         mode = _mode(self.settings.get(), self.store)
         delay = self._schedule(mode, now)
@@ -276,7 +367,10 @@ class AutoUpdate:
             requested = bool(version and version == self._requested and now <= self._request_until)
             if not requested:
                 self._requested = ''
-        if not _eligible(prefs, self.store, version):
+            if self._once and version != self._once:
+                self._once = ''
+            allow_metered = requested and self._allow_metered
+        if not _eligible(prefs, self.store, version, self._once):
             if self._state.get('phase') != 'updated':
                 self._show()
             return delay
@@ -290,9 +384,9 @@ class AutoUpdate:
                            str(row.get('message', ''))[:160], retry_at=retry_at)
                 return min(delay, retry_at - now) if not row.get('blocked') else delay
         if self.busy():
-            self._show('waiting', version, '等待当前任务完成，再准备更新')
+            self._show('waiting', version, '等待当前任务完成，再准备更新', reason='busy')
             return min(delay, 30)
-        if not requested and not self.network():
+        if not allow_metered and not self.network():
             self._show('metered', version, '当前网络按流量计费，或无法确认计费方式。已暂停自动下载')
             return min(delay, 60)
         document = self.checker.signed_release()
@@ -314,11 +408,11 @@ class AutoUpdate:
                 return 1
             with self._lock:
                 self._requested = ''
-            self._show('waiting', version, '暂未取得已签名的新版清单。下次检查会再核对，也可以手动下载')
+            self._show('waiting', version, '暂未取得已签名的新版清单。下次检查会再核对，也可以手动下载', reason='unsigned')
             return delay
         with self._lock:
             self._requested = ''
-            if self._stop.is_set() or not _eligible(self.settings.get(), self.store, version):
+            if self._stop.is_set() or not _eligible(self.settings.get(), self.store, version, self._once):
                 return 1
             self._show('preparing', version)
             self._job = job = Job('update_download', 'update')
@@ -327,6 +421,7 @@ class AutoUpdate:
                 raise UpdateError('版本清单已变化，请重新检查')
             self.store.prepare(document, job)
             _record(self.settings, self.store)
+            self._reconcile(self.settings.get(), self.clock())
         except fsops.Cancelled:
             self._show()
         except (UpdateError, OSError) as exc:

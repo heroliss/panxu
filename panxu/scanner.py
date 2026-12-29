@@ -87,7 +87,7 @@ class SpaceScan:
         self.complete = False
 
     # -- scanning --------------------------------------------------------------
-    def run(self, cancel: threading.Event | None = None, progress=None) -> 'SpaceScan':
+    def run(self, cancel: threading.Event | None = None, progress=None, preview=None) -> 'SpaceScan':
         started = time.time()
         work: queue.Queue = queue.Queue()
         for node in (self.root.children or ()) if self.multiple else [self.root]:
@@ -115,6 +115,8 @@ class SpaceScan:
             t.start()
         while work.unfinished_tasks:
             time.sleep(0.15)
+            if preview:
+                preview.space(states)
             if progress:
                 progress({'dirs': sum(s.dirs for s in states), 'files': sum(s.files for s in states),
                           'bytes': sum(s.bytes for s in states), 'elapsed': time.time() - started})
@@ -124,6 +126,8 @@ class SpaceScan:
             t.join()
         fsops.check_cancel(cancel)
         self._finish(states, started)
+        if preview:
+            preview.space(states, force=True)
         return self
 
     def _scan_dir(self, node: Node, path: str, work: queue.Queue, state: _WorkerState, cancel=None):

@@ -20,6 +20,7 @@ module.exports = function dom() {
       };
     }
     get firstChild() { return this.children[0]; }
+    prepend(...children) { this.children.unshift(...children); }
     appendChild(child) { this.children.push(child); return child; }
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); }
     setAttribute(key, value) { this.attrs[key] = value; }

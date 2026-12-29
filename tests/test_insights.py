@@ -5,6 +5,7 @@ import zipfile
 from helpers import TempDirTest, age
 
 from panxu import insights, sandbox
+from tools.sandbox_fixtures import JPEG
 from panxu.insights import Insights, base_name, compact, content_excerpt, is_copy_name, version_of
 
 
@@ -250,7 +251,7 @@ class FindingsTest(TempDirTest):
 
     def test_photos_are_not_versions_without_copy_marks(self):
         for i in range(1, 4):
-            self.write(f'Pictures/IMG_000{i}.jpg', sandbox.JPEG + bytes([i]) * 2000)
+            self.write(f'Pictures/IMG_000{i}.jpg', JPEG + bytes([i]) * 2000)
         self.assertNotIn('name_versions', self.run_insights())
 
     def test_installers_matched_to_installed_programs(self):

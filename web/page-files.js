@@ -131,7 +131,7 @@
     if (!rows.length) list.appendChild(PX.empty(large.more ? '已加载的文件中没有匹配项' : q ? '没有匹配的文件' : '没有符合条件的文件',
       large.more ? '可以继续加载下一批，当前搜索词会保留。' : q ? '换个关键词试试。' : '换个筛选条件试试。'));
     for (const f of rows) {
-      const box = h('input', { type: 'checkbox', checked: large.selected.has(f.path), disabled: !!f.blocked, title: f.blocked || '',
+      const box = h('input', { type: 'checkbox', checked: large.selected.has(f.path), disabled: !!f.blocked || PX.resultLocked?.(), title: f.blocked || '',
         'aria-label': '选择 ' + f.name,
         onchange: (e) => { e.target.checked ? large.selected.add(f.path) : large.selected.delete(f.path); if (large.selectedOnly) drawLarge(); else bar(); } });
       list.appendChild(h('div.row.file-row' + (f.blocked ? '.disabled' : ''), box,
@@ -149,8 +149,8 @@
     function bar() {
       PX.clear(barEl);
       const sel = (large.rows || []).filter((f) => !f.blocked && large.selected.has(f.path));
-      barEl.hidden = !sel.length;
-      if (!sel.length) return;
+      barEl.hidden = !sel.length || !!PX.resultLocked?.();
+      if (barEl.hidden) return;
       const size = sel.reduce((s, f) => s + f.size, 0);
       const hidden = sel.filter((f) => !PX.matchesFilePath(f, q)).length;
       barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件`),

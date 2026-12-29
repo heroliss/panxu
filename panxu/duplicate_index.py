@@ -17,6 +17,8 @@ from . import fsops, paths, winapi
 # An opaque file ID, change stamp, creation time of the entry, digest length and digest.
 _RECORD = struct.Struct('<20sQIB20s')
 _MAX_RECORDS = 100_000
+# A zero-length digest is a separate, bounded reference miss, never a content hash.
+_MAX_REFERENCES = 12_000
 _MAX_HEADER = 32 * 1024
 _MAX_FILE = 6 * 1024 * 1024
 _TTL = 14 * 86400
@@ -88,14 +90,23 @@ def _location(roots, volumes):
 
 
 def _valid_scope(scope, now):
-    return (isinstance(scope, dict)
-            and set(scope) == {'id', 'roots', 'root_ids', 'min_size', 'cross_drives', 'pending', 'saved'}
+    if not isinstance(scope, dict):
+        return False
+    fields = {'id', 'roots', 'root_ids', 'min_size', 'cross_drives', 'pending', 'saved'}
+    review = scope.get('review_ids')
+    if 'review_ids' in scope:
+        if (not isinstance(review, list) or not 1 <= len(review) <= 256
+                or not all(isinstance(v, str) and len(v) == 32 and all(ch in '0123456789abcdef' for ch in v) for v in review)
+                or len(review) != len(set(review))):
+            return False
+        fields.add('review_ids')
+    return (set(scope) == fields
             and isinstance(scope['id'], str) and len(scope['id']) == 32 and isinstance(scope['roots'], list)
             and 1 <= len(scope['roots']) <= 64 and all(_local_path(r) for r in scope['roots'])
             and isinstance(scope['root_ids'], list) and len(scope['roots']) == len(scope['root_ids'])
             and all(isinstance(key, str) and len(key) == 32 for key in scope['root_ids'])
             and type(scope['min_size']) is int and 0 < scope['min_size'] <= 2 ** 43
-            and type(scope['pending']) is int and 0 < scope['pending'] <= 2 ** 31
+            and type(scope['pending']) is int and (0 if review else 1) <= scope['pending'] <= 2 ** 31
             and type(scope['saved']) is int and now - _TTL < scope['saved'] <= now + 300
             and type(scope['cross_drives']) is bool)
 
@@ -115,6 +126,7 @@ class DuplicateIndex:
         self.lock = threading.RLock()
         self.generation = 0
         self.rows = OrderedDict()
+        self.ref_rows = OrderedDict()
         self.scope = None
         self.loaded = not self.remember
         self.size = 0
@@ -154,17 +166,22 @@ class DuplicateIndex:
             raise ValueError
         scope = json.loads(raw[pos:pos + length].decode('utf-8'))
         rows = memoryview(raw)[pos + length:]
-        if len(rows) > _MAX_RECORDS * _RECORD.size or len(rows) % _RECORD.size:
+        if len(rows) > (_MAX_RECORDS + _MAX_REFERENCES) * _RECORD.size or len(rows) % _RECORD.size:
             raise ValueError
         now = self.clock()
-        result = OrderedDict()
+        result, misses = OrderedDict(), OrderedDict()
         for key, revision, saved, n, digest in _RECORD.iter_unpack(rows):
             if revision and n in (16, 20) and now - _TTL < saved <= now + 300:
                 result[key] = (revision, saved, digest[:n])
+            elif revision and n == 0 and now - _TTL < saved <= now + 300:
+                misses[key] = (revision, saved)
+        if len(misses) > _MAX_REFERENCES or len(result) > _MAX_RECORDS:
+            raise ValueError
+        self.ref_rows = misses
         self.rows = result
         self.scope = scope if _valid_scope(scope, now) else None
         self.size = st.st_size
-        if not self.scope and not self.rows:
+        if not self.scope and not self.rows and not self.ref_rows:
             self._discard()
 
     def _load(self):
@@ -184,7 +201,7 @@ class DuplicateIndex:
         if not self.remember:
             return
         try:
-            if not self.rows and not self.scope:
+            if not self.rows and not self.scope and not self.ref_rows:
                 self._discard()
                 self.warning = ''
                 return
@@ -195,6 +212,8 @@ class DuplicateIndex:
             payload = bytearray(_PLAIN + struct.pack('<I', len(header)) + header)
             for key, (revision, saved, digest) in self.rows.items():
                 payload.extend(_RECORD.pack(key, revision, saved, len(digest), digest))
+            for key, (revision, saved) in self.ref_rows.items():
+                payload.extend(_RECORD.pack(key, revision, saved, 0, b''))
             blob, scheme = self.protect(bytes(payload))
             if scheme != 'dpapi' or not blob or len(blob) + len(_MARKER) > _MAX_FILE:
                 raise ValueError
@@ -222,7 +241,10 @@ class DuplicateIndex:
             resume = dict(scope, roots=list(scope['roots'])) if scope else None
             if resume:
                 resume.pop('root_ids')
-            return {'entries': len(self.rows), 'bytes': self.size, 'remember': self.remember,
+                if markers := resume.pop('review_ids', None):
+                    resume['references'] = len(markers)
+            return {'entries': len(self.rows) + len(self.ref_rows), 'reference_entries': len(self.ref_rows),
+                    'bytes': self.size, 'remember': self.remember,
                     'resume': resume, 'warning': self.warning, 'allow_disk': self.allow_disk}
 
     def confirms_full_read(self, st, revision, content_id):
@@ -243,11 +265,80 @@ class DuplicateIndex:
             return (self.remember and _valid_scope(self.scope, self.clock()) and self.scope['id'] == ticket
                     and roots == self.scope['roots'] and _root_ids(roots) == self.scope['root_ids'])
 
+    def review_ids(self, ticket):
+        """Private identities, consumed only after confirmation of an existing recovery scope."""
+        with self.lock:
+            if not self.remember or not _valid_scope(self.scope, self.clock()) or self.scope['id'] != ticket:
+                return ()
+            return tuple(self.scope.get('review_ids', ()))
+
+    def review_checkpoint(self, scan, stats):
+        """A restart re-enumerates the authorized search. Never persist a list of copies or hits."""
+        if not self.remember or not scan.memo or scan.memo.generation != self.generation:
+            return 0
+        locations = [loc.root for loc in scan.locations.values() if any(not part.finished for part in loc.scope())]
+        markers = ()
+        if locations:
+            if not all(paths.within_any(p, scan.memo.volumes) for p in locations):
+                return 0
+            markers = _root_ids(locations)
+            if not markers:
+                return 0
+        with self.lock:
+            if not self.remember or scan.memo.generation != self.generation:
+                return 0
+            scope = self.scope
+            if not markers:
+                if scope and scope.pop('review_ids', None):
+                    if not scope['pending']:
+                        self.scope = None
+                    self._write()
+                return 0
+            location = _location(stats.get('roots', []), scan.memo.volumes)
+            if not location or not stats.get('min_size'):
+                return 0
+            pending = stats.get('deferred_files', 0)
+            candidate = dict(location, id=uuid.uuid4().hex, min_size=stats['min_size'],
+                             cross_drives=stats.get('cross_drives', True), pending=pending,
+                             review_ids=list(dict.fromkeys(markers)), saved=int(self.clock()))
+            if (not _valid_scope(candidate, self.clock())
+                    or len(json.dumps(candidate, ensure_ascii=False).encode('utf-8')) > _MAX_HEADER):
+                return 0
+            self.scope = candidate
+            self._write()
+            return 0 if self.warning else len(candidate['review_ids'])
+
+    def mark_recovered(self, result, markers):
+        """Only mark fresh, currently visible projects whose directory identity still matches."""
+        if not markers:
+            return
+        roots = {f['ref_key']: f['place_root'] for g in result['groups'] for f in g['files']
+                 if f.get('ref_key') and not f.get('blocked') and not f.get('account')}
+        wanted = set(markers)
+        keys = []
+        for key, root in roots.items():
+            if (identity := _root_ids([root])) and identity[0] in wanted:
+                keys.append(key)
+                wanted.remove(identity[0])
+                if not wanted:
+                    break
+        result['stats']['recovered_reference_keys'] = keys
+        if not result['stats'].get('deferred_files') and wanted:
+            with self.lock:
+                if self.scope and tuple(self.scope.get('review_ids', ())) == tuple(markers):
+                    matched = [m for m in markers if m not in wanted]
+                    if matched:
+                        self.scope['review_ids'] = matched
+                    else:
+                        self.scope = None
+                    self._write()
+
     def clear(self):
         with self.lock:
             self.generation += 1
             self.loaded = True
             self.rows.clear()
+            self.ref_rows.clear()
             self.scope = None
             self.warning = ''
             try:
@@ -266,10 +357,76 @@ class DuplicateIndex:
                     self.clear()
             return self.info()
 
+    def references(self, volumes):
+        with self.lock:
+            self._load()
+            return ReferenceMemo(self, volumes) if volumes else None
+
     def begin(self, roots, minimum, cross_drives, volumes):
         with self.lock:
             self._load()
             return IndexPass(self, roots, minimum, cross_drives, volumes)
+
+
+class ReferenceMemo:
+    """Cache only a validated miss, never a file name, source, positive hit or permission."""
+    MIN_BYTES = 64 * 1024
+
+    def __init__(self, index, volumes):
+        self.index, self.generation = index, index.generation
+        self.volumes = {paths.key(root) for root in volumes}
+        self.dirty = False
+        self.hits = self.saved_bytes = 0
+        self.next_save = time.monotonic() + 30
+
+    def probe(self, path, fh, st, patterns):
+        if (st.st_nlink != 1 or st.st_size < self.MIN_BYTES or not paths.within_any(path, self.volumes)):
+            return None
+        revision = winapi.file_revision(fh, st)
+        if not revision:
+            return None
+        identity = _identity_key((st.st_dev, st.st_ino), st.st_mtime_ns, st.st_size, False)
+        if not identity:
+            return None
+        # A renamed source might become a Unity scene or .meta file. A different
+        # query, parser version, source type or file version must miss.
+        ext = os.path.splitext(path)[1].lower().encode('utf-8', 'surrogatepass')
+        key = hashlib.blake2b(identity + patterns.query_id() + ext, digest_size=20, person=b'PanXu-ref-v1').digest()
+        now = int(self.index.clock())
+        with self.index.lock:
+            if self.index.generation != self.generation:
+                return None
+            saved = self.index.ref_rows.get(key)
+            hit = bool(saved and saved[0] == revision and now - _TTL < saved[1] <= now + 300)
+        return key, revision, hit
+
+    def accept(self, ticket, size):
+        """Only called after rechecking the opened handle and committing a full match pass."""
+        key, revision, hit = ticket
+        with self.index.lock:
+            if self.index.generation != self.generation:
+                return
+            rows = self.index.ref_rows
+            if hit:
+                self.hits += 1
+                self.saved_bytes += size
+                if key in rows:
+                    rows.move_to_end(key)
+            else:
+                rows[key] = (revision, int(self.index.clock()))
+                rows.move_to_end(key)
+                if len(rows) > _MAX_REFERENCES:
+                    rows.popitem(last=False)
+                self.dirty = True
+
+    def save(self, finish=False):
+        if not self.dirty or not self.index.remember or not finish and time.monotonic() < self.next_save:
+            return
+        with self.index.lock:
+            if self.index.generation == self.generation:
+                self.index._write()
+                self.next_save = time.monotonic() + 30
+                self.dirty = False
 
 
 class IndexPass:
@@ -278,6 +435,7 @@ class IndexPass:
     def __init__(self, index, roots, minimum, cross_drives, volumes):
         self.index, self.generation = index, index.generation
         self.minimum, self.cross = minimum, cross_drives
+        self.recovering_review = ()
         self.volumes = {paths.key(root) for root in volumes}
         self.location = _location(list(roots), self.volumes)
         self.next_save = time.monotonic() + 30
@@ -337,7 +495,9 @@ class IndexPass:
             if self.index.generation != self.generation:
                 return
             self.index.scope = None
-            if pending and self.location:
+            if (pending or self.recovering_review) and self.location:
                 self.index.scope = dict(self.location, id=uuid.uuid4().hex, min_size=self.minimum,
                                         cross_drives=self.cross, pending=pending, saved=int(self.index.clock()))
+                if self.recovering_review:
+                    self.index.scope['review_ids'] = list(self.recovering_review)
             self.index._write()

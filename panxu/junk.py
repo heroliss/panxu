@@ -19,6 +19,12 @@ from . import devcache, fsops, paths, winapi
 
 HOUR = 3600.0
 DAY = 24 * HOUR
+MAX_OMISSIONS = 1024  # bounded even when the review travels through a UAC handoff
+
+
+def _omission_key(path: str) -> str:
+    """Stable comparison within one reviewed rule. Never send the skipped filenames to the UI."""
+    return hashlib.blake2s(paths.key(path).encode('utf-8', 'surrogatepass'), digest_size=16).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -675,6 +681,7 @@ class RuleScan:
     recent_bytes: int = 0  # occupied bytes changed/created within 7 days
     stale_bytes: int = 0   # occupied bytes unchanged for at least 90 days
     unreadable: int = 0
+    vanished: int = 0  # subset of unreadable that disappeared during enumeration
     scope_blocked: bool = False
 
 
@@ -794,7 +801,15 @@ class JunkEngine:
                  'note': r.note, 'slow': r.slow, 'processes': list(r.processes)} for r in RULES]
 
     # -- scanning ------------------------------------------------------------
-    def scan(self, rule_ids=None, cancel=None, progress=None) -> list[dict]:
+    def snapshot(self):
+        with self._lock:
+            return dict(self.last_scan)
+
+    def restore(self, previous):
+        with self._lock:
+            self.last_scan = previous
+
+    def scan(self, rule_ids=None, cancel=None, progress=None, preview=None) -> list[dict]:
         rules = [RULES_BY_ID[i] for i in rule_ids] if rule_ids else RULES
         running = self.processes()
         renv = _real_env(self.env)
@@ -814,9 +829,16 @@ class JunkEngine:
             result = self._scan_rule(rule, cancel, _renv=renv, _fixed_keys=fixed_keys, _skip=skip)
             result.running = [p for p in rule.processes if p.lower() in running]
             results.append(result)
-            with self._lock:
-                self.last_scan[rule.id] = result
-        return [self._public(r) for r in results]
+            if preview:
+                preview.junk(rule.name, result)
+        rows = [self._public(r) for r in results]
+        fsops.check_cancel(cancel)
+        # A preview or a cancelled scan must not change the scope a cleanup would use.
+        with self._lock:
+            self.last_scan.update((r.id, r) for r in results)
+        if preview:
+            preview.flush('junk')
+        return rows
 
     def _public(self, result: RuleScan) -> dict:
         rule = RULES_BY_ID[result.id]
@@ -827,7 +849,7 @@ class JunkEngine:
                 'needs_admin': result.needs_admin, 'running': result.running, 'error': result.error,
                 'scope_blocked': result.scope_blocked,
                 'held': [{'app': app, 'by': procs} for app, procs in sorted(result.held.items())],
-                'busy_files': result.busy_files,
+                'busy_files': result.busy_files, 'vanished': result.vanished,
                 'review': result.review,
                 # the apps a found-by-structure rule covers, biggest first: [{'name', 'size', 'count'}]
                 'apps': [{'name': name, 'size': size, 'count': count} for name, (size, count)
@@ -859,8 +881,22 @@ class JunkEngine:
         now = time.time()
         skip = _skip or self._skip()
 
+        omitted = set()
+
+        def reserve(path):
+            if rule.mode == 'files' and len(omitted) <= MAX_OMISSIONS:
+                omitted.add(_omission_key(path))
+
         def unreadable(path, exc):
+            reserve(path)
             result.unreadable += 1
+            # A folder can disappear between reading its parent and opening it.
+            # Do not suppress a missing root, access denial, or system command failure.
+            if (rule.mode == 'files' and (isinstance(exc, FileNotFoundError)
+                                          or getattr(exc, 'winerror', None) in (2, 3))
+                    and paths.key(path) != paths.key(root)):
+                result.vanished += 1
+                return
             result.error = '部分位置无法读取，显示的是已检查到的大小'
 
         seen = set()
@@ -910,8 +946,8 @@ class JunkEngine:
                         result.recent_bytes += used
                     elif age >= 90 * DAY:
                         result.stale_bytes += used
-                except OSError:
-                    pass
+                except OSError as exc:
+                    unreadable(root, exc)
                 continue
             try:
                 for dirpath, files, _ in fsops.walk_files(root, cancel, recursive=target.recursive,
@@ -922,8 +958,8 @@ class JunkEngine:
                             continue
                         try:
                             st = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            unreadable(os.path.join(dirpath, entry.name), None)
+                        except OSError as exc:
+                            unreadable(os.path.join(dirpath, entry.name), exc)
                             continue
                         if getattr(st, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                             continue
@@ -935,6 +971,7 @@ class JunkEngine:
                             idle = winapi.can_open_exclusive(fsops.long_path(file_path))
                             if idle is not True:
                                 if idle is False:
+                                    reserve(file_path)
                                     result.busy_files += 1
                                 else:
                                     unreadable(file_path, None)
@@ -959,8 +996,16 @@ class JunkEngine:
                 known = result.apps.setdefault(app, [0, 0])
                 known[0] += result.size - before[0]
                 known[1] += result.count - before[1]
+        if len(omitted) > MAX_OMISSIONS:
+            result.review = {'roots': []}
+            result.scope_blocked = True
+            result.error = '本次跳过的位置较多，无法完整记录范围。请在相关程序空闲后重新扫描。'
+        elif omitted:
+            result.review['omitted'] = sorted(omitted)
         if result.busy_files:
-            result.size_note = f'{result.busy_files} 个临时文件仍在使用，未计入预计释放。'
+            result.size_note += f'{result.busy_files} 个临时文件仍在使用，本次保留。'
+        if result.vanished:
+            result.size_note += f'{result.vanished} 处内容在扫描时已不存在，未计入大小。本次清理会跳过这些位置。'
         if rule.id == 'delivery_opt':
             if result.error or result.needs_admin or result.unreadable:
                 result.scope_blocked = True
@@ -1110,6 +1155,15 @@ class JunkEngine:
             return
         stats = fsops.DeleteStats()
         skip = self._skip()
+        if review and review.get('omitted'):
+            # An unscanned folder can reappear, or a busy file become idle before
+            # confirmation. Omitted items stay out until a fresh scan includes them.
+            omitted = frozenset(review['omitted'])
+            excluded = skip
+
+            def skip(path):
+                return excluded(path) or _omission_key(path) in omitted
+
         entries = [e for e in rule_entries(rule, self.env) if not skip(e[1])]
         has_admin_only = any(t.admin and not self.admin for t in rule.targets)
         runnable = [e for e in entries if not (e[0].admin and not self.admin)]

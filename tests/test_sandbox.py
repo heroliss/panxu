@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from helpers import TempDirTest
+from tools.sandbox_fixtures import FullSandbox
 
 from panxu import paths, sandbox, winapi
 from panxu.apps import AppManager
@@ -16,7 +17,7 @@ class SandboxTestCase(TempDirTest):
 
     def setUp(self):
         super().setUp()
-        self.sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        self.sb = FullSandbox(os.path.join(self.tmp, 'sb'))
         sandbox.activate(self.sb)
         self.env = paths.environment()
 
