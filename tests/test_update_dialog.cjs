@@ -7,7 +7,8 @@ const dom = require('./ui_dom.cjs');
 
 const fixture = () => {
   const { document, Node } = dom();
-  const context = vm.createContext({ window: {}, document, Node, performance, setTimeout });
+  let clock = 1;
+  const context = vm.createContext({ window: {}, document, Node, performance: { now: () => clock }, setTimeout });
   const script = name => vm.runInContext(fs.readFileSync(require.resolve('../web/' + name + '.js'), 'utf8'), context);
   script('ui');
   const PX = context.PX = context.window.PX;
@@ -28,7 +29,7 @@ const fixture = () => {
     return { close: spec.onClose };
   };
   const snapshot = (phase, props = {}) => ({ current_version: '2.9.2', latest_version: '2.10.0', has_update: true,
-    state: 'available', notes: ['测试记录'], packages: [{ kind: 'setup', size_label: '20 MB', sha256: '1'.repeat(64) }],
+    state: 'available', notes: ['测试记录'], packages: [{ kind: 'setup', name: 'PanXu-2.10.0-setup-x64.exe', size_label: '20 MB', sha256: '1'.repeat(64) }],
     automatic: { mode: 'notify', phase, supported: true, version: '2.10.0', ...props } });
   PX.api = { call: async (name, args) => { calls.push([name, args]); return snapshot('preparing'); } };
   PX.confirm = async () => true;
@@ -37,13 +38,16 @@ const fixture = () => {
   const update = (phase, props) => PX.updater.update(snapshot(phase, props));
   const open = (phase, props) => { update(phase, props); PX.updater.openModal(); };
   const act = () => modal.actions[1].onClick(modal.buttons[1]);
-  return { PX, calls, open, update, modal, document, subscriptions, act, snapshot };
+  return { PX, calls, open, update, modal, document, subscriptions, act, snapshot, advance: ms => { clock += ms; } };
 };
 
 module.exports = (async () => {
   const f = fixture();
   f.open('idle');
   assert.match(f.modal.buttons[1].textContent, /立即更新并重启/);
+  const publisher = f.modal.body.querySelector('.release-publisher');
+  assert.equal(publisher.hidden, false);
+  assert.match(publisher.flat().map(n => n.textContent).join(''), /未知发布者.*PanXu-2\.10\.0-setup-x64\.exe/);
   await f.act();
   assert.deepStrictEqual(f.calls.map(c => c[0]), ['update_prepare']);
   const bar = f.modal.body.querySelector('.progress');
@@ -55,11 +59,12 @@ module.exports = (async () => {
   assert.deepStrictEqual(f.calls.map(c => c[0]), ['update_prepare', 'update_restart']);
   assert.strictEqual(f.modal.canClose(), false);
 
-  for (const action of ['closed', 'busy', 'skipped', 'hidden', 'superseded', 'deferred', 'blocked']) {
+  for (const action of ['closed', 'busy', 'skipped', 'hidden', 'superseded', 'deferred', 'blocked', 'expired']) {
     const u = fixture();
     u.open('preparing');
     await u.act();
     assert.strictEqual(u.calls.length, 0, 'join the download');
+    if (action === 'expired') u.advance(300001);
     if (action === 'closed') u.modal.onClose();
     if (action === 'hidden') { u.document.hidden = true; u.subscriptions.visibilitychange(); u.document.hidden = false; }
     if (action === 'busy') u.update('preparing', { busy: true });

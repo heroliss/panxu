@@ -35,7 +35,8 @@
     const opts = (s.packages || []).filter((p) => p.sha256);
     const current = PX.state.init.package?.kind;
     let selected = opts.find((p) => p.kind === current) || opts[0];
-    const size = opts.find(p => p.kind === 'setup')?.size_label;
+    const setup = opts.find(p => p.kind === 'setup');
+    const size = setup?.size_label;
     const picker = h('div.update-picker', { role: 'radiogroup', 'aria-label': '选择手动下载的文件' });
     for (const p of opts) {
       picker.append(h('label.update-option', h('input', { type: 'radio', name: 'release-kind', checked: p === selected,
@@ -50,6 +51,9 @@
     const hero = h('div.release-state', h('div.release-icon', PX.icon('refresh'), PX.icon('check')),
       h('div.update-info', h('div.update-amount', caption, step), stats));
     const hint = h('div.release-hint.small', { role: 'status' });
+    const publisher = h('div.release-publisher.small.muted',
+      'Windows 可能提示“未知发布者”。请核对来源和文件名，有疑问可取消。',
+      setup?.name ? h('bdi', setup.name) : null);
     const error = h('div.release-error.small', { role: 'alert', hidden: true });
     const manualButton = h('button.btn.small', { type: 'button', onclick: () => {
       if (manualButton.disabled || !selected) return;
@@ -69,7 +73,7 @@
     const intro = h('div.small.muted.release-current', `当前 v${s.current_version}`,
       s.published_at ? '  ·  ' + s.published_at + ' 发布' : '',
       ['cloud', 'site'].includes(s.source) && !PX.state.init.sandbox ? '  ·  清单签名已验证' : '');
-    const body = h('div.release-body', intro, hero, hint, error,
+    const body = h('div.release-body', intro, hero, hint, error, publisher,
       s.state === 'error' ? h('p.small.muted', '上次检查未成功，以下是先前的版本记录。') : null,
       s.notes?.length ? h('div.update-notes-wrap', h('b.small', '主要更新'),
         h('ul.update-notes', s.notes.map((line) => h('li', line)))) : null, manual,
@@ -119,7 +123,7 @@
         '本次将下载' + (size || '更新包') + '，可能消耗计费流量。校验后将重启盘序。'), ok: '下载并重启' })) return false;
       if (!canRestart() || state.latest_version !== version || state.ignored) return false;
       if (isReady()) { await restart(); return false; }
-      armedUntil = Date.now() + 300000;
+      armedUntil = performance.now() + 300000;
       if (a.phase === 'preparing') { render(state); return false; }
       waiting = true;
       render(state);
@@ -164,7 +168,7 @@
       const fallback = manualOnly && !next.ignored;
       const checking = next.state === 'checking';
       if (!waiting && (paused || busy || stale || manualOnly || next.ignored || !isActive()
-          || Date.now() >= armedUntil || (a.retry_at && a.reason !== 'starting'))) armedUntil = 0;
+          || performance.now() >= armedUntil || (a.retry_at && a.reason !== 'starting'))) armedUntil = 0;
       const title = switching ? '正在重启盘序' : stale ? '版本信息已变化' : next.ignored ? '已跳过这个版本'
         : waiting ? '正在准备更新' : ready ? '更新已就绪' : preparing ? '正在下载和校验'
           : metered ? '已暂停下载' : phase === 'blocked' ? '暂时无法更新' : fallback ? '可以手动下载'
@@ -182,10 +186,11 @@
         : !ready ? '完成校验后可重启盘序。' : a.admin ? '也可等下次普通启动时更新。' : '也可等完全退出后更新。';
       set(hint, stale || next.ignored || switching ? '' : fallback
         ? '手动下载仅保存文件，需自行安装或解压。' : busy ? '当前有任务进行中，完成后才能重启。'
-          : armedUntil ? '校验通过后将自动重启盘序。关闭此窗口可取消本次重启。'
+          : armedUntil ? '校验通过后将自动重启盘序。关闭或隐藏弹窗可取消本次重启。'
             : metered ? '可以等到连接非计费网络，或确认使用当前网络。'
               : paused ? '当前版本仍可使用。可以稍后重试或手动下载。'
                 : '重启后需重新检查和勾选，设置和操作记录会保留。' + defer);
+      publisher.hidden = !!(PX.state.init.sandbox || fallback || next.ignored || stale || !setup);
       manual.hidden = !selected || preparing || ready || switching || stale || next.ignored || waiting;
       if (fallback && !manual.hidden && !manual.dataset.shown) { manual.open = true; manual.dataset.shown = '1'; }
       manualButton.hidden = fallback;

@@ -210,8 +210,8 @@
     if (el.dataset.rendered === key || el.dataset.saving) return;
     el.dataset.rendered = key;
     const choices = [
-      ['auto', '自动更新', '后台准备，下次打开生效'],
-      ['notify', '仅提醒', '自动检查，自己下载'],
+      ['auto', '自动更新', '后台准备，可立即重启更新'],
+      ['notify', '仅提醒', '自动检查，确认后下载'],
       ['manual', '手动检查', '自己决定何时检查'],
     ];
     const group = h('div.update-modes', { role: 'radiogroup', 'aria-label': '更新方式' });
@@ -234,7 +234,7 @@
         checked: value === auto.mode, onchange: onChange }), h('b', title), h('span.small.muted', hint)));
     }
     const detail = auto.mode === 'auto'
-      ? '空闲时通过非计费网络下载。通过校验后，完全退出或下次普通启动时更新。收起到托盘仍在运行。'
+      ? '空闲时通过非计费网络下载。可在弹窗中选择重启更新，也可等完全退出或下次普通启动时更新。收起到托盘仍在运行。'
       : auto.mode === 'notify' ? '只检查版本，有新版时在顶栏提醒。不会自动下载或切换版本。'
         : '不在后台检查或下载。随时可以点上方的“检查更新”。';
     PX.clear(el).append(h('div.update-preferences', group, h('div.small.muted.update-help', detail),

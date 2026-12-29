@@ -134,6 +134,8 @@ a { color: var(--cobalt); }
 .update-step { font-size: 12px; }
 .release-hint:not(:empty), .release-error { margin-top: 10px; }
 .release-hint { color: var(--ink-2); }
+.release-publisher { margin-top: 6px; line-height: 1.55; }
+.release-publisher bdi { white-space: nowrap; display: inline-block; font-variant-numeric: tabular-nums; }
 .release-error { color: var(--danger); font-weight: 600; }
 .release-links { display: flex; flex-wrap: wrap; gap: 2px 6px; margin: 8px -8px 0; }
 .release-links button:last-child { margin-left: auto; }
