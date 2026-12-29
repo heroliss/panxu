@@ -542,16 +542,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.10.0', latest_version: '2.11.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.11.0',
+    ? { state: 'available', current_version: '2.11.0', latest_version: '2.12.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.12.0',
       published_at: '2026-12-29',
-      packages: [{ kind: 'setup', name: 'PanXu-2.11.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.11.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['全新盘片图标，适配不同显示尺寸', '保留扫描后新增或检测到变化的文件', '按磁盘查看可用空间变化', '支持中途停止并保留处理记录', '大目录列表占用更少内存'], message: '发现新版本 v2.11.0' }
-    : { state: 'up_to_date', current_version: '2.11.0', latest_version: '2.11.0', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.12.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.12.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['占用图和大小排行可互相切换', '按操作批次核对回收站中的文件', '预览重复文件的勾选，逐组选择要保留的副本', '移走文件前可撤回最近一次批选', '撤销设置时复查当前状态'], message: '发现新版本 v2.12.0' }
+    : { state: 'up_to_date', current_version: '2.12.0', latest_version: '2.12.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.11.0' };
+      message: '当前已是最新版本 v2.12.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0;
