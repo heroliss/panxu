@@ -34,7 +34,7 @@ from .windowing import WindowControls
 from .window_exit import WindowExit
 from .ai_health import AIHealth
 from .review_budget import request_limit
-from . import review_sample
+from . import recovery, review_sample
 from .chatgpt_accounts import Accounts, Vault
 from .chatgpt_client import ChatGPTClient
 from .auto_update import AutoUpdate, MODES as UPDATE_MODES
@@ -107,6 +107,7 @@ class Backend:
         self.admin = winapi.is_admin()
         # Tests supplying an arbitrary environment must never query host disks.
         self.space_meter = SpaceWatch if sandbox is not None or env is None else None
+        self._bin_review = sandbox is not None or (env is None and not paths.is_foreign_user())
         self.settings = Settings(data_dir, session_secrets=sandbox is not None)
         self.oplog = OperationLog(os.path.join(data_dir, 'history.jsonl'))
         self.jobs = JobManager(synchronize=True)
@@ -856,9 +857,20 @@ class Backend:
         if self.plan:
             self.plan['summary'] = checkup.summarize(self.plan)
 
+    def _has_hiberfil(self) -> bool:
+        try:
+            os.lstat(self._hiberfil())
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise UserError('无法核对休眠文件，已保留当前设置') from None
+        return True
+
     def m_hibernate_set(self, enabled: bool):
         """Switch hibernation (and with it hiberfil.sys and Fast Startup) off or on; logged with an undo."""
         path = self._hiberfil()
+        if self._has_hiberfil() == bool(enabled):
+            return {'enabled': bool(enabled), 'freed': 0}
         try:
             size = fsops.file_size(path)
         except OSError:
@@ -1299,6 +1311,7 @@ class Backend:
             total = len(ready)
             watch = self.space_meter(ready) if ready and self.space_meter else None
             done, incomplete = [], []
+            entry = None
             stopped = False
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
@@ -1354,12 +1367,12 @@ class Backend:
                         else f'{verb} {len(done)} 项')
                     if cancelled:
                         title += '（已停止）'
-                    self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial) + incomplete,
-                                   failures=problems + stats.skipped(),
-                                   details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
-                                            'incomplete_count': len(incomplete), 'removed_files': stats.files,
-                                            **stats.recycle_details(200)},
-                                   replaces=pending)
+                    entry = self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial) + incomplete,
+                                           failures=problems + stats.skipped(),
+                                           details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
+                                                    'incomplete_count': len(incomplete), 'removed_files': stats.files,
+                                                    **stats.recycle_log(done)},
+                                           replaces=pending)
                 else:
                     self.oplog.drop(pending)
                 self.forget_paths(done, stats.measured)
@@ -1369,6 +1382,7 @@ class Backend:
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
                     'cancelled': cancelled, 'incomplete': incomplete, 'removed_files': stats.files,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
+                    'entry_id': entry['id'] if entry else None,
                     'mode': mode, **stats.recycle_details(), **readings}
         return self.jobs.start('delete', run, group='modify')
 
@@ -2502,26 +2516,44 @@ class Backend:
     def m_history(self, limit: int = 200):
         return self.oplog.entries(int(limit))
 
+    def m_recovery(self, entry_id: str):
+        """Inspect one logged batch. No filesystem path is accepted from the client."""
+        entry = self.oplog.get(str(entry_id))
+        if not entry or entry.get('kind') != 'recycle':
+            raise UserError('这条回收站记录已找不到，请刷新操作记录')
+        if entry.get('state') == 'running':
+            raise UserError('这次处理还在进行，请完成后再核对')
+        if not self._bin_review:
+            raise UserError('请在执行清理的原账户下核对回收站')
+        return recovery.inspect_batch(entry, self.sandbox)
+
     def m_revert(self, entry_id: str):
         entry = self.oplog.get(str(entry_id))
         if not entry or 'revert' not in entry:
             raise UserError('这条记录不能撤销')
         if entry.get('followup', {}).get('reverted'):
             raise UserError('这条记录已经撤销过了')
+        if entry.get('undo_blocked'):
+            raise UserError(entry['undo_blocked'])
         revert = entry['revert']
+        expected = (entry.get('items') or [{}])[0]
+        if not isinstance(expected, dict) or not isinstance(revert, dict):
+            raise UserError('记录不完整，未更改设置')
         try:
             if revert['action'] == 'startup':
-                self.startup.set_enabled(revert['id'], revert['enabled'], log=False)
+                self.startup.set_enabled(revert['id'], revert['enabled'], log=False, expected=expected)
                 self._sync_startup_item(revert['id'], revert['enabled'])
             elif revert['action'] == 'service':
-                self.services.set_start_type(revert['name'], revert['start_type'], log=False)
+                self.services.set_start_type(revert['name'], revert['start_type'], log=False, expected=expected)
                 self._sync_service_item(revert['name'], revert['start_type'])
             elif revert['action'] == 'hibernate':
+                if expected.get('path') != self._hiberfil() or self._has_hiberfil() == bool(revert['enabled']):
+                    raise UserError('休眠状态或系统盘已变化，未覆盖当前设置')
                 self._set_hibernate(bool(revert['enabled']))
                 self._sync_hibernate_item(bool(revert['enabled']))
             else:
                 raise UserError('这条记录不能撤销')
-        except (ValueError, PermissionError, RuntimeError, OSError) as exc:
+        except (ValueError, PermissionError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             raise UserError(str(exc)) from None
         self.oplog.mark(entry['id'], reverted=True, reverted_at=time.time())
         return True

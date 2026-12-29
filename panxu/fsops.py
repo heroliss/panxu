@@ -198,6 +198,8 @@ class DeleteStats:
     permanent_bytes: int = 0
     unconfirmed: list = field(default_factory=list)
     unconfirmed_bytes: int = 0
+    receipt_interval: tuple[float, float] | None = None
+    split_in_bin: set = field(default_factory=set)
     # Successfully removed selections: path -> (disk bytes, logical bytes, files).
     # Internal accounting for updating scans/plans; not part of the public result.
     measured: dict[str, tuple[int, int, int]] = field(default_factory=dict)
@@ -245,6 +247,9 @@ class DeleteStats:
         self.permanent_bytes += other.permanent_bytes
         self.unconfirmed.extend(other.unconfirmed)
         self.unconfirmed_bytes += other.unconfirmed_bytes
+        if other.receipt_interval:
+            self.receipt_interval = other.receipt_interval
+        self.split_in_bin.update(other.split_in_bin)
         self.measured.update(other.measured)
         self.partial.update(other.partial)
         self.held.update(other.held)
@@ -268,6 +273,21 @@ class DeleteStats:
         return {'permanent': self.permanent[:limit], 'permanent_bytes': self.permanent_bytes,
                 'permanent_count': len(self.permanent), 'unconfirmed': self.unconfirmed[:limit],
                 'unconfirmed_count': len(self.unconfirmed), 'unconfirmed_bytes': self.unconfirmed_bytes}
+
+    def recycle_log(self, done):
+        """Index outcomes by the logged paths, including any beyond the 200 examples."""
+        from .oplog import MAX_ITEMS_PER_ENTRY
+
+        info = self.recycle_details(200)
+        if not self.receipt_interval:
+            return info
+        items = (done + list(self.partial))[:MAX_ITEMS_PER_ENTRY]
+        # Store no recycle folder names, user IDs or payload locations.
+        permanent, uncertain = set(self.permanent), set(self.unconfirmed)
+        info['receipt_interval'] = list(self.receipt_interval)
+        info['outcomes'] = ''.join('p' if p in permanent else 's' if p in self.split_in_bin
+                                   else '?' if p in uncertain else 'b' for p in items)
+        return info
 
     def recycle_title(self, done):
         binned = len(done) + len(self.partial) - len(self.permanent) - len(self.unconfirmed)
@@ -624,6 +644,8 @@ def _arrived_in_bin(gone, since, cancel=None):
 def _classify_recycled(stats, done, pieces, since, cancel):
     roots = [*done, *stats.partial]
     names = [name for root in roots for name in pieces.get(root, (root,))]
+    stats.receipt_interval = since, time.time()
+    stats.split_in_bin.update(pieces)
     arrived = _arrived_in_bin(names, since, cancel)
     # Only the sandbox knows exactly which files it permanently discarded.
     simulated = winapi.simulation() is not None

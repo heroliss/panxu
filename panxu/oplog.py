@@ -131,11 +131,25 @@ class OperationLog:
                                     replaced.add(row['replaces'])
                 except OSError:
                     continue
+        beginnings = {r['id']: r.get('time') for r in rows if r.get('kind') == 'recycle'
+                      and (r.get('details') or {}).get('pending')}
         rows = [r for r in rows if r['id'] not in replaced and not marks.get(r['id'], {}).get('dropped')]
         rows = rows[-limit:][::-1]
+        latest = set()
         for row in rows:
+            if row.get('kind') == 'recycle' and row.get('replaces') in beginnings:
+                row.setdefault('details', {}).setdefault('receipt_interval', [beginnings[row['replaces']], row['time']])
             if row['id'] in marks:
                 row['followup'] = marks[row['id']]
+            revert = row.get('revert')
+            if isinstance(revert, dict) and revert and not marks.get(row['id'], {}).get('reverted'):
+                target = (revert.get('action'), str(revert.get('id') or revert.get('name') or '').casefold())
+                item = (row.get('items') or [{}])[0]
+                if target in latest:
+                    row['undo_blocked'] = '同一项还有更新的修改，请先核对较新的记录'
+                elif target[0] == 'service' and (not isinstance(item, dict) or not item.get('command_key')):
+                    row['undo_blocked'] = '记录缺少服务程序信息，请在「开机与服务」中手动核对'
+                latest.add(target)
             if (row.get('details') or {}).get('pending'):
                 # begun but never finished: still running in this PanXu, or PanXu was closed / killed meanwhile
                 row['state'] = 'running' if row['id'] in open_ids else 'interrupted'
