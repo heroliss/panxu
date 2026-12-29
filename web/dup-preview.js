@@ -294,6 +294,31 @@
     other: '只展示文件信息。删除前请先确认用途和备份位置。',
   };
 
+  // Display the full-file digest the scanner actually compared. The edge sample for
+  // larger files is only a filter and must never appear as evidence of equality.
+  function proof(group) {
+    const { size, files, content_id: digest } = group;
+    const { smallLimit, smallBits, largeBits } = policy.fingerprint;
+    const small = size <= smallLimit;
+    const bits = small ? smallBits : largeBits;
+    if (!Number.isSafeInteger(size) || size <= 0 || !files || files.length < 2
+        || typeof digest !== 'string' || digest.length !== bits / 4 || !/^[a-f0-9]+$/.test(digest)) {
+      return h('div.dup-proof-missing.small.muted', '本组没有可展示的完整指纹，请重新查重后核对。');
+    }
+    const summary = `${fmt.count(files.length)} 份大小相同，完整内容指纹一致`;
+    const line = h('div.dup-proof-summary',
+      h('b', PX.icon('check'), summary), h('span', `每份 ${fmt.count(size)} 字节`));
+    const bytes = small ? '这组文件较小，初次计算就覆盖了整个文件。'
+      : '先按大小和文件首尾筛选，再比较完整文件的指纹。仅首尾相同不会列为重复。';
+    const detail = h('details.dup-proof-more', h('summary', '如何判重'),
+      h('div', bytes + ' 文件名、位置和日期可以不同。这里显示扫描时的结果，文件版本未变时可复用本机指纹。'
+        + '移到回收站前会重新读取整组文件，包括保留的副本。'));
+    return h('section.dup-proof', { 'aria-label': '扫描时的判重依据' }, line,
+      h('div.dup-proof-digest', h('span', 'BLAKE2b-' + bits), h('code', { dir: 'ltr' }, digest),
+        h('button.btn.small.quiet', { type: 'button', title: '复制完整的十六进制指纹',
+          onclick: () => PX.copyText(digest, '已复制完整内容指纹') }, PX.icon('copy'), '复制指纹')), detail);
+  }
+
   function viewer(scan, groups, first, mode, locate) {
     const enabled = mode === 'images' || mode === 'rich';
     let at = groups.indexOf(first), seq = 0, closed = false;
@@ -324,6 +349,7 @@
     const heading = h('div.dup-view-heading', { 'aria-live': 'polite' });
     const stage = h('div.dup-view-stage');
     const side = h('div.dup-view-side');
+    const evidence = h('div.dup-proof-slot');
     const status = h('div.small.muted.dup-view-status', { role: 'status' });
     let photo = null, drag = null, pageWidth = false;
     const zoom = h('button.btn.quiet.small.dup-zoom', { type: 'button', hidden: true,
@@ -384,7 +410,7 @@
       zoomLabel(false);
       zoom.hidden = false;
     }
-    const body = h('div.dup-view', h('div.dup-view-top', heading, h('div.dup-view-nav', prev, position, next)),
+    const body = h('div.dup-view', h('div.dup-view-top', heading, h('div.dup-view-nav', prev, position, next), evidence),
       h('div.dup-view-grid', stage, side), h('div.dup-view-bottom', status, zoom));
     const modal = PX.modal({ title: '本机预览', body, wide: true,
       actions: [{ spacer: true, node: h('span.small.muted.dup-view-safe', PX.icon('shield'), '仅在本机 · 不发送给 AI') },
@@ -427,13 +453,18 @@
       position.textContent = `${fmt.count(at + 1)} / ${fmt.count(groups.length)} 组`;
       heading.replaceChildren(h('b', { title: name }, name), h('span.small.muted',
         `${info.label} · ${g.files.length} 份 · 每份 ${fmt.bytes(g.size)}`));
-      if (document.activeElement === zoom || stage.contains(document.activeElement) || side.contains(document.activeElement)) modal.box.focus({ preventScroll: true });
+      if (document.activeElement === zoom || stage.contains(document.activeElement) || side.contains(document.activeElement)
+          || evidence.contains(document.activeElement)) modal.box.focus({ preventScroll: true });
+      if (evidence.group !== g) {
+        evidence.replaceChildren(proof(g));
+        evidence.group = g;
+      }
       zoom.hidden = true;
       photo = drag = null;
       stage.classList.remove('magnified');
       stage.replaceChildren();
       stage.scrollLeft = stage.scrollTop = 0;
-      side.replaceChildren(h('b', '副本位置'), h('p.small.muted', '查重时内容相同。请分别核对位置和用途。'));
+      side.replaceChildren(h('b', '副本位置'), h('p.small.muted', '同一内容可能有不同用途，请先核对位置。'));
       side.scrollTop = 0;
       let offset = 0;
       function paths() {
@@ -526,5 +557,5 @@
     }
   }
 
-  PX.dupPreviews = { reset, filter, describe, page, release };
+  PX.dupPreviews = { reset, filter, describe, page, release, proof };
 })();

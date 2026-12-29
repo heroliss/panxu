@@ -252,7 +252,7 @@
       why: '和「毕业论文_最终版.docx」内容完全相同', paths: [U + '\\Documents\\毕业论文_最终版 - 副本.docx'] }),
     P({ id: 'dup:1', category: '重复文件', title: '截图 2026-03-01 101530.png 等 3 份', size: 3 * MB, count: 1, source: 'dup', confidence: 0.9, personal: true,
       why: '保留「Desktop」里的那份，其余 1 份移到回收站', keep: U + '\\Desktop\\截图 2026-03-01 101530.png',
-      paths: [U + '\\Pictures\\截图 2026-03-01 101530.png'], dup_size: 3 * MB,
+      paths: [U + '\\Pictures\\截图 2026-03-01 101530.png'], dup_size: 3 * MB, content_id: 'b3c2da736bb6d79c3660e38c413af8587082b036',
       dup_files: [{ path: U + '\\Desktop\\截图 2026-03-01 101530.png', mtime: now - 40 * day }, { path: U + '\\Pictures\\截图 2026-03-01 101530.png', mtime: now - 30 * day },
         { path: U + '\\Downloads\\截图 2026-03-01 101530 (1).png', mtime: now - 20 * day }] }),
     P({ id: 'startup:qv', category: '开机启动', title: '快看图大师 资讯助手', action: 'disable', source: 'ai', confidence: 0.7, what: '看图软件附带的资讯弹窗程序',
@@ -392,6 +392,10 @@
       // Show an incremental pass so the many-photo fixture also fits the first-pass read limit.
       result.stats.reused_digests = photos * 4;
       result.stats.saved_reads = result.groups.slice(-photos - 2).reduce((bytes, g) => bytes + 2 * g.size, 0);
+    }
+    for (const group of result.groups) {
+      group.size = Math.round(group.size);
+      group.content_id = ('e2b0f940b88603c4605733c25ced26590' + group.id.toString(16).padStart(7, '0')).slice(-40);
     }
     updateDupCache(result.stats);
     return result;
@@ -950,7 +954,7 @@
       });
     },
     dup_continue: () => job(12, () => {
-      duplicateResult.groups.push({ id: 6, content_id: 'sample-6', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
+      duplicateResult.groups.push({ id: 6, content_id: '9782fa62c4e9bb4158130996edbe8466065a9afb', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
         { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
         { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
       const stats = duplicateResult.stats;

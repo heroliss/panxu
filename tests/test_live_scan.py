@@ -1,4 +1,5 @@
 """Only measured, non-actionable facts may cross the bridge before a job commits."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -64,6 +65,18 @@ class LiveScanTest(unittest.TestCase):
                 self.assertEqual(set(row), {'name', 'size', 'count'})
                 self.assertNotIn('\\', row['name'])
                 self.assertNotIn('/', row['name'])
+
+    def test_displayed_fingerprint_policy_matches_actual_whole_file_hashes(self):
+        from panxu.preview import client_policy
+        policy = client_policy()['fingerprint']
+        for size in (policy['smallLimit'], policy['smallLimit'] + 1):
+            content = bytes((size % 10,)) * size
+            for name in ('x', 'y'):
+                (self.root / name).write_bytes(content)
+            group, = duplicates.find_duplicates([str(self.root)], min_size=1)['groups']
+            bits = policy['smallBits'] if size == policy['smallLimit'] else policy['largeBits']
+            self.assertEqual(group['content_id'], hashlib.blake2b(content, digest_size=bits // 8).hexdigest())
+            self.assertEqual(group['size'], size)
 
     def test_hidden_or_unsafe_results_do_not_enter_totals(self):
         for size, protected, error in [(None, False, ''), (22, True, ''), (56, False, 'error'), (0, False, '')]:

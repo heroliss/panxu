@@ -14,7 +14,7 @@ import threading
 import time
 
 from . import fsops, winapi
-from .duplicates import EDGE
+from .duplicates import EDGE, FULL_BYTES, SAMPLE_BYTES
 from .jobs import UserError
 from .pdf_preview import MAX_INPUT as PDF_LIMIT, first_page
 from .preview_media import MEDIA, metadata
@@ -54,6 +54,7 @@ def _limit_mb(ext, kind):
 def client_policy():
     """The bundled list, viewer and native reader all use exactly the same limits and extensions."""
     return {'types': {ext: (kind, _limit_mb(ext, kind)) for ext, kind in FORMATS.items()},
+            'fingerprint': {'smallLimit': 2 * EDGE, 'smallBits': SAMPLE_BYTES * 8, 'largeBits': FULL_BYTES * 8},
             'prefetch': PREFETCH_LIMIT, 'privateName': _PRIVATE_NAME.pattern}
 
 
@@ -282,7 +283,7 @@ def _read(path, group, item, kind, cache, generation, detail, index):
     before = _snapshot(filename)
     if before.st_size != size or before.st_mtime != item.get('mtime'):
         raise UserError(_CHANGED)
-    digest = hashlib.blake2b(digest_size=16 if size <= 2 * EDGE else 20)
+    digest = hashlib.blake2b(digest_size=SAMPLE_BYTES if size <= 2 * EDGE else FULL_BYTES)
     with open(filename, 'rb') as fh:
         opened = os.fstat(fh.fileno())
         if not os.path.samestat(before, opened) or opened.st_size != size or opened.st_mtime_ns != before.st_mtime_ns:

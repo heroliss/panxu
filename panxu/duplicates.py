@@ -24,6 +24,8 @@ from .references import BUILD_DIRS, REF_MAX_FILE, ReferenceScan, decode_source a
 
 CHUNK = 1024 * 1024
 EDGE = 64 * 1024
+SAMPLE_BYTES = 16  # BLAKE2b digest length, also the whole-file digest for files <= 2 * EDGE
+FULL_BYTES = 20
 # A rebuild may wipe build outputs. Never rely on one as the only durable copy.
 PLACE_RANK = {'program': 0, 'project': 1, 'near': 2, None: 3, 'build': 4}
 IN_USE = ('program', 'project', 'build')  # inside a program's folder or a project: the copy it may load
@@ -146,7 +148,7 @@ def place_of(path: str, homes: dict, near: dict | None = None) -> dict | None:
 def _hash_partial(path: str, size: int, *, handle=None) -> bytes | None:
     try:
         with (nullcontext(handle) if handle is not None else open(fsops.long_path(path), 'rb')) as fh:
-            h = hashlib.blake2b(digest_size=16)
+            h = hashlib.blake2b(digest_size=SAMPLE_BYTES)
             if size <= 2 * EDGE:
                 block = fh.read(size + 1)
                 if len(block) != size:
@@ -168,7 +170,7 @@ def _hash_partial(path: str, size: int, *, handle=None) -> bytes | None:
 def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadline=None, *, handle=None) -> bytes | None:
     try:
         with (nullcontext(handle) if handle is not None else open(fsops.long_path(path), 'rb')) as fh:
-            h = hashlib.blake2b(digest_size=20)
+            h = hashlib.blake2b(digest_size=FULL_BYTES)
             read = 0
             while True:
                 fsops.check_cancel(cancel)

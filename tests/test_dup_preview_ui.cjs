@@ -95,6 +95,20 @@ module.exports = (async () => {
     pending.splice(index, 1)[0](result);
     await new Promise(resolve => setImmediate(resolve));
   };
+  const copied = [];
+  PX.copyText = value => copied.push(value);
+  const small = { ...group(91, 'txt', 131072), content_id: 'a'.repeat(32) };
+  const big = { ...group(92, 'zip', 131073), content_id: 'b'.repeat(40) };
+  const smallProof = view.proof(small);
+  assert.match(JSON.stringify(smallProof), /BLAKE2b-128/);
+  assert.match(JSON.stringify(smallProof), /131072 字节/);
+  assert.match(JSON.stringify(view.proof(big)), /BLAKE2b-160/);
+  assert.match(JSON.stringify(view.proof(big)), /仅首尾相同不会/);
+  assert.ok(!JSON.stringify(view.proof({ ...big, content_id: small.content_id })).includes(small.content_id));
+  assert.ok(!JSON.stringify(view.proof({ ...small, content_id: '<invalid>' })).includes('<invalid>'));
+  smallProof.children[1].children[2].attrs.onclick();
+  assert.deepEqual(copied, [small.content_id]);
+  assert.equal(calls.length, 0, 'evidence uses the existing scan and never reopens files');
   const pic = b => b.classList.contains('has-photo');
   const rows = Array.from({ length: 6000 }, (_, i) => group(i));
   const extra = ['zip', 'md', 'exe', 'svg', 'PDF', 'mp3', 'mp4', 'unknown'].map((ext, i) => group(6000 + i, ext));
@@ -195,6 +209,8 @@ module.exports = (async () => {
   assert.equal(view.describe(group(2, 'tiff')).readable, true);
 
   const mixed = [group(7000, 'png', 13 * MB), group(7001, 'md'), group(7002, 'zip'), ...rows.slice(0, 47)];
+  mixed[0].content_id = 'f'.repeat(40);
+  mixed[1].content_id = '8'.repeat(40);
   let located;
   const badges = mixed.slice(0, 40).map(view.page('D', mixed, 'rich', (idx, g) => { located = [idx, g.id]; }));
   io.see(true, badges[1], badges[2]);
@@ -210,6 +226,8 @@ module.exports = (async () => {
   const navigation = key => modal.box.onkeydown({ key, preventDefault() {} });
   const arrow = () => navigation('ArrowRight');
   const stage = () => modal.body.children[1].children[0];
+  const evidence = () => JSON.stringify(modal.body.children[0].children[2].children);
+  assert.ok(evidence().includes(mixed[0].content_id));
   assert.equal(calls.at(-1).group_id, 7000);
   assert.ok(calls.at(-1).detail);
   await done();
@@ -237,6 +255,8 @@ module.exports = (async () => {
   assert.equal(calls.at(-1).warm, undefined);
   await finish({ kind: 'text', text: '<b>not HTML</b>' });
   assert.equal(stage().children[0].children[0], '<b>not HTML</b>');
+  assert.ok(evidence().includes(mixed[1].content_id));
+  assert.ok(!evidence().includes(mixed[0].content_id));
   arrow();
   await tick(80);
   await finish({ kind: 'zip', count: 1, entries: [{ name: 'book.md', size: 300 }] });
