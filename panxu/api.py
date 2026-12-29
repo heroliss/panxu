@@ -2513,8 +2513,6 @@ class Backend:
         for key in ('update_mode', 'portable_update_mode'):
             if key in changes and changes[key] not in UPDATE_MODES:
                 raise UserError('请选择有效的更新方式')
-        if 'update_check_on_start' in changes and type(changes['update_check_on_start']) is not bool:
-            raise UserError('请选择有效的更新方式')
         if isinstance(changes.get('ai'), dict):
             settings = self.settings.get()
             prior = settings['ai']
@@ -2562,7 +2560,7 @@ class Backend:
         s = self.settings.update(changes)
         if 'duplicates' in changes:
             self.preview_cache.clear()
-        if {'update_mode', 'portable_update_mode', 'update_check_on_start'}.intersection(changes):
+        if {'update_mode', 'portable_update_mode'}.intersection(changes):
             self.update_service.changed()
         if 'ai' in changes:
             self.cache.select(s['ai'])

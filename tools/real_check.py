@@ -451,8 +451,9 @@ def main(argv=None) -> int:
             backend.settings.set_secret('ai_key:' + ai['preset'], key)
         bridge = Bridge(backend)
         options = {'use_ai': bool(args.ai), 'space_scan': not args.no_space, 'duplicates': not args.no_dups,
-                   'other_drives': not args.no_other_drives,
                    'auto_threshold': 8 if args.careful else max(0, min(10, args.threshold))}
+        if args.no_other_drives:
+            options['selected_drives'] = [d['root'] for d in backend.m_drives() if d.get('system') and d.get('fixed')]
         started = time.time()
         r = bridge.call('checkup', {'options': options})
         if not r['ok']:

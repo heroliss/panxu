@@ -842,8 +842,9 @@
   // own page. Junk rules by id, files/folders/duplicate copies by path, startup items by plan id.
   PX.checkupDriveRoots = (drives, options = {}) => {
     const key = (p) => String(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    const chosen = Array.isArray(options.selected_drives) ? new Set(options.selected_drives.map(key)) : null;
-    return drives.filter((d) => chosen ? chosen.has(key(d.root)) : d.fixed === true && (options.other_drives !== false || d.system))
+    const roots = options.selected_drives;
+    const chosen = roots == null ? null : new Set(Array.isArray(roots) ? roots.filter((p) => typeof p === 'string').map(key) : []);
+    return drives.filter((d) => chosen ? chosen.has(key(d.root)) : d.fixed === true)
       .map((d) => d.root);
   };
   PX.checkupAIScopes = [['space', '陌生目录与残留'], ['files', '个人文件'], ['duplicates', '重复副本'], ['startup', '开机启动项'],

@@ -470,9 +470,9 @@ class SettingsTest(TempDirTest):
 
     def test_home_checkup_choices_default_to_full_scope_and_persist(self):
         s = Settings(self.tmp)
-        self.assertTrue(s.get()['checkup']['other_drives'])
+        self.assertIsNone(s.get()['checkup']['selected_drives'])
         self.assertTrue(s.get()['checkup']['apps_services'])
-        choices = {'other_drives': False, 'selected_drives': [], 'duplicates': False,
+        choices = {'selected_drives': [], 'duplicates': False,
                    'cross_drive_duplicates': False, 'use_ai': False, 'apps_services': False}
         s.update({'checkup': choices})
         s.update({'checkup': {'ai_scopes': {'files': False, 'startup': False, 'services': False}}})
@@ -484,6 +484,22 @@ class SettingsTest(TempDirTest):
                                               'apps': True, 'services': False})
         s.update({'checkup': {'selected_drives': ['D:\\']}})
         self.assertEqual(Settings(self.tmp).get()['checkup']['selected_drives'], ['D:\\'])
+
+    def test_invalid_drive_choices_never_expand_and_partial_edits_keep_opt_outs(self):
+        from panxu.settings import merge_settings
+        s = Settings(self.tmp)
+        s.update({'checkup': {'selected_drives': ['D:\\'], 'auto_threshold': 8, 'use_ai': False}})
+        for malformed in ('C:', 1, {}, [False, 7, '']):
+            opts = {'selected_drives': malformed, 'auto_threshold': False, 'use_ai': 'true'}
+            transient = merge_settings(s.get()['checkup'], opts)
+            self.assertEqual(transient['selected_drives'], [])
+            self.assertEqual(transient['auto_threshold'], 8)
+            self.assertFalse(transient['use_ai'])
+        self.assertEqual(s.get()['checkup']['selected_drives'], ['D:\\'])
+        s.update({'checkup': {'selected_drives': 'C:'}})
+        self.assertEqual(Settings(self.tmp).get()['checkup']['selected_drives'], [])
+        s.update({'checkup': {'selected_drives': None}})
+        self.assertIsNone(Settings(self.tmp).get()['checkup']['selected_drives'])
 
     def test_merge_ignores_unknown_keys_and_persists(self):
         s = Settings(self.tmp)

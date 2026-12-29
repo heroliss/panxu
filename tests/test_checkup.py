@@ -309,7 +309,7 @@ class CheckupTest(TempDirTest):
         self.assertNotIn('0', current['reports'])
 
     def test_careful_selection(self):
-        plan = self.checkup(auto_select='careful')
+        plan = self.checkup(auto_threshold=8)
         selected = [i for i in plan['items'] if i['selected']]
         self.assertTrue(selected)
         for item in selected:
@@ -441,10 +441,10 @@ class CheckupTest(TempDirTest):
         self.assertEqual(self.call('junk_result'), original)
 
     def test_home_options_scope_all_scan_stages_and_do_not_reuse_previous_ai(self):
-        self.call('settings_save', changes={'checkup': {'other_drives': False, 'use_ai': False}})
+        c, d = self.sb.drive_roots
+        self.call('settings_save', changes={'checkup': {'selected_drives': [c], 'use_ai': False}})
         self.backend.dup_ai = {'old-path': {'verdict': 'delete', 'reason': 'previous run'}}
         plan = self.checkup()
-        c, d = self.sb.drive_roots
         self.assertEqual([paths.key(p) for p in plan['coverage']['space']['roots']], [paths.key(c)])
         self.assertNotIn(paths.key(d), {paths.key(p) for p in plan['coverage']['personal_roots']})
         self.assertNotIn(paths.key(d), {paths.key(p) for p in plan['coverage']['duplicates']['roots']})
@@ -454,11 +454,12 @@ class CheckupTest(TempDirTest):
         self.assertEqual(self.backend.dup_ai, {})
         # A home choice must not narrow the standalone personal-file tool.
         self.assertIn(paths.key(d), {paths.key(p) for p in self.call('insights_roots')})
-        broad = self.checkup(other_drives=True, duplicates=False)
+        broad = self.checkup(selected_drives=None, duplicates=False)
         self.assertEqual({paths.key(p) for p in broad['coverage']['space']['roots']},
                          {paths.key(c), paths.key(d)})
         self.assertIsNone(broad['coverage']['duplicates'])
-        self.assertFalse(self.backend.settings.get()['checkup']['other_drives'], 'per-run overrides do not overwrite saved choices')
+        self.assertEqual(self.backend.settings.get()['checkup']['selected_drives'], [c],
+                         'per-run overrides do not overwrite saved choices')
 
     def test_drive_choices_are_per_checkup_and_personal_locations_stay_in_scope(self):
         c, d = self.sb.drive_roots
@@ -988,7 +989,7 @@ class CheckupTest(TempDirTest):
         self.assertEqual(plan({film['path']: said('delete')})['Noto.woff']['score'], 70, 'a little higher, at most 7')
 
     def test_without_ai_heuristics_fill_in(self):
-        plan = self.checkup(use_ai=False, auto_select='careful')
+        plan = self.checkup(use_ai=False, auto_threshold=8)
         self.assertEqual(self.model.requests, [])
         self.assertFalse(plan['ai']['used'])
         guessed = {i['title']: i for i in plan['items'] if i['source'] == 'heuristic'}

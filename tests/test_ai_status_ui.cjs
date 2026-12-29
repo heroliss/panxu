@@ -93,7 +93,7 @@ module.exports = (async () => {
   // Release updater: startup opt-out, chip visibility, manual check modal & ignore
   const upChip = { hidden: true, textContent: '', title: '' };
   b.PX.updater.mount({ appendChild: () => upChip });
-  b.PX.state.init.settings.update_check_on_start = false;
+  b.PX.state.init.settings.update_mode = 'manual';
   await b.PX.updater.start();
   assert.strictEqual(b.calls.at(-1)[0], 'update_status', 'opt-out startup only reads cached update state');
   assert.strictEqual(upChip.hidden, true);
@@ -104,7 +104,7 @@ module.exports = (async () => {
   b.PX.updater.update({ state: 'available', current_version: '2.5.0', latest_version: '2.6.0', has_update: true, ignored: true,
     size_label: '15.5 MB', notes: [], message: '发现新版本 v2.6.0' });
   assert.strictEqual(upChip.hidden, true, 'ignored version hides the topbar chip');
-  b.PX.state.init.settings.update_check_on_start = true;
+  b.PX.state.init.settings.update_mode = 'auto';
   await b.PX.updater.start();
   assert.strictEqual(b.calls.at(-1)[0], 'update_status', 'the backend alone owns the automatic timer');
   const ready = { state: 'available', current_version: '2.7.0', latest_version: '2.7.1', has_update: true,

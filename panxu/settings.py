@@ -18,7 +18,6 @@ DEFAULTS = {
     'admin_on_start': True,  # request UAC once; a refusal still opens the app normally
     'ai_check_on_start': True,
     'ai_status_notice': {'signature': '', 'state': '', 'message': '', 'time': 0},
-    'update_check_on_start': True,  # retained for upgrades and older portable copies
     'update_mode': 'default',  # default | auto | notify | manual
     'portable_update_mode': 'default',
     'update_prepare': {'version': '', 'retry_at': 0, 'attempt': 0, 'blocked': False, 'message': ''},
@@ -45,8 +44,7 @@ DEFAULTS = {
     },
     'checkup': {
         'space_scan': True,      # scan fixed local disks and explicitly added/redirected personal roots
-        'other_drives': True,    # also enumerate other fixed disks; personal locations remain in the base scope
-        'selected_drives': None, # None keeps legacy defaults; [] means personal locations only, no whole disks
+        'selected_drives': None, # None means all fixed disks, [] means only personal locations
         'duplicates': True,
         'cross_drive_duplicates': True,
         'use_ai': True,          # ask the model when a key is configured
@@ -68,7 +66,8 @@ DEFAULTS = {
 }
 
 
-def _merge(base: dict, extra: dict) -> dict:
+def merge_settings(base: dict, extra: dict | None) -> dict:
+    """Apply only known settings. Saved choices and per-run overrides share this schema."""
     out = copy.deepcopy(base)
     if not isinstance(extra, dict):
         return out
@@ -79,10 +78,17 @@ def _merge(base: dict, extra: dict) -> dict:
         # of the task center, or erase choices when applying a partial patch.
         if isinstance(out[k], dict):
             if isinstance(v, dict):
-                out[k] = _merge(out[k], v)
+                out[k] = merge_settings(out[k], v)
         elif isinstance(out[k], str) and not isinstance(v, str):
             continue
-        elif isinstance(out[k], list) and not isinstance(v, list) and k != 'selected_drives':
+        elif k == 'selected_drives':
+            # A damaged explicit selection must never expand to all fixed disks.
+            out[k] = [p for p in v if isinstance(p, str) and p.strip()] if isinstance(v, list) else (
+                None if v is None else [])
+        elif k == 'auto_threshold':
+            if type(v) is int:
+                out[k] = max(0, min(10, v))
+        elif isinstance(out[k], list) and not isinstance(v, list):
             continue
         elif isinstance(out[k], bool) and not isinstance(v, bool):
             continue
@@ -100,7 +106,7 @@ class Settings:
         self._decrypted: dict[str, str] = {}
         self._session_secrets = session_secrets
         os.makedirs(data_dir, exist_ok=True)
-        self._data = _merge(DEFAULTS, self._read(self.path))
+        self._data = merge_settings(DEFAULTS, self._read(self.path))
         self._data['version'] = SETTINGS_VERSION
 
     @staticmethod
@@ -128,7 +134,7 @@ class Settings:
 
     def update(self, changes: dict) -> dict:
         with self._lock:
-            updated = _merge(self._data, changes)
+            updated = merge_settings(self._data, changes)
             updated['excluded_paths'] = [str(p) for p in updated.get('excluded_paths', []) if str(p).strip()]
             self._write(self.path, updated)
             self._data = updated

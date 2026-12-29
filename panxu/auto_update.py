@@ -21,8 +21,6 @@ def _mode(settings, store):
     portable = store and store.installation.portable
     raw = settings.get('portable_update_mode' if portable else 'update_mode')
     if raw == 'default':
-        if settings.get('update_check_on_start') is not True:
-            return 'manual'
         return 'auto' if store and not portable else 'notify'
     if raw == 'auto' and not store:
         return 'notify'

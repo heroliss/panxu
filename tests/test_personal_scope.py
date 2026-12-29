@@ -61,14 +61,14 @@ class PersonalScopeTest(TempDirTest):
         self.shell['documents'] = self.directory('D/Documents')
         extra = self.directory('USB/Chosen')
         settings = {'extra_personal_paths': [extra]}
-        roots = checkup.insights_roots(self.env, settings, self.drives, other_drives=False)
+        roots = checkup.insights_roots(self.env, settings, self.drives, whole_drives=[self.c])
         keys = {paths.key(p) for p in roots}
         self.assertIn(paths.key(self.c), keys)
         self.assertIn(paths.key(self.shell['documents']), keys)
         self.assertIn(paths.key(extra), keys)
         self.assertNotIn(paths.key(self.d), keys)
         self.assertNotIn(paths.key(self.usb), keys)
-        space = checkup.space_roots(self.env, settings, self.drives, other_drives=False)
+        space = checkup.space_roots(self.env, settings, self.drives, whole_drives=[self.c])
         self.assertEqual({paths.key(p) for p in space},
                          {paths.key(p) for p in (self.c, self.shell['documents'], extra)})
 
@@ -80,7 +80,9 @@ class PersonalScopeTest(TempDirTest):
             roots = checkup.space_roots(self.env, {}, self.drives, whole_drives=[d['root'] for d in selected])
             self.assertEqual(paths.key(self.c) in {paths.key(p) for p in roots}, self.c in [d['root'] for d in expected])
             self.assertIn(paths.key(self.home), {paths.key(p) for p in checkup.insights_roots(self.env, {}, self.drives, whole_drives=[])})
-        self.assertEqual(checkup.selected_drives(self.drives, {'other_drives': False}), [self.drives[0]])
+        self.assertEqual(checkup.selected_drives(self.drives, {}), self.drives[:2])
+        self.assertEqual(checkup.selected_drives(self.drives, {'selected_drives': None}), self.drives[:2])
+        self.assertEqual(checkup.selected_drives(self.drives, {'selected_drives': self.c}), [])
 
     def test_known_and_explicit_folders_work_on_nonfixed_storage(self):
         redirected = self.directory('USB/Documents')

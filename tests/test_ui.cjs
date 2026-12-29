@@ -225,7 +225,7 @@ assert.match(PX.spaceAdvice(twoDrives.slice(1)).title, /D: 空间紧张/);
 assert.strictEqual(PX.spaceAdvice([]).page, 'mine');
 assert.match(PX.spaceAdvice([{}]).title, /暂无/);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks), ['C:\\', 'D:\\']);
-assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { other_drives: false }), ['C:\\']);
+assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { selected_drives: ['C:\\'] }), ['C:\\']);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { selected_drives: ['d:/', 'F:\\', 'X:\\'] }), ['D:\\', 'F:\\']);
 assert.deepStrictEqual(PX.checkupDriveRoots(homeDisks, { selected_drives: [] }), []);
 const noAIScopes = Object.fromEntries(PX.checkupAIScopes.map(([key]) => [key, false]));
@@ -249,7 +249,7 @@ assert.match(partial.find((r) => r.page === 'dups').note, /同一磁盘/);
 const refs = { references_complete: false, reference_completed: 7, reference_locations: 12 };
 const testDrives = [{ root: 'C:\\', fixed: true, system: true }, { root: 'E:/', fixed: true }, { root: 'F:', fixed: false }];
 assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: ['e:\\', 'c:'] }), ['C:\\', 'E:/']);
-assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { other_drives: false }), ['C:\\']);
+assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: 'C:' }), []);
 assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: [] }), []);
 assert.deepStrictEqual(PX.checkupDriveRoots(testDrives, { selected_drives: ['e:/folder/', 'f:\\'] }), ['F:']);
 const aiReady = (preset, model, features, extras = {}) => PX.checkupAIReady({

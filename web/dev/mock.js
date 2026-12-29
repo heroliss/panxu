@@ -108,9 +108,9 @@
     return j.snapshot = { id, kind: j.kind, status: 'done', result: typeof j.result === 'function' ? j.result() : j.result };
   }
 
-  const settings = { theme: 'system', update_check_on_start: true, ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
+  const settings = { theme: 'system', update_mode: 'default', portable_update_mode: 'default', ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
     json_mode: true, thinking: 'low', anonymize_paths: true, send_file_content: false, max_requests: 8, min_dir_mb: 0, timeout: 120 },
-  checkup: { space_scan: true, other_drives: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, apps_services: true, other_accounts: false,
+  checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
   duplicates: { min_size_mb: 1 }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
@@ -486,7 +486,8 @@
 
   const portableUpdate = !location.hash.includes('setup');
   function demoUpdate() {
-    const mode = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'] || (portableUpdate ? 'notify' : 'auto');
+    const pref = settings[portableUpdate ? 'portable_update_mode' : 'update_mode'];
+    const mode = pref === 'default' ? (portableUpdate ? 'notify' : 'auto') : pref;
     const phase = !mockUpdate.has_update || mockUpdate.ignored || mode !== 'auto' ? 'idle'
       : ['preparing', 'metered', 'blocked'].find(x => location.hash.includes(x)) || 'ready';
     const message = ({ preparing: '正在下载新版', metered: '当前网络按流量计费，已暂停下载',

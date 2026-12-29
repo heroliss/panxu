@@ -594,8 +594,9 @@ class RefreshTest(unittest.TestCase):
         self.assert_clean()
         self.assertEqual(self.transfer.call_count, 2)
 
-    def test_legacy_opt_out_and_no_background_transfer_for_unmanaged_copies(self):
-        self.settings.update({'update_check_on_start': False})
+    def test_manual_opt_out_and_no_background_transfer_for_unmanaged_copies(self):
+        self.settings.update({'update_mode': 'manual', 'portable_update_mode': 'auto'})
+        self.assertEqual(Settings(os.path.dirname(self.settings.path)).get()['update_mode'], 'manual')
         self.now += 100
         self.service.tick()
         self.assertEqual(self.service.status()['automatic']['mode'], 'manual')
