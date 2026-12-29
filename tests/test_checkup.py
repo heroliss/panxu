@@ -103,6 +103,47 @@ class CheckupTest(TempDirTest):
         self.assertIsNone(self.backend.dup_backlog)
         self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': token})['ok'])
 
+    def test_priority_continuation_confirmed_by_token_does_not_expand_a_checkup_plan(self):
+        folder = os.path.join(self.sb.drive_roots[0], 'LocalProject')
+        os.makedirs(folder)
+        with open(os.path.join(folder, 'package.json'), 'wb') as out:
+            out.write(b'{}')
+        for n in range(2):
+            with open(os.path.join(folder, f'image-{n}.bin'), 'wb') as out:
+                out.write(b'A' * 1234567)
+        for invalid in ('yes', 1, []):
+            self.assertFalse(self.bridge.call('dup_scan', {'roots': [folder], 'split_managed': invalid})['ok'])
+            self.assertFalse(self.bridge.call('dup_scan', {'roots': [folder], 'fast_references': invalid})['ok'])
+            self.assertFalse(self.bridge.call('settings_save', {'changes': {'checkup': {'fast_references': invalid}}})['ok'])
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=1):
+            plan = self.checkup(use_ai=False, fast_references=True)
+        before = json.dumps(plan['items'], sort_keys=True)
+        stats = plan['coverage']['duplicates']
+        self.assertTrue(stats['fast_references'])
+        self.assertTrue(stats['split_managed'])
+        self.assertGreaterEqual(stats['deferred_managed_files'], 2)
+        self.assertGreater(stats['deferred_files'], stats['deferred_managed_files'])
+        params = {'continuation_id': stats['continuation_id']}
+        self.assertFalse(self.bridge.call('dup_continue', {**params, 'outside_only': 'yes'})['ok'])
+        with self.assertRaises(TypeError):
+            self.backend.m_dup_continue(**params, roots=[folder])
+        selected = self.wait(self.call('dup_continue', **params, outside_only=True))
+        later = selected['stats']
+        self.assertEqual(later['deferred_files'], stats['deferred_managed_files'])
+        self.assertEqual(later['deferred_managed_files'], later['deferred_files'])
+        self.assertFalse(self.bridge.call('dup_continue', params)['ok'])
+        token = later['continuation_id']
+        self.assertFalse(self.bridge.call('dup_continue', {'continuation_id': token, 'outside_only': True})['ok'])
+        self.assertEqual(self.call('nav_summary')['dups']['internal'], later['deferred_files'])
+        self.assertTrue(all(not f['path'].startswith(folder) for g in selected['groups'] for f in g['files']))
+        self.assertEqual(json.dumps(self.call('plan')['items'], sort_keys=True), before)
+        final = self.wait(self.call('dup_continue', continuation_id=token))
+        self.assertTrue(any(g.get('continued') and g['size'] == 1234567 for g in final['groups']))
+        self.assertFalse(final['stats']['deferred_files'])
+        self.assertFalse(final['stats']['deferred_managed_files'])
+        self.assertEqual(json.dumps(self.call('plan')['items'], sort_keys=True), before)
+        self.assertFalse(self.model.requests)
+
     def test_exclusions_and_independent_search_retire_the_old_continuation(self):
         with patch.dict('panxu.checkup.DUP_BOUNDS', max_hash_bytes=0):
             plan = self.checkup(use_ai=False)
@@ -1604,6 +1645,30 @@ class CheckupTest(TempDirTest):
                                      scan_id=self.backend.dups['stats']['scan_id']))
         self.assertEqual(sorted(result['done']), sorted(every))
         self.assertFalse(any(os.path.exists(p) for p in every))
+
+    def test_removing_last_pair_refreshes_reference_coverage_and_retires_old_review(self):
+        folder = os.path.join(self.sb.drive_roots[0], 'ReferenceExample')
+        os.makedirs(folder)
+        for name, data in (('package.json', b'{}'), ('a.bin', b'a' * 1100000), ('b.bin', b'a' * 1100000)):
+            with open(os.path.join(folder, name), 'wb') as out:
+                out.write(data)
+        with patch.dict('panxu.checkup.DUP_BOUNDS', max_reference_bytes=0):
+            first = self.wait(self.call('dup_scan', roots=[self.sb.drive_roots[0]], fast_references=True))
+        stats = first['stats']
+        self.assertTrue(stats['fast_references'])
+        before = stats['reference_locations']
+        files = next(g['files'] for g in first['groups'] if g['size'] == 1100000)
+        old = files[0]['ref_key']
+        with patch('panxu.api.REF_MAX_FILES', 0):
+            review = self.wait(self.call('dup_references', ref_keys=[old]))
+        self.assertTrue(review['resume_id'])
+        removed = self.wait(self.call('dup_delete', paths_to_delete=[files[0]['path']], scan_id=stats['scan_id']))
+        self.assertEqual(removed['done'], [files[0]['path']])
+        after = self.call('dup_result')['stats']
+        self.assertEqual(after['reference_locations'], before - 1)
+        self.assertEqual(removed['dup_coverage']['reference_locations'], after['reference_locations'])
+        self.assertNotIn('roots', removed['dup_coverage'])
+        self.assertFalse(self.bridge.call('dup_references', {'ref_keys': [old], 'resume_id': review['resume_id']})['ok'])
 
     def test_duplicate_tools_leave_the_copy_when_the_keeper_disappears(self):
         plan = self.checkup(use_ai=False)

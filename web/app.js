@@ -84,7 +84,9 @@
     const ok = await PX.confirm({
       title: '以管理员身份重启',
       body: h('div', '盘序将向 Windows 请求管理员权限。系统可能直接允许，也可能显示确认提示。已完成的检查结果、AI 结论和勾选会保留。重启后只补查系统垃圾和应用使用记录，新增项目由你勾选。',
-        dups?.can_continue ? h('p', `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null,
+        dups?.can_continue ? h('p', dups.split_managed && dups.pending === dups.internal
+          ? `还有 ${PX.fmt.count(dups.pending)} 个候选仅在程序或工程内。重启后如需深入比对，需重新查找。`
+          : `还有 ${PX.fmt.count(dups.pending)} 个候选文件待比对。重启后不能接着核对这份清单，建议先到「重复文件」继续比对。`) : null,
         PX.dupReferences?.count() ? h('p', '重启后将清除本次工程引用补查进度和报告。') : null),
       ok: '保留结果并重启',
     });
@@ -203,15 +205,16 @@
     ai_review_files: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个文件，结论写在每个文件下面`, 'mine'],
     large_ai_review: [(r) => `AI 看完了 ${Object.keys(r.files || {}).length} 个大文件，结论写在每个文件下面`, 'large'],
     dup_ai_review: [(r) => `AI 看完了 ${Object.keys(r.copies || {}).length} 个副本，建议写在每个副本下面`, 'dups'],
-    dup_continue: [(r) => `${r.stats.paused ? '已暂停' : '续查完成'}，本轮新确认 ${PX.fmt.count(r.stats.added_groups)} 组相同文件`, 'dups'],
-    dup_scan: [(r) => (r.groups.length ? `找到 ${r.groups.length} 组重复文件，请核对副本用途` : '已比对的文件中没有发现副本'), 'dups'],
+    dup_continue: [(r) => PX.duplicateOutcome(r, true), 'dups'],
+    dup_scan: [(r) => PX.duplicateOutcome(r), 'dups'],
+    dup_recover: [(r) => PX.duplicateOutcome(r), 'dups'],
     app_residues_scan: [(r) => `软件残留检查完成：发现 ${(r.items || []).length} 项`, 'apps'],
     ai_explain: [() => 'AI 解释完成，结论写在每一项下面', null],
     apps_measure_all: [(r) => `${Object.keys(r || {}).length} 个程序的大小算好了`, 'apps'],
   };
   // jobs whose result replaces what these pages show: an old scroll position means nothing there any more
   const REPLACES = { checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'], junk_scan: ['junk'],
-    space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'], dup_continue: ['dups'], app_residues_scan: ['apps'] };
+    space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups'], dup_recover: ['dups'], dup_continue: ['dups'], app_residues_scan: ['apps'] };
   PX.jobDone = function (method, result, ms, startedOn) {
     for (const id of REPLACES[method] || []) if (!PX.isCurrent(id)) PX.forgetScroll(id);
     const done = DONE[method];

@@ -33,6 +33,8 @@ REF_MAX_BYTES = 200 * 1024 * 1024
 REF_SLICE_SECONDS = 0.15
 REF_READERS = 4
 REF_BATCH_BYTES = 1024 * 1024
+# Upper bound on additional target entries when matching nested locations.
+MAX_INHERITED_TARGETS = 65_536
 
 
 def decode_source(raw: bytes) -> str:
@@ -208,6 +210,26 @@ class _Location:
             yield loc
             stack.extend(loc.children)
 
+    def limit_shared_coverage(self):
+        """Combine only whole child walks that fit this location's own automatic allowance.
+
+        Nested roots qualify for independent searches. A child reaching its
+        own cap must not spend its parent's allowance, or vice versa. Drop
+        over-budget edges from the parent only, never declare it complete.
+        Called bottom-up after the last automatic read, before any evidence.
+        """
+        count, size = self.searched, self.bytes
+        accepted = []
+        for child in self.children:
+            extra = child.coverage()
+            if count + extra['searched'] > REF_MAX_FILES or size + extra['bytes'] > REF_MAX_BYTES:
+                self.issues.add('location_limit')
+                continue
+            accepted.append(child)
+            count += extra['searched']
+            size += extra['bytes']
+        self.children = accepted
+
     def coverage(self):
         locations = list(self.scope())
         finished = all(loc.finished for loc in locations)
@@ -356,8 +378,11 @@ class _Location:
             return 'location_limit'
         if allowance is not None and stamp[0] > allowance:
             return 'budget'
-        # Only an explicit continuous review may overlap reads. Limit one group
-        # to a single directory, four files and 1 MiB, inside BOTH round caps.
+        # Never take a file from the next directory. The opt-in first pass
+        # fits two small reads inside both the location and the round limits.
+        if limited:
+            slots = min(slots, REF_MAX_FILES - self.searched)
+            allowance = min(REF_MAX_BYTES - self.bytes, allowance if allowance is not None else REF_MAX_BYTES)
         batch = []
         if readers:
             folder = os.path.dirname(path)
@@ -432,7 +457,7 @@ class _Location:
 class ReferenceScan:
     """Shared by the automatic check and explicit follow-up. Only the latter can retain a cursor."""
 
-    def __init__(self, targets, *, large_only=False, extended_size=False, memo=None):
+    def __init__(self, targets, *, large_only=False, extended_size=False, memo=None, priority=(), fast=False, estimates=None):
         if extended_size and not large_only:
             raise ValueError('extended size requires a separate large text review')
         self.large_only = large_only
@@ -441,7 +466,12 @@ class ReferenceScan:
         unity = UnityLinks()
         self.locations = {key: _Location(files[0]['place_root'], files, unity, large_only, extended_size, memo)
                           for key, files in targets.items()}
-        self.pending = deque(self.locations)
+        self.fast = fast
+        self.priority = frozenset(priority).intersection(self.locations)
+        work = estimates or {}
+        ordered = sorted(self.locations, key=lambda k: work.get(k) or float('inf'))
+        self.short = frozenset(k for k in ordered[:len(ordered) // 4] if work.get(k))
+        self.pending = deque(sorted(ordered, key=lambda key: key not in self.priority))
         self.searched = self.bytes = 0
         self.paused = False
         self.reasons = {}
@@ -450,14 +480,14 @@ class ReferenceScan:
         self.shared = {}
         self.preview = ReferencePreview()
 
-    def _share_nested(self):
-        # Explicit reviews have one global per-round budget. Keep first-pass
-        # location limits independent. A selected child may run before its
-        # parent reaches it, so match candidate names up front. No source text
-        # is retained. The parent only gets results if its own walk reaches
-        # the child (e.g. never through node_modules, a link or an exclusion).
+    def _share_nested(self, cancel):
+        # A selected child may run first. Its parent only gets evidence when
+        # its own walk actually reaches that child through permitted folders.
         roots = {os.path.normcase(os.path.abspath(loc.root)): loc for loc in self.locations.values()}
+        sizes = {loc: sum(map(len, loc.patterns.targets.values())) for loc in roots.values()}
+        capacity, links = MAX_INHERITED_TARGETS, []
         for root, loc in roots.items():
+            fsops.check_cancel(cancel)
             ancestors, folder = [], root
             while (parent := os.path.dirname(folder)) != folder:
                 if os.path.basename(folder).lower() in REF_SKIP_DIRS:
@@ -466,10 +496,16 @@ class ReferenceScan:
                     ancestors.append(roots[parent])
                 folder = parent
             if ancestors:
-                loc.parents = tuple(ancestors)
-                self.shared[root] = loc
-                for ancestor in ancestors:
-                    loc.patterns.include(ancestor.patterns)
+                capacity -= sum(sizes[parent] for parent in ancestors)
+                if capacity < 0:
+                    return  # Broad fan-out: fall back to independent walks without partial aliases.
+                links.append((root, loc, tuple(ancestors)))
+        # Children first so an ancestor contributes only its original targets.
+        for root, loc, parents in sorted(links, key=lambda row: len(row[2]), reverse=True):
+            self.shared[root] = loc
+            loc.parents = parents
+            for parent in parents:
+                loc.patterns.include(parent.patterns)
 
     @property
     def unfinished(self):
@@ -486,23 +522,30 @@ class ReferenceScan:
                 loc.explicit = follow_up
                 if follow_up and progress:
                     loc.preview = self.preview
-        if self.passes == 1 and follow_up and len(self.locations) > 1:
-            self._share_nested()
         self.reasons.clear()
         self.paused = False
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         start_bytes, start_files = self.bytes, self.searched
         count = len(self.locations)
         quantum = min(2 * 1024 ** 2, max(1, max_bytes // max(1, len(self.pending)))) if max_bytes is not None else None
+        # Favour the few locations with ordinary copies. Everyone else still
+        # gets a turn. Never change the global time, byte, or file limits.
+        weight = 1 if follow_up or not self.priority else min(4, max(1, count // (2 * len(self.priority))))
+        # First give each location a short turn. Then allow the smallest
+        # quarter longer runs to finish. Estimates never mark a location done.
+        warm = count if not follow_up and self.short and max_seconds is not None else 0
         next_report, rotate_at, rotate_bytes = 0, 0, 0
         delayed = []
         reason = 'timeout'
         # Nothing from a previous call is opened until the parent chain and
         # exclusions have been checked again. All queued files share one parent.
         revalidate = set(self.pending) if self.passes > 1 else set()
-        readers = ThreadPoolExecutor(max_workers=REF_READERS, thread_name_prefix='reference') \
-            if follow_up and concurrent_reads and not self.large_only else None
+        workers = REF_READERS if follow_up else 2
+        readers = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='reference') \
+            if (follow_up and concurrent_reads or not follow_up and self.fast) and not self.large_only else None
         try:
+            if self.passes == 1 and len(self.locations) > 1:
+                self._share_nested(cancel)
             while self.pending:
                 fsops.check_cancel(cancel)
                 now = time.monotonic()
@@ -534,12 +577,18 @@ class ReferenceScan:
                     fsops.check_cancel(cancel)
                     next_report = now + REF_SLICE_SECONDS
                 if not rotate_at:
-                    rotate_at = now + REF_SLICE_SECONDS
+                    factor = weight if key in self.priority else 1
+                    if warm:
+                        warm -= 1
+                        factor = min(1, max_seconds / (3 * count * REF_SLICE_SECONDS)) if REF_SLICE_SECONDS else 1
+                    elif not follow_up and key in self.short:
+                        factor = 4
+                    rotate_at = now + factor * REF_SLICE_SECONDS
                     rotate_bytes = self.bytes
                 if not loc.finished:
                     old_b, old_n = loc.bytes, loc.searched
                     queued = len(loc.sources)
-                    slots = REF_READERS if max_files is None else min(REF_READERS, max_files - (self.searched - start_files))
+                    slots = workers if max_files is None else min(workers, max_files - (self.searched - start_files))
                     try:
                         blocked = loc.step(skip, cancel, decode, left, not follow_up, self.shared, readers, slots)
                         if not queued and not blocked:
@@ -556,7 +605,7 @@ class ReferenceScan:
                     self.reasons[key] = blocked
                     delayed.append(self.pending.popleft())
                 elif len(self.pending) > 1 and ((deadline is not None and time.monotonic() >= rotate_at)
-                                                or (quantum is not None and self.bytes - rotate_bytes >= quantum)):
+                                                or (quantum is not None and self.bytes - rotate_bytes >= factor * quantum)):
                     self.pending.rotate(-1)
                 else:
                     continue
@@ -573,9 +622,15 @@ class ReferenceScan:
         self.pending.extend(delayed)
         for key in self.pending:
             self.locations[key].pause_reason = self.reasons.setdefault(key, reason)
-        completed = sum(loc.coverage()['complete'] for loc in self.locations.values())
+        if not follow_up and self.shared:
+            for loc in sorted(self.locations.values(), key=lambda x: len(x.parents), reverse=True):
+                if loc.children:
+                    loc.limit_shared_coverage()
+        coverage = [loc.coverage() for loc in self.locations.values()]
+        completed = sum(row['complete'] for row in coverage)
         if self.memo:
             self.memo.save(finish=not self.pending or self.paused or not follow_up)
         return {'bytes': self.bytes, 'searched': self.searched, 'locations': count,
+                'shared_files': sum(row['searched'] for row in coverage) - self.searched,
                 'reused': self.memo.hits if self.memo else 0, 'saved_bytes': self.memo.saved_bytes if self.memo else 0,
                 'completed': completed, 'complete': completed == count}

@@ -93,6 +93,10 @@ def _valid_scope(scope, now):
     if not isinstance(scope, dict):
         return False
     fields = {'id', 'roots', 'root_ids', 'min_size', 'cross_drives', 'pending', 'saved'}
+    if 'split_managed' in scope:
+        if scope['split_managed'] is not True:
+            return False
+        fields.add('split_managed')
     review = scope.get('review_ids')
     if 'review_ids' in scope:
         if (not isinstance(review, list) or not 1 <= len(review) <= 256
@@ -301,6 +305,8 @@ class DuplicateIndex:
             candidate = dict(location, id=uuid.uuid4().hex, min_size=stats['min_size'],
                              cross_drives=stats.get('cross_drives', True), pending=pending,
                              review_ids=list(dict.fromkeys(markers)), saved=int(self.clock()))
+            if stats.get('split_managed'):
+                candidate['split_managed'] = True
             if (not _valid_scope(candidate, self.clock())
                     or len(json.dumps(candidate, ensure_ascii=False).encode('utf-8')) > _MAX_HEADER):
                 return 0
@@ -436,6 +442,7 @@ class IndexPass:
         self.index, self.generation = index, index.generation
         self.minimum, self.cross = minimum, cross_drives
         self.recovering_review = ()
+        self.split_managed = False
         self.volumes = {paths.key(root) for root in volumes}
         self.location = _location(list(roots), self.volumes)
         self.next_save = time.monotonic() + 30
@@ -498,6 +505,8 @@ class IndexPass:
             if (pending or self.recovering_review) and self.location:
                 self.index.scope = dict(self.location, id=uuid.uuid4().hex, min_size=self.minimum,
                                         cross_drives=self.cross, pending=pending, saved=int(self.index.clock()))
+                if self.split_managed:
+                    self.index.scope['split_managed'] = True
                 if self.recovering_review:
                     self.index.scope['review_ids'] = list(self.recovering_review)
             self.index._write()

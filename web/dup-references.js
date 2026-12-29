@@ -223,11 +223,14 @@
   function coverageStrip(stats, state) {
     const { counts, total, full } = PX.referenceBreakdown(stats, state);
     if (!total) return null;
+    const pass = full && PX.referencePass(stats);
+    const extra = stats?.reference_shared ? `嵌套目录复用核对结果 ${fmt.count(stats.reference_shared)} 次` : '';
     return h('div.ref-overview',
       h('div.ref-counts', h('b', `${full ? '全部' : '列表内'} ${fmt.count(total)} 个位置`),
         counts.map(([id, label, n]) => h('span.ref-part.' + id, h('i'), label, h('b.num', fmt.count(n))))),
       h('div.ref-track', { 'aria-hidden': 'true' }, counts.map(([id, , n]) => h('i.' + id, { style: { flex: n } }))),
-      full && stats.reference_completed ? h('div.small.muted',
+      pass ? h('div.small.muted', [`查重时 · ${pass}`, extra].filter(Boolean).join('。'))
+        : full && stats.reference_completed ? h('div.small.muted',
         `首轮已查完 ${fmt.count(stats.reference_completed)} 个位置。下方列出其余 ${fmt.count(total - stats.reference_completed)} 个位置及补查报告。`) : null);
   }
 
@@ -236,6 +239,7 @@
     const result = PX.dupsResult();
     const rows = PX.reviewLocations(result?.groups || []);
     const state = review(rows);
+    const ordinary = rows.filter(r => r.ordinary);
     const restoredIds = new Set(result?.stats.recovered_reference_keys || []);
     const restored = rows.filter(r => restoredIds.has(r.key) && !reports.has(r.key) && !unavailable.has(r.key));
     const { ready, resuming, skipped, larger, complete, causes, protectedRows, attention, limited } = state;
@@ -279,7 +283,8 @@
       }
     }
     const list = body.appendChild(h('div.ref-folders'));
-    const tabs = [['all', `补查列表 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored], ['ready', '待补查', ready], ['resume', '可继续', resuming],
+    const tabs = [['all', `补查列表 ${fmt.count(rows.length)}`, rows], ['restored', '上次未完', restored],
+      ['ordinary', `含普通位置 ${fmt.count(ordinary.length)}`, ordinary], ['ready', '待补查', ready], ['resume', '可继续', resuming],
       ['big', '较大文本', larger], ['protected', '按规则跳过', protectedRows], ['check', '需核对', attention],
       ['limits', '其他限制', limited], ['done', '已有报告', rows.filter((r) => reports.has(r.key))]]
       .filter(([key, , items]) => key === 'all' || items.length && (key === 'restored' || items.length < rows.length));
@@ -322,7 +327,8 @@
         }
       }
       const hint = choice === 'restored' ? '目录身份与上次相符。已重新检查范围，请核对本次找到的副本后再补查。'
-        : PX.referenceBoundaryHint(choice);
+        : choice === 'ordinary' ? '只列出同组中含普通位置副本的工程。补查时仍会核对这些位置里的全部相关副本。'
+          : PX.referenceBoundaryHint(choice);
       const mixed = byReason && extra.length && !['large', 'oversized'].includes(byReason.code);
       if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint
         + (mixed ? '「只查较大文本」仅检查这些工程中符合条件的其他文本。' : '')));
@@ -349,7 +355,7 @@
             : PX.referenceGaps(r) || '覆盖不足';
         return h('div.row.dup-ref-result',
           h('div.cell-main', h('div.mono-path', PX.displayPath(r.root)),
-            h('div.small.muted', `${fmt.count(r.files.length)} 份副本 · ${note}`)),
+            h('div.small.muted', `${fmt.count(r.files.length)} 份副本 · ${r.ordinary && ordinary.length < rows.length ? '同组含普通位置 · ' : ''}${note}`)),
           report && !report.large_only && r.file && !unavailable.has(r.key) && actionFor(r.key) === 'restart' ? h('button.btn.small', { type: 'button',
             onclick: () => launch([r.file]) }, '重新补查') : null,
           report ? h('button.btn.small', { type: 'button', onclick: () => showReport(report, r.file || r.files[0], refresh, modal) }, '查看报告')

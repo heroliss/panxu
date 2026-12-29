@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 from . import fsops, paths, winapi
 from .insights import file_caution, is_program_dir, is_project_dir, steam_content_root
-from .references import BUILD_DIRS, REF_MAX_FILE, ReferenceScan, decode_source as _decode_source
+from .references import BUILD_DIRS, REF_MAX_FILE, REF_SKIP_DIRS, ReferenceScan, decode_source as _decode_source
 
 CHUNK = 1024 * 1024
 EDGE = 64 * 1024
@@ -198,20 +198,56 @@ def _hash_full(path: str, cancel=None, progress=None, expected_size=None, deadli
 # and local, and tells far better than any guess whether deleting the copy breaks the project. A name built at run
 # time cannot be found, so 「not mentioned」 lowers the risk but does not prove the file unused.
 def check_references(groups: list[dict], cancel=None, progress=None, skip=None, max_bytes=None, max_seconds=None,
-                     memo=None) -> dict:
+                     memo=None, fast=False, estimates=None) -> dict:
     """Search once per location. Only publish evidence after a successful pass."""
-    targets = {}
+    targets, priority = {}, set()
     for group in groups:
+        mixed = any(not f.get('place') for f in group['files'])
         for f in group['files']:
             if f.get('place') in ('project', 'near'):
-                targets.setdefault(paths.key(f['place_root']), []).append(f)
-    scan = ReferenceScan(targets, memo=memo)
+                key = paths.key(f['place_root'])
+                targets.setdefault(key, []).append(f)
+                if mixed:
+                    priority.add(key)
+    scan = ReferenceScan(targets, memo=memo, priority=priority, fast=fast, estimates=estimates)
     stats = scan.advance(skip=skip, cancel=cancel, progress=progress, max_bytes=max_bytes, max_seconds=max_seconds,
                          decode=_decode_source)
     for key, files in targets.items():
         for f in files:
             f['refs'] = scan.evidence(key, f['path'])
     return stats
+
+
+def _batch_rank(items, homes, ranks, cancel):
+    """Classify only *whole* size/volume buckets, after hard-link deduplication.
+
+    Files beside a project still count as outside it. A project in a sibling
+    folder is not enough to defer an otherwise ordinary photo or download.
+    """
+    result = 2
+    for index, (path, *_) in enumerate(items):
+        if not index % 512:
+            fsops.check_cancel(cancel)
+        parent = os.path.dirname(path)
+        if parent not in ranks:
+            place = (place_of(path, homes) or {}).get('place')
+            ranks[parent] = 2 if place == 'program' else 1 if place in IN_USE else 0
+        result = min(result, ranks[parent])
+        if not result:
+            break
+    return result
+
+
+def _split_batches(batches, homes, cancel):
+    """No filesystem access. A mixed batch always keeps all its peers."""
+    outside, internal, ranks = [], [], {}
+    for batch in batches:
+        (internal if _batch_rank(batch[1], homes, ranks, cancel) else outside).append(batch)
+    return outside, internal
+
+
+def _upper_bytes(batches):
+    return sum(_read_cost(size) * len(items) for size, items in batches)
 
 
 def _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes=None):
@@ -226,17 +262,7 @@ def _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes=None):
     priority = {}
     buckets = ([], [], [])
     for batch in batches:
-        fsops.check_cancel(cancel)
-        rank = 2
-        for path, *_ in batch[1]:
-            parent = os.path.dirname(path)
-            if parent not in priority:
-                place = (place_of(path, homes) or {}).get('place')
-                priority[parent] = 2 if place == 'program' else 1 if place else 0
-            rank = min(rank, priority[parent])
-            if rank == 0:
-                break
-        buckets[rank].append(batch)
+        buckets[_batch_rank(batch[1], homes, priority, cancel)].append(batch)
     if max_hash_bytes:
         # Give many smaller project batches a chance before a few very large files consume
         # the whole pass. An impossible pair can still be ruled out by a cheap edge probe.
@@ -284,6 +310,7 @@ class DuplicateBacklog:
     near: dict = field(default_factory=dict)
     containers: set = field(default_factory=set)
     paired_assets: set = field(default_factory=set)
+    estimates: dict = field(default_factory=dict)
     review_ids: tuple = ()
     token: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -311,11 +338,33 @@ class _ReadIssues:
         self.examples.extend(other.examples[:30 - len(self.examples)])
 
 
+def _reference_work(directories, homes, near, cancel):
+    """Approximate tree sizes from the existing enumeration, never eligibility.
+
+    Children usually follow their parent in the walk. Overlapping roots may
+    change this order, which is fine for hints. The reference walk still checks
+    every boundary independently. Only per-location counts survive this call.
+    """
+    work = {}
+    for index, folder in enumerate(reversed(directories)):
+        if not index % 512:
+            fsops.check_cancel(cancel)
+        parent, leaf = os.path.split(folder)
+        if parent in directories and parent != folder and leaf.lower() not in REF_SKIP_DIRS:
+            directories[parent] += directories[folder]
+    for key, (kind, root) in homes.items():
+        if kind in ('project', 'unity'):
+            work[key] = directories.get(os.path.normcase(os.path.abspath(root)), 0)
+    for key, root in near.items():
+        work[key] = directories.get(os.path.normcase(os.path.abspath(root)), 0)
+    return work
+
+
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
                     cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None, memo=None,
-                    preview=None) -> dict:
+                    preview=None, split_managed: bool = False, fast_references: bool = False) -> dict:
     """Return {'groups': [...], 'stats': {...}}.
 
     ``skip(path) -> bool`` excludes directories (system folders, user exclusions).
@@ -330,7 +379,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
         key = paths.key(path)
         return next((root for root in drive_keys if paths.is_within(key, root)),
                     os.path.splitdrive(key)[0] or str(device))
-    seen_dirs = set()
+    seen_dirs = {}
     homes: dict[str, tuple[str, str]] = {}  # programs' folders and code projects met on the way
     paired_assets = set()
     files_seen = 0
@@ -355,7 +404,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
             if dkey in seen_dirs:
                 dirs.clear()
                 continue
-            seen_dirs.add(dkey)
+            seen_dirs[dkey] = 1 + len(files)
             if paths.sandbox_layout([e.name for e in files], [d.name for d in dirs]):
                 dirs.clear()  # a 演练环境: its look-alike system files are 盘序's own test data, not the user's copies
                 continue
@@ -420,7 +469,16 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
 
     total_candidates = sum(len(v) for v in candidates.values())
     bounded = max_hash_seconds is not None or max_hash_bytes is not None
-    batches = _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes)
+    ordered = _candidate_batches(candidates, homes, bounded, cancel, max_hash_bytes)
+    batches = [(size, items) for (size, _), items in ordered]
+    held = ()
+    # A normal small search should still finish in one pass. Split only when
+    # the internal batches alone could exceed a whole-disk pass. Never throw
+    # away a batch or strand it in a call with no private continuation queue.
+    if split_managed and backlog is not None and max_hash_bytes and _upper_bytes(batches) > max_hash_bytes:
+        outside, internal = _split_batches(batches, homes, cancel)
+        if _upper_bytes(internal) > max_hash_bytes:
+            batches, held = outside, internal
 
     # folders that hold a code project (never a folder the user chose to search, one of the user's own folders such
     # as Documents, nor a drive): what else lies in them is often the project's material
@@ -434,13 +492,18 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
     queue = backlog if backlog is not None else DuplicateBacklog()
     queue.homes, queue.near = homes, near
     queue.containers, queue.paired_assets = containers, paired_assets
+    if (max_reference_seconds is not None or backlog is not None) and len(homes) + len(near) >= 4:
+        queue.estimates = _reference_work(seen_dirs, homes, near, cancel)
+    seen_dirs.clear()
     stats = {'files': files_seen, 'roots': list(roots), 'min_size': min_size, 'file_limit': max_files,
              'managed_build_counts': dict(Counter(getattr(skip, 'managed_builds', {}).values())),
              'file_limit_reached': truncated, 'candidates': total_candidates, 'read_errors': sum(issues.counts.values()),
+             'split_requested': split_managed, 'fast_references': fast_references,
              'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
-    result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
+    result = _compare(batches, queue, stats, [], cancel, report,
                       ref_skip, max_reference_bytes, max_reference_seconds,
-                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues, memo=memo, preview=preview)
+                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues,
+                      memo=memo, preview=preview, held=held)
     if backlog is None:
         result['stats'].pop('continuation_id', None)
     result['stats']['seconds'] = round(time.time() - started, 1)
@@ -448,23 +511,30 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
 
 
 def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=None, ref_skip=None,
-                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None, preview=None):
+                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None, preview=None,
+                        outside_only=False):
     """Compare only outstanding batches. Publish fresh results and a new token atomically."""
     stats = previous['stats'].copy()
     if not backlog.batches or stats.get('continuation_id') != backlog.token:
         raise ValueError('重复文件结果已变化，请重新查找')
     started = time.time()
     remaining = DuplicateBacklog(backlog.excluded, homes=backlog.homes, near=backlog.near,
-                                 containers=backlog.containers, paired_assets=backlog.paired_assets, review_ids=backlog.review_ids)
+                                 containers=backlog.containers, paired_assets=backlog.paired_assets,
+                                 estimates=backlog.estimates, review_ids=backlog.review_ids)
 
     def report(phase, **extra):
         if progress:
             progress({'phase': phase, 'elapsed': time.time() - started, 'files': stats['files'], **extra})
 
     issues = _ReadIssues(Counter(stats.get('read_issue_counts', {})), list(previous.get('read_examples', ())))
-    result = _compare(backlog.batches, remaining, stats, previous['groups'], cancel, report,
+    batches, held = backlog.batches, ()
+    if outside_only:
+        batches, held = _split_batches(batches, remaining.homes, None)
+        if not batches:
+            raise ValueError('没有包含外部文件的待比对候选')
+    result = _compare(batches, remaining, stats, previous['groups'], cancel, report,
                       ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues, memo=memo,
-                      preview=preview)
+                      preview=preview, held=held)
     stats['seconds'] = round(stats['seconds'] + time.time() - started, 1)
     return result, remaining if remaining.batches else None
 
@@ -522,7 +592,7 @@ class _Comparison:
         self.resuming, self.skip = resuming, skip
         self.limit = limit
         self.total = sum(len(items) for _, items in batches)
-        self.upper = sum(_read_cost(size) * len(items) for size, items in batches)
+        self.upper = _upper_bytes(batches)
         if limit is not None:
             self.upper = min(self.upper, limit)
         self.deadline = time.monotonic() + seconds if seconds is not None else None
@@ -647,15 +717,47 @@ class _Comparison:
         self.completed += len(items) - sum(len(peers) for _, peers in pending)
 
 
+def update_reference_coverage(stats, groups):
+    """Count each root once, including unfinished descendants and earlier batches."""
+    by_root, excluded_by, keys = {}, {}, set()
+    for group in groups:
+        for f in group['files']:
+            if f.get('place') not in ('project', 'near') or not f.get('place_root'):
+                continue
+            root = paths.key(f['place_root'])
+            reasons = by_root.setdefault(root, set())
+            evidence = f.get('refs') or {}
+            if not evidence.get('complete'):
+                if f.get('ref_key'):
+                    keys.add(f['ref_key'])
+                reasons.update(evidence.get('issues') or ['stopped'])
+                excluded_by.setdefault(root, set()).update(evidence.get('exclusions', []))
+    if 'recovered_reference_keys' in stats:
+        stats['recovered_reference_keys'] = [key for key in stats['recovered_reference_keys'] if key in keys]
+    stopped = {'budget', 'timeout', 'stopped', 'location_limit'}
+    gaps = [reasons for reasons in by_root.values() if reasons]
+    interrupted = sum(bool(reasons & stopped) for reasons in gaps)
+    stats.update(
+        references_complete=not gaps, reference_locations=len(by_root), reference_completed=len(by_root) - len(gaps),
+        reference_cut_short=interrupted, reference_finished_with_gaps=len(gaps) - interrupted,
+        reference_skipped=sum(bool(reasons - stopped) for reasons in gaps),
+        reference_protected=sum(reasons == {'excluded'} for reasons in gaps),
+        reference_issue_counts=dict(Counter(code for reasons in gaps for code in reasons)),
+        reference_exclusions=dict(Counter(code for reasons in excluded_by.values() for code in reasons)))
+
+
 def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_reference_bytes,
              max_reference_seconds, *, issues, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None,
-             memo=None, preview=None):
+             memo=None, preview=None, held=()):
+    reserved = sum(len(items) for _, items in held)
+    if memo:
+        memo.split_managed = bool(reserved)
     reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds, memo)
     timed_out = paused = False
     for index, (size, items) in enumerate(batches):
         try:
             if memo:
-                memo.checkpoint(reader.total - reader.completed)
+                memo.checkpoint(reserved + reader.total - reader.completed)
             before = len(reader.groups)
             reader.compare(size, items)
             if preview and len(reader.groups) != before:
@@ -667,13 +769,16 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
             paused = isinstance(exc, fsops.Cancelled)
             if paused and not resuming:
                 if memo:
-                    memo.checkpoint(reader.total - reader.completed, finish=True)
+                    memo.checkpoint(reserved + reader.total - reader.completed, finish=True)
                 raise
             timed_out = not paused
             # The in-flight batch was never published, even if some reads finished.
             queue.batches.extend(batches[index:])
             break
 
+    # During a selective continuation the unrequested batches remain pending,
+    # even if the user pauses before the first read. They never enter previews.
+    queue.batches.extend(held)
     if memo:
         memo.checkpoint(sum(len(items) for _, items in queue.batches), finish=True)
         stats['reused_digests'] = stats.get('reused_digests', 0) + memo.hits
@@ -694,7 +799,8 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         refs = check_references(added, cancel, lambda p: report(**p, completed_files=reader.completed,
                                 total_files=reader.total, candidate_errors=reader.errors, confirmed=len(added)),
                                 skip=ref_skip, memo=memo.index.references(memo.volumes) if memo else None,
-                                max_bytes=max_reference_bytes, max_seconds=max_reference_seconds)
+                                max_bytes=max_reference_bytes, max_seconds=max_reference_seconds,
+                                fast=stats.get('fast_references', False), estimates=queue.estimates)
     except fsops.Cancelled:
         if not resuming:
             raise
@@ -707,25 +813,19 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
                     f['refs']['issues'] = ['stopped']
 
     groups = sorted([*existing, *added], key=lambda g: g['wasted'], reverse=True)
-    checked = {}
     ref_tokens = {paths.key(f['place_root']): f['ref_key'] for g in existing
                   for f in g['files'] if f.get('ref_key')}
-    gap_reasons, excluded_by = {}, {}
-    for group in groups:
+    for group in added:
         for f in group['files']:
-            if f.get('place') in ('project', 'near'):
+            if f.get('place') in ('project', 'near') and not (f.get('refs') or {}).get('complete'):
+                # Bind an on-demand check to a scanned location, never a UI-supplied path.
                 root = paths.key(f['place_root'])
-                evidence = f.get('refs') or {}
-                checked[root] = checked.get(root, True) and bool(evidence.get('complete'))
-                if not evidence.get('complete'):
-                    gap_reasons.setdefault(root, set()).update(evidence.get('issues', []))
-                    excluded_by.setdefault(root, set()).update(evidence.get('exclusions', []))
-                    if group['id'] >= first_id:
-                        # Bind an on-demand check to a scanned location, never a UI-supplied path.
-                        if root not in ref_tokens:
-                            ref_tokens[root] = uuid.uuid4().hex
-                        f['ref_key'] = ref_tokens[root]
+                if root not in ref_tokens:
+                    ref_tokens[root] = uuid.uuid4().hex
+                f['ref_key'] = ref_tokens[root]
+    update_reference_coverage(stats, groups)
     pending = sum(len(items) for _, items in queue.batches)
+    _, internal = _split_batches(queue.batches, queue.homes, None if resuming else cancel)
     failed = stats.get('candidate_errors', 0) + reader.errors
     issues.extend(reader.issues)
     stats.update(
@@ -735,18 +835,14 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         sampled_files=stats.get('sampled_files', 0) + reader.sampled, read_errors=stats['read_errors'] + reader.errors,
         checked_files=stats['candidates'] - pending - failed, candidate_errors=failed,
         hashed_bytes=stats.get('hashed_bytes', 0) + reader.read, deferred_files=pending,
-        read_upper_bytes=sum(_read_cost(size) * len(items) for size, items in queue.batches),
+        split_managed=bool(reserved), deferred_managed_files=sum(len(items) for _, items in internal),
+        deferred_managed_bytes=_upper_bytes(internal), read_upper_bytes=_upper_bytes(queue.batches),
         deferred_scopes=[{'roots': list(folders), 'files': count} for folders, count in locations.most_common(3)],
-        reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'], references_complete=all(checked.values()),
-        reference_files=stats.get('reference_files', 0) + refs['searched'], reference_locations=len(checked),
-        reference_completed=sum(checked.values()),
-        reference_protected=sum(reasons == {'excluded'} for reasons in gap_reasons.values()),
+        reference_bytes=stats.get('reference_bytes', 0) + refs['bytes'],
+        reference_files=stats.get('reference_files', 0) + refs['searched'],
+        reference_shared=stats.get('reference_shared', 0) + refs.get('shared_files', 0),
         reference_reused=stats.get('reference_reused', 0) + refs.get('reused', 0),
-        reference_saved_bytes=stats.get('reference_saved_bytes', 0) + refs.get('saved_bytes', 0),
-        reference_issue_counts=dict(Counter(code for reasons in gap_reasons.values() for code in reasons)),
-        reference_exclusions=dict(Counter(code for reasons in excluded_by.values() for code in reasons)),
-        reference_cut_short=sum(bool(reasons & {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()),
-        reference_skipped=sum(bool(reasons - {'budget', 'timeout', 'stopped'}) for reasons in gap_reasons.values()))
+        reference_saved_bytes=stats.get('reference_saved_bytes', 0) + refs.get('saved_bytes', 0))
     if resuming:
         stats['added_groups'] = len(added)
         stats['supplemental_groups'] = stats.get('supplemental_groups', 0) + len(added)

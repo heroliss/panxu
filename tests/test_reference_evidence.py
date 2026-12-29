@@ -27,6 +27,122 @@ class EvidenceTests(unittest.TestCase):
     def target(self, name='Assets/Art/coin.png'):
         return {'path': str(self.project / name), 'place_root': str(self.project), 'place': 'project'}
 
+    def test_automatic_sharing_stays_within_independent_limits_and_exclusions(self):
+        outer = self.target()
+        child = dict(self.target('nested/key.png'), place_root=str(self.project / 'nested'))
+        self.source('base.js', 'coin.png')
+        self.source('nested/loader.ts', 'key.png coin.png')
+        self.source('nested/.vscode/tasks.json', 'key.png')
+        parent = str(self.project)
+        targets = {'child': [child], 'parent': [outer]}
+        scan = ReferenceScan(targets)
+        result = scan.advance()
+        self.assertEqual(result['searched'], 2)
+        self.assertEqual(scan.locations['parent'].coverage()['searched'], 2)
+        self.assertEqual(scan.evidence('parent', outer['path'])['count'], 2)
+        self.assertEqual(scan.evidence('child', child['path'])['count'], 1)
+        self.assertFalse(scan.evidence('parent', outer['path'])['complete'])
+        # A parent that cannot cover a whole nested walk remains incomplete.
+        for cap in ({'REF_MAX_FILES': 1}, {'REF_MAX_BYTES': 20}):
+            with patch.multiple(references, **cap):
+                bounded = ReferenceScan(dict(reversed(list(targets.items()))))
+                bounded.advance()
+                evidence = bounded.evidence('parent', outer['path'])
+                self.assertEqual((evidence['searched'], evidence['count']), (1, 1))
+                self.assertEqual(evidence['issues'], ['location_limit'])
+                self.assertEqual(bounded.evidence('child', child['path'])['count'], 1)
+        denied = ReferenceScan(targets)
+        denied.advance(skip=lambda p: p == parent)
+        self.assertEqual(denied.evidence('parent', outer['path'])['count'], 0)
+        self.assertEqual(denied.evidence('parent', outer['path'])['issues'], ['excluded'])
+        self.assertEqual(denied.evidence('child', child['path'])['count'], 1)
+        with patch.object(references, 'MAX_INHERITED_TARGETS', 0):
+            separate = ReferenceScan(targets)
+            self.assertEqual(separate.advance()['searched'], 3)
+            self.assertFalse(separate.shared)
+            for key, files in targets.items():
+                self.assertEqual(separate.evidence(key, files[0]['path']), scan.evidence(key, files[0]['path']))
+
+    def test_automatic_nested_walk_does_not_import_skipped_subtrees_or_finish_on_partial_child(self):
+        outer = self.target()
+        child = dict(self.target('dir/key.png'), place_root=str(self.project / 'dir'))
+        dep = dict(self.target('build/other.png'), place_root=str(self.project / 'build'))
+        self.source('dir/main.ts', 'coin.png key.png')
+        self.source('build/secret.js', 'coin.png other.png')
+        self.source('dir/second.ts', 'coin.png key.png')
+        limited = ReferenceScan({'outer': [outer], 'child': [child]})
+        limited.advance(max_files=1)
+        row = limited.evidence('outer', outer['path'])
+        self.assertFalse(row['complete'])
+        self.assertEqual(row['issues'], ['budget'])
+        full = ReferenceScan({'outer': [outer], 'child': [child], 'generated': [dep]})
+        self.assertEqual(full.advance()['searched'], 3)
+        self.assertEqual(full.evidence('generated', dep['path'])['count'], 1)
+        self.assertEqual(full.evidence('outer', outer['path'])['count'], 2)
+        self.assertTrue(full.evidence('outer', outer['path'])['complete'])
+
+    def test_mixed_locations_are_read_first_without_starving_unrelated_roots(self):
+        targets = {}
+        for n in range(8):
+            directory = f'folder-{n}'
+            self.source(directory + '/base.js', 'name')
+            targets[directory] = [dict(self.target(directory + '/name'), place_root=str(self.project / directory))]
+        scan = ReferenceScan(targets, priority=['folder-6', 'absent'])
+        self.assertEqual(scan.pending[0], 'folder-6')
+        self.assertEqual(scan.advance(max_bytes=20)['searched'], 5)
+        self.assertTrue(scan.evidence('folder-6', targets['folder-6'][0]['path'])['complete'])
+        self.assertTrue(scan.evidence('folder-0', targets['folder-0'][0]['path'])['complete'])
+        self.assertFalse(scan.evidence('folder-7', targets['folder-7'][0]['path'])['complete'])
+
+    def test_acceleration_requires_opt_in_and_both_limits_still_apply(self):
+        target = self.target()
+        for n in range(9):
+            self.source(f'read-{n}.txt', 'coin.png')
+        with patch.object(references, 'ThreadPoolExecutor', side_effect=AssertionError('not opted in')):
+            ReferenceScan({'k': [target]}).advance()
+            ReferenceScan({'k': [target]}, fast=True, large_only=True).advance()
+        batches = []
+        original = references.ThreadPoolExecutor.map
+
+        def observe(pool, fn, batch):
+            batches.append([p for p, _ in batch])
+            return original(pool, fn, batch)
+
+        for maximum, size, expected in [(5, 1000, 5), (9, 24, 3)]:
+            batches.clear()
+            with patch.object(references, 'REF_MAX_FILES', maximum), patch.object(references, 'REF_MAX_BYTES', size), \
+                    patch.object(references.ThreadPoolExecutor, 'map', observe):
+                scan = ReferenceScan({'k': [target]}, fast=True)
+                outcome = scan.advance()
+            evidence = scan.evidence('k', target['path'])
+            self.assertEqual(evidence['issues'], ['location_limit'])
+            self.assertEqual((outcome['searched'], evidence['count'], outcome['bytes']), (expected, expected, expected * 8))
+            self.assertEqual([len(row) for row in batches], [2] * (expected // 2))
+        scan = ReferenceScan({'k': [target]}, fast=True)
+        self.assertEqual(scan.advance(max_bytes=24)['searched'], 3)
+        self.assertEqual(scan.evidence('k', target['path'])['issues'], ['budget'])
+        serial = ReferenceScan({'k': [target]})
+        self.assertTrue(serial.advance()['complete'])
+        full = ReferenceScan({'k': [target]}, fast=True)
+        self.assertTrue(full.advance()['complete'])
+        self.assertEqual(full.evidence('k', target['path']), serial.evidence('k', target['path']))
+
+    def test_work_estimates_affect_order_only_and_never_decide_completion(self):
+        targets = {}
+        for n in range(8):
+            folder = f'item-{n}'
+            self.source(folder + '/main.ts', 'coin.png')
+            self.source(folder + '/view.ts', 'coin.png')
+            targets[n] = [dict(self.target(folder + '/coin.png'), place_root=str(self.project / folder))]
+        scan = ReferenceScan(targets, estimates={0: 500, 7: 1, 2: 10}, priority=[0])
+        self.assertEqual(list(scan.pending)[:3], [0, 7, 2])
+        self.assertEqual(scan.short, frozenset([7, 2]))
+        self.assertEqual(scan.advance(max_seconds=1, max_files=1)['searched'], 1)
+        self.assertTrue(all(not scan.evidence(k, v[0]['path'])['complete'] for k, v in targets.items()))
+        fresh = ReferenceScan(targets, estimates={7: 1})
+        self.assertEqual(fresh.advance()['searched'], 16)
+        self.assertEqual(fresh.evidence(7, targets[7][0]['path'])['count'], 2)
+
     def test_preview_is_throttled_bounded_and_omits_self_and_source_content(self):
         preview = references.ReferencePreview()
         preview.add('one.py')
