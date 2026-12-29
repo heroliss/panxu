@@ -231,6 +231,22 @@ _ROOT_SYSTEM_SUBTREES = {'windows', '$recycle.bin', 'system volume information',
                          '$windows.~bt', '$windows.~ws', '$winreagent', 'windows.old', '$sysreset', '$getcurrent'}
 
 
+# Exact volume-root names only. Keep one set of local explanations for the
+# protection policy, scope check and space view. None is a junk rule.
+MANAGED_DRIVE_FOLDERS = {
+    'perflogs': ('system', 'Windows 性能日志', '这些日志可用于排查性能问题，请在性能监视器中管理。'),
+    'onedrivetemp': ('cloud', 'OneDrive 同步暂存', '其中可能有尚未同步的内容。请先在 OneDrive 中检查同步状态。'),
+    '$mfedeeprem': ('program', '安全软件保护目录', '其中可能包含恢复文件。请保留目录和原有权限。'),
+}
+
+
+def managed_drive_folder(drive: str, top: str) -> tuple[str, str, str] | None:
+    """Match a normal or simulated volume root, never an arbitrary network share."""
+    if drive and not drive.startswith('\\\\'):
+        return MANAGED_DRIVE_FOLDERS.get(top)
+    return None
+
+
 # The folders Windows gives every account. They are known folders for the current user already; for any
 # other account (looked through as administrator) they must stay as well, empty or not.
 _PROFILE_FOLDERS = {'desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'appdata', 'onedrive',
@@ -435,6 +451,8 @@ class ProtectionPolicy:
         drive, parts = self._split_root(path)
         if parts:
             top = parts[0].lower().rstrip('. ')
+            if managed := managed_drive_folder(drive, top):
+                return managed[1] + '，由系统或应用管理，请保留'
             if top in _ROOT_SYSTEM_SUBTREES:
                 return '这是 Windows 系统目录或其中的内容'
             if len(parts) == 1 and top in _ROOT_SYSTEM_NAMES:

@@ -309,6 +309,20 @@ class KnowledgeTest(unittest.TestCase):
         self.assertEqual(self.k.ai_role('D:\\Games'), 'ask')
         self.assertEqual(self.k.ai_role('C:\\Users\\alice\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu'), 'skip')
 
+    def test_managed_drive_folders_are_explained_locally_without_a_junk_rule(self):
+        for folder, kind in [('PerfLogs', 'system'), ('OneDriveTemp', 'cloud'), ('$MfeDeepRem', 'program')]:
+            with self.subTest(folder=folder):
+                for suffix in ('', r'\nested\file.bin'):
+                    path = 'E:\\' + folder.swapcase() + suffix
+                    annotation = self.k.annotate(path)
+                    self.assertEqual(annotation['kind'], kind)
+                    self.assertTrue(annotation['advice'])
+                    self.assertFalse(annotation['rule'])
+                    self.assertEqual(annotation['inherited'], bool(suffix))
+                    self.assertEqual(self.k.ai_role(path), 'skip')
+                self.assertIsNone(self.k.annotate('E:\\Project\\' + folder))
+                self.assertIsNone(self.k.annotate('E:\\' + folder + '-copy'))
+
     def test_annotations(self):
         note = self.k.annotate('C:\\hiberfil.sys')
         self.assertEqual(note['kind'], 'system')

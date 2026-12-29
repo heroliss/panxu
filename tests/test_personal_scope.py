@@ -141,6 +141,83 @@ class PersonalScopeTest(TempDirTest):
                     'D/Users/bob/AppData/Roaming', 'D/OldProfiles/previous/AppData/Local'):
             self.assertTrue(skip(os.path.join(self.tmp, *rel.split('/'))), rel)
 
+    def test_managed_drive_folders_and_descendants_are_protected_not_similarly_named_projects(self):
+        policy = self.policy()
+        for root in (self.c, self.d):
+            for leaf in ('PerfLogs', 'OneDriveTemp', '$MfeDeepRem'):
+                with self.subTest(root=root, leaf=leaf):
+                    folder = os.path.join(root, leaf)
+                    skip = checkup.system_skip(self.env, policy, [root, folder])
+                    for name in (leaf, leaf.swapcase(), leaf + '. '):
+                        for path in (os.path.join(root, name), os.path.join(root, name, 'nested', 'part.dat')):
+                            self.assertTrue(skip(path), path)
+                            self.assertTrue(policy.reason(path), path)
+                    for path in (os.path.join(root, 'work', leaf, 'part.dat'),
+                                 os.path.join(root, leaf + '-backup', 'part.dat')):
+                        self.assertFalse(skip(path), path)
+                        self.assertIsNone(policy.reason(path), path)
+
+    def test_personal_tools_prune_managed_and_excluded_directories_before_listing(self):
+        folders = ('PerfLogs', 'OneDriveTemp', '$MfeDeepRem', 'Excluded')
+        blocked = {paths.key(self.directory('D/' + leaf)) for leaf in folders}
+        for leaf in folders:
+            self.make('D/' + leaf + '/staging.dat', 1024)
+        normal = self.make('D/Photo/OneDriveTemp/normal.dat', 1024)
+        excluded = os.path.join(self.d, 'Excluded')
+        skip = checkup.system_skip(self.env, self.policy(excluded=[excluded]), [self.d])
+        scandir = os.scandir
+
+        def checked(folder):
+            self.assertNotIn(paths.key(paths.strip_extended(folder)), blocked)
+            return scandir(folder)
+
+        with patch('os.scandir', side_effect=checked):
+            scan = duplicates.find_duplicates([self.d], skip=skip, min_size=1)
+            report = Insights(self.env).collect([self.d], skip=skip, container_roots=[self.d])
+        self.assertEqual(scan['stats']['files'], 1)
+        self.assertEqual(scan['stats']['read_errors'], 0)
+        self.assertEqual([f.path for f in report.files], [normal])
+
+    def test_early_skip_preserves_project_markers_and_never_enters_a_skipped_root(self):
+        project = self.directory('D/Editor')
+        marker = self.directory('D/Editor/.git')
+        excluded = self.directory('D/OneDriveTemp')
+        self.make('D/Editor/wall.png', 256)
+        self.make('D/Editor/.git/wall.png', 256)
+        self.make('D/Images/wall.png', 256)
+        skip = checkup.system_skip(self.env, self.policy(), [self.d, excluded])
+        self.assertTrue(skip(marker))
+        scandir = os.scandir
+        visited = set()
+
+        def checked(folder):
+            visited.add(paths.key(paths.strip_extended(folder)))
+            return scandir(folder)
+
+        with patch('os.scandir', side_effect=checked):
+            scan = duplicates.find_duplicates([excluded, self.d], skip=skip, ref_skip=skip, min_size=1)
+        self.assertNotIn(paths.key(marker), visited)
+        self.assertNotIn(paths.key(excluded), visited)
+        self.assertIn(paths.key(project), visited)
+        self.assertEqual(scan['stats']['files'], 2)
+        copies = scan['groups'][0]['files']
+        self.assertTrue(any(f.get('place_root') == project for f in copies), copies)
+
+    def test_access_denied_at_other_locations_is_still_reported(self):
+        folder = self.directory('D/Photos')
+        scandir = os.scandir
+
+        def denied(path):
+            if paths.key(paths.strip_extended(path)) == paths.key(folder):
+                raise PermissionError('unavailable')
+            return scandir(path)
+
+        skip = checkup.system_skip(self.env, self.policy(), [self.d])
+        with patch('os.scandir', side_effect=denied):
+            scan = duplicates.find_duplicates([self.d], skip=skip, min_size=1)
+        self.assertEqual(scan['stats']['read_issue_counts'], {'directory:denied': 1})
+        self.assertEqual(scan['read_examples'][0]['path'], folder)
+
     def test_registry_transactions_never_reach_content_comparison(self):
         policy = self.policy()
         skip = checkup.system_skip(self.env, policy, [self.home])
