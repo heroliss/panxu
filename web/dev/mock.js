@@ -147,7 +147,7 @@
 
   const settings = { theme: 'system', update_mode: 'default', portable_update_mode: 'default', ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
     json_mode: true, thinking: 'low', anonymize_paths: true, send_file_content: false, max_requests: 8, min_dir_mb: 0, timeout: 120 },
-  checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, apps_services: true, other_accounts: false,
+  checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, split_managed_duplicates: true, fast_references: false, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
   duplicates: { min_size_mb: 1, preview_mode: 'images', remember_progress: false }, large_files: { min_size_mb: 100 }, excluded_paths: [], extra_personal_paths: ['D:\\资料'] };
@@ -345,7 +345,8 @@
         { path: 'E:\\工程\\动画短片\\代码工程\\lib\\fonts\\NotoSerifJP-600.woff', mtime: now - 40 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
           ref_key: 'demo-ref', refs: { found: [], count: 0, searched: 96, complete: false, issues: ['timeout'] } }] },
       { id: 4, content_id: 'sample-4', size: 8 * MB, wasted: 8 * MB, files: [
-        { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程' },
+        { path: 'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav', mtime: now - 50 * day, place: 'project', place_root: 'E:\\工程\\动画短片\\代码工程',
+          ref_key: 'demo-ref', refs: { found: [], count: 0, searched: 96, complete: false, issues: ['timeout'] } },
         { path: 'C:\\Users\\demo\\Downloads\\long_score.wav', mtime: now - 70 * day }] },
       { id: 5, content_id: 'sample-5', size: 16 * MB, wasted: 16 * MB, files: [
         { path: 'D:\\工作资料\\笔记\\library.sqlite', mtime: now - day,
@@ -359,7 +360,8 @@
     ], stats: { files: 18233, groups: 6, wasted: Math.round(1.4 * GB + 719 * MB), seconds: 18, roots: ['C:\\', 'D:\\', 'E:\\'], min_size: MB,
       managed_build_counts: { unity: 2, cargo: 3, external_cargo: 1, venv: 4, node: 13 },
       scan_id: String(++scanSerial), hash_limit: 16 * GB, deferred_files: 1238, truncated: true, continuation_id: 'demo',
-      candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB, candidate_errors: 1, read_errors: 3,
+      candidates: 1879, checked_files: 640, read_upper_bytes: 34 * GB,
+      deferred_managed_files: 734, deferred_managed_bytes: 28 * GB, split_managed: true, candidate_errors: 1, read_errors: 3,
       read_issue_counts: { 'directory:denied': 1, 'identity:mtime': 1, 'sample:missing': 1 },
       deferred_scopes: [{ roots: ['D:\\相册\\旅行', 'E:\\照片备份\\旅行'], files: 368 },
         { roots: ['D:\\资料\\课程'], files: 102 }, { roots: ['E:\\工程\\产品演示'], files: 34 }],
@@ -372,7 +374,7 @@
       bytes: dupCache.remember ? 420 + count * 53 : 0,
       resume: dupCache.remember && stats.deferred_files ? { id: 'demo-' + stats.scan_id,
         roots: stats.roots, min_size: stats.min_size, pending: stats.deferred_files,
-        cross_drives: stats.cross_drives !== false, saved: now } : null,
+        cross_drives: stats.cross_drives !== false, split_managed: stats.split_managed, saved: now } : null,
     });
   }
 
@@ -423,6 +425,9 @@
     result.stats.groups += pairs;
     result.stats.wasted += 2 * MB * pairs;
     result.stats.reference_locations += 2 * pairs;
+    result.stats.reference_finished_with_gaps = Math.min(8, 2 * pairs);
+    result.stats.reference_cut_short = 1 + 2 * pairs - result.stats.reference_finished_with_gaps;
+    result.stats.reference_shared = pairs * 5;
     if (pairs) result.stats.reference_protected = 1;
     const extraFiles = 2 * (photos + 2 + pairs);
     result.stats.files += extraFiles;
@@ -542,16 +547,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.12.0', latest_version: '2.12.1', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.12.1',
+    ? { state: 'available', current_version: '2.12.1', latest_version: '2.13.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.13.0',
       published_at: '2026-12-30',
-      packages: [{ kind: 'setup', name: 'PanXu-2.12.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.12.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['启动后自动检查更新，频繁打开时复用刚检查的结果', '点击左上角版本号可查看上次和下次检查时间', '自动重试尚未就绪的 Windows 桌面连接', '保留重启失败后的手动下载入口'], message: '发现新版本 v2.12.1' }
-    : { state: 'up_to_date', current_version: '2.12.1', latest_version: '2.12.1', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.13.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.13.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['整盘查重遇到大量程序或工程文件时，先核对涉及目录外文件的批次', '可以深入比对剩余候选，确认前先看预计读盘量', '按“含普通位置”筛选副本及工程引用，清楚区分跳过与未查完', '复用嵌套目录的引用检查结果，可选同时读取两份小文本'], message: '发现新版本 v2.13.0' }
+    : { state: 'up_to_date', current_version: '2.13.0', latest_version: '2.13.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.12.1' };
+      message: '当前已是最新版本 v2.13.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0, failRestart = location.hash.includes('setup-admin-retry');
@@ -643,6 +648,8 @@
       if (opts.duplicates !== false) {
         duplicateResult = exampleDuplicates();
         duplicateResult.stats.cross_drives = opts.cross_drive_duplicates !== false;
+        duplicateResult.stats.split_requested = duplicateResult.stats.split_managed = opts.split_managed_duplicates !== false;
+        duplicateResult.stats.fast_references = !!opts.fast_references;
         updateDupCache(duplicateResult.stats);
       }
       plan.coverage = { whole_drives: roots,
@@ -688,7 +695,8 @@
         out.startup = { count: pending.filter((i) => i.kind === 'startup' || i.kind === 'service').length };
       }
       if (duplicateResult) out.dups = { size: duplicateResult.stats.wasted, count: duplicateResult.groups.length,
-        pending: duplicateResult.stats.deferred_files, can_continue: !!duplicateResult.stats.continuation_id,
+        pending: duplicateResult.stats.deferred_files, internal: duplicateResult.stats.deferred_managed_files,
+        split_managed: duplicateResult.stats.split_managed, can_continue: !!duplicateResult.stats.continuation_id,
         incomplete: !!duplicateResult.stats.read_errors };
       if (insights) {
         const files = insights.findings.flatMap((f) => f.files);
@@ -955,9 +963,12 @@
       else if (duplicateResult) updateDupCache(duplicateResult.stats);
       return { ...dupCache };
     },
-    dup_recover: () => job(12, () => {
+    dup_recover: ({ fast_references }) => job(12, () => {
+      const split = !!dupCache.resume?.split_managed;
       duplicateResult = exampleDuplicates();
-      Object.assign(duplicateResult.stats, { reused_digests: 192, saved_reads: 3.5 * GB, recovered_scope: true });
+      Object.assign(duplicateResult.stats, { split_requested: split,
+        split_managed: split, fast_references: !!fast_references, reused_digests: 192, saved_reads: 3.5 * GB, recovered_scope: true });
+      updateDupCache(duplicateResult.stats);
       return duplicateResult;
     }, f => ({ phase: 'listing', files: Math.round(f * 7800) })),
     dup_preview_clear: () => ({}),
@@ -1010,7 +1021,8 @@
           const complete = !issues.length;
           const found = p.large_only && finished ? ['src\\style.css', 'levels\\large.json'] : ['src\\style.css'];
           reports[file.ref_key] = { root: file.place_root, searched, bytes: volume(searched), complete, finished,
-            large_only: !!p.large_only, extended_size: !!p.extended_size, copies: { [file.path]: { found, kinds: ['path', 'name'], count: found.length,
+            large_only: !!p.large_only, extended_size: !!p.extended_size, copies: { ...reports[file.ref_key]?.copies,
+              [file.path]: { found, kinds: ['path', 'name'], count: found.length,
               searched: p.large_only ? 312 + searched : searched, complete, issues,
               exclusions: issues.includes('excluded') ? ['dot_path'] : [] } } };
         }
@@ -1026,26 +1038,46 @@
           batch: 1, batches: { extended: 160, continuous: 12, once: 1 }[p.mode] };
       });
     },
-    dup_continue: () => job(12, () => {
-      duplicateResult.groups.push({ id: 6, content_id: '9782fa62c4e9bb4158130996edbe8466065a9afb', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
-        { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
-        { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
-      const stats = duplicateResult.stats;
-      stats.scan_id = String(++scanSerial);
-      Object.assign(stats, { checked_files: stats.candidates - 1, deferred_files: 0, truncated: false, deferred_scopes: [],
-        added_groups: 1, supplemental_groups: 1, groups: duplicateResult.groups.length, wasted: stats.wasted + 24 * MB });
-      delete stats.continuation_id;
-      updateDupCache(stats);
-      return duplicateResult;
-    }, (f) => ({ phase: 'full', completed_files: Math.round(1238 * f), total_files: 1238,
-      confirmed: Math.floor(f * 2), bytes_done: f * 11 * GB })),
-    dup_scan: ({ roots, min_size_mb }) => job(12, () => {
+    dup_continue: ({ outside_only }) => {
+      const { groups, stats } = duplicateResult;
+      const left = outside_only ? stats.deferred_managed_files : 0;
+      const total = stats.deferred_files - left;
+      const withPhoto = stats.deferred_files > stats.deferred_managed_files;
+      return job(12, () => {
+        if (withPhoto) groups.push({ id: 6, content_id: '9782fa62c4e9bb4158130996edbe8466065a9afb', continued: true, size: 24 * MB, wasted: 24 * MB, files: [
+          { path: 'D:\\相册\\旅行\\海边.png', mtime: now - 42 * day },
+          { path: 'E:\\照片备份\\旅行\\海边.png', mtime: now - 16 * day }] });
+        if (!left) groups.push({ id: 7, content_id: 'f382fa62c4e9bb4158130996edbe8466065a9abc', continued: true, size: 4 * MB, wasted: 4 * MB,
+          files: ['工具箱', '图片管理'].map(name => ({ path: `D:\\工具\\${name}\\render.dll`,
+            place: 'program', place_root: `D:\\工具\\${name}`, mtime: now - 18 * day })) });
+        stats.scan_id = String(++scanSerial);
+        const added = Number(withPhoto) + Number(!left);
+        Object.assign(stats, { checked_files: stats.candidates - stats.candidate_errors - left,
+          split_managed: !!left, deferred_managed_files: left, deferred_files: left, truncated: !!left,
+          deferred_managed_bytes: left ? 28 * GB : 0, read_upper_bytes: left ? 28 * GB : 0, deferred_scopes: [],
+          added_groups: added, supplemental_groups: (stats.supplemental_groups || 0) + added, groups: groups.length,
+          wasted: groups.reduce((sum, g) => sum + g.wasted, 0) });
+        if (left) stats.continuation_id = 'demo-' + stats.scan_id;
+        else delete stats.continuation_id;
+        updateDupCache(stats);
+        return duplicateResult;
+      }, (f) => ({ phase: 'full', completed_files: Math.round(total * f), total_files: total,
+        confirmed: Math.floor(f * 2), bytes_done: f * (left ? 4 : 11) * GB }));
+    },
+    dup_scan: ({ roots, min_size_mb, split_managed, fast_references }) => job(12, () => {
       if (plan?.coverage.duplicates) {
         delete plan.coverage.duplicates.continuation_id;
         plan.coverage.duplicates.superseded = true;
       }
       duplicateResult = exampleDuplicates();
-      Object.assign(duplicateResult.stats, { roots, min_size: Math.floor(min_size_mb * MB) });
+      Object.assign(duplicateResult.stats, { roots, min_size: Math.floor(min_size_mb * MB), split_managed: split_managed !== false,
+        split_requested: split_managed !== false, fast_references: !!fast_references });
+      if (!roots.some(root => /^[a-z]:\\?$/i.test(root))) {
+        const s = duplicateResult.stats;
+        Object.assign(s, { checked_files: s.candidates - s.candidate_errors, split_managed: false, deferred_scopes: [],
+          deferred_files: 0, deferred_managed_files: 0, deferred_managed_bytes: 0, read_upper_bytes: 0, truncated: false });
+        delete s.continuation_id;
+      }
       updateDupCache(duplicateResult.stats);
       return duplicateResult;
     }, (f) => f > 0.7
@@ -1058,7 +1090,28 @@
       'E:\\工程\\动画短片\\代码工程\\public\\long_score.wav': { verdict: 'keep', verdict_label: '建议保留', reason: '放在 public 里，页面可能直接加载' },
       'C:\\Users\\demo\\Downloads\\long_score.wav': { verdict: 'delete', verdict_label: '更推荐删除', reason: '下载文件夹里的零散副本' },
     }, usage: { requests: 1 }, errors: [] }),
-    dup_delete: ({ paths_to_delete }) => job(3, { done: paths_to_delete, freed: sampleTotal(paths_to_delete), failed: 0, failures: [], mode: 'recycle' }),
+    dup_delete: ({ paths_to_delete }) => job(3, () => {
+      const gone = new Set(paths_to_delete), freed = sampleTotal(paths_to_delete);
+      const { stats } = duplicateResult;
+      duplicateResult.groups = duplicateResult.groups.map(g => ({ ...g, files: g.files.filter(f => !gone.has(f.path)) }))
+        .filter(g => g.files.length > 1);
+      const locations = new Map();
+      for (const group of duplicateResult.groups) {
+        group.wasted = group.size * (group.files.length - 1);
+        for (const f of group.files) if (f.place_root && f.refs) {
+          if (!locations.has(f.place_root)) locations.set(f.place_root, new Set());
+          for (const issue of f.refs.issues || []) locations.get(f.place_root).add(issue);
+        }
+      }
+      const issues = [...locations.values()].filter(v => v.size);
+      const stopped = issues.filter(v => v.has('budget') || v.has('timeout')).length;
+      const coverage = { reference_locations: locations.size, reference_completed: locations.size - issues.length,
+        reference_finished_with_gaps: issues.length - stopped, reference_cut_short: stopped,
+        reference_protected: issues.filter(v => v.size === 1 && v.has('excluded')).length, references_complete: !issues.length };
+      Object.assign(stats, coverage, { groups: duplicateResult.groups.length,
+        wasted: duplicateResult.groups.reduce((sum, g) => sum + g.wasted, 0) });
+      return { done: paths_to_delete, freed, failed: 0, failures: [], mode: 'recycle', dup_coverage: coverage };
+    }),
     startup_list: () => startup.map((item) => ({ ...item, ai: startupAI[item.id] || null })),
     startup_set: ({ item_id, enabled }) => { const it = startup.find((x) => x.id === item_id); it.enabled = enabled; return it; },
     services_list: () => services.map((x) => ({ ...x, ai: plan && plan.ai.scopes.includes('services') && x.name === 'AdobeARMservice'

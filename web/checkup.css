@@ -201,6 +201,12 @@
 .cv-head b { font-size: 13px; }
 .cv-note { overflow-wrap: anywhere; }
 .cv-actions { justify-content: end; gap: 2px; }
+.coverage-card.cv-expanded { grid-template-columns: minmax(0,1fr) auto; row-gap: 6px; }
+.cv-parts { display: grid; grid-column: 1/-1; grid-row: 2; gap: 5px; margin: 0; flex-basis: 100%;
+  line-height: 1.6; font-variant-numeric: tabular-nums; }
+.cv-parts > div { display: grid; grid-template-columns: 4.5em minmax(0,1fr); column-gap: 12px; }
+.cv-parts dt { color: var(--ink); font-weight: 500; }
+.cv-parts dd { margin: 0; }
 .coverage-notes { padding: 12px 18px; border-top: 1px solid var(--rule-2); }
 .review-head { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; margin: 0 0 8px; }
 .review-head .search-box { margin-left: auto; }

@@ -8,6 +8,8 @@ assert.strictEqual(PX.guide.find('Ｃ 盘满了')[0].page, 'space');
 assert.strictEqual(PX.guide.find('误删')[0].page, 'history');
 assert.strictEqual(PX.guide.find('相同照片')[0].page, 'dups');
 assert.strictEqual(PX.guide.find('继续查重')[0].page, 'dups');
+assert.match(PX.guide.find('分步比对')[0].tip, /同大小.*深入比对/);
+assert.match(PX.guide.find('加快工程引用检查')[0].tip, /同时读两份.*上限/);
 assert.match(PX.guide.find('暂停比对')[0].tip, /继续比对.*续查新增/);
 assert.match(PX.guide.find('工程引用')[0].tip, /完整路径.*备份/);
 assert.match(PX.guide.find('引用补查')[0].tip, /本机.*动态加载/);
@@ -508,6 +510,54 @@ assert.strictEqual(PX.duplicateAdditions({ added_groups: 0 }), '续查新增 0 �
 assert.doesNotMatch(PX.duplicateLimits(partialDups), /读取上限/);
 assert.match(PX.duplicateLimits(partialDups), /已暂停/);
 const dupsRow = (stats, active = false) => PX.checkupCoverage({ coverage: { duplicates: stats } }, active).find((r) => r.page === 'dups');
+{
+  const step = { candidates: 1000, checked_files: 30, deferred_files: 970, deferred_managed_files: 970,
+    split_managed: true, continuation_id: 'queue', truncated: true, hash_limit: 1600,
+    read_upper_bytes: 4000, deferred_managed_bytes: 4000 };
+  assert.equal(PX.duplicateQueue(step).optional, true);
+  const stale = { ...step, continuation_id: undefined };
+  assert.equal(dupsRow(stale).status, '部分完成');
+  assert.match(PX.duplicateQueueDetail(stale), /尚未比对/);
+  assert.doesNotMatch(PX.duplicateQueueDetail({ ...step, superseded: true }), /按需/);
+  assert.match(PX.duplicateOutcome({ stats: step, groups: [] }), /尚未确认.*深入比对/);
+  assert.match(PX.duplicateOutcome({ stats: stale, groups: [{}] }), /已确认 1 组.*970 个候选/);
+  assert.match(PX.duplicateOutcome({ stats: { ...step, paused: true, added_groups: 2 } }, true), /已暂停.*2 组/);
+  assert.match(PX.duplicateOutcome({ stats: { read_errors: 1 }, groups: [] }), /跳过/);
+  assert.doesNotMatch(PX.navMark('dups', { pending: 970, internal: 970, split_managed: true, can_continue: true })[1], /没有发现/);
+  const counts = { reference_locations: 30, reference_completed: 3, reference_finished_with_gaps: 10, reference_cut_short: 17 };
+  assert.equal(PX.referencePass(counts), '限定范围查完 3 个 · 遍历结束但有跳过项 10 个 · 到达上限或暂停 17 个');
+  assert.equal(PX.referencePass({ ...counts, reference_locations: 31 }), '');
+  assert.equal(PX.referencePass({ ...counts, reference_finished_with_gaps: -1, reference_cut_short: 28 }), '');
+  assert.equal(PX.referencePass({ ...counts, reference_finished_with_gaps: 0, reference_cut_short: 27 }).includes('跳过项'), false);
+  assert.equal(PX.referencePass({}), '');
+  assert.equal(dupsRow(step).status, '可深入比对');
+  assert.deepEqual(dupsRow(step).details.map(pair => pair[0]), ['内容比对', '分步保留']);
+  assert.equal(dupsRow(step, true).details.length, 0);
+  const detailed = dupsRow({ ...step, ...counts, references_complete: false, read_errors: 2,
+    managed_build_counts: { cargo: 2 } }).details;
+  assert.deepEqual(detailed.map(pair => pair[0]), ['内容比对', '分步保留', '读取限制', '工程引用', '另行保护']);
+  assert.match(detailed[3][1], /^共 30 个位置.*到达上限或暂停 17/);
+  assert.match(detailed[4][1], /2 个 Rust/);
+  assert.equal(PX.duplicateLimits(step), '');
+  assert.match(dupsRow(step).note, /已核对 30 个.*970 个候选仅在程序或工程内/);
+  assert.doesNotMatch(dupsRow(step).note, /达到|超时|读取上限|全部核对/);
+  assert.match(PX.duplicateQueueTitle(step), /已比对/);
+  assert.equal(PX.comparisonRatio(step).text, '3%');
+  assert.match(PX.duplicateQueueTitle({ ...step, checked_files: 0 }), /都在程序或工程内/);
+  assert.equal(dupsRow({ ...step, file_limit_reached: true, file_limit: 400000 }).status, '部分完成');
+  assert.equal(dupsRow({ ...step, read_errors: 1 }).status, '部分完成');
+  assert.equal(dupsRow({ ...step, split_managed: false }).status, '部分完成');
+  assert.equal(PX.duplicateQueue({ ...step, deferred_managed_files: 999 }), null);
+  const both = { ...step, deferred_managed_files: 920, deferred_managed_bytes: 3750 };
+  assert.equal(PX.duplicateQueue(both).outsideBytes, 250);
+  assert.equal(PX.duplicateQueue(both).outside, 50);
+  assert.equal(dupsRow(both).status, '部分完成');
+  assert.match(PX.duplicateQueueTitle(both), /50 个候选待比对/);
+  assert.match(dupsRow(both).note, /待比对 50 个.*920 个候选/);
+  assert.equal(PX.duplicateQueue({ ...both, deferred_managed_bytes: 4500 }).outsideBytes, null);
+  assert.match(PX.navMark('dups', { count: 1, pending: 970, internal: 970, split_managed: true, can_continue: true })[1],
+    /970 个程序或工程内的候选可按需比对/);
+}
 assert.strictEqual(dupsRow(partialDups, true).status, '正在比对');
 assert.doesNotMatch(dupsRow(partialDups, true).note, /已暂停/);
 assert.strictEqual(dupsRow(partialDups).note.match(/6,440/g).length, 1);
@@ -534,6 +584,19 @@ assert.strictEqual(PX.scoreTick({ score: 100, personal: true, dup_files: across.
 const buckets = PX.duplicateBuckets([across, { files: [manual, built] }, { files: [built, built] }], new Set(['D:\\copy.zip']));
 assert.deepStrictEqual([buckets.all.length, buckets.loose.length, buckets.caution.length, buckets.build.length], [3, 1, 1, 1]);
 assert.deepStrictEqual(buckets.cross, buckets.continued);
+{
+  const ref = key => ({ place: 'project', place_root: key, ref_key: key, refs: { complete: false, issues: ['timeout'] } });
+  const managed = { files: [ref('big'), ref('big')] }, mixed = { files: [ref('small'), { path: 'download.zip', manual_reason: '备份' }] };
+  const groups = [managed, mixed, across];
+  const grouped = PX.duplicateBuckets(groups, new Set());
+  assert.deepEqual(grouped.ordinary, [mixed, across]);
+  assert.equal(grouped.caution.includes(mixed), true);
+  const rows = PX.reviewLocations(groups);
+  assert.equal(rows[0].key, 'small');
+  assert.equal(rows[0].ordinary, true);
+  assert.equal(PX.filterReferenceRows(rows.filter(r => r.ordinary), PX.referenceReview(rows).ready, '').actionable.length, 1);
+  assert.equal(grouped.selected.length, 0);
+}
 assert.deepStrictEqual(buckets.selected, [across]);
 assert.deepStrictEqual(PX.duplicatePageCopies(across.files, '', new Set(['D:\\copy.zip']), true)[0], across.files[1]);
 assert.deepStrictEqual(PX.duplicatePageCopies(across.files, 'x.zip', new Set(['D:\\copy.zip']), true)[0], across.files[0]);

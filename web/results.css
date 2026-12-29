@@ -95,6 +95,37 @@
 .dup-summary.measured .dup-cautions { margin: 0; padding: 0 18px 10px; }
 .dup-summary.measured .grow { flex-basis: 295px; min-width: 0; }
 .dup-summary.measured h2 { font-size: 18px; }
+.dup-scopes { display: flex; align-items: center; gap: 6px 20px; flex-wrap: wrap; margin-bottom: 12px; }
+.dup-scopes .dup-return { flex: 1 1 100%; margin: 0; }
+.dup-scopes .dup-scope-box { flex: 1 1 360px; min-width: 0; margin: 0; }
+.dup-scopes .deferred-scopes { flex: 0 1 auto; min-width: 0; }
+.page[data-page=dups] .dup-scopes .deferred-scopes { margin: 0; }
+.dup-review-tools { display: flex; flex-wrap: wrap; column-gap: 14px; align-items: center; margin-bottom: 8px; }
+.dup-review-tools .dup-direction { flex: 1 1 360px; }
+.page[data-page=dups] .dup-review-tools .dup-batch { min-width: 0; margin: 0; }
+.dup-scopes > details[open], .dup-review-tools .dup-batch[open] { flex-basis: 100%; }
+.dup-scopes > .deferred-scopes[open] summary { margin-bottom: 8px; }
+@media (max-height: 835px) {
+  .page[data-page=dups] .dup-title { margin-bottom: 10px; }
+  .dup-scopes { margin-bottom: 8px; }
+  .dup-scopes .dup-scope-box:not([open]) { padding-block: 7px; }
+  .page[data-page=dups] .dup-summary.measured .dup-summary-head { padding-block: 10px; }
+  .dup-summary.measured .dup-next { margin-bottom: 8px; padding-block: 6px; }
+  .page[data-page=dups] .dup-media-tools { margin-top: 9px; }
+  .dup-review-tools { margin-bottom: 4px; }
+  .page[data-page=dups] .dup-list-tools { margin-bottom: 7px; }
+}
+.dup-scan-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr)); column-gap: 22px; }
+.dup-split { display: flex; align-items: flex-start; gap: 10px; padding: 12px 0; cursor: pointer; }
+.dup-split input { flex: none; margin: 3px 0 0; accent-color: var(--cobalt); }
+.dup-split .small { display: block; margin-top: 3px; line-height: 1.55; }
+.dup-priority-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: none;
+  color: var(--cobalt); background: var(--cobalt-tint); border-radius: var(--r-m); }
+.dup-priority-icon svg { width: 21px; height: 21px; }
+.dup-next { display: flex; align-items: flex-start; gap: 8px; margin: 0 16px 12px; padding: 9px 12px;
+  color: var(--ink-2); background: var(--cobalt-tint); border-radius: var(--r-m); }
+.dup-next svg { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--cobalt); }
+.dup-next b { color: var(--ink); font-weight: 600; }
 .dup-measures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px,100%),1fr));
   border-top: 1px solid var(--rule-2); gap: 1px; background: var(--rule-2); }
 .measure { padding: 12px 17px; display: flex; align-items: center; text-align: left; color: var(--ink);

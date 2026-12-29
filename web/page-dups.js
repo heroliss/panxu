@@ -4,7 +4,7 @@
   const { h, fmt } = PX;
 
   const dup = { roots: null, defaults: null, min: 1, status: 'idle', progress: {}, result: null, selected: PX.sel.paths, keep: 'oldest',
-    jobId: null, page: 0, filter: 'all', media: '', fullPaths: false, expanded: new Map(), sort: { key: 'priority', dir: 'asc' } };
+    jobId: null, split: null, fast: null, page: 0, filter: 'all', media: '', fullPaths: false, expanded: new Map(), sort: { key: 'priority', dir: 'asc' } };
   let dupRoot = null;
   PX.dupsResult = () => dup.result;
   const dupSearch = PX.makeSearch('搜索文件名或路径', () => { dup.page = 0; dup.expanded.clear(); drawDups(true); });
@@ -75,6 +75,9 @@
   }
 
   const PAGE_SIZE = 40;
+  const splitPreference = () => dup.split ?? (PX.state.init.settings.checkup?.split_managed_duplicates !== false);
+  const fastPreference = () => dup.fast ?? (PX.state.init.settings.checkup?.fast_references === true);
+  const fastNote = '本次加速核对工程引用，同一目录最多同时读 2 份小文本。';
   function resetView() {
     dup.filter = 'all';
     dup.media = '';
@@ -133,10 +136,38 @@
     if (resume && !dup.result?.stats.continuation_id && !warning && (!resume.references || !dup.result)) {
       const pending = [resume.pending && fmt.count(resume.pending) + ' 个候选',
         resume.references && fmt.count(resume.references) + ' 个工程位置'].filter(Boolean).join('、');
-      scope.before(h('section.dup-return', PX.icon('scan'), h('div.grow', h('b', '上次查重还有 ' + pending + ' 待核对'),
+      scope.before(h('section.dup-return', PX.icon('scan'), h('div.grow', h('b', resume.split_managed ? '上次分步查重 · ' + pending + ' 可继续' : '上次查重还有 ' + pending + ' 待核对'),
         h('div.small.muted', `${fmt.date(resume.saved)} · ${resume.roots.length} 个位置 · 确认范围后复用仍有效的摘要`)),
       h('button.btn.primary', { type: 'button', onclick: () => scanDups(false, resume) }, '核对范围并继续')));
     }
+  }
+
+  async function confirmContinuation(stats) {
+    const queue = PX.duplicateQueue(stats);
+    const choose = queue && queue.outside > 0;
+    let outside = !!choose && (queue.staged || stats.split_requested !== false);
+    const estimate = (count, bytes) => `${fmt.count(count)} 个候选${bytes ? ' · 最多约读 ' + fmt.bytes(bytes) : ''}`;
+    const options = choose ? h('fieldset.ref-options', h('legend', '这次比对哪些候选'),
+      h('div.ref-modes', [
+        [true, '先查有文件在目录外的批次', estimate(queue.outside, queue.outsideBytes)],
+        [false, '全部剩余候选', estimate(stats.deferred_files, stats.read_upper_bytes)],
+      ].map(([value, label, detail]) => h('label',
+        h('input', { type: 'radio', name: 'dup-continue', checked: value === outside, onchange: () => { outside = value; } }),
+        h('span', h('b', label), h('span.small.muted', detail))))),
+      h('p.small.muted', `这里的目录指程序和工程目录。选第一项时，下载目录和工程中同大小的文件会一起核对。其余 ${fmt.count(queue.inside)} 个候选留到稍后比对。`))
+      : h('p', estimate(stats.deferred_files, stats.read_upper_bytes) + '。');
+    const allow = await PX.confirm({
+      title: queue && !choose ? '深入比对程序和工程内的文件' : '继续比对剩余文件',
+      ok: '开始比对', wide: !!choose, body: h('div.ref-consent',
+        options,
+        queue && !choose ? h('p', '剩余候选都在识别出的程序或工程里。即使内容相同，不同程序和工程也可能各自需要一份。') : null,
+        h('p', '只读上次留下的候选，不再按首轮的读盘上限停止。文件多时可能持续较久，可随时暂停。'),
+        h('p.small.muted', '保留已确认的分组和勾选。重启、更改排除项或重新查找会结束当前清单。'
+          + (dup.cache?.remember ? '重启后可核对上次范围并复用有效摘要。' : '如需重启后继续，可在“查找范围”中开启“记住查重进度”。')),
+        PX.dupReferences.count() ? PX.notice('继续比对内容会更新分组，当前的引用补查记录将清除。', 'warn') : null,
+        stats.fast_references ? h('p.small.muted', fastNote) : null,
+        h('p.small.muted', '只在本机读取，不自动勾选、不删除文件、不调用 AI。工程引用另行限量核对。')) });
+    return allow ? { continuation_id: stats.continuation_id, outside_only: outside } : null;
   }
 
   async function scanDups(resume = false, saved = null) {
@@ -144,30 +175,27 @@
     const previous = dup.result;
     // An event object from an ordinary scan button is never a continuation request.
     const continuing = resume === true;
+    let continuation;
     if (saved) {
       const allow = await PX.confirm({ title: '继续上次未完成的查重', ok: '重新核对并继续', body: h('div',
         h('p', `将重新列出以下位置的文件，最小 ${fmt.bytes(saved.min_size)}，${saved.cross_drives ? '包含跨盘比对' : '只在同一磁盘内比对'}。`),
         PX.reviewList(saved.roots, path => h('div.row.mono-path', PX.displayPath(path))),
         h('p', '会应用当前排除和保护规则，重新检查工程引用。文件变动后数量可能不同，整盘仍有首轮读盘上限。'),
+        fastPreference() ? h('p.small.muted', fastNote) : null,
+        saved.split_managed ? h('p.small.muted', '沿用上次的分步比对方式。程序和工程内的大批候选仍可按需检查。') : null,
         saved.references ? PX.notice(`重新列出文件后，会标出仍匹配的 ${fmt.count(saved.references)} 个未完工程中的可查位置。需再次确认补查，不会自动读取较大文本。`, 'info') : null,
         h('p.small.muted', '不会恢复旧勾选或自动删除文件。只在本机执行。')) });
       if (!allow || dup.cache?.resume?.id !== saved.id || dup.result !== previous || PX.workBlocked()) return;
     } else if (continuing) {
       const stats = previous?.stats;
       if (!stats?.continuation_id || !stats.deferred_files) return;
-      const allow = await PX.confirm({ title: '继续比对剩余文件', ok: '开始比对', body: h('div',
-        h('p', `只检查上次留下的 ${fmt.count(stats.deferred_files)} 个候选文件。已确认的分组和手动勾选会保留。`),
-        h('p', `不再按首轮的读盘上限停止。${stats.read_upper_bytes ? '比对内容最多约需读取 ' + fmt.bytes(stats.read_upper_bytes) + '。' : ''}文件多时可能持续较久，建议在磁盘空闲时开始。`),
-        h('p.small.muted', '可随时暂停。本次运行中保留已完成的批次。重启、更改排除项或重新查找会结束当前清单。'
-          + (dup.cache?.remember ? '重启后可确认已保存的本机范围并复用有效摘要。' : '如需重启后继续，可在“查找范围”中开启“记住查重进度”。')),
-        PX.dupReferences.count() ? PX.notice('继续比对内容会更新分组，当前的引用补查记录将清除。', 'warn') : null,
-        h('p.small.muted', '只在本机读取，不自动勾选、不删除文件、不调用 AI。工程引用另行限量核对。')) });
-      if (!allow) return;
+      continuation = await confirmContinuation(stats);
+      if (!continuation) return;
       if (dup.result !== previous || PX.workBlocked()) { PX.toast('结果已变化，请重新核对待比对清单。'); return; }
     } else if (previous?.stats.continuation_id || PX.dupReferences.count()) {
       const allow = await PX.confirm({ title: '重新查找重复文件', ok: '重新查找',
         body: h('div', '新结果会替换当前清单，同时清除工程引用补查记录。',
-          previous?.stats.continuation_id ? '如需接着核对剩余候选，请取消并选择「继续比对」。' : '') });
+          previous?.stats.continuation_id ? '如需接着核对剩余候选，请取消并在原清单上继续。' : '') });
       if (!allow || dup.result !== previous || PX.workBlocked()) return;
     }
     dup.receipt = null;
@@ -179,8 +207,8 @@
     dup.progress = PX.duplicateProgress({}, 0, continuing);
     drawDups();
     try {
-      const request = saved ? { ticket: saved.id } : continuing ? { continuation_id: previous.stats.continuation_id }
-        : { roots: dup.roots, min_size_mb: dup.min };
+      const request = saved ? { ticket: saved.id, fast_references: fastPreference() } : continuing ? continuation
+        : { roots: dup.roots, min_size_mb: dup.min, split_managed: splitPreference(), fast_references: fastPreference() };
       dup.result = await PX.api.run(saved ? 'dup_recover' : continuing ? 'dup_continue' : 'dup_scan', request, (p) => {
         const before = dup.progress;
         dup.progress = PX.duplicateProgress(p, before.fraction, continuing);
@@ -193,6 +221,7 @@
       if (saved) {
         dup.roots = PX.topRoots(dup.result.stats.roots);
         dup.min = Number((dup.result.stats.min_size / 1048576).toFixed(1));
+        dup.split = !!saved.split_managed;
       }
       const cleared = PX.reconcileCopies(previous, dup.result, dup.selected);
       PX.dupReferences.clear();
@@ -254,7 +283,7 @@
     if (!choices.length) return;
     const details = c.appendChild(h('details.fold-chart.deferred-scopes',
       h('summary', PX.icon('chev'), h('b', '哪些位置值得继续比对'), h('span.small.muted', `${choices.length} 个建议范围`)),
-      h('p.small.muted', '以下只统计因读取上限暂缓的部分同大小文件。内容是否相同还未确认。填入范围后可继续调整，重新查找才会读取文件。文件夹查找可能耗时较长。')));
+      h('p.small.muted', '以下只统计部分尚未比对的同大小文件。内容是否相同还未确认。填入范围后可继续调整，重新查找才会读取文件。文件夹查找可能耗时较长。')));
     details.open = !!dup.hintsOpen;
     details.ontoggle = () => { if (details.isConnected) dup.hintsOpen = details.open; };
     for (const hint of choices) {
@@ -320,20 +349,25 @@
     const resume = n && stats.continuation_id;
     const refMissing = stats.references_complete === false;
     const panel = c.appendChild(h('section.dup-summary.measured', { 'aria-label': '内容比对进度' }));
-    const title = n ? `${stats.paused ? '已暂停，还有' : '还有'} ${fmt.count(n)} 个候选文件待比对`
+    const queue = PX.duplicateQueue(stats);
+    const title = queue?.staged ? PX.duplicateQueueTitle(stats)
+      : n ? `${stats.paused ? '已暂停，还有' : '还有'} ${fmt.count(n)} 个候选文件待比对`
       : stats.file_limit_reached ? '已核对本次列出的候选文件' : stats.candidate_errors ? '比对已结束，部分候选已跳过'
         : stats.candidates ? '同大小候选已全部核对' : '未找到同大小候选';
-    const detail = n ? (stats.paused ? '保留了已完成的批次' : stats.timed_out ? '首轮已到时间上限'
+    const detail = n && !queue?.optional ? (stats.paused ? '保留了已完成的批次' : stats.timed_out ? '首轮已到时间上限'
       : stats.hash_limit ? `首轮最多读取 ${fmt.bytes(stats.hash_limit)}` : '同大小不代表内容相同') : '';
-    const label = resume ? (changed ? '按上次清单继续比对' : '继续比对') : '';
+    const label = resume ? (changed ? '按上次清单继续比对' : queue?.optional ? '深入比对' : '继续比对') : '';
     const reuse = stats.saved_reads ? `复用 ${fmt.count(stats.reused_digests)} 条摘要，少读 ${fmt.bytes(stats.saved_reads)}` : '';
     const subtitle = [Number.isInteger(stats.checked_files)
       ? `已核对 ${fmt.count(stats.checked_files)} / ${fmt.count(stats.candidates)} 个候选` : '',
     stats.candidate_errors ? `跳过 ${fmt.count(stats.candidate_errors)} 个候选` : '', detail, reuse, PX.duplicateAdditions(stats)].filter(Boolean).join(' · ');
-    panel.appendChild(h('div.dup-summary-head', PX.comparisonDial(stats),
+    panel.appendChild(h('div.dup-summary-head', queue?.optional ? h('span.dup-priority-icon', PX.icon('copy')) : PX.comparisonDial(stats),
       h('div.grow', h('h2', title), h('div.small.muted', subtitle || '仅确认完整内容一致的副本')),
       resume ? h('button.btn.primary', { type: 'button', onclick: () => scanDups(true) }, PX.icon('scan'), label)
         : n || stats.file_limit_reached ? h('button.btn.small', { type: 'button', onclick: () => onlyFolder(false) }, '改为单个文件夹') : null));
+    if (queue) panel.appendChild(h('div.dup-next.small', PX.icon('info'),
+      h('span', h('b', PX.duplicateQueueDetail(stats) + '。'),
+        queue.staged && (queue.outside || stats.checked_files) ? '优先核对的批次中，至少一份在这些目录外。' : '同样的组件可能各有用途。')));
     const recovered = PX.dupReferences.restoredCount(stats);
     const notes = [recovered ? `找到 ${fmt.count(recovered)} 个上次未完的工程位置，可在「工程引用」中核对` : '',
       stats.reference_reused ? `复用 ${fmt.count(stats.reference_reused)} 个已核对文本，少读 ${fmt.bytes(stats.reference_saved_bytes)}` : '',
@@ -375,6 +409,7 @@
 
   const KIND_LABELS = {
     all: ['全部', '先核对文件用途和各自路径。跨盘副本可能是备份，批量选择会跳过这些组。'],
+    ordinary: ['含普通位置', '至少一份在已识别的程序、工程及其周边目录之外。还可能包含跨盘备份和需保留的素材。'],
     loose: ['普通文件', '没有识别到程序或工程标记。请先核对文件来源、用途和各自路径。'],
     mixed: ['混合位置', '普通文件与程序或工程里的文件相同。建议另留一份独立副本。'],
     build: ['构建输出', '建议通过对应工程的构建工具清理。请先确认工程可重新构建，避免手动移走中间文件。'],
@@ -428,7 +463,9 @@
         : '手动预览已开启，点图标仅查看这一组。')));
     const buckets = PX.duplicateBuckets(matches, dup.selected);
     const row = c.appendChild(h('div.dup-filter-row', h('div.plan-filters', { role: 'group', 'aria-label': '按位置或比对状态筛选分组' },
-      Object.entries(KIND_LABELS).filter(([key]) => buckets[key].length || key === dup.filter || key === 'all' || key === 'selected')
+      Object.entries(KIND_LABELS).filter(([key]) => key === dup.filter || key === 'all' || key === 'selected'
+        || buckets[key].length && (key !== 'ordinary' || buckets.ordinary.length < matches.length
+          && buckets.ordinary.length > Math.max(buckets.loose.length, buckets.mixed.length)))
         .map(([key, [label]]) => h('button', { type: 'button', id: 'dups-filter-' + key, 'aria-pressed': String(dup.filter === key),
           hidden: key === 'selected' && key !== dup.filter && !buckets.selected.length,
           onclick: () => showDups(key, true) }, label, h('span', fmt.count(buckets[key].length) + ' 组'))))));
@@ -438,7 +475,8 @@
     } else if (q && !matches.length) {
       advice = '没有匹配项，试试更短的文件名或文件夹名。';
     } else if (dup.filter === 'all' && !buckets.loose.length) {
-      advice = '没有单独的普通文件组。请核对位置和用途，建议保留程序或工程正在使用的副本。';
+      advice = buckets.ordinary.length ? `有 ${fmt.count(buckets.ordinary.length)} 组含普通位置，请先辨别备份和工程素材。`
+        : '这些副本都与程序或工程有关。请核对用途，建议保留各自需要的副本。';
     } else if (dup.filter === 'all' && buckets.loose.length < matches.length) {
       const space = buckets.loose.reduce((sum, g) => sum + g.wasted, 0);
       const cross = buckets.loose.filter(PX.acrossDrives).length;
@@ -449,7 +487,7 @@
     if (dup.media === 'image' && dup.filter === 'all' && dup.result?.stats.min_size >= 1048576) {
       advice += ' 想找小图，可单选照片文件夹，选择 100 KB 后再查。';
     }
-    row.after(h('div.small.muted.dup-direction', PX.icon('bulb'), advice));
+    row.after(h('div.dup-review-tools', h('div.small.muted.dup-direction', PX.icon('bulb'), advice)));
     return { filteredGroups: buckets[dup.filter], matches };
   }
 
@@ -547,11 +585,23 @@
       h('span.text-link', '范围与缓存')));
     scope.open = (!dup.result && !busy) || !!dup.scopeOpen;
     scope.ontoggle = () => { if (dup.result && scope.isConnected) dup.scopeOpen = scope.open; };
-    c.appendChild(scope);
+    const scopes = dup.result ? c.appendChild(h('div.dup-scopes')) : c;
+    scopes.appendChild(scope);
     scope.appendChild(h('div.small.muted.dup-scope', isDefault
       ? '沿用首页范围，包括所选磁盘和常用位置。' : '这是自选范围。可以恢复到首页所选磁盘和常用位置。',
     '跳过系统、程序、应用数据和缓存。', wholeDisk ? ' 整盘查重设有读取上限。' : ''));
     scope.appendChild(folders);
+    const toggle = (key, checked, name, detail) => h('label.dup-split',
+      h('input', { type: 'checkbox', checked, id: 'dup-option-' + key, onchange: e => {
+        dup[key] = e.target.checked;
+        if (dup.result) {
+          drawDups(true);
+          document.getElementById('dup-option-' + key)?.focus({ preventScroll: true });
+        }
+      } }), h('span', h('b', name), h('span.small.muted', detail)));
+    scope.appendChild(h('div.dup-scan-options', wholeDisk ? toggle('split', splitPreference(), '大批候选分步比对',
+      '程序和工程内的候选很多时，优先核对这些目录外的文件，以及与它们同大小的文件。') : null,
+      toggle('fast', fastPreference(), '加快工程引用检查', '同一目录最多同时读 2 份小文本。磁盘繁忙时建议关闭。')));
     scope.appendChild(h('div.filters',
       h('button.btn', { type: 'button', disabled: busy, onclick: addFolder }, PX.icon('plus'), '添加文件夹'),
       !isDefault && (dup.defaults || []).length ? h('button.btn.quiet', { type: 'button', disabled: busy,
@@ -561,7 +611,9 @@
       h('button.btn.primary', { type: 'button', disabled: busy || !(dup.roots || []).length, onclick: scanDups }, dup.result ? '按此范围重新查找' : '开始查找')));
     progressOptions(c, scope);
     const changed = dup.result?.stats.roots && (!sameRoots(dup.roots || [], PX.topRoots(dup.result.stats.roots))
-      || (dup.result.stats.min_size && dup.result.stats.min_size !== Math.floor(dup.min * 1024 * 1024)));
+      || (dup.result.stats.min_size && dup.result.stats.min_size !== Math.floor(dup.min * 1024 * 1024))
+      || (wholeDisk && typeof dup.result.stats.split_requested === 'boolean' && dup.result.stats.split_requested !== splitPreference())
+      || (typeof dup.result.stats.fast_references === 'boolean' && dup.result.stats.fast_references !== fastPreference()));
     if (changed) {
       c.appendChild(PX.notice('查找条件已调整。下方仍是上次的结果，重新查找后才会更新。', 'warn',
         h('button.btn.small', { type: 'button', disabled: !(dup.roots || []).length, onclick: scanDups }, '重新查找')));
@@ -578,10 +630,12 @@
     const { groups, stats } = dup.result;
     const q = dupSearch.query.trim().toLowerCase();
     comparisonSummary(c, stats, changed);
-    if (stats.deferred_scopes?.length) deferredScopes(c, stats);
+    if (stats.deferred_scopes?.length && !PX.duplicateQueue(stats)?.optional) deferredScopes(scopes, stats);
     if (!groups.length) {
+      const optional = PX.duplicateQueue(stats)?.optional;
       c.appendChild(PX.empty(stats.deferred_files ? '目前没有已确认的重复文件' : '暂未找到重复文件',
-        '已完成比对的文件中没有发现内容相同的副本。'));
+        optional ? (stats.continuation_id ? '可以在上方深入比对。若只想核对照片或下载，直接选择对应文件夹即可。' : '如需再查，请重新选择范围。')
+          : stats.deferred_files ? (stats.continuation_id ? '还有候选未比对，可以在上方继续。' : '原清单已失效，请重新查找。') : '已完成比对的文件中没有发现内容相同的副本。'));
       return;
     }
 
@@ -727,7 +781,7 @@
       const tools = h('details.dup-batch.fold-chart', h('summary', PX.icon('chev'),
         h('b', '本页辅助选择'), h('span.small.muted', [rules.count ? `可预览 ${fmt.count(rules.count)} 份勾选` : '无可批选副本',
           unclear.length ? `${unclear.length} 组可选 AI 复核` : ''].filter(Boolean).join(' · '))));
-      c.querySelector('.dup-list-tools').before(tools);
+      c.querySelector('.dup-review-tools').appendChild(tools);
       tools.open = !!dup.actionsOpen;
       tools.ontoggle = () => { if (tools.isConnected) dup.actionsOpen = tools.open; };
       if (rules.count || unclear.length || ai?.count) tools.appendChild(h('div.filters.dup-actions',
@@ -789,6 +843,7 @@
             for (const g of dup.result.groups) g.files = g.files.filter((f) => !gone.has(f.path));
             dup.result.groups = dup.result.groups.filter((g) => g.files.length > 1);
             for (const g of dup.result.groups) g.wasted = PX.duplicateWaste(g);
+            if (r.dup_coverage) Object.assign(dup.result.stats, r.dup_coverage);
             dup.result.stats.groups = dup.result.groups.length;
             dup.result.stats.wasted = dup.result.groups.reduce((s, g) => s + g.wasted, 0);
             for (const p of gone) dup.selected.delete(p);

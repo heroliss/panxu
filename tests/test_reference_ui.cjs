@@ -57,7 +57,31 @@ Object.assign(PX, {
 });
 load('dup-references.js');
 module.exports = (async () => {
-  Object.assign(result.stats, { reference_locations: 3, reference_completed: 1 });
+  // The ordinary-copy filter scopes both visible rows and the action.
+  result.groups = [{ files: [{ ...files[0], place: 'project' }, { path: 'D:\\Photos\\wall.png' }] },
+    { files: [{ ...files[1], place: 'project' }, { path: 'D:\\App\\wall.png', place: 'program' }] }];
+  result.stats = { scan_id: 'filtered', reference_locations: 2, reference_completed: 0,
+    reference_cut_short: 2, reference_finished_with_gaps: 0, reference_shared: 4 };
+  PX.dupReferences.workspace(() => refreshes++);
+  assert.match(read(modal.body), /查重时.*到达上限或暂停 2 个.*嵌套目录复用核对结果 4 次/);
+  assert.equal(buttons('补查 2 个位置').length, 1);
+  await press('含普通位置 1');
+  assert.match(read(modal.body), /筛选后显示 1 \/ 2.*只列出同组中含普通位置/);
+  assert.equal(buttons('补查 2 个位置').length, 0);
+  assert.equal(buttons('补查 1 个位置').length, 1);
+  assert.doesNotMatch(read(modal.body), /D:\\B/);
+  const accept = PX.confirm;
+  let scope;
+  PX.confirm = async opts => { scope = opts; return false; };
+  await press('补查 1 个位置');
+  assert.equal(scope.title, '只补查这个位置的引用');
+  assert.match(read(scope.body), /D:\\A/);
+  assert.doesNotMatch(read(scope.body), /D:\\B/);
+  assert.deepEqual(calls, []);
+  PX.confirm = accept;
+  PX.dupReferences.clear();
+  result.groups = [{ files }];
+  result.stats = { scan_id: 'scan', reference_locations: 3, reference_completed: 1 };
   PX.dupReferences.workspace(() => refreshes++);
   assert.match(read(modal.body), /全部 3 个位置.*首轮已查完 1 个位置。下方列出其余 2 个位置/);
   Object.assign(result.stats, { reference_locations: 2, reference_completed: 0 });

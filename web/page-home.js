@@ -106,7 +106,9 @@
     const dups = PX.state.nav?.dups;
     if (dups?.can_continue && PX.state.init.settings.checkup.duplicates !== false) {
       const ok = await PX.confirm({ title: '重新体检会替换查重结果', ok: '开始新体检',
-        body: h('div', `还有 ${fmt.count(dups.pending)} 个候选文件待比对。需要保留这份清单时，请取消并到「重复文件」继续比对。`) });
+        body: h('div', dups.split_managed && dups.pending === dups.internal
+          ? `程序或工程内还有 ${fmt.count(dups.pending)} 个候选可按需比对。`
+          : `还有 ${fmt.count(dups.pending)} 个候选文件待比对。`, '需要保留这份清单时，请取消并到「重复文件」继续比对。') });
       if (!ok || PX.workBlocked()) return;
     }
     // Keep previous picks away from stage snapshots. A fresh plan creates its own
@@ -413,7 +415,15 @@
     dupDetails.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-cross_drive_duplicates',
       checked: ck.cross_drive_duplicates !== false, disabled: busy || ck.duplicates === false,
       onchange: (e) => saveOption('cross_drive_duplicates', e.target.checked) }), '跨磁盘比较'));
-    dupDetails.appendChild(h('p', '整盘查重有读取和时间上限。要深入检查某一处，可在“重复文件”中单选文件夹。'));
+    dupDetails.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-split_managed_duplicates',
+      checked: ck.split_managed_duplicates !== false, disabled: busy || ck.duplicates === false,
+      onchange: (e) => saveOption('split_managed_duplicates', e.target.checked) }), '大批候选分步比对'));
+    dupDetails.appendChild(h('p', '程序和工程内的候选可能超出首轮读取上限时，先查这些目录外的文件，以及与它们同大小的文件。其余可在“重复文件”中继续。单独查找文件夹时不分步。'));
+
+    dupDetails.appendChild(h('label', h('input', { type: 'checkbox', id: 'checkup-fast_references',
+      checked: ck.fast_references === true, disabled: busy || ck.duplicates === false,
+      onchange: (e) => saveOption('fast_references', e.target.checked) }), '加快工程引用检查'));
+    dupDetails.appendChild(h('p', '同一目录最多同时读 2 份小文本。读取范围和上限不变，磁盘繁忙时建议关闭。'));
 
     const hideUser = init.settings.ai.anonymize_paths !== false;
     const ai = toggle('use_ai', 'spark', 'AI 复核', aiReady
@@ -719,7 +729,8 @@
     const inTool = dups?.review_in_tool || 0;
     const continuing = !!dups?.continuation_id && PX.activeJob?.() === 'dup_continue';
     const rows = PX.checkupCoverage(p, continuing);
-    const incomplete = rows.filter((row) => row.status !== '已检查' && row.status !== '正在比对');
+    const optional = PX.duplicateQueue(dups)?.optional && dups.continuation_id && !dups.superseded;
+    const incomplete = rows.filter((row) => !['已检查', '正在比对', '可深入比对'].includes(row.status));
     const scan = p.personal_scan || p.extra?.personal_scan;
     const lines = [];
     if (space?.denied) lines.push(`空间统计跳过 ${fmt.count(space.denied)} 处`);
@@ -728,7 +739,7 @@
     if (scan?.accounts_denied?.length) lines.push('部分账户目录无法读取');
     const label = space ? `已统计 ${fmt.count(space.files)} 个文件` : '未检查空间占用';
     const summary = h('div.coverage-lead', h('div', h('b', '本次检查'), h('span', label),
-      h('span', incomplete.length ? `${incomplete.length} 类有待核对` : continuing ? '正在继续查重' : '已完成各项检查')),
+      h('span', incomplete.length ? `${incomplete.length} 类有待核对` : continuing ? '正在继续查重' : optional ? '查重可按需深入' : '已完成各项检查')),
     lines.length ? h('div.coverage-gaps', lines.join(' · ')) : null);
     const panel = c.appendChild(h('section.checkup-coverage', { 'aria-label': '检查范围与下一步' }));
     const disclosureBox = disclosure('coverage', summary, 'coverage-detail');
@@ -737,9 +748,11 @@
     const grid = disclosureBox.appendChild(h('div.coverage-grid'));
     for (const row of rows) {
       const kind = row.status === '已检查' ? 'good' : row.status.includes('部分') || row.status === '有跳过项' ? 'warn' : '';
-      grid.appendChild(h('div.coverage-card',
+      const detailed = row.details?.length > 1;
+      grid.appendChild(h(detailed ? 'div.coverage-card.cv-expanded' : 'div.coverage-card',
         h('div.cv-head', h('b', row.name), PX.tag(row.status, kind)),
-        h('div.small.muted.cv-note', row.note),
+        detailed ? h('dl.small.muted.cv-note.cv-parts', row.details.map(([key, text]) =>
+          h('div', h('dt', key), h('dd', text)))) : h('div.small.muted.cv-note', row.note),
         h('div.cv-actions', h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.page) }, row.action || (row.skipped ? '单独检查' : '查看结果')),
           row.extra ? h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.extra[0]) }, row.extra[1]) : null)));
     }
@@ -754,10 +767,13 @@
         h('div.grow', h('b', '重复文件已单独重新查找'), h('span.small.muted', '本页保留原体检记录，清理方案未追加新分组')),
         h('button.btn.small', { type: 'button', onclick: () => openTool('dups') }, '查看新结果', PX.icon('chev'))));
     } else if (pending || extra || inTool || dups?.file_limit_reached || dups?.read_errors || dups?.references_complete === false) {
-      const title = continuing ? '正在继续比对候选文件' : pending ? `还有 ${fmt.count(pending)} 个候选文件待比对`
+      const queue = PX.duplicateQueue(dups);
+      const title = continuing ? '正在继续比对候选文件' : queue?.staged ? PX.duplicateQueueTitle(dups)
+        : pending ? `还有 ${fmt.count(pending)} 个候选文件待比对`
         : dups.file_limit_reached ? '查重已达到文件数量上限' : extra ? `续查新增 ${fmt.count(extra)} 组相同文件`
           : `已确认 ${fmt.count(dups.groups)} 组内容相同`;
-      const reason = continuing ? '只读检查' : pending ? (dups.paused ? '已暂停' : dups.timed_out ? '已到时间上限'
+      const reason = continuing ? '只读检查' : pending && !dups.continuation_id ? '待比对清单已失效，可重新查找'
+        : queue?.staged ? PX.duplicateQueueDetail(dups) : pending ? (dups.paused ? '已暂停' : dups.timed_out ? '已到时间上限'
         : dups.hash_limit ? `首轮最多读取 ${fmt.bytes(dups.hash_limit)}` : '部分内容未读完')
         : dups.file_limit_reached ? '请缩小范围继续检查' : extra ? '新增结果仅在重复文件页展示'
           : inTool ? `${fmt.count(inTool)} 组程序或工程相关副本只在工具页展示` : '内容相同的副本可能各有用途';
@@ -767,15 +783,15 @@
       const checked = Number.isInteger(dups.checked_files) && dups.candidates > 0
         ? `内容已核对 ${fmt.count(dups.checked_files)} / ${fmt.count(dups.candidates)} 个` : '';
       const ref = PX.referenceProgress(dups);
-      const status = [checked, pending && inTool ? `${fmt.count(inTool)} 组涉及程序或工程` : '',
+      const status = [checked, pending && dups.file_limit_reached ? '列出的文件已达上限' : '', pending && inTool ? `${fmt.count(inTool)} 组涉及程序或工程` : '',
         PX.duplicateSkips(dups),
         dups.references_complete === false ? PX.activeJob?.() === 'dup_references' ? '正在补查工程引用' : (ref ? `工程引用 ${fmt.count(ref.done)} / ${fmt.count(ref.total)} 个位置${ref.waiting ? ' · 可继续' : ''}`
           : '工程引用待核实') : ''].filter(Boolean);
-      panel.appendChild(h('div.coverage-follow.has-meter', PX.comparisonDial(dups),
+      panel.appendChild(h('div.coverage-follow.has-meter', optional ? PX.icon('copy') : PX.comparisonDial(dups),
         h('div.grow', h('div.follow-title', h('b', title), h('span.small.muted', reason)),
           h('span.small.muted', status.length ? status.join(' · ') : next)),
         h('button.btn.small', { type: 'button', onclick: () => openTool('dups') },
-          continuing ? '查看比对进度' : dups.continuation_id ? '查看并继续比对' : '查看重复文件', PX.icon('chev'))));
+          continuing ? '查看比对进度' : optional ? '查看重复文件' : dups.continuation_id ? '查看并继续比对' : '查看重复文件', PX.icon('chev'))));
     }
   }
 
