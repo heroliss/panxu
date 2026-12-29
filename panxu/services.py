@@ -27,7 +27,9 @@ def classify(binpath: str, env: dict) -> tuple[str, str, dict]:
     if exe.lower().startswith('\\systemroot\\'):
         exe = ntpath.join(system_root, exe[12:])
     exe = startup.resolve_executable(exe, env)
-    info = winapi.file_version_info(exe) if exe and os.path.isfile(exe) else {}
+    sim = winapi.simulation()
+    present = exe and (sim.has_program(exe) if sim is not None else os.path.isfile(exe))
+    info = winapi.file_version_info(exe) if present else {}
     if exe and paths.is_within(exe, system_root):
         return 'windows', exe, info
     for var in ('ProgramData', 'ProgramFiles', 'ProgramFiles(x86)'):

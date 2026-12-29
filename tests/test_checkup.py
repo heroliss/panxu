@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from helpers import TempDirTest
+from tools.sandbox_fixtures import FullSandbox
 
 from panxu import ai_client, fsops, junk, paths, sandbox
 from panxu.api import Backend, Bridge
@@ -48,7 +49,7 @@ class ScriptedModel:
 class CheckupTest(TempDirTest):
     def setUp(self):
         super().setUp()
-        self.sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        self.sb = FullSandbox(os.path.join(self.tmp, 'sb'))
         self.backend = Backend(os.path.join(self.tmp, 'data'), sandbox=self.sb)
         self.bridge = Bridge(self.backend)
         self.model = ScriptedModel()

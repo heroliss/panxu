@@ -280,7 +280,7 @@
     banner() {
       const sb = PX.state.init.sandbox;
       bannerEl = h('div.sandbox-banner', PX.icon('shield'),
-        h('div.grow', h('b', '演练环境'), '：所有删除和修改只发生在 ', h('span.mono-path', sb.root), ' 里，不会影响你的电脑。'),
+        h('div.grow', h('b', '演练环境'), ' · 仅操作模拟数据，保存在 ', h('span.mono-path', sb.root)),
         h('button.btn.small', { type: 'button', onclick: PX.sandbox.showBin }, `演练回收站（${sb.recycle_count}）`),
         h('button.btn.small', { type: 'button', onclick: PX.sandbox.reset }, '重建演练环境'));
       return bannerEl;
@@ -311,7 +311,7 @@
     },
     async reset() {
       const ok = await PX.confirm({ title: '重建演练环境', ok: '重建', body: h('div',
-        '删除演练用的 C 盘和 D 盘，重新生成一台「用了几年的电脑」。演练环境的设置和操作记录会保留。') });
+        '这会删除演练用的 C 盘、D 盘及演练回收站中的所有文件，再生成一组轻量样例。请先移出自行放入的资料。演练设置和操作记录会保留。') });
       if (!ok) return;
       try {
         PX.state.init.sandbox = await PX.api.call('sandbox_reset');

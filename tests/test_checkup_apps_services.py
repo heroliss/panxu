@@ -5,6 +5,7 @@ import time
 from unittest.mock import patch
 
 from helpers import TempDirTest
+from tools.sandbox_fixtures import FullSandbox
 
 from panxu import checkup, paths, sandbox
 from panxu.api import Backend, Bridge
@@ -28,7 +29,7 @@ class UninstallingModel(ScriptedModel):
 class AppsServicesCheckupTest(TempDirTest):
     def setUp(self):
         super().setUp()
-        self.sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        self.sb = FullSandbox(os.path.join(self.tmp, 'sb'))
         self.backend = Backend(os.path.join(self.tmp, 'data'), sandbox=self.sb)
         self.bridge = Bridge(self.backend)
         self.model = UninstallingModel()
@@ -202,7 +203,7 @@ class IdleProgramTest(TempDirTest):
 class DuplicateScopeTest(TempDirTest):
     def setUp(self):
         super().setUp()
-        self.sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        self.sb = FullSandbox(os.path.join(self.tmp, 'sb'))
         self.backend = Backend(os.path.join(self.tmp, 'data'), sandbox=self.sb)
 
     def tearDown(self):

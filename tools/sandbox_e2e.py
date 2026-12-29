@@ -28,6 +28,7 @@ from panxu import ai_client, paths, sandbox  # noqa: E402
 from panxu.api import Backend, Bridge  # noqa: E402
 from panxu.app import default_data_dir  # noqa: E402
 from panxu.settings import DEFAULTS, Settings  # noqa: E402
+from tools.sandbox_fixtures import FullSandbox  # noqa: E402
 
 
 
@@ -95,7 +96,7 @@ def main():
     args = parser.parse_args()
 
     root = args.keep or tempfile.mkdtemp(prefix='panxu-e2e-')
-    sb = sandbox.Sandbox(os.path.join(root, 'sb') if not args.keep else root)
+    sb = FullSandbox(os.path.join(root, 'sb') if not args.keep else root)
     started = time.time()
     sandbox.activate(sb)
     data = os.path.join(sb.root, 'data')

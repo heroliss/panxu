@@ -7,6 +7,7 @@ import time
 from unittest.mock import patch
 
 from helpers import TempDirTest
+from tools.sandbox_fixtures import FullSandbox
 from panxu import app, handoff, sandbox
 from panxu.api import Backend, Bridge
 from panxu.scanner import SpaceScan
@@ -16,7 +17,7 @@ from panxu.settings import Settings
 class HandoffTest(TempDirTest):
     def setUp(self):
         super().setUp()
-        self.sb = sandbox.Sandbox(os.path.join(self.tmp, 'sb'))
+        self.sb = FullSandbox(os.path.join(self.tmp, 'sb'))
         self.b = Backend(os.path.join(self.tmp, 'data'), sandbox=self.sb)
         self.addCleanup(sandbox.deactivate)
         self.addCleanup(self.b.jobs.stop)

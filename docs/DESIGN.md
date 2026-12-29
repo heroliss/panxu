@@ -285,9 +285,9 @@ DeepSeek 的思考模式默认开启，分类请求一律关闭（`thinking: dis
 
 生成一台「用了几年的电脑」：C 盘和 D 盘、假注册表（启动项、StartupApproved、已安装程序）、假服务和 sc.exe、假进程（Edge 在运行）、回收站（可还原）、DISM / cleanmgr / 卸载程序的模拟。`activate()` 把 `paths.environment()`、`winapi` 的已知文件夹、回收站、磁盘容量、管理员状态都切到演练环境；`ProtectionPolicy` 的 `allowed_roots` 拒绝演练目录以外的一切，`drive_roots` 让演练盘的 `Windows`、`$Recycle.Bin`、`Users` 同样受保护。发给模型时演练盘显示为 C: / D:，不会泄露真实路径和用户名。 桌面演练使用 `DemoAccounts` 和 `DemoModel`。密钥输入仅在演练进程中模拟，既不导入真实凭证也不向服务发请求。
 
-大文件是稀疏文件：约 90 GB 的逻辑大小只占几 MB。演练模式启用时，大小查询也由模拟实现返回标称长度，保持模拟磁盘的容量、扫描和清理结果一致；退出演练模式后，这些文件和其他稀疏文件一样按真实占用统计。注意不能用 `truncate()` 扩展文件——Windows 的 C 运行库会真的写入零，即使文件已标记为稀疏。
+桌面演练只写入小型数据样例，单个文件最多 9 MiB，初始样例合计最多 48 MiB。模拟启动项和服务直接查询登记的程序信息，不需要生成程序或驱动文件。测试超大稀疏文件、休眠、安装包和系统文件保护时，开发工具显式使用 `tools/sandbox_fixtures.py` 中的 `FullSandbox`。这些压力样例只在演练范围内按标称长度统计，在真实扫描中按实际分配的空间统计。
 
-保留在别处的演练环境（`run.py --sandbox D:\某处`、开发时 `sandbox_e2e.py --keep`）按它写入的标记文件 `.panxu-sandbox` 加旁边的 `C` 文件夹识别（`paths.sandbox_layout` / `is_sandbox_root`）：「我的文件」和重复文件不进入它——它的 C 盘里有模拟的 `pagefile.sys` 等空白稀疏文件，几个演练环境之间内容完全相同，真实电脑上曾被列成「pagefile.sys 等 3 份」；空间分析标成「盘序演练环境」，AI 分析跳过它。默认位置 `%LOCALAPPDATA%\PanXu\sandbox` 本来就在应用数据里，不受影响。
+保留在别处的演练环境（`run.py --sandbox D:\某处`、开发时 `sandbox_e2e.py --keep`）按它写入的标记文件 `.panxu-sandbox` 加旁边的 `C` 文件夹识别（`paths.sandbox_layout` / `is_sandbox_root`）：「我的文件」和重复文件不进入它——旧演练和开发压力样例的 C 盘里可能有模拟的 `pagefile.sys` 等空白稀疏文件，几个演练环境之间内容完全相同，真实电脑上曾被列成「pagefile.sys 等 3 份」；空间分析标成「盘序演练环境」，AI 分析跳过它。默认位置 `%LOCALAPPDATA%\PanXu\sandbox` 本来就在应用数据里，不受影响。
 
 新代码访问系统位置时一律通过 `paths.environment()` / `winapi.known_folder()`，访问注册表、服务、进程、命令时都要能注入假实现并在 `sandbox.py` 里提供模拟，否则会漏出演练环境。演练用的数据目录是 `<演练目录>\data`，第一次创建时从真实数据目录复制模型设置和 Key。
 

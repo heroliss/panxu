@@ -9,6 +9,7 @@ starts PanXu.exe in a temporary 演练环境 (no UAC, nothing real is touched) a
 Windows only; exit code 0 when the window opened.
 """
 import ctypes
+import hashlib
 import os
 import shutil
 import subprocess
@@ -16,9 +17,23 @@ import sys
 import tempfile
 import time
 import zipfile
+from pathlib import Path
 
 MARK = '[ZoneTransfer]\r\nZoneId=3\r\n'
-WINDOW_TITLE = '演练环境'   # app.py's sandbox window; the error dialog is titled just 「盘序」
+WINDOW_TITLE = '盘序（演练环境）'
+BLOCKED = 'Windows 拒绝了这份程序或程序文件已消失。请暂停发布，核对 Windows 安全中心的保护历史记录。'
+
+
+def digest(path: Path) -> str:
+    with path.open('rb') as fh:
+        return hashlib.file_digest(fh, 'sha256').hexdigest()
+
+
+def ready(titles: list[str], folder: Path, expected: dict[str, str]) -> bool:
+    """A dialog or a window whose files were altered after launch is not a pass."""
+    if WINDOW_TITLE not in titles or 'PanXu.exe' not in expected or any(t.startswith('dialog: ') for t in titles):
+        return False
+    return all(digest(folder / name) == before for name, before in expected.items())
 
 
 def mark_downloaded(folder: str) -> int:
@@ -43,7 +58,9 @@ def window_titles(pid: int) -> list[str]:
             text = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(ctypes.c_void_p(hwnd), text, 256)
             if text.value:
-                titles.append(text.value)
+                klass = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(ctypes.c_void_p(hwnd), klass, 256)
+                titles.append(('dialog: ' if klass.value == '#32770' else '') + text.value)
         return True
     user32.EnumWindows(visit, None)
     return titles
@@ -77,23 +94,33 @@ def main() -> int:
         if not os.path.isfile(exe):
             print('PanXu\\PanXu.exe is not in the zip')
             return 1
-        print(f'marked {mark_downloaded(work)} files as downloaded')
+        folder = Path(exe).parent
+        expected = {str(p.relative_to(folder)): digest(p) for p in folder.rglob('*') if p.is_file()}
+        print('PanXu.exe SHA-256', expected['PanXu.exe'], flush=True)
+        print(f'marked {mark_downloaded(work)} files as downloaded', flush=True)
         proc = subprocess.Popen([exe, '--sandbox', os.path.join(work, 'sandbox'),
                                  '--data-dir', os.path.join(work, 'data')])
         titles: list[str] = []
-        end = time.time() + 60
-        while time.time() < end and proc.poll() is None:
+        end = time.monotonic() + 60
+        while time.monotonic() < end and proc.poll() is None:
             titles = window_titles(proc.pid)
             if titles:
-                time.sleep(2)   # the error dialog, if any, comes instead of the window: look once more
+                time.sleep(6)   # wait for initialization and check the same process and files again
                 titles = window_titles(proc.pid)
                 break
             time.sleep(0.5)
-        if any(WINDOW_TITLE in t for t in titles):
+        if proc.poll() is None and ready(titles, folder, expected):
             print('ok: the window opened:', titles)
             return 0
-        print('FAILED: no 盘序 window. Windows of the process:', titles or 'none',
+        if not os.path.isfile(exe):
+            print(BLOCKED)
+        print('FAILED: expected a stable demo window and unmodified package. Windows:', titles or 'none',
               '(exit code %s)' % proc.poll() if proc.poll() is not None else '')
+        return 1
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) in (225, 226) or isinstance(exc, FileNotFoundError):
+            print(BLOCKED)
+        print('FAILED:', exc)
         return 1
     finally:
         if proc is not None and proc.poll() is None:
