@@ -36,6 +36,8 @@ panxu/
   reference_match.py  文件名、相对路径和 Unity 资源引用的匹配与去重
   duplicate_index.py  已核对文件的摘要、工程文本未命中记录和加密的中断范围
   live_scan.py    只读阶段预览，限制条数和发送频率
+  file_review.py  文件规则的私有版本索引与用户确认的目标标记
+  space_change.py 清理前后按本机卷核对可用空间
   update_restart.py   普通权限进程接收本次更新，等待旧窗口退出
   startup.py      开机启动项
   services.py     服务
@@ -86,9 +88,11 @@ assets/panxu.ico  十档 Windows 图标，程序、托盘、安装器、卸载�
 tests/            单元测试（只用临时目录里的夹具）
 ```
 
-改动图标原稿时，在开发环境安装 `resvg-py==0.6.0`，运行 `python tools/make_icon.py` 并提交更新后的 ICO。`python tools/make_icon.py --check` 会逐字节核对十档输出。普通打包和程序运行都不需要渲染工具。安装侧栏直接读取 ICO 的 256 像素图层。
+改动图标原稿时，在开发环境安装 `resvg-py==0.6.0`，运行 `python tools/make_icon.py` 并提交更新后的 ICO 和离线指南。`python tools/make_icon.py --check` 会核对十档输出和离线指南中的内嵌图标。普通打包和程序运行都不需要渲染工具。安装侧栏直接读取 ICO 的 256 像素图层。
 
 ## 测试和检查
+
+大目录回归可以分别运行 `python -B -m tools.benchmark_workspace folder` 和 `python -B -m tools.benchmark_workspace inventory`。默认各生成 100 万条虚构元数据，支持 `--items 10000` 快速验证。前者核对前 200 名、同大小顺序和剩余容量，后者核对索引体积、界面序列化量及替换检测。分别启动新进程，避免前一次运行的内存高峰影响读数。耗时仅含合成数据处理，真实扫描还受磁盘和系统调用影响。
 
 ```powershell
 python -W error::ResourceWarning -m unittest discover -s tests -q   # 后端
