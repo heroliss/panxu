@@ -60,40 +60,61 @@
     if (!confirmed) return null;
 
     // stays until the work is done (a click beside it must not hide it): what is being moved, how far, for how long
-    const slot = h('div');
+    const bar = PX.progressBar(null);
     const current = h('div.del-current');
     const meta = h('div.work-meta', h('span.work-count', '准备中…'), h('span.work-time', '已用 0:00'));
     const hint = h('div.small.muted.del-hint', mode === 'recycle'
       ? '大文件夹可能要几分钟，Windows 会显示自己的进度窗口；回收站放不下的，Windows 会问你是否直接删除。' : '');
-    let jobId = null;
+    let jobId = null, stopButton = null;
     const started = Date.now();
     let last = {};
     const paint = () => {
       const p = last;
-      PX.clear(slot).appendChild(PX.progressBar(p.total > 1 ? (p.done || 0) / p.total : null, 'delete-flow'));
+      PX.workBar(bar, p.total > 1 ? (p.done || 0) / p.total : null);
       current.textContent = p.current ? PX.displayPath(p.current) : '';
-      meta.firstChild.textContent = p.total ? `${p.done || 0} / ${p.total} 项` + (p.freed ? ` · ${fmt.bytes(p.freed)}` : '') : '准备中…';
+      meta.firstChild.textContent = p.total ? `${p.done || 0} / ${p.total} 项`
+        + (p.removed_files ? ` · 已删除 ${fmt.count(p.removed_files)} 个文件` : '')
+        + (p.freed ? ` · ${fmt.bytes(p.freed)}` : '') : '准备中…';
       meta.lastChild.textContent = `已用 ${fmt.clock((Date.now() - started) / 1000)}`;
     };
     paint();
     const ticker = setInterval(paint, 500);
     const dlg = PX.modal({ title: mode === 'recycle' ? '正在移到回收站' : '正在删除', locked: true,
-      body: h('div', slot, meta, current, hint),
-      actions: [{ label: '停止', onClick: () => { if (jobId) PX.api.cancel(jobId); return false; } }] });
+      body: h('div', bar, meta, current, hint),
+      actions: [{ label: '停止', disabled: true, ref: btn => { stopButton = btn; }, onClick: async btn => {
+        if (!jobId || btn.disabled) return false;
+        btn.disabled = true;
+        btn.textContent = '正在停止…';
+        const previous = hint.textContent;
+        hint.textContent = '已请求停止。正在等待当前步骤结束，已完成的操作不会自动撤销。';
+        try { await PX.api.cancel(jobId); }
+        catch (err) {
+          btn.disabled = false;
+          btn.textContent = '停止';
+          hint.textContent = previous;
+          PX.fail(err);
+        }
+        return false;
+      } }] });
     let result = null;
     try {
       const callParams = params ? { ...params } : { items: ok.map((c) => c.path), mode, source };
       if (params && method === 'delete_paths') callParams.mode = mode;
-      result = await PX.api.run(method, callParams, (p) => { last = p; paint(); }, (id) => { jobId = id; });
+      result = await PX.api.run(method, callParams, (p) => { last = p; paint(); }, (id) => {
+        jobId = id;
+        if (stopButton) stopButton.disabled = false;
+      });
     } catch (e) {
       clearInterval(ticker);
       dlg.close();
       if (!e.cancelled) PX.fail(e);
+      else PX.toast('已停止，尚未执行文件操作。');
       return null;
     }
     clearInterval(ticker);
     dlg.close();
     if (PX.sandbox) PX.sandbox.refresh();
+    for (const path of result.incomplete || []) PX.sel.paths.delete(path);
     PX.deleteResult(result);
     return result;
   };
@@ -101,6 +122,7 @@
   // A path leaving its original folder does not prove a permanent deletion.
   PX.deleteResult = function (result) {
     const failures = result.failures || [];
+    const partial = result.incomplete || [];
     const skipped = result.skipped || [];
     const nuked = result.permanent || [];
     const uncertain = result.unconfirmed || [];
@@ -115,10 +137,14 @@
       if (nuked.length) lines.appendChild(h('div.row', h('div', h('b', `直接删除 ${nuked.length} 项`), h('div.small.muted', nuked.slice(0, 3).map(PX.displayPath).join('、'))),
         h('span.num', fmt.bytes(result.permanent_bytes || 0))));
     } else {
-      lines.appendChild(h('div.row', h('div', h('b', `永久删除 ${result.done.length} 项`)), h('span.num', fmt.bytes(result.freed))));
+      const label = partial.length ? `已永久删除 ${fmt.count(result.removed_files)} 个文件` : `永久删除 ${result.done.length} 项`;
+      lines.appendChild(h('div.row', h('div', h('b', label)), h('span.num', fmt.bytes(result.freed))));
     }
     const body = h('div',
       h('div.summary', (result.mode === 'recycle' ? '已处理 ' : result.space_change ? '删除文件占用 ' : '已释放 ') + fmt.bytes(result.freed)),
+      result.cancelled ? PX.notice('处理已停止。已完成的操作不会自动撤销，请核对下方记录。', 'info') : null,
+      partial.length ? PX.notice(`${partial.length} 个文件夹只处理了一部分。请先重新扫描，再决定如何处理剩余内容。`
+        + partial.slice(0, 2).map(PX.displayPath).join('、'), 'warn') : null,
       uncertain.length ? PX.notice(PX.binCaution, 'warn') : null,
       nuked.length ? PX.notice(`${nuked.length} 项太大，回收站放不下，你在 Windows 的提示里选了直接删除：已经彻底删除，不能从回收站还原。`, 'warn') : null,
       lines,
@@ -128,7 +154,8 @@
         h('div.confirm-list', skipped.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null,
       failures.length ? h('div', { style: { marginTop: '10px' } }, h('b', `${result.failed} 项没有完成：`),
         h('div.confirm-list', failures.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null);
-    PX.modal({ title: uncertain.length ? '请核对回收站' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
+    PX.modal({ title: uncertain.length ? '请核对回收站' : result.cancelled ? '已停止处理'
+      : partial.length || failures.length ? '有项目未完成' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
       ...(result.mode === 'recycle' && (binned > 0 || uncertain.length) ? [{ label: '打开回收站', onClick: () => {
         PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail);
         return false;

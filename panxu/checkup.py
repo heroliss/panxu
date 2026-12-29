@@ -1853,6 +1853,8 @@ def _execute_selected(backend, chosen, job, report):
                      freed=share)
             elif len(ok) == len(item['paths']):
                 done(item, 'done', '已移到回收站', freed=share)
+            elif any(stats.partial[p].get('stopped') for p in part):
+                done(item, 'partial', '已停止，部分内容已移到回收站，其他内容留在原位置', freed=share)
             elif part and len(ok) + len(part) == len(item['paths']):
                 done(item, 'partial', f'{busy} 个文件正在使用，已跳过；其余已移到回收站', freed=share)
             elif ok or part:

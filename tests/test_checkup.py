@@ -529,6 +529,42 @@ class CheckupTest(TempDirTest):
     def test_stop_mid_file_cleanup_from_junk_updates_the_plan_and_invalidates_touched_review(self):
         self._stop_during_file_cleanup(False)
 
+    def test_stopping_permanent_delete_inside_one_directory_returns_and_logs_progress(self):
+        root = os.path.join(self.backend.env['USERPROFILE'], 'Downloads', 'stop-mid-directory')
+        self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
+        os.makedirs(root)
+        for i in range(8):
+            with open(os.path.join(root, f'example-{i}.tmp'), 'xb') as fh:
+                fh.write(b'fixture')
+        original = fsops.remove_file
+        started, resume = threading.Event(), threading.Event()
+        def after_one(*args, **kwargs):
+            result = original(*args, **kwargs)
+            started.set()
+            if not resume.wait(10):
+                raise AssertionError('cancel was never requested')
+            return result
+
+        with patch.object(fsops, 'remove_file', side_effect=after_one):
+            job = self.call('delete_paths', items=[root], mode='permanent')
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertTrue(self.call('cancel_job', job_id=job))
+            finally:
+                resume.set()
+            report = self.wait(job)
+        self.assertTrue(report['cancelled'])
+        self.assertEqual((report['done'], report['incomplete'], report['removed_files']), ([], [root], 1))
+        self.assertEqual(len(os.listdir(root)), 7)
+        self.assertEqual(report['failed'], 0)
+        self.assertGreater(report['freed'], 0)
+        entry = self.backend.oplog.entries()[0]
+        self.assertTrue(entry['details']['cancelled'])
+        self.assertEqual(entry['details']['incomplete_count'], 1)
+        self.assertIn('已停止', entry['title'])
+        self.assertEqual(entry['items'], [root])
+        self.assertEqual(entry['freed'], report['freed'])
+
     def test_stop_during_recycle_validation_keeps_the_previous_stage(self):
         plan = self.checkup(use_ai=False)
         cache = next(i for i in plan['items'] if i.get('rule') == 'user_temp')

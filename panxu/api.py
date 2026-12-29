@@ -1288,7 +1288,8 @@ class Backend:
             ready = [p for p in selected if p not in changed]
             total = len(ready)
             watch = self.space_meter(ready) if ready and self.space_meter else None
-            done = []
+            done, incomplete = [], []
+            stopped = False
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
             pending = self.oplog.begin(kind, f'{verb} {total} 项', items=ready)
@@ -1313,22 +1314,35 @@ class Backend:
                         if busy:
                             stats.hold(p, busy)   # a running program is using it: not deleted from under it
                             continue
+                        def on_removed(s):
+                            job.update(freed=s.bytes, removed_files=s.files)
+                            self.oplog.progress(pending, freed=s.bytes, done=len(done))
+
+                        prior = stats.files, stats.dirs
                         try:
-                            fsops.delete_path(p, cancel=job.cancel, stats=stats)
+                            fsops.delete_path(p, cancel=job.cancel, stats=stats, progress=on_removed)
                         finally:
-                            if not os.path.lexists(p):
+                            if not os.path.lexists(fsops.long_path(p)):
                                 done.append(p)
+                            elif (stats.files, stats.dirs) != prior:
+                                incomplete.append(p)
+            except fsops.Cancelled:
+                stopped = True
             finally:
-                readings = {'space_change': watch.finish()} if watch and (done or stats.files or stats.partial) else {}
+                readings = {'space_change': watch.finish()} if watch and (done or incomplete or stats.partial) else {}
                 # always record what was actually removed, even when stopped midway
-                cancelled = job.cancel.is_set()
-                if done or stats.failed or stats.partial or stats.held:
-                    title = f'{verb} {len(done) + len(stats.partial)} 项' + ('（已停止）' if cancelled else '')
-                    if mode == 'recycle':
-                        title = stats.recycle_title(done) + ('（已停止）' if cancelled else '')
-                    self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial),
-                                   failures=stats.problems() + stats.skipped(),
+                cancelled = stopped or job.cancel.is_set()
+                problems = [f for f in stats.problems() if f.get('reason') != '已取消']
+                if done or incomplete or problems or stats.partial or stats.held or stats.skipped():
+                    title = stats.recycle_title(done) if mode == 'recycle' else (
+                        f'永久删除 {stats.files} 个文件，{len(incomplete)} 个文件夹仅部分处理' if incomplete
+                        else f'{verb} {len(done)} 项')
+                    if cancelled:
+                        title += '（已停止）'
+                    self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial) + incomplete,
+                                   failures=problems + stats.skipped(),
                                    details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
+                                            'incomplete_count': len(incomplete), 'removed_files': stats.files,
                                             **stats.recycle_details(200)},
                                    replaces=pending)
                 else:
@@ -1337,8 +1351,8 @@ class Backend:
                 if after is not None:
                     after(done)
             # skipped: left because a program has it open (folders went except for those files) -- not failures
-            problems = stats.problems()
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
+                    'cancelled': cancelled, 'incomplete': incomplete, 'removed_files': stats.files,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
                     'mode': mode, **stats.recycle_details(), **readings}
         return self.jobs.start('delete', run, group='modify')
