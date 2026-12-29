@@ -1874,12 +1874,13 @@ def _execute_selected(backend, chosen, job, report):
         real_problems = [f for f in stats.problems() if f.get('reason') != '已取消']
         if recycled or real_problems or stats.partial or stats.held:
             title = '清理方案 · ' + stats.recycle_title(recycled) + ('（已停止）' if cancelled else '')
-            backend.oplog.add('recycle', title, freed=stats.bytes, items=recycled + list(stats.partial),
-                              failures=real_problems + stats.skipped(),
-                              details={'source': 'plan', 'mode': 'recycle', 'cancelled': cancelled,
-                                       **stats.recycle_details(200),
-                                       **({'space_change': report['recycle_space']} if report.get('recycle_space') else {})},
-                              replaces=pending)
+            entry = backend.oplog.add('recycle', title, freed=stats.bytes, items=recycled + list(stats.partial),
+                                      failures=real_problems + stats.skipped(),
+                                      details={'source': 'plan', 'mode': 'recycle', 'cancelled': cancelled,
+                                               **stats.recycle_log(recycled),
+                                               **({'space_change': report['recycle_space']} if report.get('recycle_space') else {})},
+                                      replaces=pending)
+            report['recycle_entry_id'] = entry['id']
         else:
             backend.oplog.drop(pending)
         backend.forget_paths(recycled, stats.measured)

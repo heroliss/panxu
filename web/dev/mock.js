@@ -68,6 +68,11 @@
     T('hiberfil.sys', 12.7 * GB, 'file'),
     T('pagefile.sys', 16 * GB, 'file'),
   ]);
+  if (location.hash.includes('widespace')) {
+    const extra = Array.from({ length: 1241 }, (_, i) => T('测试子目录 ' + (i + 1), (1241 - i) * MB));
+    tree.children.push(T('很多目录', extra.reduce((sum, c) => sum + c.size, 0), null, null, extra));
+    tree.size += tree.children.at(-1).size;
+  }
   (function logicalSizes(n) {
     for (const child of n.children) logicalSizes(child);
     if (n.logical_size === undefined) n.logical_size = n.size + n.children.reduce((sum, child) => sum + child.logical_size - child.size, 0);
@@ -198,7 +203,7 @@
       'C:\\Users\\demo\\Downloads\\旧素材\\clip_0002.mp4'], item_count: 2400, failures: [], failure_count: 0, details: { pending: true },
     state: 'interrupted', done_count: 1370 },
     { id: 'h1', time: now - 3600, kind: 'junk', title: '垃圾清理', freed: 3.2 * GB, details: { space_change: measured(3.1 * GB, 3.5 * GB) }, items: [{ name: '用户临时文件', freed: 2.1 * GB, files: 4211, failed: 37, skipped: '' }, { name: 'Google Chrome', freed: 1.1 * GB, files: 9120, failed: 0, skipped: '' }], item_count: 2, failures: [], failure_count: 37 },
-    { id: 'h2', time: now - 7200, kind: 'startup', title: '禁用开机启动：Adobe Updater Startup Utility', freed: 0, items: [{ name: 'Adobe Updater', command: 'UpdaterStartupUtility.exe' }], item_count: 1, failures: [], failure_count: 0, revert: { action: 'startup' } },
+    { id: 'h2', time: now - 7200, kind: 'startup', title: '禁用开机启动：Adobe Updater Startup Utility', freed: 0, items: [{ name: 'Adobe Updater', command: 'UpdaterStartupUtility.exe' }], item_count: 1, failures: [], failure_count: 0, revert: { action: 'startup', enabled: true } },
     { id: 'h3', time: now - 86400, kind: 'recycle', title: '移到回收站 3 项', freed: 9.4 * GB, items: ['C:\\Users\\demo\\Downloads\\ubuntu-24.04-desktop-amd64.iso', 'C:\\Users\\demo\\Downloads\\VSCodeUserSetup-x64.exe'], item_count: 3, failures: [], failure_count: 0 },
     { id: 'h4', time: now - 90000, kind: 'ai', title: 'AI 分析 14 个目录', freed: 0, items: [], item_count: 0, failures: [], failure_count: 0, details: { usage: { requests: 2, input_tokens: 5120, output_tokens: 1430 } } },
   ];
@@ -387,6 +392,23 @@
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
     }
+    if (location.hash.includes('batch')) {
+      const copies = [
+        { path: 'D:\\相册\\原件\\晨光.png', mtime: now - day * 8, ai: { verdict: 'keep', reason: '可能是原件' } },
+        { path: 'D:\\资料\\副本\\晨光.png', mtime: now - day, ai: { verdict: 'delete', reason: '另一份在原件目录' } },
+        { path: 'D:\\工程\\展览素材\\assets\\晨光.png', place: 'project', mtime: now - day * 2 },
+      ];
+      const repeated = Array.from({ length: 9 }, (_, i) => ({
+        path: `D:\\资料\\历次导出\\第${i + 1}次\\月报.pdf`, mtime: now - 4 * day,
+      }));
+      for (const files of [copies, repeated]) {
+        const size = 22 * MB, wasted = size * (files.length - 1);
+        result.groups.push({ id: result.groups.length + 300, size, wasted, files });
+        result.stats.groups++;
+        result.stats.wasted += wasted;
+        for (const key of ['files', 'checked_files', 'candidates']) result.stats[key] += files.length;
+      }
+    }
     // Optional stress fixture exercises paging, repeated extensions and lazy decodes.
     const photos = location.hash.includes('manyphotos') ? 6000 : 2;
     for (let i = 0; i < photos + 2; i++) {
@@ -520,16 +542,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.10.0', latest_version: '2.11.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.11.0',
+    ? { state: 'available', current_version: '2.11.0', latest_version: '2.12.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.12.0',
       published_at: '2026-12-29',
-      packages: [{ kind: 'setup', name: 'PanXu-2.11.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.11.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['全新盘片图标，适配不同显示尺寸', '保留扫描后新增或检测到变化的文件', '按磁盘查看可用空间变化', '支持中途停止并保留处理记录', '大目录列表占用更少内存'], message: '发现新版本 v2.11.0' }
-    : { state: 'up_to_date', current_version: '2.11.0', latest_version: '2.11.0', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.12.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.12.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['占用图和大小排行可互相切换', '按操作批次核对回收站中的文件', '预览重复文件的勾选，逐组选择要保留的副本', '移走文件前可撤回最近一次批选', '撤销设置时复查当前状态'], message: '发现新版本 v2.12.0' }
+    : { state: 'up_to_date', current_version: '2.12.0', latest_version: '2.12.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.11.0' };
+      message: '当前已是最新版本 v2.12.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0;
@@ -857,25 +879,32 @@
       });
     },
     space_result: () => ({ root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 }, scanned_at: 1 }),
-    space_scan: ({ root }) => job(6, { root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } },
+    space_scan: ({ root }) => job(6, { root: row(tree), scanned_at: 1, stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } },
       (f) => ({ dirs: Math.round(f * 186204), files: Math.round(f * 1203344), bytes: f * tree.size, elapsed: f * 74 })),
+    space_issues: () => ({ counts: { denied: 400, missing: 9, busy: 3 },
+      items: [{ reason: 'denied', path: 'C:\\System Volume Information' }, { reason: 'denied', path: 'C:\\Windows\\Protected' },
+        { reason: 'missing', path: 'C:\\Temp\\job.tmp', entry: true }, { reason: 'busy', path: 'C:\\Temp\\cache.db', entry: true }] }),
     space_node: ({ node_id }) => {
       const n = nodes[node_id];
       const children = n.children.filter((c) => c.kind !== 'file').map(row);
       const files = n.children.filter((c) => c.kind === 'file').map((c) => ({ name: c.name, path: c.path, size: c.size, logical_size: c.logical_size,
         mtime: now - day, cloud: false, type: 'file', category: 'other', blocked: c.path.endsWith('.sys') ? '这是 Windows 系统文件或目录' : null }));
       const crumbs = []; for (let x = n; x; x = x.parent) crumbs.unshift({ id: x.id, name: x.parent ? x.name : x.path });
-      return { node: row(n), crumbs, children, files, more_files: 23, more_bytes: 140 * MB,
+      const extra = Math.max(0, n.size - n.children.reduce((sum, c) => sum + c.size, 0));
+      return { node: row(n), crumbs, children: children.sort((a, b) => b.size - a.size), files, more_files: extra ? 23 : 0, more_bytes: extra,
         read_issue: location.hash.includes('partialdir') ? 'busy' : '' };
     },
     space_treemap: ({ node_id }) => {
       const build = (n, level) => {
         const kind = aiResults[n.id] && aiResults[n.id].verdict === 'clean' ? 'cache' : n.kind && n.kind !== 'container' && n.kind !== 'file' ? n.kind : 'unknown';
         const item = { id: n.id, name: n.parent ? n.name : n.path, size: n.size, kind, has_children: n.children.length > 0 };
-        if (level < 2 && n.children.length) {
-          item.children = n.children.map((c) => build(c, level + 1));
+        if (level < 2) {
+          item.children = n.children.filter((c) => c.kind !== 'file').map((c) => build(c, level + 1));
           const rest = n.size - item.children.reduce((s, c) => s + c.size, 0);
-          if (rest > 0) item.children.push({ id: null, name: '其他', size: rest, other: true });
+          const known = n.children.filter((c) => c.kind === 'file');
+          if (rest > 0) item.children.push({ id: null, name: '本层文件', size: rest, kind: 'direct',
+            count: known.length + (rest > known.reduce((sum, c) => sum + c.size, 0) ? 23 : 0) });
+          item.children.sort((a, b) => b.size - a.size);
         }
         return item;
       };
@@ -1046,7 +1075,17 @@
       items: ['D:\\Example\\draft.zip', 'D:\\Example\\template.zip'], item_count: 2, freed: 80 * MB,
       details: { unconfirmed: ['D:\\Example\\template.zip'], unconfirmed_count: 1, unconfirmed_bytes: 60 * MB },
     }, ...history],
-    revert: () => true,
+    recovery: ({ entry_id }) => {
+      const existing = history.find((e) => e.id === entry_id);
+      const items = (existing?.items || ['D:\\Example\\draft.zip', 'D:\\Example\\template.zip']).map((path, i) =>
+        ({ path, status: i ? 'missing' : 'found', uncertain: !existing && !!i, deleted_at: i ? null : existing?.time || now }));
+      return { id: entry_id, items, checked_at: Date.now() / 1000, total: existing?.item_count || items.length, time: existing?.time || now };
+    },
+    revert: ({ entry_id }) => {
+      const row = history.find((e) => e.id === entry_id);
+      if (row) row.followup = { reverted: true, reverted_at: now };
+      return true;
+    },
     settings_save: ({ changes }) => {
       if (changes.ai?.preset && changes.ai.preset !== settings.ai.preset) {
         const { preset, base_url, protocol, model, json_mode } = settings.ai;

@@ -293,7 +293,7 @@ class StartupManager:
             'needs_admin': self._locked(source_id), 'location': location or exe,
         }
 
-    def set_enabled(self, item_id: str, enabled: bool, log: bool = True) -> dict:
+    def set_enabled(self, item_id: str, enabled: bool, log: bool = True, *, expected=None) -> dict:
         source_id, _, name = item_id.partition(':')
         source = SOURCE_BY_ID.get(source_id)
         if source is None or not name:
@@ -306,6 +306,9 @@ class StartupManager:
             raise PermissionError('修改「所有用户」的启动项需要管理员权限')
         if hive == HKCU and not self.hkcu_ok:
             raise PermissionError('现在是以另一个管理员账户运行，无法修改原账户的启动项。请用原账户直接以管理员身份运行盘序')
+        if expected is not None and (expected.get('id') != item_id or expected.get('command') != current['command']
+                                     or current['enabled'] == enabled):
+            raise ValueError('启动项的命令或启用状态已变化，未覆盖当前设置。请在「开机与服务」核对')
         self._reg().set_binary(hive, approved, name, approval_value(enabled))
         if log and self.oplog is not None and current['enabled'] != enabled:
             self.oplog.add('startup', ('启用' if enabled else '禁用') + '开机启动：' + current['display_name'],

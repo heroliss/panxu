@@ -235,16 +235,22 @@
     return '';
   };
   // Software updates and project rebuilds can remove managed copies. Keep an independent original.
+  PX.copyProposal = (copies, keepMode, byAI = false) => {
+    const loose = copies.filter((f) => !PX.manualFile(f));
+    if (loose.length < 2 || PX.acrossDrives({ files: copies })) return null;
+    const pool = loose.filter((f) => f.ai?.verdict === 'delete' || (!byAI && !f.ai));
+    if (!pool.length) return null;
+    // A fixed keeper (e.g. AI suggested keeping it) can never be swapped into the selection.
+    if (pool.length < loose.length) return { pool, keeper: null };
+    if (keepMode !== 'shortest' && pool.some((f) => !Number.isFinite(f.mtime))) return null;
+    const measure = keepMode === 'shortest' ? f => PX.displayPath(f.path).length
+      : keepMode === 'newest' ? f => -f.mtime : f => f.mtime;
+    const keeper = pool.reduce((a, b) => measure(b) < measure(a) ? b : a);
+    return { pool, keeper, tie: pool.some(f => f !== keeper && measure(f) === measure(keeper)) };
+  };
   PX.bulkCopies = (copies, keepMode, byAI = false) => {
-    const loose = copies.filter((f) => !PX.manualFile(f) && !['keep', 'careful'].includes(f.ai?.verdict));
-    if (!loose.length || PX.acrossDrives({ files: copies })) return [];
-    const candidates = byAI ? loose.filter((f) => f.ai?.verdict === 'delete') : loose;
-    const proposed = new Set(candidates);
-    const retained = copies.some((f) => !proposed.has(f) && !PX.manualFile(f));
-    if (retained || !candidates.length) return candidates;
-    const keep = candidates.reduce((a, b) => keepMode === 'shortest' ? (b.path.length < a.path.length ? b : a)
-      : keepMode === 'newest' ? (b.mtime > a.mtime ? b : a) : (b.mtime < a.mtime ? b : a));
-    return candidates.filter((f) => f !== keep);
+    const proposal = PX.copyProposal(copies, keepMode, byAI);
+    return proposal ? proposal.pool.filter(f => f !== proposal.keeper) : [];
   };
   // Skip whole groups with explicit choices so a shortcut never replaces the user's keepers.
   PX.suggestCopies = (groups, selected, mode, byAI = false) => groups
@@ -257,6 +263,9 @@
     && g.files.some((f) => !f.ai) && g.files.every((f) => !f.blocked && !f.account));
   PX.reviewableFindings = (findings) => findings.filter((f) => f.kind !== 'empty_folders')
     .map((f) => ({ id: f.id, files: f.files.filter((x) => !x.blocked && !x.account) })).filter((f) => f.files.length);
+  PX.copyContext = f => JSON.stringify([f.path, f.size, f.mtime, f.place, f.place_root, f.manual_reason,
+    !!f.manual_only, !!f.disk_image, f.blocked || '', f.account || '', f.refs?.count || 0,
+    f.refs?.complete === false, f.ai?.verdict, PX.manualFile(f)]);
   // A narrower scan can omit a keeper or reveal a new reason to retain a copy.
   // Only carry a decision across the same content, members and protection context.
   PX.reconcileCopies = (before, after, selected) => {
@@ -266,16 +275,13 @@
     let cleared = 0;
     for (const g of after.groups) {
       const members = new Map(g.files.map((f) => [f.path, f]));
-      const sameContext = (a, b) => !!b && (a.place || '') === (b.place || '')
-        && (a.manual_reason || '') === (b.manual_reason || '') && !!a.blocked === !!b.blocked
-        && !!a.account === !!b.account && !!a.refs?.count === !!b.refs?.count
-        && (a.refs?.complete === false) === (b.refs?.complete === false);
+      const sameContext = (a, b) => !!b && PX.copyContext(a) === PX.copyContext(b);
       const checked = new Map();
       for (const f of g.files) {
         const old = previous.get(f.path);
         if (!old) continue;
         if (!checked.has(old)) checked.set(old, !!g.content_id && g.content_id === old.content_id
-          && members.size === old.files.length && old.files.every((x) => sameContext(x, members.get(x.path))));
+          && g.size === old.size && members.size === g.files.length && members.size === old.files.length && old.files.every((x) => sameContext(x, members.get(x.path))));
         if ((f.blocked || !checked.get(old)) && selected.delete(f.path)) cleared++;
         previous.delete(f.path);
       }
@@ -527,6 +533,9 @@
     return data.unavailable ? `当前文件夹无法列出（${detail}）。已隐藏上次扫描的子目录，请核对位置后重新扫描。`
       : `文件列表未能完整读取（${detail}）。只展示已读到的部分，文件夹大小来自上次扫描。`;
   };
+  PX.spaceIssueLabel = (code) => code === 'unreadable'
+    ? ['未能读完', '未能确定原因。请确认设备仍连接、位置可用，在文件停止变动后重新扫描。']
+    : ISSUE_CAUSE[code] || ['读取受限', '请核对后再处理。'];
   PX.spaceReadNote = (stats, admin) => {
     if (!stats?.denied) return '';
     const reasons = Object.entries(stats.read_issues || {}).filter(([code, n]) =>
@@ -1759,6 +1768,15 @@
     return list.filter((p, i) => keys[i] && !keys.some((r, j) => j !== i && r && inside(keys[i], r) && (keys[i] !== r || j < i)));
   };
 
+  // Limit DOM work even in a folder containing thousands of child directories.
+  // A chart selection jumps straight to the page containing that row.
+  PX.spacePage = (sorted, current, focus, limit = 120) => {
+    const last = Math.max(0, Math.ceil(sorted.length / limit) - 1);
+    const index = focus && last ? sorted.findIndex((r) => r.path === focus) : -1;
+    const page = index >= 0 ? Math.floor(index / limit) : Math.max(0, Math.min(last, current));
+    const start = page * limit;
+    return { page, start, last, items: sorted.slice(start, start + limit) };
+  };
   PX.spaceSelection = (node, search, searching, selected) => {
     const rows = searching ? (search?.items || []) : [...(node?.children || []), ...(node?.files || [])];
     const checked = rows.filter((x) => !x.blocked && selected.has(x.path));

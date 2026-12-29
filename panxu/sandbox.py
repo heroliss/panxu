@@ -880,6 +880,36 @@ class Sandbox:
         with self.lock:
             return {r['original'] for r in self.state.get('recycle', []) if r.get('time', 0) >= since - 2}
 
+    def _bin_location(self, row):
+        ident = row['id']
+        original = row['original']
+        drive = next((d for d in DRIVES if paths.is_within(original, self.native(d))), None)
+        if (not drive or not isinstance(ident, str) or len(ident) != 8 or not ident.isalnum()
+                or os.path.abspath(original) != original or original == self.native(drive)
+                or paths.is_within(original, self.native(drive + '/$Recycle.Bin'))):
+            return None
+        expected = os.path.join(self.recycle_dir(drive), '$R' + ident + os.path.splitext(original)[1])
+        return expected if row['stored'] == expected else None
+
+    def recovery_records(self, root, since, until, deadline):
+        from . import fsops
+        with self.lock:
+            for row in self.state.get('recycle', []):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                if not since - .005 <= row['time'] <= until or not paths.is_within(row['original'], root):
+                    continue
+                stored = self._bin_location(row)
+                if stored and not fsops.path_issue(stored):
+                    yield row['original'], row['time'], row['id']
+            # In the simulator only, a receipt with no active ID means our own
+            # restore succeeded. Never infer this from an absent payload.
+            for original, deleted in self.state.get('restored', []):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                if since - .005 <= deleted <= until and paths.is_within(original, root):
+                    yield original, deleted, None
+
     def recycle_bin_info(self, root: str | None = None) -> tuple[int, int]:
         with self.lock:
             rows = [r for r in self.state.get('recycle', []) if os.path.lexists(r['stored'])
@@ -893,15 +923,23 @@ class Sandbox:
     def restore(self, ident: str) -> str:
         with self.lock:
             row = next((r for r in self.state.get('recycle', []) if r['id'] == ident), None)
-            if row is None or not os.path.lexists(row['stored']):
+            from . import fsops
+            if row is None:
                 raise FileNotFoundError('回收站里没有这一项')
-            if not paths.is_within(row['original'], self.root) or not paths.is_within(row['stored'], self.root):
-                raise PermissionError('演练环境中只能还原演练目录里的文件')
-            if os.path.lexists(row['original']):
-                raise FileExistsError('原位置已经有同名文件')
-            os.makedirs(os.path.dirname(row['original']), exist_ok=True)
-            shutil.move(row['stored'], row['original'])
+            stored = self._bin_location(row)
+            if not stored or fsops.path_issue(stored):
+                raise PermissionError('无法核对演练回收站中的这一项，已保留现状')
+            parent = os.path.dirname(row['original'])
+            if fsops.path_issue(parent, directory=True) not in (None, 'missing'):
+                raise PermissionError('无法核对原目录，已保留现状')
+            os.makedirs(parent, exist_ok=True)
+            if fsops.path_issue(parent, directory=True) or os.path.lexists(row['original']):
+                raise FileExistsError('原位置已经有同名文件或目录，未覆盖')
+            os.rename(stored, row['original'])
             self.state['recycle'].remove(row)
+            restored = self.state.setdefault('restored', [])
+            restored.append([row['original'], row['time']])
+            del restored[:-2000]
             self.save()
             return row['original']
 

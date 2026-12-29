@@ -7,9 +7,15 @@
   // ------------------------------------------------------------------ shared delete flow
   // paths: list of absolute paths. Returns the job result, or null if cancelled.
   // warning: what the user should read before confirming (shown above the list)
-  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings }) {
+  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings, current: stillCurrent }) {
     let checks;
     try { checks = await PX.api.call('check_paths', { items: paths }); } catch (e) { PX.fail(e); return null; }
+    const stale = () => {
+      if (!stillCurrent || stillCurrent()) return false;
+      PX.toast('勾选或列表已变化。未移动文件，请重新核对。');
+      return true;
+    };
+    if (stale()) return null;
     const blocked = checks.filter((c) => c.blocked);
     const ok = checks.filter((c) => !c.blocked && c.exists);
     if (!ok.length) {
@@ -58,7 +64,7 @@
       blocked.length ? PX.notice(`${blocked.length} 项受保护，已排除：${blocked[0].blocked}`) : null,
       choices);
     const confirmed = await PX.confirm({ title: title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
-    if (!confirmed) return null;
+    if (!confirmed || stale()) return null;
 
     // stays until the work is done (a click beside it must not hide it): what is being moved, how far, for how long
     const bar = PX.progressBar(null);
@@ -133,7 +139,7 @@
     const binned = result.done.length - nuked.length - uncertain.length + (result.partial || []).length;
     const lines = h('div.confirm-list');
     if (result.mode === 'recycle') {
-      if (binned) lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${binned} 项`), h('div.small.muted', '需要时可以从回收站还原')),
+      if (binned) lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${binned} 项`), h('div.small.muted', '可按本次操作核对回收站，暂不计入释放量')),
         h('span.num', fmt.bytes(Math.max(0, result.freed - (result.permanent_bytes || 0) - (result.unconfirmed_bytes || 0))))));
       if (uncertain.length) lines.appendChild(h('div.row', h('div', h('b', `还原状态待核实 ${uncertain.length} 项`),
         h('div.small.muted', uncertain.slice(0, 3).map(PX.displayPath).join('、') + (uncertain.length > 3 ? ' 等，详见操作记录' : ''))),
@@ -160,25 +166,27 @@
         h('div.confirm-list', failures.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null);
     PX.modal({ title: uncertain.length ? '请核对回收站' : result.cancelled ? '已停止处理'
       : partial.length || failures.length ? '有项目未完成' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
-      ...(result.mode === 'recycle' && (binned > 0 || uncertain.length) ? [{ label: '打开回收站', onClick: () => {
-        PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail);
-        return false;
-      } }] : []),
+      ...(result.mode === 'recycle' && (binned > 0 || uncertain.length)
+        ? [result.entry_id || result.entries?.length
+          ? { label: '找回这批文件', onClick: () => { PX.recovery.choose(result); return false; } }
+          : { label: '打开回收站', onClick: () => { PX.recovery.bin(); return false; } }] : []),
       { label: '好的', kind: 'primary' },
     ] });
   };
 
   // ------------------------------------------------------------------ state
   const state = { status: 'idle', loading: false, target: null, progress: {}, jobId: null, result: null, nodeId: 0,
-    node: null, treemap: null, view: 'dirs', selected: PX.sel.paths, focus: null, search: null,
+    node: null, treemap: null, chartMode: 'map', tablePage: 0, view: 'dirs', selected: PX.sel.paths, focus: null, search: null,
     ai: { status: 'idle', result: null, progress: {}, selected: PX.sel.paths, jobId: null, showKeep: false },
-    types: null, sort: { key: 'size', dir: 'desc' }, typeSort: { key: 'bytes', dir: 'desc' }, aiSort: { key: 'score', dir: 'desc' } };
+    types: null, typesFailed: false, sort: { key: 'size', dir: 'desc' }, typeSort: { key: 'bytes', dir: 'desc' }, aiSort: { key: 'score', dir: 'desc' } };
   let searchSeq = 0, searchTimer = null, openSeq = 0;
   const dirSearch = PX.makeSearch('查找文件夹', (q) => {
     clearTimeout(searchTimer);
     const seq = ++searchSeq;
     const trimmed = q.trim();
     state.search = null;
+    state.focus = null;
+    state.tablePage = 0;
     rerender(true);  // no actionable rows from the previous query while awaiting a new one
     if (!trimmed) return;
     searchTimer = setTimeout(async () => {
@@ -216,7 +224,8 @@
     if (state.status === 'scanning') { PX.go('space'); return; }
     if (PX.workBlocked()) return;
     const prev = { target: state.target, result: state.result, nodeId: state.nodeId, node: state.node,
-      treemap: state.treemap, ai: state.ai, types: state.types };
+      treemap: state.treemap, ai: state.ai, types: state.types, typesFailed: state.typesFailed, search: state.search };
+    const previousQuery = prev.search ? dirSearch.query : '';
     openSeq++;
     searchSeq++;
     clearTimeout(searchTimer);
@@ -228,6 +237,7 @@
     state.treemap = null;
     state.ai = { status: 'idle', result: null, progress: {}, selected: PX.sel.paths, jobId: null, showKeep: false };
     state.types = null;
+    state.typesFailed = false;
     dirSearch.query = '';
     state.search = null;
     PX.go('space', { top: true });
@@ -241,14 +251,17 @@
       state.status = 'done';
       await open(state.result.root.id, true);
     } catch (e) {
-      if (e.cancelled && prev.result) {
+      if (!state.result && prev.result) {
         Object.assign(state, prev, { status: 'done' });
+        dirSearch.query = previousQuery;
       } else {
         state.status = state.result ? 'done' : 'idle';
       }
       if (!e.cancelled) PX.fail(e);
     }
     state.jobId = null;
+    state.loading = false;
+    if (state.view === 'types' && state.result && !state.types) await loadTypes(false);
     rerender();
   }
 
@@ -259,8 +272,12 @@
     try {
       const [node, tm] = await Promise.all([PX.api.call('space_node', { node_id: nodeId }),
         PX.api.call('space_treemap', { node_id: nodeId })]);
-      if (seq !== openSeq || current !== state.result) return false;
-      if (nodeId !== state.nodeId || node.unavailable) state.focus = null;
+      if (seq !== openSeq || !current || current !== state.result) return false;
+      if (nodeId !== state.nodeId || node.unavailable || state.node?.scanned_at !== current.scanned_at) {
+        state.focus = null;
+        state.tablePage = 0;
+      }
+      node.scanned_at = current.scanned_at;
       state.nodeId = nodeId;
       state.node = node;
       state.treemap = node.unavailable ? null : tm;
@@ -335,8 +352,14 @@
         locationBar()));
       return;
     }
+    if (stats?.needs_rescan || stats?.estimated_change) {
+      const note = stats.needs_rescan ? '部分文件与之前的扫描不一致，无法核实的占用保留上次统计。'
+        : '部分小文件按移走时的大小估算，统计可能与实际有差异。';
+      container.appendChild(PX.notice(note + '可在上方选取磁盘或文件夹重新扫描。', 'info'));
+    }
     if (stats && stats.denied) {
-      container.appendChild(PX.notice(PX.spaceReadNote(stats, PX.state.init.admin), 'info'));
+      container.appendChild(PX.notice(PX.spaceReadNote(stats, PX.state.init.admin), 'info',
+        h('button.btn.small', { type: 'button', onclick: (e) => PX.spaceChart.showIssues(state.result, e.currentTarget) }, '查看未读位置')));
     }
     const aiCount = state.ai.result ? state.ai.result.suggestions.filter((s) => !s.expanded).length : 0;
     const tabs = h('div.tabs', { role: 'tablist' },
@@ -360,9 +383,28 @@
     if (row.denied) tags.push(PX.tag('未完整读取', 'warn'));
     if (row.cloud) tags.push(PX.tag('含云端文件'));
     if (row.links) tags.push(PX.tag('含链接（未计入）'));
+    if (row.excluded) tags.push(PX.tag('部分位置已排除'));
     return tags;
   }
 
+  function folderPager(page, last, total, start, end) {
+    function change(to) {
+      if (!Number.isSafeInteger(to) || to < 0 || to > last || to === page) return;
+      state.focus = null;
+      state.tablePage = to;
+      rerender(true);
+      const el = root.querySelector('.space-pager');
+      el?.focus({ preventScroll: true });
+      el?.scrollIntoView({ block: 'start' });
+    }
+    return h('div.space-pager.small', { tabindex: -1, 'aria-label': '当前目录分页' },
+      h('span.grow.muted', `${fmt.count(start + 1)}–${fmt.count(end)} / ${fmt.count(total)} 项`),
+      h('button.btn.small', { type: 'button', disabled: !page, onclick: () => change(page - 1) }, '上一页'),
+      h('input', { type: 'number', min: 1, max: last + 1, value: page + 1, 'aria-label': '页码，回车跳转',
+        onkeydown: (e) => { if (e.key === 'Enter') change(Number(e.target.value) - 1); } }),
+      h('span.muted', '/ ' + (last + 1)),
+      h('button.btn.small', { type: 'button', disabled: page === last, onclick: () => change(page + 1) }, '下一页'));
+  }
   function drawDirs(container) {
     const data = state.node;
     const parentCrumb = data.crumbs.length > 1 ? data.crumbs[data.crumbs.length - 2] : null;
@@ -384,9 +426,12 @@
     if (liveNote) container.appendChild(PX.notice(liveNote, 'info'));
     const parentSize = (searching ? (state.result && state.result.root.size) : data.node.size) || 1;
     const rawItems = searching ? ((state.search && state.search.items) || []) : [...data.children, ...data.files];
-    const items = PX.sortRows(rawItems, DIR_SORT, state.sort, 'size');
+    const sorted = PX.sortRows(rawItems, DIR_SORT, state.sort, 'size');
+    const { items, page, last, start } = PX.spacePage(sorted, state.tablePage, state.focus);
+    state.tablePage = page;
+    view.paged = last > 0;
+    view.displayed = items;
     view.rows.clear();
-    view.items = new Map(data.children.map((c) => [c.id, c]));
     const focused = items.find((it) => it.path === state.focus) || null;
     const listWrap = h('div.space-files');
     if (searching && state.search) {
@@ -395,18 +440,25 @@
         total ? `找到 ${fmt.count(total)} 个匹配的文件夹` + (total > items.length ? `，按从大到小显示前 ${items.length} 个` : '') + '（双击进入，或点定位图标在空间图中查看）'
           : state.search.failed ? '未能完成搜索，请重试' : '没有找到匹配的文件夹'));
     }
-    const head = (id, cls) => PX.sortHead(DIR_SORT, state.sort, id, (s) => { state.sort = s; rerender(true); }, cls);
+    const pager = () => folderPager(page, last, sorted.length, start, start + items.length);
+    if (last) {
+      listWrap.appendChild(pager());
+      const elsewhere = sorted.reduce((n, r, i) => n + ((i < start || i >= start + items.length) &&
+        !r.blocked && state.selected.has(r.path) ? 1 : 0), 0);
+      listWrap.appendChild(h('div.small.muted.space-scope', elsewhere
+        ? `其他页另选了 ${fmt.count(elsewhere)} 项，本页操作不会包含它们。` : '翻页保留勾选，每次只处理当前页。'));
+    }
+    const head = (id, cls) => PX.sortHead(DIR_SORT, state.sort, id, (s) => { state.sort = s; state.tablePage = 0; state.focus = null; rerender(true); }, cls);
     listWrap.appendChild(h('div.thead.space-head', h('span'), head('name'), head('size', 'r'), head('files', 'r'), head('mtime', 'r'), h('span')));
     const list = listWrap.appendChild(h('div.list'));
-    if (!searching && data.note && data.note.advice) list.appendChild(PX.notice(data.note.label + '：' + data.note.advice, 'info'));
     for (const it of items) {
       const isDir = it.type === 'dir';
       const box = h('input', { type: 'checkbox', checked: state.selected.has(it.path), disabled: !!it.blocked || PX.resultLocked?.(),
         title: it.blocked || '', 'aria-label': '选择 ' + it.name, onclick: (e) => e.stopPropagation(),
         onchange: (e) => { e.target.checked ? state.selected.add(it.path) : state.selected.delete(it.path); updateBar(); } });
       const tags = isDir ? noteTags(it) : [];
-      const share = h('div.share', h('i', { style: { width: Math.max(0.5, (it.size / parentSize) * 100) + '%',
-        background: isDir ? PX.kindColor(it.note ? it.note.kind : 'unknown') : 'var(--ink-3)' } }));
+      const share = h('div.share', h('i', { style: { width: Math.min(100, (it.size / parentSize) * 100) + '%',
+        '--tile': isDir ? PX.kindColor(it.note ? it.note.kind : 'unknown') : 'var(--ink-3)' } }));
       const enterFromRow = () => {
         if (searching && isDir) { dirSearch.query = ''; state.search = null; open(it.id); return; }
         enter(it);
@@ -453,28 +505,34 @@
         PX.revealButton(it.path)) : PX.pathButtons(it.path, isDir)));
       view.rows.set(it.path, row);
     }
-    if (!searching && data.more_files) list.appendChild(h('div.row.muted.small', { style: { gridTemplateColumns: '1fr' } },
+    if (last) listWrap.appendChild(pager());
+    if (!searching && page === last && data.more_files) list.appendChild(h('div.row.muted.small', { style: { gridTemplateColumns: '1fr' } },
       `另有 ${fmt.count(data.more_files)} 个较小的文件，共 ${fmt.bytes(data.more_bytes)}`));
     if (!items.length) list.appendChild(h('div.empty', searching ? (state.search ? '换个关键词试试' : '正在查找…')
       : liveNote || data.node.denied || data.node.links ? '当前没有可显示的内容' : '这个文件夹是空的'));
 
     view.detail = detailCard(focused);
-    const side = h('div.treemap-wrap', view.detail, h('div.treemap', { id: 'treemap', role: 'img', 'aria-label': '空间占用图' }),
-      h('div.legend', PX.KIND_LEGEND.map(([k, label]) => h('span', h('span.dot', { style: { background: PX.kindColor(k) } }), label))));
+    view.chart = searching ? null : PX.spaceChart.create({
+      data, map: state.treemap, rows: new Map(data.children.map((c) => [c.id, c])), selected: focused,
+      mode: state.chartMode, setMode: (mode) => { state.chartMode = mode; }, focus: focusItem, open,
+    });
+    const side = h('div.treemap-wrap', view.detail, searching ? h('div.space-search-note.small',
+      '搜索结果可能互相包含，不能直接相加。点击定位图标查看所在目录的占用图。') : view.chart.panel);
     container.appendChild(h('div.space-grid', listWrap, side));
     container.appendChild(actionBar());
-    requestAnimationFrame(() => { drawTreemap(); fitDetail(); });
+    requestAnimationFrame(() => { view.chart?.draw?.(); fitDetail(); });
   }
 
   // One click selects an item -- its details on the right, its block lit in the map; a double-click (or Enter)
   // goes into a folder or opens a file, as in Explorer. A click must not redraw the page: the second click of
   // a double-click would land on a new element.
-  const view = { rows: new Map(), cells: new Map(), items: new Map(), detail: null };
+  const view = { rows: new Map(), chart: null, detail: null };
   function focusItem(it, scroll) {
     state.focus = it ? it.path : null;
+    if (it && view.paged && !view.rows.has(it.path)) rerender(true);
     for (const [p, el] of view.rows) el.classList.toggle('focus', p === state.focus);
-    for (const [id, el] of view.cells) el.classList.toggle('focus', !!it && it.type === 'dir' && it.id === id);
-    if (scroll && it && view.rows.get(it.path)) view.rows.get(it.path).scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    view.chart?.highlight?.(it);
+    if (scroll && it) view.rows.get(it.path)?.scrollIntoView({ block: 'nearest' });
     if (view.detail) {
       const card = detailCard(it);
       view.detail.replaceWith(card);
@@ -495,17 +553,21 @@
     const current = !it;
     const x = it || state.node.node;
     const isDir = x.type !== 'file';
-    const facts = [PX.sizeDifference(x) || fmt.bytes(x.size)];
+    const facts = [PX.sizeDifference(x) || '占用 ' + fmt.bytes(x.size)];
+    if (!current && !dirSearch.query.trim()) {
+      const share = PX.spaceChart.percent(x.size, state.node.node.size);
+      if (share) facts.push('占本层 ' + share);
+    }
     if (isDir) {
       facts.push(`${fmt.count(x.files)} 个文件`);
-      if (x.dirs) facts.push(`${fmt.count(x.dirs)} 个文件夹`);
+      if (x.dirs) facts.push(`${fmt.count(x.dirs)} 个${x.virtual ? '文件夹' : '子文件夹'}`);
     }
-    if (x.mtime) facts.push('修改于 ' + fmt.date(x.mtime));
+    if (x.mtime) facts.push((isDir ? '最近修改 ' : '修改于 ') + fmt.date(x.mtime));
     const tags = isDir ? noteTags(x) : [];
     if (x.blocked) tags.unshift(PX.tag(x.blocked, 'bad', 'lock'));  // first: the line it is on is always shown
     const [lead, about] = x.ai && x.ai.reason ? ['AI：', x.ai.reason] : x.note && x.note.advice ? ['', x.note.advice] : ['', ''];
     const hint = current ? '单击列表或图块看详情。双击进入文件夹或打开支持的文件。'
-      : !isDir && !PX.canOpen(x.path) ? '这是程序或脚本，盘序不会直接运行它。' : '';
+      : !isDir && !PX.canOpen(x.path) ? '此类文件只支持定位，盘序不会直接打开。' : '';
     const name = x.virtual ? x.name : current ? PX.displayPath(x.path) : PX.displayPath(x.name);
     return h('div.space-detail',
       h('div.sd-head', x.virtual ? PX.icon('drive', 'file-ic') : PX.fileIcon(x.path, isDir), h('b.sd-title', { title: name }, name),
@@ -536,7 +598,8 @@
   }
 
   let barEl = null;
-  const visibleSelection = () => PX.spaceSelection(state.node, state.search, !!dirSearch.query.trim(), state.selected);
+  const visibleSelection = () => PX.spaceSelection(view.paged ? { children: view.displayed } : state.node,
+    state.search, !!dirSearch.query.trim(), state.selected);
   function actionBar() {
     barEl = h('div.actionbar');
     fillBar();
@@ -549,7 +612,7 @@
     barEl.hidden = !targets.length || !!PX.resultLocked?.();
     if (barEl.hidden) return;
     barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(bytes)), h('span.muted',
-      `  ${dirSearch.query.trim() ? '当前搜索结果' : '当前目录'}已选 ${sel.length} 项`),
+      `  ${dirSearch.query.trim() ? '当前搜索结果' : view.paged ? '仅本页' : '当前目录'}已选 ${sel.length} 项`),
       sel.length > targets.length ? h('div.small.muted', `子目录已包含在上级中，按 ${targets.length} 个位置处理`) : null));
     barEl.appendChild(h('button.btn', { type: 'button', onclick: () => {
       for (const p of sel) state.selected.delete(p);
@@ -590,55 +653,6 @@
     }
   }
 
-  function drawTreemap() {
-    const box = document.getElementById('treemap');
-    if (!box) return;
-    PX.clear(box);
-    view.cells.clear();
-    if (!state.treemap) {
-      box.appendChild(h('div.empty', '当前无法绘制空间图'));
-      return;
-    }
-    const W = box.clientWidth, H = box.clientHeight;
-    const top = (state.treemap.children || []).filter((c) => c.size > 0);
-    if (!top.length) {
-      box.appendChild(h('div.tm', { style: { left: 0, top: 0, width: W + 'px', height: H + 'px', '--tile': PX.kindColor(state.treemap.kind) } },
-        h('b', state.treemap.name), h('span', fmt.bytes(state.treemap.size))));
-      return;
-    }
-    const focused = view.items && [...view.items.values()].find((c) => c.path === state.focus);
-    for (const r of PX.treemap(top, 0, 0, W, H)) {
-      const it = r.item;
-      const row = it.id !== null ? view.items.get(it.id) : null;  // the same folder in the list
-      const color = it.other ? 'var(--c-unknown)' : PX.kindColor(it.kind);
-      const cell = h('div.tm' + (it.other ? '.other' : '') + (row && row === focused ? '.focus' : ''), {
-        style: { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px', '--tile': color },
-        title: `${it.name}  ${fmt.bytes(it.size)}` + (row ? '\n单击查看详情，双击进入' : ''),
-        onclick: row ? () => focusItem(row, true) : null,
-        ondblclick: row ? () => open(row.id) : null,
-      });
-      if (row) view.cells.set(row.id, cell);
-      const roomy = r.w > 54 && r.h > 30;
-      if (roomy) cell.appendChild(h('b', PX.displayPath(it.name)));
-      if (roomy && r.h > 44) cell.appendChild(h('span', fmt.bytes(it.size)));
-      // second level, drawn inside when there is room
-      if (it.children && r.w > 70 && r.h > 60) {
-        const pad = 2, head = 36;
-        for (const s of PX.treemap(it.children.filter((c) => c.size > 0), pad, head, r.w - pad * 2 - 2, r.h - head - pad - 2)) {
-          cell.appendChild(h('div.tm' + (s.item.other ? '.other' : ''), {
-            style: { left: s.x + 'px', top: s.y + 'px', width: s.w + 'px', height: s.h + 'px',
-              '--tile': s.item.other ? 'var(--c-unknown)' : PX.kindColor(s.item.kind),
-              borderColor: 'rgba(255,255,255,.35)' },
-            title: `${s.item.name}  ${fmt.bytes(s.item.size)}` + (s.item.id !== null ? '\n双击直接进入' : ''),
-            // a block inside a block: one click selects the folder around it, a double-click goes straight in
-            onclick: (e) => { e.stopPropagation(); if (row) focusItem(row, true); },
-            ondblclick: (e) => { e.stopPropagation(); if (s.item.id !== null) open(s.item.id); else if (row) open(row.id); },
-          }, s.w > 50 && s.h > 22 ? h('b', PX.displayPath(s.item.name)) : null));
-        }
-      }
-      box.appendChild(cell);
-    }
-  }
   document.addEventListener('keydown', (e) => {
     if (!PX.isCurrent('space') || state.view !== 'dirs' || !state.node || state.node.crumbs.length < 2) return;
     if (document.querySelector('.backdrop') || document.body.classList.contains('drawer-open')) return;
@@ -649,21 +663,41 @@
       open(state.node.crumbs[state.node.crumbs.length - 2].id);
     }
   });
+  let resizeFrame;
   window.addEventListener('resize', () => {
     if (!PX.isCurrent('space') || state.view !== 'dirs') return;
-    const b = document.getElementById('treemap');
-    if (b) { PX.clear(b); drawTreemap(); }
-    fitDetail();
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => { view.chart?.resize?.(); fitDetail(); });
   });
 
   // ---------------- file types view
-  async function loadTypes() {
-    if (state.types) return;
-    try { state.types = await PX.api.call('space_types'); } catch (e) { PX.fail(e); }
-    rerender();
+  let loadingTypesFor;
+  async function loadTypes(paint = true) {
+    const result = state.result;
+    if (!result || state.types || loadingTypesFor === result) return;
+    loadingTypesFor = result;
+    state.typesFailed = false;
+    try {
+      const rows = await PX.api.call('space_types');
+      if (state.result !== result) return;
+      state.types = rows;
+    } catch (e) {
+      if (state.result !== result) return;
+      state.typesFailed = true;
+      PX.fail(e);
+    } finally {
+      if (loadingTypesFor === result) loadingTypesFor = null;
+    }
+    if (paint) rerender(true);
   }
   function drawTypes(container) {
-    if (!state.types) { container.appendChild(PX.progressBar(null)); return; }
+    if (!state.types) {
+      container.appendChild(state.typesFailed ? PX.empty('未能读取文件类型', '本次扫描结果仍然保留。',
+        h('button.btn', { type: 'button', onclick: () => { loadTypes(); rerender(true); } }, '重新读取')) : PX.progressBar(null));
+      return;
+    }
+    if (state.result.stats.types_stale) container.appendChild(PX.notice(
+      '部分文件夹已移走，无法逐一还原各类型的占用变化。这里保留上次完整的类型统计，重新扫描可更新。', 'info'));
     const total = state.types.reduce((s, t) => s + t.bytes, 0) || 1;
     container.appendChild(h('div.small.muted', { style: { marginBottom: '10px' } }, '点击任意类型，可直接查看该类型下最大的文件。'));
     const head = (id, cls) => PX.sortHead(TYPE_SORT, state.typeSort, id, (s) => { state.typeSort = s; rerender(true); }, cls);
@@ -871,10 +905,15 @@
           state.ai.result = null;
         } else {
           const changedScan = !state.result || found.scanned_at !== state.result.scanned_at;
+          if (changedScan || found.stats.revision !== state.result.stats.revision) {
+            state.types = null;
+            state.typesFailed = false;
+          }
           state.result = found;
           state.target = found.root.path;
           state.status = 'done';
-          if (changedScan) { state.types = null; state.view = 'dirs'; }
+          if (changedScan) state.view = 'dirs';
+          if (state.view === 'types' && !state.types) loadTypes();
           const suggestions = await PX.api.call('ai_results');
           if (root !== container || ticket !== openSeq || state.result !== found) return;
           state.ai.result = suggestions.length ? { ...(changedScan ? { requests: 0, errors: [] } : state.ai.result || { requests: 0, errors: [] }), suggestions } : null;

@@ -18,6 +18,7 @@ from collections import Counter
 from . import fsops, paths, winapi
 
 TOP_FILES = 5000
+ISSUE_SAMPLES = 60  # per reason, independent of the number of scanned entries
 FLAG_DENIED = 1     # could not list this directory
 FLAG_LINKS = 2      # contains junctions/symlinks that were not followed
 FLAG_CLOUD = 4      # contains cloud-only (online) files
@@ -56,19 +57,25 @@ class Node:
 
 
 class _WorkerState:
-    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues')
+    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues', 'samples')
 
     def __init__(self):
         self.dirs = self.files = self.bytes = self.cloud_bytes = self.cloud_files = self.denied = 0
         self.top: list = []          # min-heap of (occupied bytes, path, mtime, logical bytes)
         self.exts: dict = {}         # ext -> [count, bytes]
         self.issues = Counter()
+        self.samples = {}
 
-    def read_error(self, node, exc):
+    def read_error(self, node, exc, entry=None):
         if not node.flags & FLAG_DENIED:
             node.flags |= FLAG_DENIED
             self.denied += 1
-            self.issues[fsops.read_reason(exc)] += 1
+            reason = fsops.read_reason(exc)
+            self.issues[reason] += 1
+            # One example per affected directory. Do not retain exceptions,
+            # absolute path strings or tracebacks for the entire tree.
+            if self.issues[reason] <= ISSUE_SAMPLES:
+                self.samples.setdefault(reason, []).append((node, entry))
 
 
 class SpaceScan:
@@ -91,6 +98,7 @@ class SpaceScan:
         self.top_files: list[dict] = []
         self.exts: dict = {}
         self.stats: dict = {}
+        self._read_samples: dict = {}
         self.finished_at = 0.0
         self.complete = False
 
@@ -179,7 +187,7 @@ class SpaceScan:
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError as exc:
-                    state.read_error(node, exc)
+                    state.read_error(node, exc, entry.name)
                     continue
                 child_path = os.path.join(path, entry.name)
                 if self.skip and self.skip(child_path):
@@ -234,6 +242,11 @@ class SpaceScan:
         node.mtime = newest
         node.changed = changed
 
+    def _folder_count(self) -> int:
+        # The roll-up counts descendants. Only a real root is also a scanned
+        # folder. Detached nodes retain their IDs but are no longer included.
+        return self.root.dirs if self.multiple else self.root.dirs + 1
+
     def _finish(self, states, started):
         nodes = self.nodes
         for index, node in enumerate(nodes):
@@ -256,6 +269,9 @@ class SpaceScan:
         merged = []
         exts: dict = {}
         for s in states:
+            for reason, samples in s.samples.items():
+                group = self._read_samples.setdefault(reason, [])
+                group.extend(samples[:ISSUE_SAMPLES - len(group)])
             merged.extend(s.top)
             for ext, (count, size) in s.exts.items():
                 slot = exts.setdefault(ext, [0, 0])
@@ -266,7 +282,7 @@ class SpaceScan:
                           for size, p, mtime, logical in merged]
         self.exts = exts
         self.stats = {
-            'dirs': len(nodes), 'files': self.root.files, 'bytes': self.root.size,
+            'dirs': self._folder_count(), 'files': self.root.files, 'bytes': self.root.size,
             'logical_bytes': self.root.logical_size,
             'cloud_files': sum(s.cloud_files for s in states), 'cloud_bytes': sum(s.cloud_bytes for s in states),
             'read_issues': dict(sum((s.issues for s in states), Counter())),
@@ -278,6 +294,59 @@ class SpaceScan:
         self.complete = True
 
     # -- queries -----------------------------------------------------------------
+    def treemap(self, node, kind_of, *, depth=2, max_items=160) -> dict:
+        """Budget real folders breadth first. Summary tiles conserve bytes at each depth."""
+        def tile(n):
+            return {'id': n.id, 'name': n.name, 'size': n.size, 'kind': kind_of(n),
+                    'has_children': bool(n.children)}
+
+        root = tile(node)
+        layer = [(node, root)]
+        remaining = min(320, max(1, int(max_items)))
+        for level in range(min(3, max(0, int(depth)))):
+            following = []
+            for n, item in layer:
+                if not remaining or not n.size:
+                    continue
+                kids = []
+                own_bytes, own_files = n.size, n.files
+                folded = count = 0
+                for c in n.children or ():
+                    own_bytes -= c.size
+                    own_files -= c.files
+                    if not c.size:
+                        continue
+                    if remaining and ((not level and len(kids) < 12) or c.size >= n.size * 0.004):
+                        remaining -= 1
+                        child = tile(c)
+                        kids.append(child)
+                        following.append((c, child))
+                    else:
+                        folded += c.size
+                        count += 1
+                if own_bytes > 0 and not (self.multiple and n is self.root):
+                    kids.append({'id': None, 'name': '本层文件', 'size': own_bytes,
+                                 'kind': 'direct', 'count': max(0, own_files)})
+                if folded:
+                    kids.append({'id': None, 'name': '其余文件夹', 'size': folded,
+                                 'kind': 'folded', 'count': count})
+                if kids:
+                    item['children'] = sorted(kids, key=lambda k: k['size'], reverse=True)
+            layer = following
+            if not layer or not remaining:
+                break
+        return root
+
+    def read_samples(self) -> list[dict]:
+        """Expand examples only for the local drill-down, never for stats or logs."""
+        rows = []
+        for reason, samples in self._read_samples.items():
+            for node, entry in samples:
+                folder = self.path_of(node)
+                rows.append({'reason': reason, 'path': os.path.join(folder, entry) if entry else folder,
+                             'folder': folder, 'entry': bool(entry)})
+        return sorted(rows, key=lambda row: (row['reason'], row['path'].casefold()))
+
     def node(self, node_id: int) -> Node:
         if not isinstance(node_id, int) or not 0 <= node_id < len(self.nodes):
             raise KeyError(node_id)
@@ -415,35 +484,123 @@ class SpaceScan:
         return top, count
 
     def remove_path(self, path: str, removed_bytes: int, removed_files: int, logical_size: int | None = None):
-        """Reflect a deletion in the tree without rescanning.
+        self.remove_paths([path], {path: (removed_bytes, logical_size, removed_files)})
 
-        Callers retain a file's logical size before deleting it. Legacy callers
-        can omit it for ordinary files; large files also retain it in the scan.
-        """
-        node = self.find(path)
-        target_parent = None
-        removed_dirs = 0
-        if node is not None and node is not self.root:
-            target_parent = node.parent
-            target_parent.children = tuple(c for c in target_parent.children or () if c is not node) or None
-            removed_bytes, removed_files = node.size, node.files
-            removed_dirs = 1 + node.dirs
-            logical_size = node.logical_size
-        else:
-            target_parent = self.find(os.path.dirname(path.rstrip('\\/')))
-        k = paths.key(path)
-        if logical_size is None:
-            logical_size = next((f['logical_size'] for f in self.top_files if paths.key(f['path']) == k), removed_bytes)
-        n = target_parent
-        while n is not None:
-            n.size = max(0, n.size - removed_bytes)
-            n.logical_size = max(0, n.logical_size - logical_size)
-            n.files = max(0, n.files - removed_files)
-            n.dirs = max(0, n.dirs - removed_dirs)
-            if n.children:
-                n.children = tuple(sorted(n.children, key=lambda c: c.size, reverse=True))
-            n = n.parent
-        if self.stats:
-            self.stats.update(bytes=self.root.size, logical_bytes=self.root.logical_size, files=self.root.files,
-                              dirs=max(1, self.stats.get('dirs', len(self.nodes)) - removed_dirs))
-        self.top_files = [f for f in self.top_files if not paths.is_within(f['path'], path)]
+    def remove_paths(self, removed: list[str], measured: dict | None = None):
+        """Update a batch once. Never charge a changed file to its siblings or subfolders."""
+        by_key = {paths.key(p): p for p in removed}
+        gone = set(by_key)
+        parents = {}
+        volume_roots = {paths.key(n.name) for n in self.root.children or ()} if self.multiple else set()
+        for key, path in by_key.items():
+            if key in volume_roots:
+                parents.setdefault('', ('', {}))[1][key] = path
+                continue
+            parent = os.path.dirname(path.rstrip('\\/'))
+            if not parent or paths.within_any(parent, gone):
+                continue  # A removed ancestor already accounts for this subtree.
+            parents.setdefault(paths.key(parent), (parent, {}))[1][key] = path
+        if not parents:
+            return
+
+        # Only the largest files are individually indexed. Reserve their scanned
+        # bytes before trying to account for files outside that bounded list.
+        indexed, reserved, keep = {}, {}, []
+        changes = {}
+
+        def type_change(path, size):
+            slot = changes.setdefault(os.path.splitext(path)[1].lower(), [0, 0])
+            slot[0] += 1
+            slot[1] += size
+
+        for f in self.top_files:
+            key = paths.key(f['path'])
+            indexed[key] = f
+            folder = paths.key(os.path.dirname(f['path']))
+            used, logical, count = reserved.get(folder, (0, 0, 0))
+            reserved[folder] = used + f['size'], logical + f['logical_size'], count + 1
+            if paths.key_within_any(key, gone):
+                type_change(f['path'], f['size'])
+            else:
+                keep.append(f)
+
+        touched = set()
+        removed_count = 0
+        for parent, targets in parents.values():
+            node = self.find(parent) if parent else self.root
+            if node is None:
+                continue
+            children = node.children or ()
+            known, lengths, indexed_count = reserved.get(paths.key(parent), (0, 0, 0))
+            own, logical, count = node.size - known, node.logical_size - lengths, node.files - indexed_count
+            used_drop = logical_drop = file_drop = dir_drop = 0
+            remaining = []
+            for child in children:
+                own -= child.size
+                logical -= child.logical_size
+                count -= child.files
+                if targets.pop(paths.key(os.path.join(parent, child.name)), None) is None:
+                    remaining.append(child)
+                else:
+                    used_drop += child.size
+                    logical_drop += child.logical_size
+                    file_drop += child.files
+                    dir_drop += 1 + child.dirs
+            if dir_drop:
+                node.children = tuple(remaining) or None
+            for key, path in targets.items():
+                if key in indexed:
+                    row = indexed[key]
+                    used_drop += row['size']
+                    logical_drop += row['logical_size']
+                    file_drop += 1
+                    continue
+                # The live listing can include files created after the scan.
+                # Use measured sizes only if they fit the unindexed direct files.
+                used, length, n = (measured or {}).get(path, (0, None, 0))
+                length = used if length is None else length
+                if (n != 1 or count <= 0 or not 0 <= used <= own or not 0 <= length <= logical
+                        or (count == 1 and (used, length) != (own, logical))):
+                    self.stats['needs_rescan'] = True
+                    continue
+                own -= used
+                logical -= length
+                count -= 1
+                used_drop += used
+                logical_drop += length
+                file_drop += 1
+                type_change(path, used)
+                self.stats['estimated_change'] = True
+            removed_count += file_drop
+            while node is not None:
+                node.size -= used_drop
+                node.logical_size -= logical_drop
+                node.files -= file_drop
+                node.dirs -= dir_drop
+                touched.add(node)
+                node = node.parent
+        if not touched:
+            return
+        self.top_files = keep
+        for node in touched:
+            if node.children:
+                node.children = tuple(sorted(node.children, key=lambda c: c.size, reverse=True))
+
+        # Per-extension totals have no per-folder index. If a subtree was only
+        # partly indexed, keep the last consistent breakdown and label it.
+        if not self.stats.get('types_stale'):
+            if (sum(n for n, _ in changes.values()) != removed_count
+                    or any(ext not in self.exts or n > self.exts[ext][0] or size > self.exts[ext][1]
+                           or (n == self.exts[ext][0] and size != self.exts[ext][1])
+                           for ext, (n, size) in changes.items())):
+                self.stats['types_stale'] = True
+            else:
+                for ext, (n, size) in changes.items():
+                    slot = self.exts[ext]
+                    slot[0] -= n
+                    slot[1] -= size
+                    if not slot[0]:
+                        del self.exts[ext]
+        self.stats.update(bytes=self.root.size, logical_bytes=self.root.logical_size, files=self.root.files,
+                          dirs=self._folder_count(),
+                          revision=self.stats.get('revision', 0) + 1)

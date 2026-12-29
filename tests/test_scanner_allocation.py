@@ -37,6 +37,43 @@ class ScannerAllocationTest(TempDirTest):
         self.assertEqual(scan.exts['.bin'], [1, 16])
         self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2316)
 
+    def test_map_separates_loose_files_from_folded_folders_even_under_a_tiny_budget(self):
+        from panxu.api import Backend
+
+        backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        backend.scan, _ = self.build()
+        root = backend.m_space_treemap(0, max_items=1)
+        self.assertEqual([(k['name'], k['size']) for k in root['children']],
+                         [('solid', 2000), ('本层文件', 300), ('其余文件夹', 16)])
+        self.assertEqual([k['count'] for k in root['children'] if k['id'] is None], [1, 1])
+        backend.scan.remove_path(os.path.join(backend.scan.root_path, 'top.iso'), 300, 1)
+        root = backend.m_space_treemap(0)
+        self.assertEqual(root['size'], 2016)
+        self.assertEqual(sum(k['size'] for k in root['children']), 2016)
+        small = root['children'][1]
+        self.assertEqual(small['children'], [{'name': '本层文件', 'id': None, 'size': 16, 'count': 1, 'kind': 'direct'}])
+        self.assertNotIn('children', backend.m_space_treemap(0, depth=0))
+
+    def test_map_prioritises_top_level_siblings_and_conserves_all_levels(self):
+        for i in range(16):
+            self.make(f'map/a/n{i}/file', 50)
+        self.make('map/b/file', 100)
+        self.make('map/c/file', 100)
+        scan = scanner.SpaceScan([os.path.join(self.tmp, 'map')]).run()
+        root = scan.treemap(scan.root, lambda n: 'unknown', depth=3, max_items=6)
+        self.assertEqual(len(root['children']), 1)
+        children = root['children'][0]['children']
+        self.assertEqual([k['name'] for k in children], ['a', 'b', 'c'])
+        self.assertEqual(children[0]['children'][0]['count'], 14)
+
+        def verify(item):
+            kids = item.get('children', [])
+            if kids:
+                self.assertEqual(sum(k['size'] for k in kids), item['size'])
+            return int(item['id'] is not None) + sum(verify(k) for k in kids)
+        self.assertEqual(verify(root), 7)
+
     def test_live_file_rows_keep_both_sizes_and_actual_remainder(self):
         scan, occupied = self.build()
         sparse = scan.find(os.path.join(scan.root_path, 'sparse'))
@@ -91,6 +128,42 @@ class ScannerAllocationTest(TempDirTest):
         self.assertTrue(scan.root.flags & scanner.FLAG_DENIED)
         self.assertEqual(scan.exts['.dat'], [1, 202])
 
+    def test_only_first_failure_per_folder_is_in_the_bounded_local_examples(self):
+        from panxu.api import Backend, UserError
+
+        path = self.make('samples/example.txt', 40)
+        scan = scanner.SpaceScan(os.path.dirname(path), threads=1)
+        backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+
+        @contextmanager
+        def entries(_):
+            yield iter([SimpleNamespace(name='gone', stat=mock.Mock(side_effect=FileNotFoundError())),
+                        SimpleNamespace(name='other', stat=mock.Mock(side_effect=PermissionError()))])
+
+        with mock.patch.object(scanner.os, 'scandir', entries):
+            backend.scan = scan.run()
+        with mock.patch.object(scanner.os, 'scandir', side_effect=AssertionError()):
+            found = backend.m_space_issues(scan.finished_at)
+            self.assertEqual(found['counts'], {'missing': 1})
+            self.assertEqual(found['items'], [{'reason': 'missing', 'folder': scan.root_path, 'entry': True,
+                                               'path': os.path.join(scan.root_path, 'gone')}])
+            with self.assertRaises(UserError):
+                backend.m_space_issues(scan.finished_at - 1)
+            self.assertNotIn('gone', repr(scan.stats))
+
+        scan = scanner.SpaceScan(self.tmp)
+        states = [scanner._WorkerState(), scanner._WorkerState()]
+        for state in states:
+            for i in range(scanner.ISSUE_SAMPLES + 7):
+                n = scanner.Node('x' + str(i), scan.root)
+                scan.nodes.append(n)
+                state.read_error(n, PermissionError())
+            state.read_error(scanner.Node('lost', scan.root), FileNotFoundError())
+        scan._finish(states, 0)
+        self.assertEqual(len(scan.read_samples()), scanner.ISSUE_SAMPLES + 2)
+        self.assertEqual(scan.stats['read_issues'], {'missing': 2, 'denied': 2 * (scanner.ISSUE_SAMPLES + 7)})
+
     def test_live_listing_never_returns_stale_children_after_folder_disappears(self):
         from panxu.api import Backend
 
@@ -137,6 +210,51 @@ class ScannerAllocationTest(TempDirTest):
         self.assertTrue(ended.is_set())
         self.assertTrue(cancel.is_set())
         self.assertFalse(scan.complete)
+
+    def test_top_file_uses_scanned_size_even_if_live_size_has_changed(self):
+        scan, _ = self.build()
+        scan.remove_path(os.path.join(scan.root_path, 'top.iso'), 100000, 1, logical_size=120000)
+        self.assertEqual((scan.root.size, scan.root.logical_size, scan.root.files), (2016, 12000, 2))
+        self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2016)
+        self.assertNotIn('.iso', scan.exts)
+        self.assertNotIn('types_stale', scan.stats)
+
+    def test_post_scan_file_cannot_shrink_siblings_or_invent_negative_direct_files(self):
+        scan, _ = self.build()
+        scan.remove_path(os.path.join(scan.root_path, 'added.iso'), 100, 1, logical_size=100)
+        scan.remove_path(os.path.join(scan.root_path, 'sparse', 'added.txt'), 100000, 1)
+        self.assertEqual((scan.root.size, scan.root.logical_size, scan.root.files), (2316, 12300, 3))
+        self.assertTrue(scan.stats['needs_rescan'])
+        self.assertEqual(sum(t['size'] for t in scan.treemap(scan.root, lambda n: '')['children']), 2316)
+        self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2316)
+
+    def test_overlapping_batch_deducts_each_item_once_and_refreshes_types(self):
+        scan, _ = self.build()
+        keep = os.path.join(scan.root_path, 'solid', 'medium.mp4')
+        folder = os.path.join(scan.root_path, 'sparse')
+        other = os.path.join(scan.root_path, 'top.iso')
+        scan.remove_paths([os.path.join(folder, 'huge.bin'), other, folder, other])
+        self.assertEqual((scan.root.size, scan.root.logical_size, scan.root.files), (2000, 2000, 1))
+        self.assertEqual(scan.stats['revision'], 1)
+        self.assertEqual([f['path'] for f in scan.top_files], [keep])
+        self.assertEqual(scan.exts, {'.mp4': [1, 2000]})
+        self.assertEqual([c.name for c in scan.root.children], ['solid'])
+
+    def test_partial_folder_breakdown_stays_labeled_until_rescan(self):
+        scan, _ = self.build(top_limit=1)
+        scan.remove_paths([os.path.join(scan.root_path, 'sparse')])
+        self.assertEqual(scan.root.size, 2300)
+        self.assertTrue(scan.stats['types_stale'])
+        self.assertEqual(sum(c['bytes'] for c in scan.ext_summary()), 2316)
+
+    def test_large_batch_uses_one_parent_lookup_per_folder(self):
+        names = [self.make(f'same/sub/{i}.txt', 10) for i in range(140)]
+        scan = scanner.SpaceScan(os.path.join(self.tmp, 'same')).run()
+        with mock.patch.object(scan, 'find', wraps=scan.find) as find:
+            scan.remove_paths(names[:-2])
+        self.assertEqual(find.call_count, 1)
+        self.assertEqual((scan.root.size, scan.root.files, scan.root.dirs), (20, 2, 1))
+        self.assertEqual(scan.exts, {'.txt': [2, 20]})
 
     def test_remove_directory_updates_both_ancestor_totals(self):
         scan, _ = self.build()

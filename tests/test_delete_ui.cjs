@@ -43,6 +43,12 @@ Object.assign(PX, {
 load('live-scan.js');
 load('page-space.js');
 module.exports = (async () => {
+  let attempts = 0;
+  PX.toast = text => assert.match(text, /未移动文件/);
+  assert.equal(await PX.deleteFlow({ paths: [path], defaultMode: 'permanent', current: () => false }), null);
+  assert.equal(await PX.deleteFlow({ paths: [path], defaultMode: 'permanent', current: () => ++attempts === 1 }), null);
+  assert.equal(attempts, 2);
+  assert.equal(modal, undefined);
   PX.sel.paths.add(path);
   const running = PX.deleteFlow({ paths: [path], defaultMode: 'permanent' });
   await new Promise(resolve => setImmediate(resolve));

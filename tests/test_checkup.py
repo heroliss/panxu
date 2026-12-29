@@ -1596,7 +1596,12 @@ class CheckupTest(TempDirTest):
         group = next(g for g in self.wait(self.call('dup_scan', roots=[docs], min_size_mb=1))['groups']
                      if g['files'][0]['path'].endswith('NotoSerifJP-600.woff'))
         every = [f['path'] for f in group['files']]
-        result = self.wait(self.call('dup_delete', paths_to_delete=every))
+        stale = self.bridge.call('dup_delete', {'paths_to_delete': every, 'scan_id': 'earlier'})
+        self.assertFalse(stale['ok'])
+        self.assertIn('查重结果已经更新', stale['error'])
+        self.assertTrue(all(os.path.isfile(p) for p in every))
+        result = self.wait(self.call('dup_delete', paths_to_delete=every,
+                                     scan_id=self.backend.dups['stats']['scan_id']))
         self.assertEqual(sorted(result['done']), sorted(every))
         self.assertFalse(any(os.path.exists(p) for p in every))
 
@@ -1604,7 +1609,7 @@ class CheckupTest(TempDirTest):
         plan = self.checkup(use_ai=False)
         item = next(i for i in plan['items'] if i['source'] == 'dup' and 'NotoSerifJP' in i['title'])
         os.remove(item['keep'])
-        job = self.call('dup_delete', paths_to_delete=item['paths'])
+        job = self.call('dup_delete', paths_to_delete=item['paths'], scan_id=self.backend.dups['stats']['scan_id'])
         end = time.time() + 15
         while time.time() < end:
             status = self.call('job', job_id=job)

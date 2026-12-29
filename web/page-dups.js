@@ -25,11 +25,30 @@
       get: (g) => (g.files.some((f) => f.ai) ? Math.max(...g.files.map((f) => PX.aiRank(f.ai) ?? 0)) : null) },
   };
 
-  function selectCopies(groups, byAI = false) {
-    const add = PX.suggestCopies(groups, dup.selected, dup.keep, byAI);
-    for (const f of add) dup.selected.add(f.path);
+  function selectCopies(draft, tools) {
+    if (PX.workBlocked() || dup.aiBusy || !draft.count) return;
+    const reviewed = dup.result;
+    PX.dupBatch.preview(draft, proposal => {
+      const receipt = tools.isConnected && reviewed === dup.result && !dup.aiBusy && !PX.resultLocked?.()
+        && PX.dupBatch.apply(proposal, dup.selected);
+      if (!receipt) { PX.toast('范围或保护信息已变化，请重新预览。没有新增勾选。'); return; }
+      dup.receipt = receipt;
+      const n = PX.dupBatch.undoable(receipt, dup.selected).length;
+      drawDups(true);
+      dupRoot?.querySelector('.undo-batch')?.focus({ preventScroll: true });
+      PX.toast(`新勾选 ${n} 个副本，可在离开本页前撤回最近一次批选。`);
+    });
+  }
+
+  function undoBatch() {
+    if (PX.resultLocked?.()) return;
+    const paths = PX.dupBatch.undoable(dup.receipt, dup.selected);
+    dup.receipt = null;
+    for (const path of paths) dup.selected.delete(path);
+    if (dup.filter === 'selected' && !dup.result.groups.some(g => g.files.some(f => dup.selected.has(f.path)))) resetView();
     drawDups(true);
-    PX.toast(add.length ? `新勾选 ${add.length} 个副本，已有选择未改动` : '当前没有可批量添加的副本。保留手动选择和需要逐项判断的文件。');
+    dupRoot?.querySelector('.dup-batch summary')?.focus({ preventScroll: true });
+    PX.toast(`已撤回 ${paths.length} 份勾选，手动改过的组保持原样。`);
   }
 
   async function askAI(groups) {
@@ -151,6 +170,7 @@
           previous?.stats.continuation_id ? '如需接着核对剩余候选，请取消并选择「继续比对」。' : '') });
       if (!allow || dup.result !== previous || PX.workBlocked()) return;
     }
+    dup.receipt = null;
     dup.status = 'scanning';
     dup.resuming = continuing;
     dup.pausing = false;
@@ -185,7 +205,10 @@
       if (!e.cancelled) {
         PX.fail(e);
         if (continuing) {
-          try { dup.result = await PX.api.call('dup_result'); } catch { /* keep the last visible results */ }
+          try {
+            dup.result = await PX.api.call('dup_result');
+            if (PX.reconcileCopies(previous, dup.result, dup.selected)) PX.toast('比对范围已变化，请重新核对勾选。');
+          } catch { /* keep the last visible results */ }
         }
       }
     } finally {
@@ -584,7 +607,7 @@
     const previewBadge = PX.dupPreviews.page(stats.scan_id, ordered, previewMode(), locate, headlineFor);
     const visible = new Set();
     const limit = (g) => dup.expanded.get(g.id) || PX.duplicatePreviewSize;
-    const complete = displayed.filter((g) => g.files.length <= limit(g));
+    const batchPage = PX.dupBatch.scope(displayed, limit, q, dup.media);
     const anyAI = groups.some((g) => g.files.some((f) => f.ai));
     c.appendChild(h('div.list-tools.dup-list-tools', pager(filteredGroups.length, start, start + displayed.length),
       filteredGroups.length > 1 ? PX.sortBar(DUP_SORT, dup.sort, (s) => { dup.sort = s; dup.page = 0; drawDups(true); },
@@ -621,6 +644,7 @@
     // In the selected view the visible rows and pagination may change, so rebuild it.
     function pick(g, grp, path, checked) {
       if (PX.resultLocked?.()) return;
+      dup.receipt?.delete(g);
       if (checked) dup.selected.add(path); else dup.selected.delete(path);
       if (dup.filter === 'selected') { drawDups(true, path); return; }
       const count = matches.reduce((n, group) => n + (group.files.some((f) => !f.blocked && dup.selected.has(f.path)) ? 1 : 0), 0);
@@ -630,7 +654,7 @@
       focusBox = null;
       PX.dupPreviews.release(grp);
       grp.replaceWith(renderGroup(g, path));
-      updateChoices(c, visible, complete, anyAI);
+      updateChoices(c, visible, batchPage, anyAI);
       focusBox?.focus({ preventScroll: true });
       focusBox?.scrollIntoView({ block: 'nearest' });
     }
@@ -680,7 +704,7 @@
     }
     for (const g of displayed) list.appendChild(renderGroup(g, focusPath));
     if (filteredGroups.length > PAGE_SIZE) list.appendChild(pager(filteredGroups.length, start, start + displayed.length));
-    updateChoices(c, visible, complete, anyAI);
+    updateChoices(c, visible, batchPage, anyAI);
     dupSearch.restoreFocus(focusSel);
     if (soft) main.scrollTop = top;
     if (focusPath) {
@@ -691,31 +715,33 @@
     }
   }
 
-  function updateChoices(c, visible, complete, anyAI) {
+  function updateChoices(c, visible, batchPage, anyAI) {
     c.querySelector('.dup-batch')?.remove();
     c.querySelector('.actionbar')?.remove();
     if (PX.resultLocked?.()) return;
     const KEEP_LABELS = { oldest: '最早的', newest: '最新的', shortest: '路径最短的' };
-    const eligible = PX.suggestCopies(complete, dup.selected, dup.keep).length;
-    const unclear = PX.duplicateReviewGroups(complete);
-    const suggested = anyAI && PX.suggestCopies(complete, dup.selected, dup.keep, true).length;
-    if (eligible || unclear.length || suggested) {
+    const rules = PX.dupBatch.plan(batchPage, dup.selected, dup.keep);
+    const unclear = PX.duplicateReviewGroups(batchPage.complete);
+    const ai = anyAI && PX.dupBatch.plan(batchPage, dup.selected, dup.keep, true);
+    if (batchPage.total) {
       const tools = h('details.dup-batch.fold-chart', h('summary', PX.icon('chev'),
-        h('b', '本页辅助选择'), h('span.small.muted', [eligible ? `可按规则勾选 ${fmt.count(eligible)} 个副本` : '',
+        h('b', '本页辅助选择'), h('span.small.muted', [rules.count ? `可预览 ${fmt.count(rules.count)} 份勾选` : '无可批选副本',
           unclear.length ? `${unclear.length} 组可选 AI 复核` : ''].filter(Boolean).join(' · '))));
       c.querySelector('.dup-list-tools').before(tools);
       tools.open = !!dup.actionsOpen;
       tools.ontoggle = () => { if (tools.isConnected) dup.actionsOpen = tools.open; };
-      tools.appendChild(h('div.filters.dup-actions',
-        eligible ? h('div.filter-label', { role: 'group', 'aria-label': '优先保留' }, '优先保留',
+      if (rules.count || unclear.length || ai?.count) tools.appendChild(h('div.filters.dup-actions',
+        rules.rows.some(row => row.keeper) ? h('div.filter-label', { role: 'group', 'aria-label': '优先保留' }, '优先保留',
           PX.seg(Object.entries(KEEP_LABELS), dup.keep, (v) => { dup.keep = v; drawDups(true); })) : null,
-        eligible ? h('button.btn.small', { type: 'button', onclick: () => selectCopies(complete) },
-          `按规则勾选 ${fmt.count(eligible)} 个副本`) : null,
+        rules.count ? h('button.btn.small', { type: 'button', disabled: dup.aiBusy, onclick: () => selectCopies(rules, tools) },
+          '预览规则勾选') : null,
         unclear.length ? h('button.btn.small', { type: 'button', disabled: dup.aiBusy, onclick: () => askAI(unclear) },
           PX.icon('spark'), dup.aiBusy ? '正在复核…' : `让 AI 看看这 ${unclear.length} 组`) : null,
-        suggested ? h('button.btn.small', { type: 'button', onclick: () => selectCopies(complete, true) }, '按 AI 建议勾选') : null));
+        ai?.count ? h('button.btn.small', { type: 'button', disabled: dup.aiBusy, onclick: () => selectCopies(ai, tools) },
+          `预览 AI 勾选 · ${ai.count} 份`) : null));
       tools.appendChild(h('div.small.muted.bulk-note',
-        '只对本页完整展示的组生效。批选跳过跨盘组和已有选择的组，并保留一份独立的普通文件。程序、工程与受保护的素材需逐项核对。'));
+        '只看本页完整展示且全组匹配的副本。批选每组至少留一份独立的普通文件，程序、工程与受保护的素材需单独判断。'));
+      if (rules.skip) tools.appendChild(h('div.small.muted.bulk-note', '规则跳过 · ' + rules.skip));
     }
     const sel = [];
     const pickedGroups = [];
@@ -726,12 +752,17 @@
       if (prior !== sel.length) pickedGroups.push(g);
     }
     if (sel.length) {
-      c.appendChild(h('div.actionbar.review-bar',
-        h('div.grow', h('b', `已选 ${fmt.count(pickedGroups.length)} 组，共 ${fmt.count(sel.length)} 个副本`), PX.hiddenPicks(sel.filter((p) => !visible.has(p)).length,
+      const hiddenCount = sel.filter(p => !visible.has(p)).length;
+      const undoCount = PX.dupBatch.undoable(dup.receipt, dup.selected).length;
+      const bar = c.appendChild(h('div.actionbar.review-bar',
+        h('div.grow', h('b', `已选 ${fmt.count(pickedGroups.length)} 组，共 ${fmt.count(sel.length)} 个副本`), PX.hiddenPicks(hiddenCount,
           () => showDups('selected')),
         h('div.small.muted', '移入回收站 ' + fmt.bytes(size) + ' · 暂不释放空间')),
-        h('button.btn', { type: 'button', onclick: () => { for (const p of sel) dup.selected.delete(p); if (dup.filter === 'selected') resetView(); drawDups(true); } }, '取消选择'),
+        undoCount ? h('button.btn.undo-batch', { type: 'button', title: '只撤回上次批选中未手动改过的组', onclick: undoBatch },
+          `撤回批选 ${fmt.count(undoCount)} 份`) : null,
+        h('button.btn', { type: 'button', onclick: () => { dup.receipt = null; for (const p of sel) dup.selected.delete(p); if (dup.filter === 'selected') resetView(); drawDups(true); } }, '取消选择'),
         h('button.btn.primary', { type: 'button', onclick: async () => {
+          if (dup.confirming || PX.workBlocked()) return;
           const whole = [];
           const pathWarnings = new Map();
           for (const g of pickedGroups) {
@@ -739,11 +770,20 @@
             if (paths.size === g.files.length) whole.push(g);
             for (const [path, why] of PX.copyWarnings(g.files, paths)) pathWarnings.set(path, why);
           }
-          const r = await PX.deleteFlow({ paths: sel, title: `把 ${sel.length} 个重复副本移到回收站`, allowPermanent: false,
-            method: 'dup_delete', params: { paths_to_delete: sel }, pathWarnings,
-            warning: whole.length ? `其中 ${whole.length} 组你选了全部副本，这些文件一份都不保留，只能从回收站还原：`
-              + whole.slice(0, 3).map((g) => g.files[0].path.split('\\').pop()).join('、') + (whole.length > 3 ? ' 等' : '') : '' });
+          const warnings = [];
+          if (hiddenCount) warnings.push(`其中 ${hiddenCount} 份在其他页面、筛选结果外或折叠的列表中。请核对下方全部路径。`);
+          if (whole.length) warnings.push(`有 ${whole.length} 组已选中全部副本，原位置一份都不保留，涉及`
+            + whole.slice(0, 3).map(g => '「' + fileName(g.files[0].path) + '」').join('、') + (whole.length > 3 ? ' 等' : '') + '。');
+          const current = () => bar.isConnected && !PX.resultLocked?.() && sel.every(p => dup.selected.has(p));
+          dup.confirming = true;
+          let r;
+          try {
+            r = await PX.deleteFlow({ paths: sel, title: `把 ${sel.length} 个重复副本移到回收站`, allowPermanent: false,
+              method: 'dup_delete', params: { paths_to_delete: sel, scan_id: dup.result.stats.scan_id }, pathWarnings,
+              warning: warnings.join(' '), current });
+          } finally { dup.confirming = false; }
           if (r) {
+            dup.receipt = null;
             const gone = new Set(r.done);
             if (gone.size) PX.dupReferences.clear();
             for (const g of dup.result.groups) g.files = g.files.filter((f) => !gone.has(f.path));
@@ -762,8 +802,9 @@
   const sameRoots = (a, b) => a.length === b.length && a.every((p) => b.some((q) => rootKey(p) === rootKey(q)));
 
   PX.pages.dups = {
-    leave() { PX.dupPreviews.reset(true); dupRoot = null; },
+    leave() { PX.dupPreviews.reset(true); dup.receipt = null; dupRoot = null; },
     async render(container) {
+      dup.receipt = null;
       dupRoot = container;
       if (dup.status === 'scanning') { drawDups(); return; }
       const current = () => dupRoot === container && container.isConnected && PX.isCurrent('dups');

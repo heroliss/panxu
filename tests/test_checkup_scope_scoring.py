@@ -44,6 +44,8 @@ class ScopeTest(TempDirTest):
         c, d = [os.path.join(self.tmp, n) for n in ('C', 'D')]
         scan = SpaceScan([c, d, os.path.dirname(a)]).run()
         self.assertEqual(scan.root.size, 50)
+        self.assertEqual(scan.stats['dirs'], 4)  # C, D, Data, Stuff. No virtual overview.
+        self.assertEqual(scan.root.dirs, scan.stats['dirs'])
         self.assertEqual(scan.path_of(scan.root), '')
         self.assertIsNone(scan.find(''))
         self.assertEqual(scan.own_files(scan.root), ([], 0, 0))
@@ -53,6 +55,12 @@ class ScopeTest(TempDirTest):
         scan.remove_path(b, 30, 1)
         self.assertEqual(scan.stats['bytes'], 20)
         self.assertEqual(scan.find(d).size, 0)
+        self.assertEqual(scan.stats['dirs'], 4)
+        scan.remove_paths([os.path.dirname(a), a])
+        self.assertEqual(scan.stats['dirs'], 3)
+        self.assertEqual(scan.stats['dirs'], scan.root.dirs)
+        scan.remove_paths([c, d])
+        self.assertEqual(scan.stats['dirs'], 0)
 
     def test_space_scan_obeys_exclusions_and_does_not_list_omitted_files_live(self):
         kept = self.make('disk/keep/a', 7)

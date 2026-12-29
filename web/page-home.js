@@ -600,7 +600,7 @@
     const figures = [];
     if (r.deleted.bytes || (r.bin_result && r.bin_result.measured)) figures.push(['good', fmt.bytes(r.deleted.bytes), r.space_change ? '清理统计' : '已释放',
       PX.recycleSummary(r.bin_result) || '直接删除的文件和缓存']);
-    if (r.recycled.count) figures.push(['', fmt.bytes(r.recycled.bytes), '在回收站', `${r.recycled.count} 项，需要时可以还原；清空回收站后才真正释放`]);
+    if (r.recycled.count) figures.push(['', fmt.bytes(r.recycled.bytes), '已移入回收站', `${r.recycled.count} 项，清空前可核对并还原，不计入释放量`]);
     const nuked = r.permanent || {};
     const uncertain = r.unconfirmed || {};
     if (uncertain.count) figures.push(['warn', fmt.bytes(uncertain.bytes), '还原状态待核实', `${uncertain.count} 项，不计入释放量`]);
@@ -619,7 +619,8 @@
         h('b', r.cancelled ? '已停止处理' : problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : r.restart_required ? '清理完成，需重启 Windows' : skipped.length ? '清理结束，有项目已跳过' : r.outside_review ? '本次清理结束' : '清理完成'),
         h('span.muted', ok ? `处理了 ${ok} 项` : ''), h('span.grow'),
         r.recycled?.count || uncertain.count ? h('button.btn.small', { type: 'button',
-          onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站') : null,
+          onclick: () => r.recycle_entry_id ? PX.recovery.open(r.recycle_entry_id) : PX.recovery.bin() },
+        r.recycle_entry_id ? '找回这批文件' : '打开回收站') : null,
         h('button.btn.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录')),
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))

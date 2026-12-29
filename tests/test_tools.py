@@ -55,6 +55,25 @@ class CheckPlanTest(unittest.TestCase):
     def levels(self, items, **kw):
         return [(f['level'], f['text']) for f in real_check.check_plan({'items': items}, WIN_ENV, **kw)]
 
+    def test_space_chart_and_bounded_problem_examples_match_the_scan(self):
+        tree = {'id': 0, 'size': 15, 'children': [{'id': 1, 'size': 10},
+                {'id': None, 'kind': 'direct', 'count': 1, 'size': 2},
+                {'id': None, 'kind': 'folded', 'count': 2, 'size': 3}]}
+        stats = {'bytes': 15, 'read_issues': {'denied': 65, 'missing': 1}, 'denied': 66}
+        samples = [{'reason': 'denied', 'folder': f'private-{i}'} for i in range(real_check.ISSUE_SAMPLES)]
+        samples.append({'reason': 'missing', 'folder': 'private-other'})
+        issues = {'counts': stats['read_issues'], 'items': samples}
+        self.assertEqual(real_check.check_space(tree, stats, issues), [])
+        tree['children'][1]['size'] += 1
+        samples[-1]['folder'] = samples[0]['folder']
+        problems = real_check.check_space(tree, stats, issues)
+        self.assertEqual([p['level'] for p in problems], ['severe', 'severe'])
+        self.assertNotIn('private-', str(problems))
+        tree['children'][1]['size'] -= 1
+        tree['children'][0]['id'] = 0
+        samples.pop()
+        self.assertEqual(len(real_check.check_space(tree, stats, issues)), 2)
+
     def test_a_clean_plan_has_no_findings(self):
         items = [item(selected=True, group='safe', paths=[LOCAL + '\\Unity']),
                  item(personal=True, paths=[HOME + '\\Downloads\\a.zip']),

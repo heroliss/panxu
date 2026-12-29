@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 IS_WINDOWS = sys.platform == 'win32'
@@ -265,6 +266,11 @@ def recycle_paths(paths: list[str], hwnd=None) -> tuple[int, bool]:
 
 
 def _dollar_i_original(path: str, since: float | None = None) -> str | None:
+    row = _recycle_record(path, since)
+    return row[0] if row else None
+
+
+def _recycle_record(path: str, since: float | None = None, until: float | None = None):
     """The original path in a Recycle Bin $I record: an 8-byte version, size, deletion time, then the path
     (version 2, Windows 10+: a 4-byte length in characters first; version 1: 260 characters)."""
     try:
@@ -274,10 +280,11 @@ def _dollar_i_original(path: str, since: float | None = None) -> str | None:
                 return None
             # Deletion time is a UTC FILETIME. File mtime alone can include a
             # previous deletion of a different file with the same path.
-            if since is not None:
-                deleted = (int.from_bytes(data[16:24], 'little') - 116444736000000000) / 10_000_000
-                if deleted < since - .005:
-                    return None
+            deleted = (int.from_bytes(data[16:24], 'little') - 116444736000000000) / 10_000_000
+            if since is not None and deleted < since - .005:
+                return None
+            if until is not None and deleted > until:
+                return None
             ver = int.from_bytes(data[0:8], 'little')
             if ver == 2:
                 if len(data) < 28:
@@ -301,7 +308,7 @@ def _dollar_i_original(path: str, since: float | None = None) -> str | None:
         text = raw.decode('utf-16-le').split('\0', 1)[0]
     except UnicodeDecodeError:
         return None
-    return text or None
+    return (text, deleted) if text else None
 
 
 def volume_root(path: str) -> str:
@@ -349,39 +356,53 @@ def recycled_since(root: str, since: float) -> set[str] | None:
         return _sim.recycled_since(since)
     if not IS_WINDOWS:
         return None
-    found = set()
     try:
-        owner = _recycle_owner()
-        if not owner or not owner.startswith('S-1-') or any(c not in 'S-0123456789' for c in owner):
-            return None
-        base = os.path.join(root, '$Recycle.Bin')
-        account = os.path.join(base, owner)
-        for folder in (base, account):
-            st = os.lstat(folder)
-            if not st.st_file_attributes & FILE_ATTRIBUTE_DIRECTORY or (
-                    st.st_file_attributes & (CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_REPARSE_POINT)):
-                return None
-        with os.scandir(account) as it:
-            for entry in it:
-                if not entry.name.upper().startswith('$I'):
-                    continue
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                    if st.st_file_attributes & (CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
-                        continue
-                    if st.st_mtime < since - 2:
-                        continue
-                    original = _dollar_i_original(entry.path, since)
-                    if original:
-                        # The original-name record can briefly outlive a restore or empty operation.
-                        payload = os.lstat(os.path.join(account, '$R' + entry.name[2:]))
-                        if not payload.st_file_attributes & (CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_REPARSE_POINT):
-                            found.add(original)
-                except OSError:
-                    continue
+        return {original for original, _ in _bin_records(root, since)}
     except OSError:
         return None
-    return found
+
+
+def _bin_records(root, since, until=None, *, deadline=None, max_entries=30000):
+    """Current SID only. Inspect $I metadata and $R attributes, never the contents."""
+    owner = _recycle_owner()
+    if not owner or not owner.startswith('S-1-') or any(c not in 'S-0123456789' for c in owner):
+        raise PermissionError('无法确定回收站所属账户')
+    base = os.path.join(root, '$Recycle.Bin')
+    account = os.path.join(base, owner)
+    unsafe = CLOUD_ATTRIBUTES | FILE_ATTRIBUTE_REPARSE_POINT
+    for folder in (base, account):
+        attrs = os.lstat(folder).st_file_attributes
+        if not attrs & FILE_ATTRIBUTE_DIRECTORY or attrs & unsafe:
+            raise PermissionError('无法安全读取回收站')
+    with os.scandir(account) as it:
+        for index, entry in enumerate(it):
+            if deadline is not None and (index >= max_entries or time.monotonic() >= deadline):
+                raise TimeoutError('回收站内容较多，已停止本次核对')
+            if not entry.name.upper().startswith('$I'):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if st.st_file_attributes & (unsafe | FILE_ATTRIBUTE_DIRECTORY):
+                    continue
+                if st.st_mtime < since - 2 or (until is not None and st.st_mtime > until + 2):
+                    continue
+                record = _recycle_record(entry.path, since, until)
+                if record:
+                    # A stale $I can temporarily outlive a restore or an empty operation.
+                    payload = os.lstat(os.path.join(account, '$R' + entry.name[2:]))
+                    if not payload.st_file_attributes & unsafe:
+                        yield record
+            except OSError:
+                continue
+
+
+def recovery_records(root: str, since: float, until: float, deadline: float):
+    """Only inspect the root of a local fixed volume, never an original/deleted path."""
+    if (_sim is not None or not IS_WINDOWS or len(root) != 3 or not root[0].isascii()
+            or not root[0].isalpha() or root[1:] != ':\\' or drive_type(root) != DRIVE_FIXED or not volume_id(root)):
+        raise OSError('只能核对本机固定磁盘')
+    for original, deleted in _bin_records(root, since, until, deadline=deadline):
+        yield original, deleted, None
 
 
 def recycle_bin_info(root: str | None = None) -> tuple[int, int] | None:

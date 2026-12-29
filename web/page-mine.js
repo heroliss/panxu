@@ -138,7 +138,7 @@
         h('span.num.small', fmt.bytes(x.size))))) });
     if (!ok) return;
     // one result for all the groups (each is its own job), with a locked progress dialog
-    const all = { mode: 'recycle', done: [], permanent: [], freed: 0, permanent_bytes: 0, unconfirmed: [],
+    const all = { mode: 'recycle', entries: [], done: [], permanent: [], freed: 0, permanent_bytes: 0, unconfirmed: [],
       unconfirmed_bytes: 0, failures: [], failed: 0, skipped: [], partial: [] };
     let activeJob = null, stopped = false;
     const slot = h('div', PX.progressBar(null, 'mine-recycle'));
@@ -152,6 +152,9 @@
         try {
           const r = await PX.api.run('insights_delete', { finding_id: f.id, paths_to_delete: files.map((x) => x.path) },
             (p) => { if (p.current) cur.textContent = PX.displayPath(p.current); }, (id) => { activeJob = id; });
+          if (r.entry_id && (r.done.length || r.partial?.length)) {
+            all.entries.push({ id: r.entry_id, name: f.title || f.kind_label, count: r.done.length + (r.partial?.length || 0) });
+          }
           all.done.push(...r.done);
           all.permanent.push(...(r.permanent || []));
           all.freed += r.freed || 0;
@@ -162,18 +165,19 @@
           all.failed += r.failed || 0;
           all.skipped.push(...(r.skipped || []));
           all.partial.push(...(r.partial || []));
+          if (r.cancelled) stopped = true;
         } catch (e) {
-          if (e.cancelled) break;
-          PX.fail(e);
+          if (e.cancelled) { stopped = true; break; }
+          all.failed++;
+          all.failures.push({ path: f.title || f.kind_label, reason: e.message });
         }
         activeJob = null;
       }
     } finally {
       dlg.close();
     }
-    // too large for the Recycle Bin, deleted by Windows on the user's yes: that needs more than a toast
-    if (all.permanent.length || all.unconfirmed.length || all.skipped.length) PX.deleteResult(all);
-    else PX.toast(`已移到回收站 ${all.done.length} 项` + (all.failed ? `，${all.failed} 项失败` : ''), all.failed > 0);
+    all.cancelled = stopped;
+    PX.deleteResult(all);
     if (PX.sandbox) PX.sandbox.refresh();
     await reload();
   }

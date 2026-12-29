@@ -1,0 +1,72 @@
+/* Right-hand panel in Space. Keep the chart still while inspecting the list. */
+.space-grid { --c-unknown: #6079a0; --meter-color-weight: 75%; }
+[data-theme=dark] .space-grid { --c-unknown: #95accd; --meter-color-weight: 86%; }
+.space-grid .share > i {
+  background: var(--tile);
+  background: color-mix(in srgb, var(--tile) var(--meter-color-weight), var(--ink));
+}
+.space-chart { min-width: 0; --space-files: #358bb2; --space-rest: #a29cb2; container-type: inline-size; }
+.space-chart-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 0 0 8px; flex-wrap: wrap; }
+.space-chart-head b { font: 600 13px var(--font-num); color: var(--ink-2); }
+.space-chart-head button { padding: 6px 10px; font-size: 12.5px; }
+.space-chart-head button:hover { background: var(--tint); }
+.space-chart button:focus-visible, .space-issue-filter button:focus-visible { outline-offset: -3px; }
+.treemap .tm { position: absolute; border: 1px solid var(--sheet); overflow: hidden; cursor: pointer;
+  font-family: inherit; font-size: 12px; line-height: 1.35; padding: 0; text-align: left;
+  display: flex; flex-direction: column; color: #0b1b32; border-radius: 5px; background: color-mix(in srgb, var(--tile) 52%, #fff); }
+.treemap .tm .tm { border-color: #ffffff66; background: color-mix(in srgb, var(--tile) 68%, #fff); }
+[data-theme=dark] .treemap .tm { color: white; background: color-mix(in srgb, var(--tile) 52%, #091323); }
+[data-theme=dark] .treemap .tm .tm { background: color-mix(in srgb, var(--tile) 37%, #091323); }
+.treemap .tm:hover, .treemap .tm:focus-visible { outline: 2px solid var(--cobalt); outline-offset: -2px; z-index: 2; }
+.treemap .tm:focus-visible { outline-width: 3px; }
+.treemap .tm b, .treemap .tm > span:not(.tm) { display: block; padding: 0 6px; flex: none; max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.treemap .tm b { font-weight: 600; padding-top: 5px; }
+.treemap > .tm { border-width: 1.5px; }
+.treemap > .tm > b { font-size: 13px; }
+.treemap > .tm > span:not(.tm) { font-weight: 600; }
+.treemap > .tm > .tm { border-radius: 4px; }
+.treemap > .tm > .tm > span { opacity: .9; }
+.space-pager { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+.space-pager .grow { flex: 1; }
+.space-pager input { width: 63px; padding: 4px; }
+.space-scope { margin-bottom: 8px; }
+.treemap .tm > span:not(.tm) { font-family: var(--font-num); padding-top: 1px; }
+.treemap .tm.aggregate { border-style: dashed; }
+.space-chart .treemap.ranking { overflow-y: auto; background: var(--raise); border: 1px solid var(--rule);
+  aspect-ratio: auto; min-height: 0; max-height: clamp(170px, calc(100vh - 394px), 380px); }
+.space-rank { display: grid; grid-template-columns: minmax(0, 1fr) auto 54px; gap: 6px; align-items: center; width: 100%;
+  background: transparent; border: 0; color: var(--ink); padding: 9px 12px; font: 13px var(--font-num); cursor: pointer; }
+.space-rank + .space-rank { border-top: 1px solid var(--rule-2); }
+.space-rank .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.space-rank .share { grid-column: 1 / -1; margin: 0; height: 6px; border-radius: 3px; }
+.space-rank .share i { min-width: 1px; border-radius: 3px; }
+.space-rank .space-percent { color: var(--ink-2); text-align: right; font-size: 12px; }
+.space-rank:hover { background: var(--tint); }
+.space-rank.focus { background: var(--cobalt-tint); box-shadow: inset 3px 0 0 var(--cobalt); }
+.space-search-note { color: var(--ink-2); padding: 10px 14px; background: var(--tint); border-radius: var(--r-m); }
+.space-issues p { margin: 0 0 12px; }
+.space-issue-filter { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.space-issue-filter .on { background: var(--cobalt-tint); color: var(--cobalt); border-color: var(--cobalt); }
+.space-issues .confirm-list { max-height: min(40vh, 410px); }
+@media (min-width: 851px) and (max-width: 920px), (min-width: 641px) and (max-width: 725px) {
+  .space-files :is(.space-head, .space-row) { grid-template-columns: 18px minmax(0, 1fr) 66px 62px; gap: 6px; }
+  .space-files :is(.space-head, .space-row) > :is(:nth-child(4), :nth-child(5)) { display: none; }
+}
+@container (max-width: 325px) {
+  .space-chart-head button { padding: 5px 7px; }
+  .space-chart-head b { font-size: 12px; }
+  .space-rank { padding-inline: 8px; }
+}
+@media (min-width: 851px) and (max-height: 680px) {
+  .treemap { min-height: 180px; }
+}
+@media (max-width: 850px) {
+  .space-grid .treemap-wrap { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .space-grid .space-chart .treemap { height: 170px; }
+  .space-grid .space-chart .treemap.ranking { height: auto; max-height: 170px; }
+}
+@media (max-width: 640px) {
+  .space-grid .space-chart .treemap { height: 218px; }
+  .space-grid .space-chart .treemap.ranking { max-height: 218px; }
+}

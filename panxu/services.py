@@ -6,6 +6,7 @@ start type so they can be undone from the history page.
 """
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import os
 
@@ -16,6 +17,10 @@ _SC_START = {'auto': 'auto', 'delayed': 'delayed-auto', 'manual': 'demand', 'dis
 _PSUTIL_START = {'automatic': 'auto', 'manual': 'manual', 'disabled': 'disabled'}
 STATUS_LABELS = {'running': '正在运行', 'stopped': '已停止', 'paused': '已暂停', 'start_pending': '正在启动',
                  'stop_pending': '正在停止', 'continue_pending': '正在继续', 'pause_pending': '正在暂停'}
+
+
+def _command_key(command: str) -> str:
+    return hashlib.sha256((command or '').encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def classify(binpath: str, env: dict) -> tuple[str, str, dict]:
@@ -113,7 +118,7 @@ class ServiceManager:
         return ntpath.join(self.env.get('SystemRoot', 'C:\\Windows'), 'System32', 'sc.exe')
 
     def set_start_type(self, name: str, start: str, stop_now: bool = False, log: bool = True,
-                       allow_system: bool = False) -> dict:
+                       allow_system: bool = False, *, expected=None) -> dict:
         if start not in _SC_START:
             raise ValueError('未知的启动类型')
         current = next((s for s in self.list() if s['name'] == name), None)
@@ -123,6 +128,9 @@ class ServiceManager:
             raise PermissionError('这是 Windows 或微软的服务，盘序不修改系统服务')
         if not self.admin:
             raise PermissionError('修改服务需要管理员权限')
+        if expected is not None and (expected.get('name') != name or expected.get('to') != current['start_type']
+                                     or expected.get('command_key') != _command_key(current['binpath'])):
+            raise ValueError('服务的启动类型或程序已变化，未覆盖当前设置。请在「开机与服务」核对')
         rc, output = self._run([self._sc(), 'config', name, 'start=', _SC_START[start]])
         if rc != 0:
             raise RuntimeError(output.strip().splitlines()[-1] if output.strip() else f'sc.exe 返回 {rc}')
@@ -133,6 +141,6 @@ class ServiceManager:
         if log and self.oplog is not None and current['start_type'] != start:
             self.oplog.add('service', f'服务「{current["display_name"]}」启动类型：{current["start_label"]} → {START_TYPES[start]}',
                            items=[{'name': name, 'display_name': current['display_name'], 'from': current['start_type'],
-                                   'to': start, 'stopped': stopped}],
+                                   'to': start, 'stopped': stopped, 'command_key': _command_key(current['binpath'])}],
                            revert={'action': 'service', 'name': name, 'start_type': current['start_type']})
         return {'name': name, 'start_type': start, 'stopped': stopped}

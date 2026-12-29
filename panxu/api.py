@@ -34,7 +34,7 @@ from .windowing import WindowControls
 from .window_exit import WindowExit
 from .ai_health import AIHealth
 from .review_budget import request_limit
-from . import review_sample
+from . import recovery, review_sample
 from .chatgpt_accounts import Accounts, Vault
 from .chatgpt_client import ChatGPTClient
 from .auto_update import AutoUpdate, MODES as UPDATE_MODES
@@ -43,7 +43,7 @@ from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
 from .space_change import SpaceWatch
-from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_LINKS, SpaceScan
+from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
 from .settings import PREVIEW_MODES, Settings
 from .startup import StartupManager
@@ -107,6 +107,7 @@ class Backend:
         self.admin = winapi.is_admin()
         # Tests supplying an arbitrary environment must never query host disks.
         self.space_meter = SpaceWatch if sandbox is not None or env is None else None
+        self._bin_review = sandbox is not None or (env is None and not paths.is_foreign_user())
         self.settings = Settings(data_dir, session_secrets=sandbox is not None)
         self.oplog = OperationLog(os.path.join(data_dir, 'history.jsonl'))
         self.jobs = JobManager(synchronize=True)
@@ -231,12 +232,7 @@ class Backend:
         if not removed:
             return
         if self.scan is not None and self.scan.complete:
-            for p in removed:
-                try:
-                    used, logical, count = (measured or {}).get(p, (0, None, 0))
-                    self.scan.remove_path(p, used, count, logical)
-                except (ValueError, KeyError):
-                    pass
+            self.scan.remove_paths(removed, measured)
         gone = {paths.key(p) for p in removed}
 
         def alive(path):
@@ -856,9 +852,20 @@ class Backend:
         if self.plan:
             self.plan['summary'] = checkup.summarize(self.plan)
 
+    def _has_hiberfil(self) -> bool:
+        try:
+            os.lstat(self._hiberfil())
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise UserError('无法核对休眠文件，已保留当前设置') from None
+        return True
+
     def m_hibernate_set(self, enabled: bool):
         """Switch hibernation (and with it hiberfil.sys and Fast Startup) off or on; logged with an undo."""
         path = self._hiberfil()
+        if self._has_hiberfil() == bool(enabled):
+            return {'enabled': bool(enabled), 'freed': 0}
         try:
             size = fsops.file_size(path)
         except OSError:
@@ -1071,6 +1078,7 @@ class Backend:
                'files': node.files, 'dirs': node.dirs, 'mtime': node.mtime,
                'has_children': bool(node.children), 'denied': bool(node.flags & FLAG_DENIED),
                'links': bool(node.flags & FLAG_LINKS), 'cloud': bool(node.flags & FLAG_CLOUD),
+               'excluded': bool(node.flags & FLAG_EXCLUDED),
                'note': self.knowledge.annotate(path)}
         if node.id in self.ai_results:
             row['ai'] = self.ai_results[node.id]
@@ -1098,10 +1106,15 @@ class Backend:
             'children': children, 'files': files, 'more_files': max(0, total_files - len(files)), 'more_bytes': rest, **issues,
         }
 
+    def m_space_issues(self, scanned_at: float):
+        scan = self._require_scan()
+        if scanned_at != scan.finished_at:
+            raise UserError('空间扫描结果已更新，请重新查看未读位置')
+        return {'items': scan.read_samples(), 'counts': scan.stats['read_issues']}
+
     def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160):
         scan = self._require_scan()
         node = scan.node(int(node_id))
-        budget = [int(max_items)]
 
         def kind_of(n):
             ai = self.ai_results.get(n.id)
@@ -1110,24 +1123,7 @@ class Backend:
             note = self.knowledge.annotate(scan.path_of(n))
             return note['kind'] if note else 'unknown'
 
-        def build(n, level):
-            item = {'id': n.id, 'name': n.name, 'size': n.size, 'kind': kind_of(n),
-                    'has_children': bool(n.children)}
-            if level < depth and n.children and budget[0] > 0:
-                kids = []
-                shown = 0
-                for c in n.children:
-                    if budget[0] <= 0 or c.size < n.size * 0.004:
-                        break
-                    budget[0] -= 1
-                    kids.append(build(c, level + 1))
-                    shown += c.size
-                if kids:
-                    if n.size - shown > 0:
-                        kids.append({'id': None, 'name': '其他', 'size': n.size - shown, 'other': True})
-                    item['children'] = kids
-            return item
-        return build(node, 0)
+        return scan.treemap(node, kind_of, depth=depth, max_items=max_items)
 
     def m_space_find(self, path: str):
         scan = self._require_scan()
@@ -1310,6 +1306,7 @@ class Backend:
             total = len(ready)
             watch = self.space_meter(ready) if ready and self.space_meter else None
             done, incomplete = [], []
+            entry = None
             stopped = False
             kind, verb = ('recycle', '移到回收站') if mode == 'recycle' else ('delete', '永久删除')
             # on record before the first file goes: if PanXu is killed half way, 操作记录 still says so
@@ -1365,12 +1362,12 @@ class Backend:
                         else f'{verb} {len(done)} 项')
                     if cancelled:
                         title += '（已停止）'
-                    self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial) + incomplete,
-                                   failures=problems + stats.skipped(),
-                                   details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
-                                            'incomplete_count': len(incomplete), 'removed_files': stats.files,
-                                            **stats.recycle_details(200)},
-                                   replaces=pending)
+                    entry = self.oplog.add(kind, title, freed=stats.bytes, items=done + list(stats.partial) + incomplete,
+                                           failures=problems + stats.skipped(),
+                                           details={'source': source, 'mode': mode, 'cancelled': cancelled, **readings,
+                                                    'incomplete_count': len(incomplete), 'removed_files': stats.files,
+                                                    **stats.recycle_log(done)},
+                                           replaces=pending)
                 else:
                     self.oplog.drop(pending)
                 self.forget_paths(done, stats.measured)
@@ -1380,6 +1377,7 @@ class Backend:
             return {'done': done, 'freed': stats.bytes, 'failed': len(problems), 'failures': problems,
                     'cancelled': cancelled, 'incomplete': incomplete, 'removed_files': stats.files,
                     'skipped': stats.skipped(), 'partial': list(stats.partial),
+                    'entry_id': entry['id'] if entry else None,
                     'mode': mode, **stats.recycle_details(), **readings}
         return self.jobs.start('delete', run, group='modify')
 
@@ -1823,9 +1821,11 @@ class Backend:
                     'unreviewed': result['unreviewed']}
         return self.jobs.start('dup_ai_review', run, group='ai')
 
-    def m_dup_delete(self, paths_to_delete: list):
+    def m_dup_delete(self, paths_to_delete: list, scan_id: str):
         if not self.dups:
             raise UserError('请先查找重复文件')
+        if not scan_id or scan_id != self.dups['stats'].get('scan_id'):
+            raise UserError('查重结果已经更新，请重新核对要保留的文件')
         chosen = {paths.key(p) for p in paths_to_delete or [] if isinstance(p, str)}
         targets, groups = [], []
         for g in self.dups['groups']:
@@ -2513,26 +2513,44 @@ class Backend:
     def m_history(self, limit: int = 200):
         return self.oplog.entries(int(limit))
 
+    def m_recovery(self, entry_id: str):
+        """Inspect one logged batch. No filesystem path is accepted from the client."""
+        entry = self.oplog.get(str(entry_id))
+        if not entry or entry.get('kind') != 'recycle':
+            raise UserError('这条回收站记录已找不到，请刷新操作记录')
+        if entry.get('state') == 'running':
+            raise UserError('这次处理还在进行，请完成后再核对')
+        if not self._bin_review:
+            raise UserError('请在执行清理的原账户下核对回收站')
+        return recovery.inspect_batch(entry, self.sandbox)
+
     def m_revert(self, entry_id: str):
         entry = self.oplog.get(str(entry_id))
         if not entry or 'revert' not in entry:
             raise UserError('这条记录不能撤销')
         if entry.get('followup', {}).get('reverted'):
             raise UserError('这条记录已经撤销过了')
+        if entry.get('undo_blocked'):
+            raise UserError(entry['undo_blocked'])
         revert = entry['revert']
+        expected = (entry.get('items') or [{}])[0]
+        if not isinstance(expected, dict) or not isinstance(revert, dict):
+            raise UserError('记录不完整，未更改设置')
         try:
             if revert['action'] == 'startup':
-                self.startup.set_enabled(revert['id'], revert['enabled'], log=False)
+                self.startup.set_enabled(revert['id'], revert['enabled'], log=False, expected=expected)
                 self._sync_startup_item(revert['id'], revert['enabled'])
             elif revert['action'] == 'service':
-                self.services.set_start_type(revert['name'], revert['start_type'], log=False)
+                self.services.set_start_type(revert['name'], revert['start_type'], log=False, expected=expected)
                 self._sync_service_item(revert['name'], revert['start_type'])
             elif revert['action'] == 'hibernate':
+                if expected.get('path') != self._hiberfil() or self._has_hiberfil() == bool(revert['enabled']):
+                    raise UserError('休眠状态或系统盘已变化，未覆盖当前设置')
                 self._set_hibernate(bool(revert['enabled']))
                 self._sync_hibernate_item(bool(revert['enabled']))
             else:
                 raise UserError('这条记录不能撤销')
-        except (ValueError, PermissionError, RuntimeError, OSError) as exc:
+        except (ValueError, PermissionError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             raise UserError(str(exc)) from None
         self.oplog.mark(entry['id'], reverted=True, reverted_at=time.time())
         return True
