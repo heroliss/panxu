@@ -30,6 +30,7 @@ require('./test_activity_ui.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
 const advisorDone = require('./test_advisor_ui.cjs');
 const dupPreviewDone = require('./test_dup_preview_ui.cjs');
+const referenceDone = require('./test_reference_ui.cjs');
 const junkDone = require('./test_junk_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
@@ -739,6 +740,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([aiStatusDone, advisorDone, dupPreviewDone, junkDone, earlyCancellation()]).then(() => {
+Promise.all([aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

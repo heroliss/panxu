@@ -7,7 +7,7 @@
   const caution = '同名引用只是一条线索，没找到也可能是动态加载。';
   let session = null, revision = 0, scanId, progressView = null;
 
-  const summary = (report) => {
+  const summarizeReport = (report) => {
     const copies = Object.values(report.copies);
     return { hits: copies.filter((refs) => refs.count).length, copies: copies.length,
       issues: [...new Set(copies.flatMap((refs) => refs.issues || []))],
@@ -24,7 +24,7 @@
 
   function showReport(report, file, refresh, parent, resumed) {
     const rows = Object.entries(report.copies);
-    const { hits, issues, exclusions } = summary(report);
+    const { hits, issues, exclusions } = summarizeReport(report);
     rows.sort(([a, x], [b, y]) => Number(b === file.path) - Number(a === file.path) || y.count - x.count);
     const gaps = report.stop ? issues.filter(code => !['timeout', 'budget', 'stopped'].includes(code)) : issues;
     const note = [report.stop, PX.referenceGaps({ issues: gaps, exclusions })].filter(Boolean).join('。');
@@ -249,12 +249,12 @@
       const extra = PX.filterReferenceRows(entries, larger, search.query).actionable;
       controls(actionable, extra);
       const filtered = search.query || choice !== 'all';
-      const summary = !shown.length ? '没有匹配的目录，试试其他名称或清除筛选。'
+      const filteredHint = !shown.length ? '没有匹配的目录，试试其他名称或清除筛选。'
         : session ? '继续时仍按原批次查阅。'
           : actionable.length || extra.length ? [actionable.length && `可补查 ${fmt.count(actionable.length)} 个`,
             extra.length && `可另查较大文本 ${fmt.count(extra.length)} 个`].filter(Boolean).join('，') + '。'
             : '当前筛选内没有可补查的位置。';
-      scopeStatus.textContent = filtered ? `筛选后显示 ${fmt.count(shown.length)} / ${fmt.count(rows.length)} 个位置。${summary}` : status;
+      scopeStatus.textContent = filtered ? `筛选后显示 ${fmt.count(shown.length)} / ${fmt.count(rows.length)} 个位置。${filteredHint}` : status;
       PX.clear(list);
       if (tabs.length > 1 || rows.length > 8) list.appendChild(h('div.ref-filters',
         tabs.length > 1 ? PX.seg(tabs, choice, (key) => draw(key, true)) : null,
@@ -281,7 +281,7 @@
       if (!shown.length) return;
       list.appendChild(PX.reviewList(shown, (r) => {
         const report = reports.get(r.key);
-        const facts = report && summary(report);
+        const facts = report && summarizeReport(report);
         const note = report ? [report.large_only ? `另查 ${fmt.count(report.searched)} 个较大文本` : `已查阅 ${fmt.count(report.searched)} 个文件`, `${fmt.count(facts.hits)} 份有同名线索`,
           report.complete ? '限定范围已查完' : PX.referenceGaps(facts)].filter(Boolean).join(' · ')
           : unavailable.has(r.key) ? '位置受保护、已排除或不可访问'
