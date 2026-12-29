@@ -458,7 +458,7 @@
         onchange: (e) => { e.target.checked ? state.selected.add(it.path) : state.selected.delete(it.path); updateBar(); } });
       const tags = isDir ? noteTags(it) : [];
       const share = h('div.share', h('i', { style: { width: Math.min(100, (it.size / parentSize) * 100) + '%',
-        background: isDir ? PX.kindColor(it.note ? it.note.kind : 'unknown') : 'var(--ink-3)' } }));
+        '--tile': isDir ? PX.kindColor(it.note ? it.note.kind : 'unknown') : 'var(--ink-3)' } }));
       const enterFromRow = () => {
         if (searching && isDir) { dirSearch.query = ''; state.search = null; open(it.id); return; }
         enter(it);
@@ -560,9 +560,9 @@
     }
     if (isDir) {
       facts.push(`${fmt.count(x.files)} 个文件`);
-      if (x.dirs) facts.push(`${fmt.count(x.dirs)} 个文件夹`);
+      if (x.dirs) facts.push(`${fmt.count(x.dirs)} 个${x.virtual ? '文件夹' : '子文件夹'}`);
     }
-    if (x.mtime) facts.push('修改于 ' + fmt.date(x.mtime));
+    if (x.mtime) facts.push((isDir ? '最近修改 ' : '修改于 ') + fmt.date(x.mtime));
     const tags = isDir ? noteTags(x) : [];
     if (x.blocked) tags.unshift(PX.tag(x.blocked, 'bad', 'lock'));  // first: the line it is on is always shown
     const [lead, about] = x.ai && x.ai.reason ? ['AI：', x.ai.reason] : x.note && x.note.advice ? ['', x.note.advice] : ['', ''];

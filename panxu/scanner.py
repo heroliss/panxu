@@ -242,6 +242,11 @@ class SpaceScan:
         node.mtime = newest
         node.changed = changed
 
+    def _folder_count(self) -> int:
+        # The roll-up counts descendants. Only a real root is also a scanned
+        # folder. Detached nodes retain their IDs but are no longer included.
+        return self.root.dirs if self.multiple else self.root.dirs + 1
+
     def _finish(self, states, started):
         nodes = self.nodes
         for index, node in enumerate(nodes):
@@ -277,7 +282,7 @@ class SpaceScan:
                           for size, p, mtime, logical in merged]
         self.exts = exts
         self.stats = {
-            'dirs': len(nodes), 'files': self.root.files, 'bytes': self.root.size,
+            'dirs': self._folder_count(), 'files': self.root.files, 'bytes': self.root.size,
             'logical_bytes': self.root.logical_size,
             'cloud_files': sum(s.cloud_files for s in states), 'cloud_bytes': sum(s.cloud_bytes for s in states),
             'read_issues': dict(sum((s.issues for s in states), Counter())),
@@ -520,7 +525,7 @@ class SpaceScan:
                 keep.append(f)
 
         touched = set()
-        removed_dirs = removed_count = 0
+        removed_count = 0
         for parent, targets in parents.values():
             node = self.find(parent) if parent else self.root
             if node is None:
@@ -567,7 +572,6 @@ class SpaceScan:
                 type_change(path, used)
                 self.stats['estimated_change'] = True
             removed_count += file_drop
-            removed_dirs += dir_drop
             while node is not None:
                 node.size -= used_drop
                 node.logical_size -= logical_drop
@@ -598,5 +602,5 @@ class SpaceScan:
                     if not slot[0]:
                         del self.exts[ext]
         self.stats.update(bytes=self.root.size, logical_bytes=self.root.logical_size, files=self.root.files,
-                          dirs=max(1, self.stats.get('dirs', len(self.nodes)) - removed_dirs),
+                          dirs=self._folder_count(),
                           revision=self.stats.get('revision', 0) + 1)

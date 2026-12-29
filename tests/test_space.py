@@ -43,6 +43,7 @@ class ScannerTest(TempDirTest):
         scan = self.build()
         scan.remove_path(os.path.join(self.tmp, 'root', 'a'), 0, 0)
         self.assertEqual(scan.root.size, 2300)
+        self.assertEqual(scan.stats['dirs'], 2)  # The real root and its surviving child.
         self.assertEqual([c.name for c in scan.root.children], ['b'])
         self.assertFalse(any('big.bin' in f['path'] for f in scan.top_files))
 
