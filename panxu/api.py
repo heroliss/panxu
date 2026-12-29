@@ -91,10 +91,9 @@ def distribution(executable: str, local: str, *, is_file=os.path.isfile) -> dict
 
 class Backend:
     def __init__(self, data_dir: str, window_provider=None, relaunch=None, sandbox=None, env: dict | None = None,
-                 legacy_key_paths: list[str] | None = None, *, refresh_store=None):
+                 *, refresh_store=None):
         """``sandbox``: a sandbox.Sandbox — every system access then goes to the simulation (演练环境).
-        ``env`` overrides the base folders (tests). ``legacy_key_paths``: where PanXu 0.x may have
-        saved an API key (imported once when no key is configured)."""
+        ``env`` overrides the base folders (tests)."""
         self.data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
         self.sandbox = sandbox
@@ -104,11 +103,6 @@ class Backend:
         self.env = env or paths.environment()
         self.admin = winapi.is_admin()
         self.settings = Settings(data_dir, session_secrets=sandbox is not None)
-        if legacy_key_paths and sandbox is None:
-            try:
-                self.settings.import_legacy_key(legacy_key_paths)
-            except Exception:  # noqa: BLE001 - a broken old file must not stop the program
-                log.exception('importing the 0.x API key failed')
         self.oplog = OperationLog(os.path.join(data_dir, 'history.jsonl'))
         self.jobs = JobManager(synchronize=True)
         self.knowledge = Knowledge(self.env)
@@ -2512,7 +2506,7 @@ class Backend:
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
         changes = {k: v for k, v in changes.items() if k not in (
-            'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
+            'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
         # Saved scan scopes have a dedicated, serialized opt-in and removal operation.
         if isinstance(changes.get('duplicates'), dict):
             changes['duplicates'] = {k: v for k, v in changes['duplicates'].items() if k != 'remember_progress'}

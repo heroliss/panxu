@@ -5,13 +5,10 @@ import base64
 import copy
 import hashlib
 import json
-import logging
 import os
 import threading
 
 from . import winapi
-
-log = logging.getLogger(__name__)
 
 SETTINGS_VERSION = 5
 DEFAULTS = {
@@ -70,14 +67,6 @@ DEFAULTS = {
     'extra_personal_paths': [],  # more folders for 「我的文件」 (e.g. D:\\资料)
 }
 
-# model ids that providers have retired -> replacement
-_RETIRED_MODELS = {('deepseek', 'deepseek-chat'): 'deepseek-flash', ('deepseek', 'deepseek-reasoner'): 'deepseek-flash',
-                   ('deepseek', 'deepseek-v4-flash'): 'deepseek-flash'}
-# 0.x provider ids -> 1.x presets
-_LEGACY_PROVIDERS = {'deepseek': 'deepseek', 'kimi_cn': 'kimi', 'kimi': 'kimi', 'glm': 'glm', 'zhipu': 'glm',
-                     'qwen': 'qwen', 'dashscope': 'qwen', 'siliconflow': 'siliconflow', 'openai': 'openai',
-                     'anthropic': 'anthropic', 'ollama': 'ollama'}
-
 
 def _merge(base: dict, extra: dict) -> dict:
     out = copy.deepcopy(base)
@@ -111,53 +100,8 @@ class Settings:
         self._decrypted: dict[str, str] = {}
         self._session_secrets = session_secrets
         os.makedirs(data_dir, exist_ok=True)
-        raw = self._read(self.path)
-        self._data = _merge(DEFAULTS, raw)
-        ai = self._data['ai']
-        replacement = _RETIRED_MODELS.get((ai.get('preset'), ai.get('model')))
-        if replacement:
-            ai['model'] = replacement
-        try:
-            version = int(raw.get('version') or 1)
-        except (ValueError, TypeError, OverflowError):
-            # An unreadable version isn't evidence of an old installation.
-            version = SETTINGS_VERSION
-        self._data['version'] = version if raw else SETTINGS_VERSION
-        if raw and version < SETTINGS_VERSION:
-            self._migrate(raw, version)
-
-    def _migrate(self, raw: dict, version: int):
-        """Settings written by earlier builds (once; the file then carries the current version)."""
-        old_ai = raw.get('ai') if isinstance(raw.get('ai'), dict) else {}
-        if version < 2:
-            if old_ai.get('thinking') in (None, 'off'):
-                self._data['ai']['thinking'] = 'low'   # 'off' was the default, not a choice
-            old_checkup = raw.get('checkup') if isinstance(raw.get('checkup'), dict) else {}
-            if old_checkup.get('auto_select') == 'careful' and 'auto_threshold' not in old_checkup:
-                self._data['checkup']['auto_threshold'] = 8   # 自动勾选 稳妥/积极 -> 勾选门槛 8/5
-        old_floor = old_ai.get('min_dir_mb')
-        if old_floor is None or (version < 3 and old_floor == 500) or (version == 3 and old_floor == 200):
-            # the default of the build that wrote the file (500 MB before version 3, then 200 MB), not a choice: a
-            # 300 MB Temp folder was never looked at, and small folders are worth a look too now that each run takes
-            # the next batch, biggest first. Any other value was picked by the user and is kept.
-            self._data['ai']['min_dir_mb'] = 0
-        try:
-            if version < 5 and not self._session_secrets:
-                # Older builds stored a single key per service. Keep the encrypted
-                # record with the configured address before the user can change it.
-                ai = self._data['ai']
-                name = 'ai_key:' + ai['preset']
-                old_key = self._user_key(name)
-                new_key = self._secret_key(name, ai)
-                if old_key != new_key:
-                    store = self._read(self.secret_path)
-                    if old_key in store and new_key not in store:
-                        store[new_key] = store.pop(old_key)
-                        self._write(self.secret_path, store)
-            self._data['version'] = SETTINGS_VERSION
-            self._write(self.path, self._data)
-        except OSError:
-            pass
+        self._data = _merge(DEFAULTS, self._read(self.path))
+        self._data['version'] = SETTINGS_VERSION
 
     @staticmethod
     def _read(path):
@@ -255,46 +199,3 @@ class Settings:
 
     def has_secret(self, name: str) -> bool:
         return bool(self.get_secret(name))
-
-    # -- migration from 0.x --------------------------------------------------------
-    def import_legacy_key(self, candidates: list[str]) -> str | None:
-        """Import the API key saved by PanXu 0.x (model_settings.json, DPAPI, same Windows user).
-
-        Only a fresh profile may migrate. Existing settings or a secret store (even an empty
-        one after a user removed a key) take precedence. Never opt into remote calls.
-        """
-        if self._session_secrets or os.path.exists(self.path) or os.path.exists(self.secret_path):
-            return None
-        from .ai_client import AIError, PRESET_BY_ID, endpoint
-        for path in candidates:
-            try:
-                if not path or not os.path.isfile(path) or os.path.getsize(path) > 64 * 1024:
-                    continue
-                with open(path, encoding='utf-8') as fh:
-                    old = json.load(fh)
-            except (OSError, ValueError):
-                continue
-            if not isinstance(old, dict) or not isinstance(old.get('key_dpapi'), str):
-                continue
-            preset = _LEGACY_PROVIDERS.get(str(old.get('provider') or '').lower(), 'custom')
-            info = PRESET_BY_ID.get(preset, {})
-            try:
-                address, _ = endpoint(old.get('base_url') or info.get('base_url', ''))
-            except AIError:
-                continue
-            target = {'preset': preset, 'base_url': address}
-            try:
-                key = winapi.unprotect_secret(base64.b64decode(old['key_dpapi'], validate=True), 'dpapi').decode('utf-8')
-            except (ValueError, OSError, UnicodeDecodeError):
-                continue  # another Windows user, or not on Windows
-            if not key.strip():
-                continue
-            model = str(old.get('model') or '')
-            model = _RETIRED_MODELS.get((preset, model), model) or (info.get('models') or [''])[0]
-            changes = {**target, 'model': model, 'protocol': info.get('protocol', 'openai'),
-                       'json_mode': bool(info.get('json_mode', False))}
-            self.update({'ai': changes, 'ai_check_on_start': False, 'checkup': {'use_ai': False}})
-            self.set_secret('ai_key:' + preset, key.strip(), ai=target)
-            log.info('imported the 0.x API key for %s', preset)
-            return preset
-        return None
