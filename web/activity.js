@@ -60,6 +60,7 @@
   };
 
   PX.activeJob = () => job?.kind;
+  PX.resultLocked = () => job?.kind === 'checkup' || PX.home?.state.status === 'running';
   PX.workBlocked = () => {
     const active = job || (PX.home?.state.status === 'running' ? { kind: 'checkup' } : null);
     if (!active) return false;
@@ -72,7 +73,11 @@
     if (next.originPage) jobOrigin[next.id] = next.originPage;
     else if (jobOrigin[next.id]) next.originPage = jobOrigin[next.id];
     const prior = job;
+    if (prior?.id === next.id && ((prior.progress?.step || 0) > (next.progress?.step || 0)
+        || (prior.progress?.completed || []).length > (next.progress?.completed || []).length
+        || (prior.progress?.preview?.seq || 0) > (next.progress?.preview?.seq || 0))) return;
     job = next;
+    PX.scanFeed?.track(next);
     PX.renderActivity();
     if (prior?.id !== next.id && next.kind === 'dup_continue') PX.renderRail?.();
     // a check-up stage just published its results: the rail marks that tool
@@ -87,6 +92,7 @@
     // An activity snapshot can predate a new task. A fresh job query wins.
     if (done.status === 'running' || done.kind === 'ai_ask' || finished.has(done.id)) return;
     finished.add(done.id);
+    PX.scanFeed?.finish(done.id);
     if (finished.size > 256) finished.delete(finished.values().next().value);
     const origin = done.originPage || jobOrigin[done.id] || null;
     delete jobOrigin[done.id];
@@ -130,8 +136,8 @@
     if (el.dataset.activity === key) return;
     el.dataset.activity = key;
     const ready = (job.progress?.completed || []).includes(page);
-    const text = job.kind === 'checkup' ? (ready ? '本页已复用本次体检结果；后续复核完成会继续更新。'
-      : '体检完成相应阶段后，本页自动更新。未完成的项目可能仍显示上次结果；无需重复检查。')
+    const text = job.kind === 'checkup' ? (ready ? '本页已显示本轮结果，体检结束后可勾选和处理。'
+      : '本页暂时只读，可能显示上次结果。当前阶段完成后会自动更新。')
       : '可继续查看已有结果。另一项检查或清理请等当前操作完成后再开始。';
     PX.clear(el).append(h('div.grow', h('b', `${label(job)}正在进行${job.progress?.stage_label ? ' · ' + job.progress.stage_label : ''}`),
       h('p', text)), ...(page === owner ? [] : [h('button.btn.small', { type: 'button', onclick: () => view(job) }, '查看进度')]));

@@ -46,6 +46,8 @@ class Job:
 
     def snapshot(self) -> dict:
         with self._lock:
+            if self.status != 'running':
+                self.progress.pop('preview', None)
             return {
                 'id': self.id, 'kind': self.kind, 'status': self.status,
                 'synchronized': self.synchronized,

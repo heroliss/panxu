@@ -319,7 +319,8 @@ class _ReadIssues:
 def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None, ref_skip=None, cancel=None, progress=None,
                     container_roots=(), max_files: int | None = None, max_hash_bytes: int | None = None,
                     max_reference_bytes: int | None = None, max_hash_seconds=None, max_reference_seconds=None,
-                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None, memo=None) -> dict:
+                    cross_drives: bool = True, drive_roots=(), backlog: DuplicateBacklog | None = None, memo=None,
+                    preview=None) -> dict:
     """Return {'groups': [...], 'stats': {...}}.
 
     ``skip(path) -> bool`` excludes directories (system folders, user exclusions).
@@ -444,7 +445,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
              'cross_drives': cross_drives, 'hash_seconds_limit': max_hash_seconds, 'hash_limit': max_hash_bytes}
     result = _compare([(size, items) for (size, _), items in batches], queue, stats, [], cancel, report,
                       ref_skip, max_reference_bytes, max_reference_seconds,
-                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues, memo=memo)
+                      max_hash_bytes=max_hash_bytes, max_hash_seconds=max_hash_seconds, issues=issues, memo=memo, preview=preview)
     if backlog is None:
         result['stats'].pop('continuation_id', None)
     result['stats']['seconds'] = round(time.time() - started, 1)
@@ -452,7 +453,7 @@ def find_duplicates(roots: list[str], *, min_size: int = 1024 * 1024, skip=None,
 
 
 def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=None, ref_skip=None,
-                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None):
+                        max_reference_bytes=1024 ** 3, max_reference_seconds=120, memo=None, preview=None):
     """Compare only outstanding batches. Publish fresh results and a new token atomically."""
     stats = previous['stats'].copy()
     if not backlog.batches or stats.get('continuation_id') != backlog.token:
@@ -467,7 +468,8 @@ def continue_duplicates(previous, backlog, *, cancel=None, progress=None, skip=N
 
     issues = _ReadIssues(Counter(stats.get('read_issue_counts', {})), list(previous.get('read_examples', ())))
     result = _compare(backlog.batches, remaining, stats, previous['groups'], cancel, report,
-                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues, memo=memo)
+                      ref_skip, max_reference_bytes, max_reference_seconds, resuming=True, skip=skip, issues=issues, memo=memo,
+                      preview=preview)
     stats['seconds'] = round(stats['seconds'] + time.time() - started, 1)
     return result, remaining if remaining.batches else None
 
@@ -652,14 +654,18 @@ class _Comparison:
 
 def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_reference_bytes,
              max_reference_seconds, *, issues, resuming=False, skip=None, max_hash_bytes=None, max_hash_seconds=None,
-             memo=None):
+             memo=None, preview=None):
     reader = _Comparison(batches, queue, cancel, report, resuming, skip, max_hash_bytes, max_hash_seconds, memo)
     timed_out = paused = False
     for index, (size, items) in enumerate(batches):
         try:
             if memo:
                 memo.checkpoint(reader.total - reader.completed)
+            before = len(reader.groups)
             reader.compare(size, items)
+            if preview and len(reader.groups) != before:
+                # Only committed batches. A same-size bucket or a quick hash is not a match.
+                preview.duplicates(reader.groups[before:])
         except _BudgetChanged:
             queue.batches.append((size, items))
         except (_HashDeadline, fsops.Cancelled) as exc:
@@ -677,6 +683,8 @@ def _compare(batches, queue, stats, existing, cancel, report, ref_skip, max_refe
         memo.checkpoint(sum(len(items) for _, items in queue.batches), finish=True)
         stats['reused_digests'] = stats.get('reused_digests', 0) + memo.hits
         stats['saved_reads'] = stats.get('saved_reads', 0) + memo.saved_bytes
+    if preview:
+        preview.flush('dups')
     added = sorted(reader.groups, key=lambda g: g['wasted'], reverse=True)
     first_id = max((g['id'] for g in existing), default=-1) + 1
     for index, group in enumerate(added, start=first_id):

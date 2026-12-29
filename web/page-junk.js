@@ -60,6 +60,7 @@
 
   function adopt(rows) {
     state.results = Object.fromEntries(rows.map((row) => [row.id, row]));
+    if (PX.resultLocked?.()) { state.status = 'done'; return; }
     if (!state.touched) {
       PX.sel.replace(state.selected, rules().filter((r) => state.results[r.id]?.selected && status(r).bulk && (state.results[r.id].size || 0) > 0).map((r) => r.id));
     } else {
@@ -355,7 +356,7 @@
   function draw(container) {
     progressView = null;
     const init = PX.state.init;
-    const busy = state.status === 'scanning' || state.status === 'cleaning';
+    const busy = state.status === 'scanning' || state.status === 'cleaning' || PX.resultLocked?.();
     const hasResults = Object.keys(state.results).length > 0;
     const available = rules().filter(ready), chosen = selected();
     const summary = estimate(available);
@@ -375,7 +376,11 @@
         h('button.btn.small', { type: 'button', disabled: busy, onclick: PX.restartAsAdmin }, '以管理员身份重启')));
     }
     if (state.lastClean) showResult(container, state.lastClean);
-    if (state.status === 'scanning') showProgress(container, false);
+    if (state.status === 'scanning') {
+      showProgress(container, false);
+      PX.scanFeed?.mount(container);
+      return;
+    }
     if (state.status === 'idle' && !Object.keys(state.results).length) {
       container.appendChild(PX.toolIntro('broom', '先扫描，再决定清理哪些内容',
         '扫描只读取本机信息。你可以查看每项的路径、评分依据和清理影响。',

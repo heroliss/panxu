@@ -109,6 +109,10 @@
         body: h('div', `还有 ${fmt.count(dups.pending)} 个候选文件待比对。需要保留这份清单时，请取消并到「重复文件」继续比对。`) });
       if (!ok || PX.workBlocked()) return;
     }
+    // Keep previous picks away from stage snapshots. A fresh plan creates its own
+    // suggestions, while a failed or cancelled run resumes the previous selection.
+    const previousPicks = PX.sel.export();
+    PX.sel.restore({});
     state.status = 'running';
     const aiReady = PX.checkupAIReady(PX.state.init);
     state.activeOptions = PX.runOptions(PX.state.init.settings.checkup, localOnly === true, aiReady);
@@ -120,13 +124,23 @@
     state.run = { started: Date.now(), stage: null, stageAt: Date.now(), shown: 0, left: null };
     draw();
     try {
-      const plan = await PX.api.run('checkup', { options: state.activeOptions }, (p) => { state.progress = p; draw(true); }, (id) => { state.jobId = id; });
+      const plan = await PX.api.run('checkup', { options: state.activeOptions }, (p) => {
+        state.progress = p;
+        if (root && PX.isCurrent('home')) stepper(root);
+      }, (id) => {
+        state.jobId = id;
+        const stop = root?.querySelector('.checkup-start button');
+        if (stop && PX.isCurrent('home')) stop.disabled = false;
+      });
       adopt(plan);
-      PX.state.init.drives = await PX.api.call('drives');
+      // A drive refresh can fail independently after the new plan was committed.
+      try { PX.state.init.drives = await PX.api.call('drives'); } catch (e) { PX.fail(e); }
     } catch (e) {
       state.status = state.plan ? 'done' : 'idle';
+      PX.sel.restore(previousPicks);
       await PX.junk?.reload();
       if (!e.cancelled) PX.fail(e);
+      else PX.toast(state.plan ? '已停止体检，已恢复之前的方案和勾选。' : '已停止体检，预览已关闭。');
     }
     state.jobId = null;
     state.activeOptions = null;
@@ -495,8 +509,8 @@
   function stepper(c) {
     const p = state.progress || {};
     const stages = p.stages || PX.state.init.checkup_stages || [];
-    const box = c.appendChild(h('section.working'));
     if (state.status === 'executing') {
+      const box = c.appendChild(h('section.working'));
       // DISM reports no byte total. Earlier cache savings say nothing about its progress.
       const system = p.stage === 'junk' && PX.componentMaintenance(p.detail);
       const total = system ? 0 : state.executing || 0;
@@ -509,10 +523,38 @@
     }
     const label = p.stage_label || stages[(p.step || 1) - 1]?.label || '准备检查';
     const prog = checkupProgress(p);
+    const meter = p.stage === 'dups' && p.dup_meter;
+    const key = [p.stage, p.step, prog.local, meter?.total_files || 0, meter?.phase === 'refs'].join('|');
+    const old = c.querySelector('.working');
+    const percent = !p.stage ? '…' : prog.local ? `第 ${p.step || 1} / ${stages.length} 步` : `约 ${Math.floor(prog.fraction * 100)}%`;
+    const elapsed = `已用 ${fmt.clock(prog.elapsed)}` + (prog.left !== null ? ` · 参考上次，预计${fmt.left(prog.left)}`
+      : p.stage ? (prog.known ? ' · 已超出上次用时' : ' · 暂无历史用时') : '');
+    const counter = p.count || (p.stage ? '' : '准备中…');
+    const detail = p.detail ? PX.displayPath(p.detail) : '';
+    const isRefs = meter?.phase === 'refs';
+    const metrics = meter?.total_files ? [
+      ['同大小候选', fmt.count(meter.total_files)],
+      [isRefs ? '可在结果页继续比对' : '尚未比对完', fmt.count(Math.max(0, meter.total_files - (meter.completed_files || 0)))],
+      ['已确认内容相同', fmt.count(meter.confirmed || 0) + ' 组'],
+      isRefs ? ['已检查工程位置', `${fmt.count(meter.done || 0)} / ${fmt.count(meter.total || 0)}`]
+        : ['已读取内容', fmt.bytes(meter.bytes_done || 0)],
+    ] : [];
+    if (old && old.dataset.step === key) {
+      PX.workText(old, 'h2', label);
+      PX.workText(old, '.running-head .num', percent);
+      PX.workText(old, '.work-time', elapsed);
+      PX.workText(old, '.work-count', counter);
+      PX.workText(old, '.cur', detail);
+      PX.workBar(old.querySelector('.progress'), p.stage ? prog.fraction : null);
+      metrics.forEach((row, i) => PX.workText(old, '.metric-' + i, row[1]));
+      return;
+    }
+    const box = h('section.working', { dataset: { step: key } });
+    if (old) old.replaceWith(box); else c.appendChild(box);
     box.appendChild(h('div.running-head', h('div', h('h2', label),
       h('div.small.muted', [PX.checkupDriveRoots(PX.state.init.drives, state.activeOptions || {}).map((r) => PX.displayPath(r).replace(/\\$/, '')).join('、') || '常用位置',
         stages.some((s) => s.id === 'ai') ? '含 AI 复核' : '仅本地检查'].join(' · '))),
-      h('b.num', !p.stage ? '…' : prog.local ? `第 ${p.step || 1} / ${stages.length} 步` : `约 ${Math.floor(prog.fraction * 100)}%`)));
+      h('b.num', percent)));
     const list = box.appendChild(h('ol.steps'));
     const at = p.step || 1;
     stages.forEach((s, i) => {
@@ -522,22 +564,10 @@
     });
     box.appendChild(h('div.work-legend', prog.local ? '当前步骤进度' : '整体预计进度'));
     box.appendChild(PX.progressBar(p.stage ? prog.fraction : null, 'checkup'));
-    box.appendChild(h('div.work-meta',
-      h('span.work-count', p.count || (p.stage ? '' : '准备中…')),
-      h('span.work-time', `已用 ${fmt.clock(prog.elapsed)}`, prog.left !== null ? ` · 参考上次，预计${fmt.left(prog.left)}`
-        : p.stage ? (prog.known ? ' · 已超出上次用时' : ' · 暂无历史用时') : '')));
-    box.appendChild(h('div.cur', p.detail ? PX.displayPath(p.detail) : ''));
-    const meter = p.stage === 'dups' && p.dup_meter;
-    if (meter?.total_files) {
-      const left = Math.max(0, meter.total_files - (meter.completed_files || 0));
-      const isRefs = meter.phase === 'refs';
-      const metric = (key, value) => h('div', h('span.small.muted', key), h('b.num', value));
-      box.appendChild(h('div.work-measures', metric('同大小候选', fmt.count(meter.total_files)),
-        metric(isRefs ? '可在结果页继续比对' : '尚未比对完', fmt.count(left)),
-        metric('已确认内容相同', fmt.count(meter.confirmed || 0) + ' 组'),
-        isRefs ? metric('已检查工程位置', `${fmt.count(meter.done || 0)} / ${fmt.count(meter.total || 0)}`)
-          : metric('已读取内容', fmt.bytes(meter.bytes_done || 0))));
-    }
+    box.appendChild(h('div.work-meta', h('span.work-count', counter), h('span.work-time', elapsed)));
+    box.appendChild(h('div.cur', detail));
+    if (metrics.length) box.appendChild(h('div.work-measures', metrics.map(([name, value], i) =>
+      h('div', h('span.small.muted', name), h('b.num.metric-' + i, value)))));
     const hints = {
       junk: '程序占用中的缓存会保留。检查结束后可保存工作、退出程序再复查。',
       space: '统计文件实际占用。云端占位文件不会主动下载，访问受限的位置会在结果中说明。',
@@ -1070,6 +1100,7 @@
     const c = PX.clear(root);
     checkupHeader(c);
     if (state.status === 'running' || state.status === 'executing') stepper(c);
+    if (state.status === 'running') PX.scanFeed.mount(c);
     reportBox(c);
     if (state.plan && state.status === 'done') {
       const p = state.plan;

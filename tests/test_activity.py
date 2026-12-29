@@ -48,7 +48,7 @@ class ActivityTest(TempDirTest):
 
     def test_simultaneous_scans_register_only_one_job_and_reverse_conflict_is_blocked(self):
         barrier = threading.Barrier(2)
-        def scan(cancel, progress):
+        def scan(cancel, progress, preview=None):
             cancel.wait(5)
             return []
         def submit():

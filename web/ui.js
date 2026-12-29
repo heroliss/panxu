@@ -1500,7 +1500,7 @@
   // click ticks them all, or unticks them all when all were ticked (``onset(on)``)
   PX.groupBox = function (total, ticked, onset, label) {
     const all = total > 0 && ticked >= total;
-    const box = h('input.group-box', { type: 'checkbox', checked: all, disabled: !total, 'aria-label': label,
+    const box = h('input.group-box', { type: 'checkbox', checked: all, disabled: !total || (PX.currentPage?.() !== 'home' && PX.resultLocked?.()), 'aria-label': label,
       title: !total ? '这一组只能逐项选择' : all ? `取消这组中可批量选择的 ${total} 项`
         : `批量选择 ${total} 项，已选 ${ticked} 项。需单独决定的项目不受影响。`,
       onclick: (e) => e.stopPropagation(), onchange: (e) => onset(e.target.checked) });

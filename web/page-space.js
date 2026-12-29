@@ -197,8 +197,12 @@
     state.search = null;
     PX.go('space', { top: true });
     try {
-      state.result = await PX.api.run('space_scan', { root: target }, (p) => { state.progress = p; rerender(true); },
-        (id) => { state.jobId = id; });
+      state.result = await PX.api.run('space_scan', { root: target }, (p) => {
+        state.progress = p;
+        if (!root || !PX.isCurrent('space')) return;
+        PX.workText(root, '.working .big', fmt.bytes(p.bytes || 0));
+        PX.workText(root, '.working .muted', scanCount(p));
+      }, (id) => { state.jobId = id; rerender(true); });
       state.status = 'done';
       await open(state.result.root.id, true);
     } catch (e) {
@@ -261,6 +265,8 @@
     return bar;
   }
 
+  const scanCount = (p) => `${fmt.count(p.dirs || 0)} 个文件夹，${fmt.count(p.files || 0)} 个文件，${fmt.seconds(p.elapsed)}`;
+
   function draw(container) {
     const stats = state.result && state.result.stats;
     const sub = state.status === 'scanning' ? '正在扫描 ' + PX.displayPath(state.target)
@@ -272,9 +278,10 @@
       const p = state.progress;
       container.appendChild(h('div.working',
         h('div.line', h('span.big', fmt.bytes(p.bytes || 0)),
-          h('span.muted', `${fmt.count(p.dirs || 0)} 个文件夹，${fmt.count(p.files || 0)} 个文件，${fmt.seconds(p.elapsed)}`),
+          h('span.muted', scanCount(p)),
           state.jobId ? h('button.btn.small', { type: 'button', onclick: () => PX.api.cancel(state.jobId) }, '停止') : null),
         PX.progressBar(null)));
+      PX.scanFeed.mount(container);
       return;
     }
     if (!state.result || !state.node) {
@@ -351,7 +358,7 @@
     if (!searching && data.note && data.note.advice) list.appendChild(PX.notice(data.note.label + '：' + data.note.advice, 'info'));
     for (const it of items) {
       const isDir = it.type === 'dir';
-      const box = h('input', { type: 'checkbox', checked: state.selected.has(it.path), disabled: !!it.blocked,
+      const box = h('input', { type: 'checkbox', checked: state.selected.has(it.path), disabled: !!it.blocked || PX.resultLocked?.(),
         title: it.blocked || '', 'aria-label': '选择 ' + it.name, onclick: (e) => e.stopPropagation(),
         onchange: (e) => { e.target.checked ? state.selected.add(it.path) : state.selected.delete(it.path); updateBar(); } });
       const tags = isDir ? noteTags(it) : [];
@@ -495,8 +502,8 @@
     if (!barEl) return;
     PX.clear(barEl);
     const { paths: sel, targets, bytes } = visibleSelection();
-    barEl.hidden = !targets.length;
-    if (!targets.length) return;
+    barEl.hidden = !targets.length || !!PX.resultLocked?.();
+    if (barEl.hidden) return;
     barEl.appendChild(h('div.grow', h('span.fig', fmt.bytes(bytes)), h('span.muted',
       `  ${dirSearch.query.trim() ? '当前搜索结果' : '当前目录'}已选 ${sel.length} 项`),
       sel.length > targets.length ? h('div.small.muted', `子目录已包含在上级中，按 ${targets.length} 个位置处理`) : null));
@@ -531,6 +538,7 @@
         state.result = await PX.api.call('space_result');
         if (state.ai.result) {
           const suggestions = await PX.api.call('ai_results');
+          if (root !== container || state.status === 'scanning') return;
           state.ai.result = suggestions.length ? { ...state.ai.result, suggestions } : null;
         }
       } catch (e) { /* ignore */ }
@@ -736,7 +744,7 @@
       }
       const list = sec.appendChild(h('div.list'));
       for (const s of rows) {
-        const box = verdict === 'keep' ? h('span') : h('input', { type: 'checkbox', checked: ai.selected.has(s.path), disabled: !!s.blocked,
+        const box = verdict === 'keep' ? h('span') : h('input', { type: 'checkbox', checked: ai.selected.has(s.path), disabled: !!s.blocked || PX.resultLocked?.(),
           title: s.blocked || '', 'aria-label': '选择 ' + s.path,
           onchange: (e) => { e.target.checked ? ai.selected.add(s.path) : ai.selected.delete(s.path); rerender(true); } });
         const basis = s.basis || [];
@@ -769,7 +777,7 @@
     const chosen = PX.actionableFolders(res.suggestions, ai.selected);
     const sel = chosen.map((s) => s.path);
     const size = chosen.reduce((a, s) => a + s.size, 0);
-    if (sel.length) {
+    if (sel.length && !PX.resultLocked?.()) {
       container.appendChild(h('div.actionbar',
         h('div.grow', h('span.fig', fmt.bytes(size)), h('span.muted', `  已选 ${sel.length} 个文件夹`)),
         h('button.btn', { type: 'button', onclick: () => { for (const p of sel) ai.selected.delete(p); rerender(true); } }, '取消选择'),
@@ -808,7 +816,11 @@
     if (state.status !== 'scanning') {
       try {
         const found = await PX.api.call('space_result');
-        if (found) {
+        if (root !== container || state.status === 'scanning') return;
+        if (!found) {
+          Object.assign(state, { result: null, node: null, treemap: null, types: null, status: 'idle', loading: false });
+          state.ai.result = null;
+        } else {
           const changedScan = !state.result || found.scanned_at !== state.result.scanned_at;
           state.result = found;
           state.target = found.root.path;

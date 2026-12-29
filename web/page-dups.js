@@ -157,8 +157,13 @@
       const request = saved ? { ticket: saved.id } : continuing ? { continuation_id: previous.stats.continuation_id }
         : { roots: dup.roots, min_size_mb: dup.min };
       dup.result = await PX.api.run(saved ? 'dup_recover' : continuing ? 'dup_continue' : 'dup_scan', request, (p) => {
-        dup.progress = PX.duplicateProgress(p, dup.progress.fraction, continuing);
-        drawDups(true);
+        const before = dup.progress;
+        dup.progress = PX.duplicateProgress(p, before.fraction, continuing);
+        if (!dupRoot || !PX.isCurrent('dups')) return;
+        const box = dupRoot.querySelector('.dup-working');
+        if (!box || (continuing && !!before.references !== !!dup.progress.references)) { drawDups(true); return; }
+        PX.workBar(box.querySelector('.progress'), dup.progress.fraction);
+        PX.workText(box, '.work-count', dup.progress.text);
       }, (id) => { dup.jobId = id; drawDups(true); });
       if (saved) {
         dup.roots = PX.topRoots(dup.result.stats.roots);
@@ -490,6 +495,7 @@
           ? '即使停止核对引用，内容比对结果也会保留。未查完的位置会明确标注。' : dup.resuming
           ? '暂停后保留已完成的批次。未完成的批次下次会重新核对，工程引用未查完时仍需人工确认。'
           : '只在本机检查。停止后仍保留之前的结果。')));
+      PX.scanFeed.mount(c);
       return;
     }
 
@@ -604,6 +610,7 @@
     // One checkbox need not rebuild the many other groups, their actions and icons.
     // In the selected view the visible rows and pagination may change, so rebuild it.
     function pick(g, grp, path, checked) {
+      if (PX.resultLocked?.()) return;
       if (checked) dup.selected.add(path); else dup.selected.delete(path);
       if (dup.filter === 'selected') { drawDups(true, path); return; }
       const count = matches.reduce((n, group) => n + (group.files.some((f) => !f.blocked && dup.selected.has(f.path)) ? 1 : 0), 0);
@@ -643,7 +650,7 @@
       for (const f of copies.slice(0, limit(g))) {
         visible.add(f.path);
         const checked = !f.blocked && dup.selected.has(f.path);
-        const box = h('input', { type: 'checkbox', checked, disabled: !!f.blocked, 'aria-label': '选择 ' + f.path,
+        const box = h('input', { type: 'checkbox', checked, disabled: !!f.blocked || PX.resultLocked?.(), 'aria-label': '选择 ' + f.path,
           onchange: (e) => pick(g, grp, f.path, e.target.checked) });
         if (f.path === focus) focusBox = box;
         grp.appendChild(h('div.row.dup-file' + (checked ? '' : '.keep'), box,
@@ -677,6 +684,7 @@
   function updateChoices(c, visible, complete, anyAI) {
     c.querySelector('.dup-batch')?.remove();
     c.querySelector('.actionbar')?.remove();
+    if (PX.resultLocked?.()) return;
     const KEEP_LABELS = { oldest: '最早的', newest: '最新的', shortest: '路径最短的' };
     const eligible = PX.suggestCopies(complete, dup.selected, dup.keep).length;
     const unclear = PX.duplicateReviewGroups(complete);

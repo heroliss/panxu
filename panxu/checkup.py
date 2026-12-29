@@ -31,6 +31,7 @@ from . import APP_NAME, devcache, fsops, itemfacts, paths, winapi
 from .analyst import DUP_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
+from .live_scan import LiveScan
 from .insights import KIND_SCORE, Insights, content_question, file_score, is_copy_name, managed_dir, with_ai
 from .junk import RULES_BY_ID, resolve_target, rule_entries
 from .review_budget import ReviewBudget, request_limit
@@ -1248,6 +1249,7 @@ def run(backend, job, options: dict | None = None) -> dict:
     total = len(stages)
     timings = {}
     completed = []
+    preview = LiveScan(job)
     job.update(completed=[])
 
     def ready(*pages):
@@ -1274,7 +1276,7 @@ def run(backend, job, options: dict | None = None) -> dict:
     whole_drives = [d['root'] for d in selected_drives(drives, opts)]
 
     stage('junk')
-    junk_rows = backend.junk.scan(cancel=job.cancel,
+    junk_rows = backend.junk.scan(cancel=job.cancel, preview=preview,
                                   progress=lambda i, n, name: part(i / n if n else None, detail=name, done=i, total=n))
     backend.junk_rows = junk_rows
     ready('junk')
@@ -1285,7 +1287,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         roots = space_roots(env, settings, drives, whole_drives=whole_drives)
         used = sum(d.get('used', 0) for d in drives if any(paths.key(d['root']) == paths.key(r) for r in roots))
         scan = SpaceScan(roots, skip=space_skip(env, policy, getattr(backend, 'app_dirs', ())))
-        scan.run(cancel=job.cancel, progress=lambda p: part(
+        scan.run(cancel=job.cancel, preview=preview, progress=lambda p: part(
             min(0.98, p.get('bytes', 0) / used) if used else None, detail='、'.join(roots),
             count=f'已统计 {p.get("files", 0):,} 个文件'))
         backend.scan = scan
@@ -1303,7 +1305,7 @@ def run(backend, job, options: dict | None = None) -> dict:
     ins = Insights(env, settings, apps=backend.apps).collect(
         mine_roots, skip=system_skip(env, policy, mine_roots, accounts), cancel=job.cancel,
         container_roots=personal_roots(env, {}) + [d['root'] for d in drives] + account_containers(accounts),
-        accounts=accounts,
+        accounts=accounts, preview=preview,
         progress=lambda p: part(None, detail=p.get('current', ''), count=f'已看过 {p.get("files", 0):,} 个文件'))
     findings = ins.findings()
     backend.insights = {'findings': findings, 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
@@ -1325,7 +1327,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                                container_roots=personal_roots(env, {}) + [d['root'] for d in drives]
                                                + [env.get('USERPROFILE'), env.get('PUBLIC')],
                                **DUP_BOUNDS,
-                               progress=duplicate_reporter(part))
+                               preview=preview, progress=duplicate_reporter(part))
         for g in dups['groups']:
             for f in g['files']:
                 f['blocked'] = policy.reason(f['path'])
@@ -1343,6 +1345,10 @@ def run(backend, job, options: dict | None = None) -> dict:
         part(0.1, detail='已安装的应用')
         try:
             apps_list = backend.apps.list(fresh=True)
+            for app in apps_list:
+                if app.get('size'):
+                    preview.app(app['name'], app['size'])
+            preview.flush('apps')
         except OSError as exc:
             apps_error = str(exc)
         part(0.5, detail='第三方服务', count=f'{len(apps_list)} 个程序')
@@ -1517,6 +1523,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                          'stats': {'insight_files': ins.stats.get('files', 0),
                                    'scanned_bytes': scan.stats.get('bytes') if scan else None}})
     plan['summary'] = summarize(plan)
+    fsops.check_cancel(job.cancel)
     backend.plan = plan
     ready('apps', 'startup')
     starts = sorted(timings.items(), key=lambda kv: kv[1]) + [('', time.time())]

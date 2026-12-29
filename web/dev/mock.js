@@ -95,8 +95,31 @@
   const jobs = {};
   function job(steps, result, progressFn) {
     const id = 'j' + Math.random().toString(36).slice(2, 8);
-    jobs[id] = { i: 0, steps, result, progressFn };
+    jobs[id] = { i: 0, steps: location.hash.includes('slowscan') ? steps * 5 : steps, result, progressFn };
     return id;
+  }
+  // Local browser fixtures exercise the same bounded, read-only shape as LiveScan.
+  function sampleProgress(j) {
+    const p = j.progressFn ? j.progressFn(j.i / j.steps) : {};
+    const items = {
+      junk: [['浏览器缓存', 924], ['系统临时文件', 571], ['图形着色器缓存', 107], ['过期日志', 34]],
+      space: [['城市夜景原片.mov', 4820], ['存档备份.zip', 2310], ['设计资料.psd', 1040], ['演示视频.mp4', 970]],
+      mine: [['视频', 14731, 31], ['图片', 5400, 2412], ['文档', 430, 274], ['压缩包', 280, 3]],
+      dups: [['项目资料-final.zip', 1434, 2], ['IMG_2041.MOV', 640, 3], ['WeChatSetup.exe', 46, 2]],
+      apps: [['剪辑工具', 1470], ['办公套件', 600], ['照片查看器', 91]],
+    };
+    const current = { junk_scan: 'junk', space_scan: 'space', insights_scan: 'mine', apps_measure: 'apps',
+      app_residues_scan: 'space', dup_scan: 'dups', dup_continue: 'dups' }[j.kind];
+    const ids = j.kind === 'checkup' ? p.stages.slice(0, p.step).map(x => x.id === 'insights' ? 'mine' : x.id)
+      : ['listing', 'quick'].includes(p.phase) ? [] : [current];
+    const sections = ids.filter(key => items[key]).map(kind => {
+      const rows = items[kind].slice(0, kind === ids.at(-1) ? 1 + Math.floor(j.i / 3) : 5)
+        .map(([name, size, count = 1]) => ({ name, count, size: Math.round(size * MB) }));
+      return { kind, rows, size: rows.reduce((n, r) => n + r.size, 0),
+        count: kind === 'mine' ? rows.reduce((n, r) => n + r.count, 0) : rows.length };
+    });
+    if (sections.length) p.preview = { seq: j.i, sections };
+    return p;
   }
   function status(id) {
     const j = jobs[id];
@@ -107,7 +130,7 @@
       return j.snapshot = { id, kind: j.kind, status: 'done', result: j.result((j.i - 1) / j.steps) };
     }
     if (j.cancel) return j.snapshot = { id, kind: j.kind, status: 'cancelled' };
-    if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: j.progressFn ? j.progressFn(j.i / j.steps) : {} };
+    if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: sampleProgress(j) };
     return j.snapshot = { id, kind: j.kind, status: 'done', result: typeof j.result === 'function' ? j.result() : j.result };
   }
 
@@ -595,7 +618,7 @@
         count: [`${Math.round(part * 44)} / 44 条规则`, `已统计 ${Math.round(part * 412000).toLocaleString()} 个文件`,
           `已看过 ${Math.round(part * 18233).toLocaleString()} 个文件`, '已找到 3,120 个文件',
           `已读取 ${apps.length} 个程序`, `已问 ${Math.round(part * 6)} 次`, ''][index] || '',
-        detail: [U + '\\AppData\\Local\\Temp', roots.join('、'), U + '\\Documents', '逐字节比对内容',
+        detail: [U + '\\AppData\\Local\\Temp', roots.join('、'), U + '\\Documents', '正在核对完整内容指纹',
           '开机启动项与第三方服务', '空间分析', ''][index] || '' };
     });
     },
@@ -775,7 +798,8 @@
     job: ({ job_id }) => status(job_id),
     job_received: ({ job_id }) => { delete jobs[job_id]; return true; },
     cancel_job: ({ job_id }) => { if (jobs[job_id]) jobs[job_id].cancel = true; return true; },
-    junk_result: () => plan ? handlers.junk_rows() : null,
+    junk_result: () => plan || Object.values(jobs).some(j => j.kind === 'checkup' && j.snapshot?.status === 'running'
+      && j.snapshot.progress.completed.includes('junk')) ? handlers.junk_rows() : null,
     junk_rows: () => rules.map(([id, , , , , admin, size]) => ({ id, size: admin ? 0 : size,
       score: SCORES['rule:' + id] || 70, eligible: !['wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id),
       selected: !admin && !['edge', 'wer', 'cbs_logs', 'gradle', 'crash_dumps', 'recycle_bin', 'windows_old', 'component_store'].includes(id)

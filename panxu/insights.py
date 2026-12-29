@@ -501,7 +501,7 @@ class Insights:
 
     # -- collection ------------------------------------------------------------------
     def collect(self, roots: list[str], skip=None, cancel=None, progress=None,
-                container_roots: list[str] | tuple = (), accounts: list[str] | tuple = ()) -> 'Insights':
+                container_roots: list[str] | tuple = (), accounts: list[str] | tuple = (), preview=None) -> 'Insights':
         started = time.time()
         self.cancel = cancel
         self.accounts = [(a, os.path.basename(a.rstrip('\\/'))) for a in accounts if a]
@@ -576,6 +576,8 @@ class Insights:
             current = path
             now = time.monotonic()
             if progress and (force or now - last_report >= 0.2):
+                if preview:
+                    preview.personal(self.files, force=force)
                 progress({'files': len(self.files), 'dirs': directories, 'current': path,
                           'truncated': truncated, 'limit': MAX_FILES, 'program_dirs': len(self.program_dirs)})
                 last_report = now
@@ -643,6 +645,8 @@ class Insights:
                         # A narrow extra root may have been read before its
                         # parent was discovered to be a portable application.
                         self.files[:] = [f for f in self.files if not paths.is_within(f.path, dirpath)]
+                        if preview:
+                            preview.personal(self.files, reset=True, force=True)
                         for prior in root_details:
                             if prior['status'] in ('scanned', 'covered') and paths.is_within(prior['path'], dirpath):
                                 prior['status'] = 'program'

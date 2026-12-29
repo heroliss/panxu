@@ -28,6 +28,7 @@ from .duplicate_index import DuplicateIndex
 from .duplicates import DuplicateBacklog, continue_duplicates, find_duplicates, verify_group
 from .references import REF_MAX_BYTES, REF_MAX_FILES, ReferenceScan, combine_large_evidence
 from .jobs import BusyError, JobManager, UserError
+from .live_scan import LiveScan
 from .windowing import WindowControls
 from .window_exit import WindowExit
 from .ai_health import AIHealth
@@ -902,9 +903,17 @@ class Backend:
 
     def m_junk_scan(self):
         def run(job):
+            previous = self.junk.snapshot()
+            try:
+                return scan(job)
+            except Exception:
+                self.junk.restore(previous)
+                raise
+
+        def scan(job):
             def progress(i, total, name):
                 job.update(index=i, total=total, current=name)
-            rows = self.junk.scan(cancel=job.cancel, progress=progress)
+            rows = self.junk.scan(cancel=job.cancel, progress=progress, preview=LiveScan(job))
             fsops.check_cancel(job.cancel)
             threshold = (self.plan or {}).get('threshold', self.settings.get()['checkup']['auto_threshold'])
             builder = checkup.PlanBuilder(self.policy(), threshold=threshold)
@@ -1040,7 +1049,7 @@ class Backend:
 
         def run(job):
             scan = SpaceScan(root, skip=checkup.space_skip(self.env, self.policy(), self.app_dirs))
-            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p))
+            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p), preview=LiveScan(job))
             self.scan = scan
             self.ai_results = {}
             self.large_ai = {}
@@ -1410,7 +1419,7 @@ class Backend:
             memo = self.duplicate_pass(stats['roots'], stats['min_size'], stats['cross_drives'], self.m_drives())
             result, pending = continue_duplicates(
                 previous, backlog, cancel=job.cancel, progress=lambda p: job.update(**p),
-                skip=skip, ref_skip=ref_skip, memo=memo)
+                skip=skip, ref_skip=ref_skip, memo=memo, preview=LiveScan(job))
             if self.dup_backlog is not backlog or previous is not self.dups:
                 raise UserError('查找范围已变化，请重新查找。')
             self.preview_cache.clear()
@@ -1661,7 +1670,7 @@ class Backend:
             memo = self.duplicate_pass(ordered, minimum, cross_drives, drives)
             result = find_duplicates(ordered, backlog=backlog, min_size=minimum, skip=skip, memo=memo,
                                      drive_roots=[d['root'] for d in drives], cross_drives=cross_drives,
-                                     ref_skip=ref_skip, container_roots=containers, **bounds,
+                                     ref_skip=ref_skip, container_roots=containers, preview=LiveScan(job), **bounds,
                                      cancel=job.cancel, progress=lambda p: job.update(**p))
             if recovering:
                 result['stats']['recovered_scope'] = True
@@ -1817,7 +1826,7 @@ class Backend:
             roots += [a['location'] for a in self.apps.removed_apps() if a['location'] and os.path.isdir(a['location'])]
             roots = [r for r in dict.fromkeys(roots) if not any(paths.key(r) != paths.key(p) and paths.is_within(r, p) for p in roots)]
             scan = SpaceScan(roots, skip=checkup.space_skip(self.env, policy, self.app_dirs))
-            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p))
+            scan.run(cancel=job.cancel, progress=lambda p: job.update(**p), preview=LiveScan(job))
             builder = checkup.PlanBuilder(policy, self.knowledge, threshold=self.settings.get()['checkup']['auto_threshold'])
             builder.reserve_rule_locations(self.env)
             stats = builder.add_removed_apps(self.apps, scan)
@@ -1883,11 +1892,13 @@ class Backend:
         def run(job):
             todo = [a for a in self.apps.list() if a['location_exists'] and a['size_source'] != 'measured' and not a['size']]
             out = {}
+            preview = LiveScan(job)
             for i, a in enumerate(todo):
                 fsops.check_cancel(job.cancel)
                 job.update(done=i, total=len(todo), current=a['name'])
                 try:
                     out[a['id']] = self.apps.measure(a['id'])['size']
+                    preview.app(a['name'], out[a['id']])
                 except (ValueError, OSError):
                     continue
             return out
@@ -1979,7 +1990,7 @@ class Backend:
                 roots, skip=checkup.system_skip(self.env, policy, roots, accounts), cancel=job.cancel,
                 container_roots=checkup.personal_roots(self.env, {}) + [d['root'] for d in drives]
                                 + checkup.account_containers(accounts),
-                accounts=accounts, progress=lambda p: job.update(**p))
+                accounts=accounts, progress=lambda p: job.update(**p), preview=LiveScan(job))
             self.insights = {'findings': ins.findings(), 'stats': ins.stats, 'roots': ins.roots, 'time': time.time()}
             self.file_ai = {}
             return self.m_insights_result()
@@ -2059,18 +2070,20 @@ class Backend:
             raise UserError('清理正在进行，完成后再体检')
 
         def run(job):
-            old_plan, old_rows = self.plan, self.junk_rows
-            old_duplicates = self.dups, self.dup_ai, self.dup_backlog
+            # Completed stages can be browsed. Until a new plan commits, keep the matching
+            # execution scopes, coverage, and advice together if a run is cancelled or fails.
+            fields = ('plan', 'junk_rows', 'scan', 'insights', 'dups', 'dup_backlog', 'app_residues',
+                      'ai_results', 'file_ai', 'large_ai', 'dup_ai', 'startup_ai', 'app_ai', 'service_ai')
+            previous = {key: getattr(self, key) for key in fields}
+            old_rules = self.junk.snapshot()
             try:
                 return checkup.run(self, job, options if isinstance(options, dict) else {})
             finally:
-                # A stopped run may have published its junk stage but never replaced
-                # the plan. Do not let old ticks refer to that intermediate scope.
-                if self.plan is old_plan and (old_rows is not None or old_plan is not None):
-                    self.junk_rows = old_rows
-                if self.plan is old_plan and (old_plan or old_duplicates[0]):
-                    self.dups, self.dup_ai, self.dup_backlog = old_duplicates
-                if self.dups is not old_duplicates[0]:
+                if self.plan is previous['plan']:
+                    for key, value in previous.items():
+                        setattr(self, key, value)
+                    self.junk.restore(old_rules)
+                if self.dups is not previous['dups']:
                     self._reference_session = None
                     self._reference_bases.clear()
         return self.jobs.start('checkup', run, group='checkup')

@@ -56,6 +56,10 @@
       h('button.btn', { type: 'button', disabled: state.residueBusy, onclick: () => loadResidues(true) },
         state.residueBusy ? '正在查找…' : '重新查找软件残留')));
     const result = state.residues;
+    if (state.residueBusy) {
+      PX.scanFeed.mount(c);
+      if (result) return;
+    }
     if (!result) {
       c.appendChild(PX.notice(state.residueBusy ? '正在读取结果…' : '还没有残留检查结果。可先做首页体检，或在这里单独查找应用数据和有卸载记录的安装目录。'));
       return;
@@ -73,7 +77,7 @@
       const detail = h('details', h('summary.small.muted', '查看判断依据'),
         h('ul.small.muted', item.basis.map((line) => h('li', line))), h('div.small.muted', item.effect));
       list.appendChild(h('div.residue-row',
-        h('input', { type: 'checkbox', checked: PX.sel.has(item), disabled: !!item.blocked || state.residueBusy,
+        h('input', { type: 'checkbox', checked: PX.sel.has(item), disabled: !!item.blocked || state.residueBusy || PX.resultLocked?.(),
           'aria-label': '选择 ' + item.title, onchange: (e) => { PX.sel.set(item, e.target.checked); draw(); } }),
         h('div.cell-main', h('div.name', item.title), h('div.small.muted', PX.displayPath(path)),
           h('div.small', item.why), item.blocked ? PX.tag(item.blocked, 'warn') : null, detail),
@@ -92,7 +96,7 @@
           h('div.small.muted', '安装目录：' + PX.displayPath(issue.location)), h('div.small.muted', '卸载程序：' + PX.displayPath(issue.uninstaller)))),
       PX.tag('待核实', 'warn'), h('button.btn.quiet.small', { type: 'button', onclick: () => PX.ask(issue.ask, issue.title) }, PX.icon('spark'), '问 AI')));
     const chosen = rows.filter((item) => !item.blocked && PX.sel.has(item));
-    if (chosen.length) c.appendChild(h('div.actionbar',
+    if (chosen.length && !PX.resultLocked?.()) c.appendChild(h('div.actionbar',
       h('div.grow', h('span.fig', fmt.bytes(chosen.reduce((n, item) => n + item.size, 0))), h('span.muted', `  已选 ${chosen.length} 项`)),
       h('button.btn', { type: 'button', disabled: state.residueBusy, onclick: () => { for (const item of chosen) PX.sel.set(item, false); draw(); } }, '取消选择'),
       h('button.btn.primary', { type: 'button', disabled: state.residueBusy, onclick: async () => {
@@ -160,10 +164,14 @@
   }
 
   async function measureAll() {
+    if (PX.workBlocked()) return;
     state.measuring = { done: 0, total: 0 };
     draw();
     try {
-      const sizes = await PX.api.run('apps_measure_all', {}, (p) => { state.measuring = p; draw(); });
+      const sizes = await PX.api.run('apps_measure_all', {}, (p) => {
+        state.measuring = p;
+        if (root && PX.isCurrent('apps')) PX.workText(root, '.measure-all', `正在计算 ${p.done || 0}/${p.total || '…'}`);
+      });
       for (const a of state.apps) if (sizes[a.id] !== undefined) { a.size = sizes[a.id]; a.size_source = 'measured'; }
     } catch (e) { if (!e.cancelled) PX.fail(e); }
     state.measuring = null;
@@ -331,7 +339,7 @@
     c.appendChild(h('div.page-head', h('div.grow', h('h1', '应用'), h('div.sub', '电脑上安装的程序。卸载时会打开程序自己的卸载程序')),
       h('div.actions',
         PX.searchBox(searchInput, state.query, () => { state.query = ''; draw(); }),
-        state.apps && state.apps.some((a) => !a.size && a.location_exists) ? h('button.btn', { type: 'button', disabled: !!state.measuring, onclick: measureAll },
+        state.apps && state.apps.some((a) => !a.size && a.location_exists) ? h('button.btn.measure-all', { type: 'button', disabled: !!state.measuring, onclick: measureAll },
           state.measuring ? `正在计算 ${state.measuring.done || 0}/${state.measuring.total || '…'}` : '计算全部大小') : null,
         h('button.btn', { type: 'button', disabled: state.aiBusy || !state.apps || !state.apps.length, onclick: explain }, PX.icon('spark'), state.aiBusy ? '正在分析…' : 'AI 解释这些程序'),
         h('button.btn', { type: 'button', disabled: state.refreshing, onclick: () => load(true) }, PX.icon('refresh'),
@@ -341,6 +349,7 @@
       if (restoreSearch[0] !== null) searchInput.setSelectionRange(restoreSearch[0], restoreSearch[1]);
     }
     c.appendChild(tabs());
+    if (state.measuring) PX.scanFeed.mount(c);
     if (!state.apps) { c.appendChild(PX.progressBar(null)); return; }
     if (state.removed) {
       const removed = state.removed;

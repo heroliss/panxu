@@ -794,7 +794,15 @@ class JunkEngine:
                  'note': r.note, 'slow': r.slow, 'processes': list(r.processes)} for r in RULES]
 
     # -- scanning ------------------------------------------------------------
-    def scan(self, rule_ids=None, cancel=None, progress=None) -> list[dict]:
+    def snapshot(self):
+        with self._lock:
+            return dict(self.last_scan)
+
+    def restore(self, previous):
+        with self._lock:
+            self.last_scan = previous
+
+    def scan(self, rule_ids=None, cancel=None, progress=None, preview=None) -> list[dict]:
         rules = [RULES_BY_ID[i] for i in rule_ids] if rule_ids else RULES
         running = self.processes()
         renv = _real_env(self.env)
@@ -814,9 +822,16 @@ class JunkEngine:
             result = self._scan_rule(rule, cancel, _renv=renv, _fixed_keys=fixed_keys, _skip=skip)
             result.running = [p for p in rule.processes if p.lower() in running]
             results.append(result)
-            with self._lock:
-                self.last_scan[rule.id] = result
-        return [self._public(r) for r in results]
+            if preview:
+                preview.junk(rule.name, result)
+        rows = [self._public(r) for r in results]
+        fsops.check_cancel(cancel)
+        # A preview or a cancelled scan must not change the scope a cleanup would use.
+        with self._lock:
+            self.last_scan.update((r.id, r) for r in results)
+        if preview:
+            preview.flush('junk')
+        return rows
 
     def _public(self, result: RuleScan) -> dict:
         rule = RULES_BY_ID[result.id]
