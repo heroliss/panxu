@@ -203,7 +203,7 @@
       'C:\\Users\\demo\\Downloads\\旧素材\\clip_0002.mp4'], item_count: 2400, failures: [], failure_count: 0, details: { pending: true },
     state: 'interrupted', done_count: 1370 },
     { id: 'h1', time: now - 3600, kind: 'junk', title: '垃圾清理', freed: 3.2 * GB, details: { space_change: measured(3.1 * GB, 3.5 * GB) }, items: [{ name: '用户临时文件', freed: 2.1 * GB, files: 4211, failed: 37, skipped: '' }, { name: 'Google Chrome', freed: 1.1 * GB, files: 9120, failed: 0, skipped: '' }], item_count: 2, failures: [], failure_count: 37 },
-    { id: 'h2', time: now - 7200, kind: 'startup', title: '禁用开机启动：Adobe Updater Startup Utility', freed: 0, items: [{ name: 'Adobe Updater', command: 'UpdaterStartupUtility.exe' }], item_count: 1, failures: [], failure_count: 0, revert: { action: 'startup' } },
+    { id: 'h2', time: now - 7200, kind: 'startup', title: '禁用开机启动：Adobe Updater Startup Utility', freed: 0, items: [{ name: 'Adobe Updater', command: 'UpdaterStartupUtility.exe' }], item_count: 1, failures: [], failure_count: 0, revert: { action: 'startup', enabled: true } },
     { id: 'h3', time: now - 86400, kind: 'recycle', title: '移到回收站 3 项', freed: 9.4 * GB, items: ['C:\\Users\\demo\\Downloads\\ubuntu-24.04-desktop-amd64.iso', 'C:\\Users\\demo\\Downloads\\VSCodeUserSetup-x64.exe'], item_count: 3, failures: [], failure_count: 0 },
     { id: 'h4', time: now - 90000, kind: 'ai', title: 'AI 分析 14 个目录', freed: 0, items: [], item_count: 0, failures: [], failure_count: 0, details: { usage: { requests: 2, input_tokens: 5120, output_tokens: 1430 } } },
   ];
@@ -1058,7 +1058,17 @@
       items: ['D:\\Example\\draft.zip', 'D:\\Example\\template.zip'], item_count: 2, freed: 80 * MB,
       details: { unconfirmed: ['D:\\Example\\template.zip'], unconfirmed_count: 1, unconfirmed_bytes: 60 * MB },
     }, ...history],
-    revert: () => true,
+    recovery: ({ entry_id }) => {
+      const existing = history.find((e) => e.id === entry_id);
+      const items = (existing?.items || ['D:\\Example\\draft.zip', 'D:\\Example\\template.zip']).map((path, i) =>
+        ({ path, status: i ? 'missing' : 'found', uncertain: !existing && !!i, deleted_at: i ? null : existing?.time || now }));
+      return { id: entry_id, items, checked_at: Date.now() / 1000, total: existing?.item_count || items.length, time: existing?.time || now };
+    },
+    revert: ({ entry_id }) => {
+      const row = history.find((e) => e.id === entry_id);
+      if (row) row.followup = { reverted: true, reverted_at: now };
+      return true;
+    },
     settings_save: ({ changes }) => {
       if (changes.ai?.preset && changes.ai.preset !== settings.ai.preset) {
         const { preset, base_url, protocol, model, json_mode } = settings.ai;

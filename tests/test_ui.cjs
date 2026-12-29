@@ -35,6 +35,7 @@ const dupPreviewDone = require('./test_dup_preview_ui.cjs');
 const referenceDone = require('./test_reference_ui.cjs');
 const junkDone = require('./test_junk_ui.cjs');
 const deleteDone = require('./test_delete_ui.cjs');
+const recoveryDone = require('./test_recovery_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
@@ -829,6 +830,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

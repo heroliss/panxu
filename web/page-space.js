@@ -133,7 +133,7 @@
     const binned = result.done.length - nuked.length - uncertain.length + (result.partial || []).length;
     const lines = h('div.confirm-list');
     if (result.mode === 'recycle') {
-      if (binned) lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${binned} 项`), h('div.small.muted', '需要时可以从回收站还原')),
+      if (binned) lines.appendChild(h('div.row', h('div', h('b', `移到回收站 ${binned} 项`), h('div.small.muted', '可按本次操作核对回收站，暂不计入释放量')),
         h('span.num', fmt.bytes(Math.max(0, result.freed - (result.permanent_bytes || 0) - (result.unconfirmed_bytes || 0))))));
       if (uncertain.length) lines.appendChild(h('div.row', h('div', h('b', `还原状态待核实 ${uncertain.length} 项`),
         h('div.small.muted', uncertain.slice(0, 3).map(PX.displayPath).join('、') + (uncertain.length > 3 ? ' 等，详见操作记录' : ''))),
@@ -160,10 +160,10 @@
         h('div.confirm-list', failures.slice(0, 50).map((f) => h('div.row', h('div.name.mono-path', PX.displayPath(f.path)), h('div.small.muted', f.reason))))) : null);
     PX.modal({ title: uncertain.length ? '请核对回收站' : result.cancelled ? '已停止处理'
       : partial.length || failures.length ? '有项目未完成' : nuked.length ? '完成，部分已直接删除' : '完成', body, actions: [
-      ...(result.mode === 'recycle' && (binned > 0 || uncertain.length) ? [{ label: '打开回收站', onClick: () => {
-        PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail);
-        return false;
-      } }] : []),
+      ...(result.mode === 'recycle' && (binned > 0 || uncertain.length)
+        ? [result.entry_id || result.entries?.length
+          ? { label: '找回这批文件', onClick: () => { PX.recovery.choose(result); return false; } }
+          : { label: '打开回收站', onClick: () => { PX.recovery.bin(); return false; } }] : []),
       { label: '好的', kind: 'primary' },
     ] });
   };

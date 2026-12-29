@@ -11,6 +11,7 @@ module.exports = function dom() {
       this.className = '';
       this.children = [];
       this.attrs = {};
+      this.dataset = {};
       this.listeners = {};
       this.classList = {
         toggle: (name, on) => on ? this.classList.add(name) : this.classList.remove(name),
