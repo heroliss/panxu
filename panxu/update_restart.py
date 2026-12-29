@@ -19,24 +19,34 @@ from . import winapi
 from .updater import UpdateError
 
 _TICKET = re.compile(r'([0-9a-f]{32})\.([0-9a-f]{32})')
-_NO_DESKTOP = '未能连接到普通用户桌面。请保留当前窗口，稍后重试，或手动下载新版'
+_NO_DESKTOP = '暂时无法通过 Windows 资源管理器启动更新。请稍后重试，或选择手动下载。'
+_NO_START = 'Windows 未能启动更新进程。请检查系统提示，再重试或手动下载。'
+_NO_ACK = '更新进程未及时确认。请先查看 Windows 提示，再重试或手动下载。'
+_DESKTOP_DELAYS = (.15, .35, .75)
+# S_OK without dispatch, S_FALSE, E_PENDING, RPC_E_CALL_REJECTED and RPC_E_SERVERCALL_RETRYLATER.
+_TRANSIENT_LOOKUP = {0, 1, 0x8000000A, 0x80010001, 0x8001010A}
 log = logging.getLogger(__name__)
 
 
-def _desktop_start(exe, args):
-    """Ask the desktop Explorer's IShellDispatch2 to open our ordinary instance.
+class _DesktopUnavailable(OSError):
+    def __init__(self, code):
+        self.code = code & 0xffffffff
+        super().__init__(f'FindWindowSW 0x{self.code:08X}')
 
-    pywebview already runs the CLR. Use its Automation support on the desktop
-    window, not a new elevated Shell.Application instance, for ShellExecute.
-    """
-    import clr  # noqa: F401
-    from System import Activator, Array, IntPtr, Object, Type
+
+def _member(obj, name, *values):
+    from System import Array, Object
     from System.Reflection import BindingFlags
-    from System.Runtime.InteropServices import Marshal
 
-    def member(obj, name, *values):
-        flags = BindingFlags.InvokeMethod | BindingFlags.GetProperty
-        return obj.GetType().InvokeMember(name, flags, None, obj, Array[Object](values))
+    flags = BindingFlags.InvokeMethod | BindingFlags.GetProperty
+    return obj.GetType().InvokeMember(name, flags, None, obj, Array[Object](values))
+
+
+def _desktop_application():
+    """Look up the desktop Explorer's dispatch object. Do not start anything here."""
+    import clr  # noqa: F401
+    from System import Activator, IntPtr, Type
+    from System.Runtime.InteropServices import Marshal
 
     ptr = ctypes.c_void_p
     ref = ctypes.byref
@@ -45,7 +55,7 @@ def _desktop_start(exe, args):
         table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ptr))).contents
         return ctypes.WINFUNCTYPE(ctypes.c_long, ptr, *types)(table[slot])
 
-    windows = member(Activator.CreateInstance(Type.GetTypeFromProgID('Shell.Application')), 'Windows')
+    windows = _member(Activator.CreateInstance(Type.GetTypeFromProgID('Shell.Application')), 'Windows')
     dispatch = ptr(Marshal.GetIDispatchForObject(windows).ToInt64())
     collection, desktop = ptr(), ptr()
     try:
@@ -56,27 +66,43 @@ def _desktop_start(exe, args):
         variant = ctypes.c_longlong * 3
         location, empty, hwnd = variant(3), variant(), ctypes.c_long()  # VT_I4, value 0
         find = method(collection, 15, ptr, ptr, ctypes.c_int, ptr, ctypes.c_int, ptr)
-        if find(collection, ref(location), ref(empty), 8, ref(hwnd), 1, ref(desktop)) != 0 or not desktop:
-            raise OSError('desktop unavailable')
+        code = find(collection, ref(location), ref(empty), 8, ref(hwnd), 1, ref(desktop))
+        if code != 0 or not desktop:
+            raise _DesktopUnavailable(code)
         browser = Marshal.GetObjectForIUnknown(IntPtr(desktop.value))
-        shell = member(member(browser, 'Document'), 'Application')
-        member(shell, 'ShellExecute', str(exe), args, str(exe.parent), 'open', 1)
+        return _member(_member(browser, 'Document'), 'Application')
     finally:
         for obj in (desktop, collection, dispatch):
             if obj:
                 method(obj, 2)(obj)
 
 
+def _desktop_start(exe, args):
+    # A cold Explorer lookup can return S_FALSE once before the desktop is registered.
+    # Reacquire all COM references. Never repeat ShellExecute, even if the reply is lost.
+    for attempt, delay in enumerate((0, *_DESKTOP_DELAYS)):
+        if delay:
+            time.sleep(delay)
+        try:
+            shell = _desktop_application()
+            break
+        except _DesktopUnavailable as exc:
+            if exc.code not in _TRANSIENT_LOOKUP or attempt == len(_DESKTOP_DELAYS):
+                raise
+            log.info('Explorer not ready (0x%08X), retrying desktop lookup', exc.code)
+    _member(shell, 'ShellExecute', str(exe), args, str(exe.parent), 'open', 1)
+
+
 def _start(store, ticket):
     exe = Path(sys.executable)
     if (not getattr(sys, 'frozen', False) or not _TICKET.fullmatch(ticket)
             or exe != store.installation.root / 'PanXu.exe' or winapi.simulation() is not None):
-        raise UpdateError(_NO_DESKTOP)
+        raise UpdateError(_NO_START)
     args = ['--apply-update', ticket]
     if store.elevated():
         _desktop_start(exe, subprocess.list2cmdline(args))
     elif not winapi.shell_execute(str(exe), subprocess.list2cmdline(args)):
-        raise UpdateError(_NO_DESKTOP)
+        raise UpdateError(_NO_START)
 
 
 class _Signal:
@@ -114,9 +140,11 @@ def offer(store, pending, *, start=_start, timeout=12):
     """Keep the old window until the ordinary process has acknowledged *this* receipt."""
     request = secrets.token_hex(16)
     go = None
+    message = _NO_START
     try:
         go = _Signal(request, 'go', create=True)
         start(store, request + '.' + pending.token)
+        message = _NO_ACK
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -126,15 +154,21 @@ def offer(store, pending, *, start=_start, timeout=12):
                 continue
             try:
                 if ack.wait(1000):
+                    log.info('Ordinary update process acknowledged the prepared package')
                     return go
             finally:
                 ack.close()
             break
-    except Exception:
-        log.warning('Desktop update handoff unavailable', exc_info=True)
+        log.warning('Update process did not acknowledge the prepared package')
+    except _DesktopUnavailable as exc:
+        log.warning('Explorer desktop lookup failed (0x%08X)', exc.code)
+        message = _NO_DESKTOP
+    except Exception as exc:
+        # No arguments, file paths or one-time tickets in diagnostic logs.
+        log.warning('Update handoff failed (%s)', type(exc).__name__)
     if go:
         go.close()
-    raise UpdateError(_NO_DESKTOP)
+    raise UpdateError(message)
 
 
 def accept(store, ticket, *, timeout_ms=45000):
