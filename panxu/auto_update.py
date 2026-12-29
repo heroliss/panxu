@@ -119,8 +119,7 @@ class AutoUpdate:
         self._requested = ''
         self._state = {}
         self._deadline = None
-        self._grace = clock() + jitter(12, 40)
-        self._not_before = 0
+        self._grace = clock() + jitter(3, 8)
         self._recheck = 0
         self._request_until = 0
         self._allow_metered = False
@@ -281,19 +280,24 @@ class AutoUpdate:
             self._wake.wait(max(1, min(delay, 300)))  # re-evaluate the wall clock after sleep / time changes
 
     def _schedule(self, mode, now):
-        if self.checker.status()['state'] == 'checking':
+        status = self.checker.status()
+        if status['state'] == 'checking':
+            self._deadline = None
             return 1
         if mode == 'manual':
             self._deadline = None
             return 300
-        due = max(self._grace, self._not_before, self.checker.next_check(now))
-        # Use the same clock sample for "due now" and this comparison. A later sample would keep
-        # pushing a due check forward by another few minutes on every wake-up.
-        if self._deadline is None or (self._deadline < due and due > now) or self._deadline > due + 300:
-            self._deadline = due + (self._jitter(0, 300) if due > self._grace else 0)
+        if self._grace > now + 8:  # clock moved backwards
+            self._grace = 0
+        due = max(self._grace, self.checker.next_check(now))
+        # Stagger long running clients once per interval. A cold start, an elapsed
+        # deadline and a server retry must never gain another five minutes here.
+        if not status['check_id'] or status['state'] == 'error':
+            self._deadline = due
+        elif self._deadline is None or (self._deadline < due and due > now) or self._deadline > due + 300:
+            self._deadline = due + (self._jitter(0, 300) if due > now else 0)
         if now >= self._deadline:
             self.checker.check(force=False)
-            self._not_before = now + updater.FAILURE_INTERVAL  # also limits retries if settings cannot be written
             self._deadline = None
             return 1
         return self._deadline - now
@@ -401,7 +405,10 @@ class AutoUpdate:
                 if not requested and now < retry <= now + 86400:
                     due = max(due, retry)
                 if due > now:
-                    self._show('waiting', version, '等待重新核对正式版清单', retry_at=due)
+                    # A short, local reuse interval should not cancel a visible one-shot request.
+                    # A server limit or an actual error still needs fresh consent.
+                    reason = 'starting' if requested and status['state'] != 'error' else ''
+                    self._show('waiting', version, '等待重新核对正式版清单', retry_at=due, reason=reason)
                     return min(delay, due - now)
                 self._recheck = True
                 self.checker.check(force=True)

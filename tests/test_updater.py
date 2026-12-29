@@ -109,7 +109,7 @@ class UpdaterUnitTest(unittest.TestCase):
             self.assertFalse({'tag_name', 'asset_size', 'asset_name', 'size_label', 'download_url', 'release_url'}
                              .intersection(settings.get()['update_state']))
 
-            # Within 12 hours, non-forced startup check reuses stored state without calling probe
+            # Within the same session the 12-hour periodic interval still applies
             now[0] += AUTO_CHECK_INTERVAL - 10
             checker.check(force=False)
             checker.wait()
