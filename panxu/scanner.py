@@ -27,7 +27,8 @@ FLAG_EXCLUDED = 16  # part of this subtree was intentionally omitted
 FLAG_OTHER_DATA = 32  # at least one file is not recognisable as cache, log or temporary data
 FLAG_CONTENT_DAT = 64  # ambiguous unless confirmed as a specific old IDE cache
 PROGRAM_EXTS = ('.exe', '.dll')
-ROLLUP = FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_PROGRAM | FLAG_EXCLUDED | FLAG_OTHER_DATA | FLAG_CONTENT_DAT
+COVERAGE = FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_EXCLUDED
+ROLLUP = COVERAGE | FLAG_PROGRAM | FLAG_OTHER_DATA | FLAG_CONTENT_DAT
 _TEMP_EXTS = frozenset(('.cache', '.tmp', '.temp', '.log', '.dmp', '.etl'))
 
 
@@ -101,6 +102,8 @@ class SpaceScan:
         self.stats: dict = {}
         self._read_samples: dict = {}
         self.folder_marks = bytearray()
+        self.local_gaps = bytearray()
+        self.root_ids = {}
         self.finished_at = 0.0
         self.complete = False
 
@@ -153,6 +156,10 @@ class SpaceScan:
             preview.space(states, force=True)
         return self
 
+    @staticmethod
+    def root_id(st):
+        return st.st_dev, st.st_ino, getattr(st, 'st_birthtime_ns', None)
+
     def _scan_dir(self, node: Node, path: str, work: queue.Queue, state: _WorkerState, cancel=None):
         state.dirs += 1
         try:
@@ -167,6 +174,8 @@ class SpaceScan:
                 node.flags |= FLAG_CLOUD
                 return
             it = os.scandir(fsops.long_path(path))
+            if node is self.root or (self.multiple and node.parent is self.root):
+                self.root_ids[path] = self.root_id(root_stat)
         except OSError as exc:
             state.read_error(node, exc)
             return
@@ -249,7 +258,7 @@ class SpaceScan:
 
     def folder_mark(self, node):
         """Metadata only. An incomplete or modified tree has no usable approval."""
-        if node is None or node.id < 0 or node.flags & (FLAG_DENIED | FLAG_CLOUD | FLAG_LINKS | FLAG_EXCLUDED):
+        if node is None or node.id < 0 or node.flags & COVERAGE:
             return None
         offset = node.id * folder_review.WIDTH
         block = self.folder_marks[offset:offset + folder_review.WIDTH]
@@ -264,10 +273,13 @@ class SpaceScan:
 
     def _finish(self, states, started, cancel=None):
         nodes = self.nodes
+        # Distinguish this directory's own gaps from its children's after roll-up.
+        self.local_gaps = bytearray(len(nodes))
         for index, node in enumerate(nodes):
             if not index % 4096:
                 fsops.check_cancel(cancel)
             node.id = index
+            self.local_gaps[index] = node.flags & COVERAGE
         width = folder_review.WIDTH
         self.folder_marks = bytearray(width * len(nodes))
         for node in reversed(nodes):  # children always come after their parent
@@ -317,7 +329,7 @@ class SpaceScan:
             'read_issues': dict(sum((s.issues for s in states), Counter())),
             'denied': sum(s.denied for s in states), 'seconds': round(time.time() - started, 1),
             'roots': list(self.roots),
-            'incomplete': bool(self.root.flags & (FLAG_DENIED | FLAG_LINKS | FLAG_CLOUD | FLAG_EXCLUDED)),
+            'incomplete': bool(self.root.flags & COVERAGE),
         }
         fsops.check_cancel(cancel)
         self.finished_at = time.time()

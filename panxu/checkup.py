@@ -1319,6 +1319,7 @@ def run(backend, job, options: dict | None = None) -> dict:
         scan.run(cancel=job.cancel, preview=preview, progress=lambda p: part(
             min(0.98, p.get('bytes', 0) / used) if used else None, detail='、'.join(roots),
             count=f'已统计 {p.get("files", 0):,} 个文件'))
+        scan.history_packet = backend._prepare_space(scan, policy, job.cancel)
         backend.scan = scan
         backend.ai_results = {}
         backend.large_ai = {}

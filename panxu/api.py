@@ -43,6 +43,7 @@ from .junk import GROUPS, RULES_BY_ID, JunkEngine
 from .knowledge import Knowledge
 from .oplog import OperationLog
 from .space_change import SpaceWatch
+from .space_history import SpaceHistory
 from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
 from .settings import PREVIEW_MODES, Settings
@@ -55,7 +56,7 @@ REF_PASS_SECONDS = 45
 
 # These operations replace shared results or change the files/system described by those results.
 # Keep their input reads and job registration together; viewing results and asking the adviser remain available.
-SERIAL_METHODS = frozenset('''checkup junk_scan space_scan insights_scan dup_scan dup_continue dup_recover dup_cache_clear dup_cache_configure dup_references app_residues_scan
+SERIAL_METHODS = frozenset('''checkup junk_scan space_scan space_history_clear space_history_configure insights_scan dup_scan dup_continue dup_recover dup_cache_clear dup_cache_configure dup_references app_residues_scan
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean review_folders delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
@@ -127,6 +128,10 @@ class Backend:
         self._dup_exclusions = {paths.key(p) for p in initial['excluded_paths'] if isinstance(p, str)}
         self.dup_index = DuplicateIndex(data_dir, initial['duplicates']['remember_progress'],
                                         allow_disk=winapi.IS_WINDOWS and (sandbox is not None or not paths.is_foreign_user()))
+        self.space_history = SpaceHistory(
+            data_dir, initial['remember_space'],
+            allow_disk=winapi.IS_WINDOWS and (sandbox is not None or (env is None and not paths.is_foreign_user())),
+            volume=(lambda _: ('fixture', None, False)) if sandbox is None and env is not None else None)
         self.cache = VerdictCache(os.path.join(data_dir, 'ai_cache.json'))
         self.cache.select(self.settings.get()['ai'])
         self.analyst = Analyst(self.cache, self.env, self.knowledge, app_matcher=self._match_app)
@@ -1035,6 +1040,8 @@ class Backend:
                                      reviews={r['id']: r.get('review') for r in available}, meter=self.space_meter, keep_partial=True,
                                      estimates={r['id']: r.get('size') for r in available})
             self._update_junk_rows_after_clean(result['rules'])
+            if result.get('freed') or any(row.get('files') for row in result['rules']):
+                self.space_history.invalidate()
             if self.scan is not None and self.scan.complete:
                 self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
             # Mirror tool-page failures on 首页 without calling them completed.
@@ -1058,11 +1065,43 @@ class Backend:
         return self.jobs.start('junk_clean', run, group='modify')
 
     # ------------------------------------------------------------------ space
+    def _prepare_space(self, scan, policy, cancel):
+        # Capture against the same policy that built the tree, including a
+        # check-up's space stage. Publish only when its parent job completes.
+        return self.space_history.prepare(
+            scan, admin=self.admin, exclusions=[*policy.excluded, *self.app_dirs],
+            profile=self.env.get('USERPROFILE', ''), cancel=cancel)
+
+    def m_space_history(self):
+        return self.space_history.info(self.scan)
+
+    def m_space_history_detail(self, token, baseline=None, direction='all', offset=0):
+        try:
+            return self.space_history.detail(self.scan, token, baseline, direction, offset)
+        except ValueError as exc:
+            raise UserError(str(exc)) from None
+
+    def m_space_history_clear(self):
+        try:
+            self.space_history.clear()
+        except ValueError as exc:
+            raise UserError(str(exc)) from None
+        return self.m_space_history()
+
+    def m_space_history_configure(self, remember: bool):
+        try:
+            self.space_history.configure(remember, lambda on: self.settings.update({'remember_space': on}))
+        except ValueError as exc:
+            raise UserError(str(exc)) from None
+        except OSError:
+            raise UserError('未能写入设置，请检查数据目录是否可写。') from None
+        return self.m_space_history()
+
     def m_space_result(self):
         if self.scan is None:
             return None
         return {'root': self._node_row(self.scan, self.scan.root), 'stats': self.scan.stats,
-                'scanned_at': self.scan.finished_at}
+                'scanned_at': self.scan.finished_at, 'history': self.m_space_history()}
 
     def m_space_scan(self, root: str):
         if not isinstance(root, str) or not os.path.isdir(root):
@@ -1073,12 +1112,16 @@ class Backend:
             root = paths.strip_extended(os.path.realpath(root))
 
         def run(job):
-            scan = SpaceScan(root, skip=checkup.space_skip(self.env, self.policy(), self.app_dirs))
+            policy = self.policy()
+            scan = SpaceScan(root, skip=checkup.space_skip(self.env, policy, self.app_dirs))
             scan.run(cancel=job.cancel, progress=lambda p: job.update(**p), preview=LiveScan(job))
+            packet = self._prepare_space(scan, policy, job.cancel)
+            fsops.check_cancel(job.cancel)
             self.scan = scan
             self.ai_results = {}
             self.large_ai = {}
-            return {'root': self._node_row(scan, scan.root), 'stats': scan.stats, 'scanned_at': scan.finished_at}
+            self.space_history.commit(scan, packet)
+            return self.m_space_result()
         return self.jobs.start('space_scan', run, group='space')
 
     def _node_row(self, scan: SpaceScan, node) -> dict:
@@ -1094,8 +1137,10 @@ class Backend:
             row['ai'] = self.ai_results[node.id]
         return row
 
-    def m_space_node(self, node_id: int, file_limit: int = 200):
+    def m_space_node(self, node_id: int, file_limit: int = 200, history_id=None):
         scan = self._require_scan()
+        if history_id is not None and not self.space_history.contains(scan, history_id, node_id):
+            raise UserError('空间记录已变化，请先重新扫描')
         try:
             node = scan.node(int(node_id))
         except (KeyError, ValueError, TypeError):
@@ -1122,8 +1167,10 @@ class Backend:
             raise UserError('空间扫描结果已更新，请重新查看未读位置')
         return {'items': scan.read_samples(), 'counts': scan.stats['read_issues']}
 
-    def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160):
+    def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160, history_id=None):
         scan = self._require_scan()
+        if history_id is not None and not self.space_history.contains(scan, history_id, node_id):
+            raise UserError('空间记录已变化，请先重新扫描')
         node = scan.node(int(node_id))
 
         def kind_of(n):
@@ -1390,6 +1437,8 @@ class Backend:
             token = pinned.get(path)
             st, live = file_review.manual_target(path)
             if not token or token != live or not st or stat.S_ISDIR(st.st_mode) != (path in approved or empty):
+                if path in approved or empty:
+                    return folder_review.CHANGED
                 return '确认后位置、类型或文件信息已变化，已保留。请重新核对'
             return policy.reason(path)
 
@@ -1492,6 +1541,8 @@ class Backend:
                                            replaces=pending)
                 else:
                     self.oplog.drop(pending)
+                if incomplete or stats.partial:
+                    self.space_history.invalidate()
                 self.forget_paths(done, stats.measured)
                 if after is not None:
                     after(done)
@@ -2334,7 +2385,13 @@ class Backend:
             previous = {key: getattr(self, key) for key in fields}
             old_rules = self.junk.snapshot()
             try:
-                return checkup.run(self, job, options if isinstance(options, dict) else {})
+                plan = checkup.run(self, job, options if isinstance(options, dict) else {})
+                if self.scan and self.scan is not previous['scan']:
+                    packet = getattr(self.scan, 'history_packet', None)
+                    self.scan.history_packet = None
+                    if packet is not None and not job.cancel.is_set():
+                        self.space_history.commit(self.scan, packet)
+                return plan
             finally:
                 if self.plan is previous['plan']:
                     for key, value in previous.items():
@@ -2404,7 +2461,10 @@ class Backend:
             raise UserError('请选择要执行的项目')
         def run(job):
             try:
-                return checkup.execute(self, plan, [str(i) for i in item_ids], job)
+                report = checkup.execute(self, plan, [str(i) for i in item_ids], job)
+                if any(report.get(k, {}).get('count') for k in ('deleted', 'recycled', 'permanent', 'unconfirmed')):
+                    self.space_history.invalidate()
+                return report
             except ValueError as exc:
                 raise UserError(str(exc)) from None
             finally:
@@ -2655,6 +2715,7 @@ class Backend:
             raise UserError(f'重建失败：{exc}') from None
         self._forget_dup_backlog()
         self.dup_index.clear()
+        self.m_space_history_clear()
         self._folder_approvals.clear()
         self._leftover_marks.clear()
         self.scan, self.ai_results, self.dups, self.junk_rows = None, {}, None, None
@@ -2743,6 +2804,8 @@ class Backend:
         current = {paths.key(p) for p in self.settings.get()['excluded_paths'] if isinstance(p, str)}
         if current != self._dup_exclusions:
             self.dup_index.clear()
+            self.space_history.invalidate()
+            self._folder_approvals.clear()
             self._dup_exclusions = current
         policy = self.policy()
         self._reference_session = None
@@ -2842,7 +2905,7 @@ class Backend:
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
         changes = {k: v for k, v in changes.items() if k not in (
-            'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare')}
+            'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare', 'remember_space')}
         # Saved scan scopes have a dedicated, serialized opt-in and removal operation.
         if isinstance(changes.get('checkup'), dict):
             for key in ('split_managed_duplicates', 'fast_references'):
