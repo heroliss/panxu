@@ -27,6 +27,7 @@ assert.strictEqual(PX.guide.find('', 'large')[0].page, 'large');
 assert.strictEqual(PX.guide.find('???不存在的主题').length, 0);
 assert.strictEqual(new Set(PX.guide.find('').map((t) => t.page)).size, 10);
 require('./test_activity_ui.cjs');
+require('./test_dup_batch_ui.cjs');
 require('./test_live_scan_ui.cjs');
 const updateDone = require('./test_update_dialog.cjs');
 const aiStatusDone = require('./test_ai_status_ui.cjs');
@@ -133,7 +134,8 @@ const readyForReview = { files: [original, { path: 'inside', place: 'project' }]
 assert.deepStrictEqual(PX.duplicateReviewGroups([readyForReview, { files: [original, built] },
   { files: [original, { place: 'project', blocked: 'protected' }] }, { files: [original, extraCopy] }]), [readyForReview]);
 const beforeScan = { groups: [{ content_id: 'same', files: [original, extraCopy, built] }] };
-for (const newer of [{ manual_reason: '发现配套文件' }, { refs: { count: 1 } }, { refs: { complete: false } },
+for (const newer of [{ mtime: 17 }, { size: 200 }, { manual_only: true }, { disk_image: true },
+  { ai: { verdict: 'keep' } }, { manual_reason: '发现配套文件' }, { refs: { count: 1 } }, { refs: { complete: false } },
   { place: 'program' }, { blocked: '受保护' }]) {
   const changed = { groups: [{ content_id: 'same', files: [original, { ...extraCopy, ...newer }, built] }] };
   const picked = new Set([original.path]);

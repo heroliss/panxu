@@ -392,6 +392,23 @@
       });
       result.groups.push({ id: 100 + n, content_id: 'demo-art-' + n, size: 2 * MB, wasted: 2 * MB, files });
     }
+    if (location.hash.includes('batch')) {
+      const copies = [
+        { path: 'D:\\相册\\原件\\晨光.png', mtime: now - day * 8, ai: { verdict: 'keep', reason: '可能是原件' } },
+        { path: 'D:\\资料\\副本\\晨光.png', mtime: now - day, ai: { verdict: 'delete', reason: '另一份在原件目录' } },
+        { path: 'D:\\工程\\展览素材\\assets\\晨光.png', place: 'project', mtime: now - day * 2 },
+      ];
+      const repeated = Array.from({ length: 9 }, (_, i) => ({
+        path: `D:\\资料\\历次导出\\第${i + 1}次\\月报.pdf`, mtime: now - 4 * day,
+      }));
+      for (const files of [copies, repeated]) {
+        const size = 22 * MB, wasted = size * (files.length - 1);
+        result.groups.push({ id: result.groups.length + 300, size, wasted, files });
+        result.stats.groups++;
+        result.stats.wasted += wasted;
+        for (const key of ['files', 'checked_files', 'candidates']) result.stats[key] += files.length;
+      }
+    }
     // Optional stress fixture exercises paging, repeated extensions and lazy decodes.
     const photos = location.hash.includes('manyphotos') ? 6000 : 2;
     for (let i = 0; i < photos + 2; i++) {

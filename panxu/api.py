@@ -1826,9 +1826,11 @@ class Backend:
                     'unreviewed': result['unreviewed']}
         return self.jobs.start('dup_ai_review', run, group='ai')
 
-    def m_dup_delete(self, paths_to_delete: list):
+    def m_dup_delete(self, paths_to_delete: list, scan_id: str):
         if not self.dups:
             raise UserError('请先查找重复文件')
+        if not scan_id or scan_id != self.dups['stats'].get('scan_id'):
+            raise UserError('查重结果已经更新，请重新核对要保留的文件')
         chosen = {paths.key(p) for p in paths_to_delete or [] if isinstance(p, str)}
         targets, groups = [], []
         for g in self.dups['groups']:

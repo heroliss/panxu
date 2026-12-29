@@ -7,9 +7,15 @@
   // ------------------------------------------------------------------ shared delete flow
   // paths: list of absolute paths. Returns the job result, or null if cancelled.
   // warning: what the user should read before confirming (shown above the list)
-  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings }) {
+  PX.deleteFlow = async function ({ paths, title, allowPermanent = true, defaultMode = 'recycle', source = 'space', method = 'delete_paths', params, warning, pathWarnings, current: stillCurrent }) {
     let checks;
     try { checks = await PX.api.call('check_paths', { items: paths }); } catch (e) { PX.fail(e); return null; }
+    const stale = () => {
+      if (!stillCurrent || stillCurrent()) return false;
+      PX.toast('勾选或列表已变化。未移动文件，请重新核对。');
+      return true;
+    };
+    if (stale()) return null;
     const blocked = checks.filter((c) => c.blocked);
     const ok = checks.filter((c) => !c.blocked && c.exists);
     if (!ok.length) {
@@ -58,7 +64,7 @@
       blocked.length ? PX.notice(`${blocked.length} 项受保护，已排除：${blocked[0].blocked}`) : null,
       choices);
     const confirmed = await PX.confirm({ title: title || `删除 ${ok.length} 项`, body, ok: confirmLabel(), okKind: mode === 'permanent' ? 'destructive' : 'primary', wide: true });
-    if (!confirmed) return null;
+    if (!confirmed || stale()) return null;
 
     // stays until the work is done (a click beside it must not hide it): what is being moved, how far, for how long
     const bar = PX.progressBar(null);

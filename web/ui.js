@@ -235,16 +235,22 @@
     return '';
   };
   // Software updates and project rebuilds can remove managed copies. Keep an independent original.
+  PX.copyProposal = (copies, keepMode, byAI = false) => {
+    const loose = copies.filter((f) => !PX.manualFile(f));
+    if (loose.length < 2 || PX.acrossDrives({ files: copies })) return null;
+    const pool = loose.filter((f) => f.ai?.verdict === 'delete' || (!byAI && !f.ai));
+    if (!pool.length) return null;
+    // A fixed keeper (e.g. AI suggested keeping it) can never be swapped into the selection.
+    if (pool.length < loose.length) return { pool, keeper: null };
+    if (keepMode !== 'shortest' && pool.some((f) => !Number.isFinite(f.mtime))) return null;
+    const measure = keepMode === 'shortest' ? f => PX.displayPath(f.path).length
+      : keepMode === 'newest' ? f => -f.mtime : f => f.mtime;
+    const keeper = pool.reduce((a, b) => measure(b) < measure(a) ? b : a);
+    return { pool, keeper, tie: pool.some(f => f !== keeper && measure(f) === measure(keeper)) };
+  };
   PX.bulkCopies = (copies, keepMode, byAI = false) => {
-    const loose = copies.filter((f) => !PX.manualFile(f) && !['keep', 'careful'].includes(f.ai?.verdict));
-    if (!loose.length || PX.acrossDrives({ files: copies })) return [];
-    const candidates = byAI ? loose.filter((f) => f.ai?.verdict === 'delete') : loose;
-    const proposed = new Set(candidates);
-    const retained = copies.some((f) => !proposed.has(f) && !PX.manualFile(f));
-    if (retained || !candidates.length) return candidates;
-    const keep = candidates.reduce((a, b) => keepMode === 'shortest' ? (b.path.length < a.path.length ? b : a)
-      : keepMode === 'newest' ? (b.mtime > a.mtime ? b : a) : (b.mtime < a.mtime ? b : a));
-    return candidates.filter((f) => f !== keep);
+    const proposal = PX.copyProposal(copies, keepMode, byAI);
+    return proposal ? proposal.pool.filter(f => f !== proposal.keeper) : [];
   };
   // Skip whole groups with explicit choices so a shortcut never replaces the user's keepers.
   PX.suggestCopies = (groups, selected, mode, byAI = false) => groups
@@ -257,6 +263,9 @@
     && g.files.some((f) => !f.ai) && g.files.every((f) => !f.blocked && !f.account));
   PX.reviewableFindings = (findings) => findings.filter((f) => f.kind !== 'empty_folders')
     .map((f) => ({ id: f.id, files: f.files.filter((x) => !x.blocked && !x.account) })).filter((f) => f.files.length);
+  PX.copyContext = f => JSON.stringify([f.path, f.size, f.mtime, f.place, f.place_root, f.manual_reason,
+    !!f.manual_only, !!f.disk_image, f.blocked || '', f.account || '', f.refs?.count || 0,
+    f.refs?.complete === false, f.ai?.verdict, PX.manualFile(f)]);
   // A narrower scan can omit a keeper or reveal a new reason to retain a copy.
   // Only carry a decision across the same content, members and protection context.
   PX.reconcileCopies = (before, after, selected) => {
@@ -266,16 +275,13 @@
     let cleared = 0;
     for (const g of after.groups) {
       const members = new Map(g.files.map((f) => [f.path, f]));
-      const sameContext = (a, b) => !!b && (a.place || '') === (b.place || '')
-        && (a.manual_reason || '') === (b.manual_reason || '') && !!a.blocked === !!b.blocked
-        && !!a.account === !!b.account && !!a.refs?.count === !!b.refs?.count
-        && (a.refs?.complete === false) === (b.refs?.complete === false);
+      const sameContext = (a, b) => !!b && PX.copyContext(a) === PX.copyContext(b);
       const checked = new Map();
       for (const f of g.files) {
         const old = previous.get(f.path);
         if (!old) continue;
         if (!checked.has(old)) checked.set(old, !!g.content_id && g.content_id === old.content_id
-          && members.size === old.files.length && old.files.every((x) => sameContext(x, members.get(x.path))));
+          && g.size === old.size && members.size === g.files.length && members.size === old.files.length && old.files.every((x) => sameContext(x, members.get(x.path))));
         if ((f.blocked || !checked.get(old)) && selected.delete(f.path)) cleared++;
         previous.delete(f.path);
       }

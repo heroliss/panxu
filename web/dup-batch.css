@@ -1,0 +1,24 @@
+/* One scroll area for the review, with a fixed total and decision in the dialog footer. */
+.modal.wide:has(.batch-review) { width: min(850px, 100%); }
+.batch-review > .muted { margin-top: 5px; }
+.batch-skip { margin-top: 9px; color: var(--ink-2); }
+.batch-group { margin-top: 14px; border: 1px solid var(--rule); border-radius: var(--r-m); overflow: hidden;
+  content-visibility: auto; contain-intrinsic-block-size: auto 168px; }
+.batch-head, .batch-copy { display: grid; align-items: center; gap: 10px; grid-template-columns: auto minmax(0, 1fr) auto; padding: 10px 12px; }
+.batch-head { cursor: pointer; background: var(--tint); }
+.batch-head:hover { background: var(--cobalt-tint); }
+.batch-head b, .batch-copy > div { overflow-wrap: anywhere; }
+.batch-copy { border-top: 1px solid var(--rule-2); grid-template-columns: 42px minmax(0, 1fr) auto; font-size: 13px; }
+.batch-copy > b { padding: 3px 0; text-align: center; font-size: 12px; background: var(--cobalt-tint); color: var(--cobalt); border-radius: var(--r-s); }
+.batch-keep > b { background: var(--verdigris-tint); color: var(--verdigris); }
+.batch-copy .mono-path { user-select: text; word-break: break-all; }
+.batch-copy:focus { outline: 2px solid var(--cobalt); outline-offset: -2px; }
+.batch-copy .small { margin-top: 3px; }
+.batch-total { font-weight: 600; font-variant-numeric: tabular-nums; }
+.dup-batch .bulk-note + .bulk-note { margin-top: 4px; }
+@media (max-width: 620px) {
+  .batch-head { grid-template-columns: auto minmax(0, 1fr); }
+  .batch-head .muted, .batch-copy > button { grid-column: 2; justify-self: start; }
+  .batch-head, .batch-copy { row-gap: 5px; padding: 8px; }
+  .batch-copy { grid-template-columns: 36px minmax(0, 1fr); }
+}
