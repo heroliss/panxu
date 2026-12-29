@@ -60,9 +60,11 @@ class ScannerAllocationTest(TempDirTest):
         ordered = sorted(sizes, key=lambda e: -e[1])
         self.assertEqual([(r['name'], r['size']) for r in rows], ordered[:10])
         self.assertEqual((count, rest), (75, sum(size for _, size in ordered[10:])))
-        with mock.patch.object(scanner.fsops, 'has_reparse_ancestor', return_value=True), \
+        with mock.patch.object(scanner.fsops, 'path_issue', return_value='link'), \
                 mock.patch.object(scanner.os, 'scandir') as read:
-            self.assertEqual(scan.own_files(scan.root), ([], 0, 0))
+            issues = {}
+            self.assertEqual(scan.own_files(scan.root, issues=issues), ([], 0, 0))
+            self.assertEqual(issues, {'read_issue': 'link', 'unavailable': True})
             read.assert_not_called()
 
     def test_partial_directory_preserves_results_and_flags_error(self):
@@ -79,11 +81,31 @@ class ScannerAllocationTest(TempDirTest):
 
         with mock.patch.object(scanner.os, 'scandir', interrupted):
             scan.run()
+            issues = {}
+            rows, count, rest = scan.own_files(scan.root, issues=issues)
+        self.assertEqual((len(rows), count, rest), (1, 1, 0))
+        self.assertEqual(issues, {'read_issue': 'denied', 'unavailable': False})
         self.assertEqual((scan.root.files, scan.root.size, scan.stats['denied']), (1, 202, 1))
         self.assertTrue(scan.stats['incomplete'])
         self.assertEqual(scan.stats['read_issues'], {'denied': 1})
         self.assertTrue(scan.root.flags & scanner.FLAG_DENIED)
         self.assertEqual(scan.exts['.dat'], [1, 202])
+
+    def test_live_listing_never_returns_stale_children_after_folder_disappears(self):
+        from panxu.api import Backend
+
+        path = self.make('renamed/child/x.txt', 100)
+        parent = os.path.dirname(os.path.dirname(path))
+        backend = Backend(os.path.join(self.tmp, 'data'), env=self.posix_env())
+        self.addCleanup(backend.jobs.stop)
+        backend.scan = scanner.SpaceScan(parent).run()
+        before = backend.m_space_node(backend.scan.root.id)
+        self.assertEqual(len(before['children']), 1)
+        os.rename(parent, parent + '-moved')
+        after = backend.m_space_node(backend.scan.root.id)
+        self.assertEqual(after['read_issue'], 'missing')
+        self.assertTrue(after['unavailable'])
+        self.assertEqual(after['children'] + after['files'], [])
 
     def test_progress_before_single_folder_finishes_and_failed_callback_stops_workers(self):
         path = self.make('wide/one.bin', 21)

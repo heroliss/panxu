@@ -1082,8 +1082,9 @@ class Backend:
         except (KeyError, ValueError, TypeError):
             raise UserError('目录已失效，请重新扫描') from None
         policy = self.policy()
-        children = [self._node_row(scan, c) for c in node.children or ()]
-        files, total_files, rest = scan.own_files(node, limit=min(1000, max(0, int(file_limit))))
+        issues = {}
+        files, total_files, rest = scan.own_files(node, limit=min(1000, max(0, int(file_limit))), issues=issues)
+        children = [] if issues.get('unavailable') else [self._node_row(scan, c) for c in node.children or ()]
         for f in files:
             f['type'] = 'file'
             f['category'] = paths.category_of(f['name'])
@@ -1093,7 +1094,7 @@ class Backend:
         return {
             'node': self._node_row(scan, node),
             'crumbs': [{'id': n.id, 'name': n.name} for n in scan.ancestors(node)],
-            'children': children, 'files': files, 'more_files': max(0, total_files - len(files)), 'more_bytes': rest,
+            'children': children, 'files': files, 'more_files': max(0, total_files - len(files)), 'more_bytes': rest, **issues,
         }
 
     def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160):

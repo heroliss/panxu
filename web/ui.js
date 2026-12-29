@@ -519,6 +519,14 @@
     replaced: ['原文件已被替换', '路径相同，但文件标识变了。下次查找会重新核对。'],
     unreadable: ['未能读完', '无法确认内容相同，建议先保留。'],
   };
+  PX.folderReadNote = (data) => {
+    const reason = data?.read_issue;
+    if (!reason) return '';
+    const detail = ({ link: '路径已变为链接', offline: '内容未在本机就绪', excluded_path: '已在排除范围内' })[reason]
+      || ISSUE_CAUSE[reason]?.[0] || '未能读完';
+    return data.unavailable ? `当前文件夹无法列出（${detail}）。已隐藏上次扫描的子目录，请核对位置后重新扫描。`
+      : `文件列表未能完整读取（${detail}）。只展示已读到的部分，文件夹大小来自上次扫描。`;
+  };
   PX.spaceReadNote = (stats, admin) => {
     if (!stats?.denied) return '';
     const reasons = Object.entries(stats.read_issues || {}).filter(([code, n]) =>
@@ -657,7 +665,7 @@
     protected_path: '操作系统和账户保护仍然有效。请保留相关副本，管理员权限也不会取消这些限制。',
     practice: '演练数据不参与正式检查，不必为了这些目录反复补查。',
     protected_copy: '部分副本受保护，本轮不会读取。请保留这些副本。',
-    excluded_path: '位于排除范围内，重复补查仍会跳过。可在「设置 → 排除目录」查看自己的排除列表。',
+    excluded_path: '排除范围内的内容仍会跳过。可在「设置 → 排除目录」查看自己的排除列表。',
     other_account: '工程位于其他账户中，盘序不会跨账户补查。请保留相关副本。',
     outside_scope: '工程根目录在这次选择的文件夹之外。如需核对，可选择完整工程目录重新查找。',
     denied: 'Windows 拒绝访问。请保留副本，无需为查重修改目录权限。',

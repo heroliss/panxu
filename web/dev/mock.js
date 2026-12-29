@@ -865,7 +865,8 @@
       const files = n.children.filter((c) => c.kind === 'file').map((c) => ({ name: c.name, path: c.path, size: c.size, logical_size: c.logical_size,
         mtime: now - day, cloud: false, type: 'file', category: 'other', blocked: c.path.endsWith('.sys') ? '这是 Windows 系统文件或目录' : null }));
       const crumbs = []; for (let x = n; x; x = x.parent) crumbs.unshift({ id: x.id, name: x.parent ? x.name : x.path });
-      return { node: row(n), crumbs, children, files, more_files: 23, more_bytes: 140 * MB };
+      return { node: row(n), crumbs, children, files, more_files: 23, more_bytes: 140 * MB,
+        read_issue: location.hash.includes('partialdir') ? 'busy' : '' };
     },
     space_treemap: ({ node_id }) => {
       const build = (n, level) => {

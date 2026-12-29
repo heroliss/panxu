@@ -5,6 +5,10 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { Node, document } = require('./ui_dom.cjs')();
 document.querySelectorAll = () => [];
+Node.prototype.querySelectorAll = function (selector) {
+  assert.equal(selector, '.ref-causes button');
+  return this.querySelector('.ref-causes').children.filter(n => n.tag === 'button');
+};
 const context = vm.createContext({ window: {}, document, Node, performance });
 const load = name => vm.runInContext(fs.readFileSync(require.resolve('../web/' + name), 'utf8'), context, { filename: name });
 load('ui.js');
@@ -78,10 +82,13 @@ module.exports = (async () => {
   // The UI must not promise an unavailable action or discard the active cursor.
   PX.dupReferences.clear();
   result.groups.push({ files: [{ path: 'D:\\C\\logo.png', place_root: 'D:\\C', ref_key: 'C',
-    refs: { complete: false, issues: ['large'], inventory: '2:aa', count: 0 } }] });
+    refs: { complete: false, issues: ['large', 'excluded'], exclusions: ['excluded_path'], inventory: '2:aa', count: 0 } }] });
   result.stats.reference_locations = 3;
   PX.dupReferences.workspace(() => refreshes++);
   assert.equal(buttons('补查较大文本 · 1 个位置').length, 1);
+  await press('排除范围1');
+  assert.match(read(modal.body), /排除范围内的内容仍会跳过.*符合条件的其他文本/);
+  await press('排除范围1');
   await press('补查 2 个位置');
   assert.equal(buttons('补查较大文本 · 1 个位置').length, 0);
   assert.match(read(modal.body), /本批还剩 1 个位置.*完成本批后.*1 个位置.*较大文本/);

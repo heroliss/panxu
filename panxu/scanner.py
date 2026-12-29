@@ -324,10 +324,16 @@ class SpaceScan:
             node = node.parent
         return chain[::-1]
 
-    def own_files(self, node: Node, limit: int = 300) -> tuple[list[dict], int, int]:
+    def own_files(self, node: Node, limit: int = 300, *, issues: dict | None = None) -> tuple[list[dict], int, int]:
         """List a directory's files live: (largest ``limit`` files, total count, rest bytes)."""
         path = self.path_of(node)
-        if not path or (self.skip and self.skip(path)) or fsops.has_reparse_ancestor(path):
+        if not path:  # virtual drive overview
+            return [], 0, 0
+        if issues is None:
+            issues = {}
+        reason = 'excluded_path' if self.skip and self.skip(path) else fsops.path_issue(path, directory=True)
+        if reason:
+            issues.update(read_issue=reason, unavailable=True)
             return [], 0, 0
         limit = max(0, int(limit))
         top = []
@@ -340,7 +346,8 @@ class SpaceScan:
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)
-                    except OSError:
+                    except OSError as exc:
+                        issues.setdefault('read_issue', fsops.read_reason(exc))
                         continue
                     if stat.S_ISDIR(st.st_mode) or fsops.st_is_link(st):
                         continue
@@ -358,8 +365,8 @@ class SpaceScan:
                         heapq.heappush(top, item)
                     else:
                         heapq.heapreplace(top, item)
-        except OSError:
-            return [], 0, 0
+        except OSError as exc:
+            issues.update(read_issue=fsops.read_reason(exc), unavailable=not count)
         rows = [item[2] for item in sorted(top, reverse=True)]
         return rows, count, total - sum(row['size'] for row in rows)
 

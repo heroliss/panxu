@@ -323,7 +323,9 @@
       }
       const hint = choice === 'restored' ? '目录身份与上次相符。已重新检查范围，请核对本次找到的副本后再补查。'
         : PX.referenceBoundaryHint(choice);
-      if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint));
+      const mixed = byReason && extra.length && !['large', 'oversized'].includes(byReason.code);
+      if (hint) list.appendChild(h('p.ref-update.small', { role: 'status' }, PX.icon('info'), hint
+        + (mixed ? '「只查较大文本」仅检查这些工程中符合条件的其他文本。' : '')));
       if (focus) {
         const target = typeof focus === 'string' ? list.querySelectorAll('.ref-causes button')[causes.findIndex((c) => c.code === focus)]
           : list.querySelector('.seg .on');

@@ -142,7 +142,7 @@
     node: null, treemap: null, view: 'dirs', selected: PX.sel.paths, focus: null, search: null,
     ai: { status: 'idle', result: null, progress: {}, selected: PX.sel.paths, jobId: null, showKeep: false },
     types: null, sort: { key: 'size', dir: 'desc' }, typeSort: { key: 'bytes', dir: 'desc' }, aiSort: { key: 'score', dir: 'desc' } };
-  let searchSeq = 0, searchTimer = null;
+  let searchSeq = 0, searchTimer = null, openSeq = 0;
   const dirSearch = PX.makeSearch('查找文件夹', (q) => {
     clearTimeout(searchTimer);
     const seq = ++searchSeq;
@@ -186,6 +186,9 @@
     if (PX.workBlocked()) return;
     const prev = { target: state.target, result: state.result, nodeId: state.nodeId, node: state.node,
       treemap: state.treemap, ai: state.ai, types: state.types };
+    openSeq++;
+    searchSeq++;
+    clearTimeout(searchTimer);
     state.target = target;
     state.status = 'scanning';
     state.progress = {};
@@ -219,19 +222,26 @@
   }
 
   async function open(nodeId, silent) {
+    // Walking a very wide directory can finish after a later navigation or scan.
+    const seq = ++openSeq;
+    const current = state.result;
     try {
       const [node, tm] = await Promise.all([PX.api.call('space_node', { node_id: nodeId }),
         PX.api.call('space_treemap', { node_id: nodeId })]);
-      if (nodeId !== state.nodeId) state.focus = null;
+      if (seq !== openSeq || current !== state.result) return false;
+      if (nodeId !== state.nodeId || node.unavailable) state.focus = null;
       state.nodeId = nodeId;
       state.node = node;
-      state.treemap = tm;
+      state.treemap = node.unavailable ? null : tm;
       if (!silent) state.view = 'dirs';
     } catch (e) {
+      if (seq !== openSeq || current !== state.result) return false;
       if (silent && state.result && nodeId !== state.result.root.id) return open(state.result.root.id, true);
       PX.fail(e);
+      return false;
     }
     if (!silent) rerender();
+    return true;
   }
 
   async function pickFolder() {
@@ -339,6 +349,8 @@
 
     const sq = dirSearch.query.trim();
     const searching = !!sq;
+    const liveNote = !searching && PX.folderReadNote(data);
+    if (liveNote) container.appendChild(PX.notice(liveNote, 'info'));
     const parentSize = (searching ? (state.result && state.result.root.size) : data.node.size) || 1;
     const rawItems = searching ? ((state.search && state.search.items) || []) : [...data.children, ...data.files];
     const items = PX.sortRows(rawItems, DIR_SORT, state.sort, 'size');
@@ -403,7 +415,7 @@
             const targetPath = it.path;
             dirSearch.query = '';
             state.search = null;
-            await open(it.parent_id, true);
+            if (!await open(it.parent_id, true)) return;
             state.focus = targetPath;
             rerender();
           } }, PX.icon('map')) : null,
@@ -412,7 +424,8 @@
     }
     if (!searching && data.more_files) list.appendChild(h('div.row.muted.small', { style: { gridTemplateColumns: '1fr' } },
       `另有 ${fmt.count(data.more_files)} 个较小的文件，共 ${fmt.bytes(data.more_bytes)}`));
-    if (!items.length) list.appendChild(h('div.empty', searching ? (state.search ? '换个关键词试试' : '正在查找…') : '这个文件夹是空的'));
+    if (!items.length) list.appendChild(h('div.empty', searching ? (state.search ? '换个关键词试试' : '正在查找…')
+      : liveNote || data.node.denied || data.node.links ? '当前没有可显示的内容' : '这个文件夹是空的'));
 
     view.detail = detailCard(focused);
     const side = h('div.treemap-wrap', view.detail, h('div.treemap', { id: 'treemap', role: 'img', 'aria-label': '空间占用图' }),
@@ -534,22 +547,27 @@
       ++searchSeq;
       state.search = null;
       state.types = null;
+      const ticket = ++openSeq;
       try {
-        state.result = await PX.api.call('space_result');
-        if (state.ai.result) {
-          const suggestions = await PX.api.call('ai_results');
-          if (root !== container || state.status === 'scanning') return;
-          state.ai.result = suggestions.length ? { ...state.ai.result, suggestions } : null;
-        }
-      } catch (e) { /* ignore */ }
-      await open(state.nodeId);
+        const [result, suggestions] = await Promise.all([PX.api.call('space_result'),
+          state.ai.result ? PX.api.call('ai_results') : []]);
+        if (ticket !== openSeq || state.status === 'scanning') return;
+        state.result = result;
+        state.ai.result = suggestions.length ? { ...state.ai.result, suggestions } : null;
+      } catch (e) { PX.fail(e); }
+      if (ticket === openSeq) await open(state.nodeId);
     }
   }
 
   function drawTreemap() {
     const box = document.getElementById('treemap');
-    if (!box || !state.treemap) return;
+    if (!box) return;
     PX.clear(box);
+    view.cells.clear();
+    if (!state.treemap) {
+      box.appendChild(h('div.empty', '当前无法绘制空间图'));
+      return;
+    }
     const W = box.clientWidth, H = box.clientHeight;
     const top = (state.treemap.children || []).filter((c) => c.size > 0);
     if (!top.length) {
@@ -557,7 +575,6 @@
         h('b', state.treemap.name), h('span', fmt.bytes(state.treemap.size))));
       return;
     }
-    view.cells.clear();
     const focused = view.items && [...view.items.values()].find((c) => c.path === state.focus);
     for (const r of PX.treemap(top, 0, 0, W, H)) {
       const it = r.item;
@@ -814,9 +831,10 @@
     if (state.status !== 'scanning' && !state.result) state.loading = true;
     draw(container);
     if (state.status !== 'scanning') {
+      const ticket = ++openSeq;
       try {
         const found = await PX.api.call('space_result');
-        if (root !== container || state.status === 'scanning') return;
+        if (root !== container || state.status === 'scanning' || ticket !== openSeq) return;
         if (!found) {
           Object.assign(state, { result: null, node: null, treemap: null, types: null, status: 'idle', loading: false });
           state.ai.result = null;
@@ -827,6 +845,7 @@
           state.status = 'done';
           if (changedScan) { state.types = null; state.view = 'dirs'; }
           const suggestions = await PX.api.call('ai_results');
+          if (root !== container || ticket !== openSeq || state.result !== found) return;
           state.ai.result = suggestions.length ? { ...(changedScan ? { requests: 0, errors: [] } : state.ai.result || { requests: 0, errors: [] }), suggestions } : null;
           await open(changedScan ? found.root.id : (state.nodeId || found.root.id), true);
         }
