@@ -371,7 +371,7 @@
 
   PX.componentMaintenance = (name) => !!name && PX.state.init.rules?.some(r => r.id === 'component_store' && r.name === name);
   PX.componentWait = 'Windows 正在维护组件，可能需要几分钟。请保持供电，当前系统操作无法立即停止。';
-  PX.junkOutcome = (rules = [], freed = 0) => {
+  PX.junkOutcome = (rules = [], freed = 0, cancelled = false) => {
     const rows = (Array.isArray(rules) ? rules : []).filter(r => r && typeof r === 'object');
     const issues = rows.map(row => ({ row, issue: PX.junkIssue(row) })).filter(x => x.issue)
       .sort((a, b) => Number(b.issue.tone === 'bad') - Number(a.issue.tone === 'bad'));
@@ -391,13 +391,17 @@
       title = none ? '本次未清理' : issues.every(x => x.row.restart_required)
         ? '清理完成，需重启 Windows' : `清理结束 · ${issues.length} 项需留意`;
     }
+    if (cancelled) {
+      title = errors ? '已停止，部分项目出错' : '已停止清理';
+      if (tone === 'good') tone = 'info';
+    }
     return { title, tone, issues, errors };
   };
   PX.completedImpact = (result) => {
     const freed = (result.deleted?.bytes || 0) + (result.permanent?.bytes || 0);
     const bin = result.recycled?.bytes || 0;
     const issues = (result.failures?.length || 0) + (result.skipped?.length || 0);
-    const parts = [issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
+    const parts = [result.cancelled ? '已停止处理' : issues ? '处理结束，有跳过或未完成的项目' : '处理完成'];
     if (result.restart_required) parts.push('需重启 Windows');
     if (result.outside_review) parts.push(PX.retainedFiles(result.outside_review));
     if (freed) parts.push('直接释放 ' + PX.fmt.bytes(freed));

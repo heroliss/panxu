@@ -141,7 +141,9 @@
     try {
       const result = await PX.api.run('junk_clean', { rule_ids: ids }, trackProgress, started);
       state.lastClean = result;
-      state.selected.clear();
+      if (result.cancelled) {
+        for (const row of result.rules) state.selected.delete(row.id);
+      } else state.selected.clear();
       edited();
       state.filter = 'all';
       search.query = '';
@@ -333,7 +335,7 @@
   }
 
   function showResult(container, result) {
-    const summary = PX.junkOutcome(result.rules, result.freed);
+    const summary = PX.junkOutcome(result.rules, result.freed, result.cancelled);
     const { issues } = summary;
     const sources = result.rules.filter(r => r.freed > 0 && r.name).map(r => r.name);
     const from = summary.errors && sources.length ? '来自' + sources.slice(0, 2).join('、')
@@ -345,6 +347,7 @@
         onlyProblems ? null : h('span.junk-freed', result.space_change ? '清理统计 ' : '已释放 ', h('strong', fmt.bytes(result.freed))),
         from ? h('span.small.muted.junk-sources', from) : null,
         h('button.btn.quiet.small', { type: 'button', onclick: () => PX.go('history') }, '查看记录', PX.icon('chev')))));
+    if (result.cancelled) card.appendChild(PX.notice('已处理的内容不会自动恢复。中途停止的项目请重新扫描，尚未开始的项目可再次核对。', 'info'));
     if (result.space_change) card.appendChild(PX.spaceChange(result.space_change));
     for (const { row, issue } of issues) {
       const check = !PX.state.init.sandbox && row.id === 'component_store' && row.error

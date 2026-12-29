@@ -1004,10 +1004,13 @@ class JunkEngine:
         return result
 
     # -- cleaning ------------------------------------------------------------
-    def clean(self, rule_ids: list[str], cancel=None, progress=None, *, reviews=None, estimates=None, meter=None) -> dict:
+    def clean(self, rule_ids: list[str], cancel=None, progress=None, *, reviews=None, estimates=None, meter=None,
+              keep_partial=False) -> dict:
+        """UI jobs keep the partial result so both pages retire the touched reviews."""
         rule_ids = list(dict.fromkeys(rule_ids))
         scope = [RULES_BY_ID[k] for k in rule_ids if k in RULES_BY_ID and k in (reviews or {})]
         system = any(r.mode != 'files' for r in scope)
+        stopped = False
         watch = single = None
         planned = [(estimates or {}).get(r.id) for r in scope]
         if scope and meter and not (len(scope) == 1 and system):
@@ -1064,6 +1067,7 @@ class JunkEngine:
                         if measured and len(scope) == 1:
                             single = measured
                     except fsops.Cancelled:
+                        row['partial_reason'] = '已停止，未处理的文件已保留，请重新扫描'
                         raise
                     except CleanupCommandError as exc:
                         row.update(error=str(exc), error_code=exc.code, advice=exc.advice)
@@ -1081,7 +1085,12 @@ class JunkEngine:
                     note = f"已保留 {row['outside_review']} 个扫描后新增或变化的文件，请重新扫描"
                     row['partial_reason'] = '。'.join(filter(None, (row.get('partial_reason'), note)))
                 total_freed += row['freed']
+        except fsops.Cancelled:
+            stopped = True
+            if not keep_partial:
+                raise
         finally:
+            stopped = stopped or (cancel is not None and cancel.is_set())
             readings = {}
             if single:
                 readings['space_change'] = single
@@ -1090,8 +1099,7 @@ class JunkEngine:
             # log even when cancelled: whatever was deleted must be on record
             if self.oplog is not None and outcome:
                 failures = [f for r in outcome for f in r['failures']]
-                cancelled = cancel is not None and cancel.is_set()
-                self.oplog.add('junk', '垃圾清理' + ('（已停止）' if cancelled else ''),
+                self.oplog.add('junk', '垃圾清理' + ('（已停止）' if stopped else ''),
                                freed=sum(r['freed'] for r in outcome),
                                items=[{'id': r['id'], 'name': r['name'], 'freed': r['freed'], 'files': r['files'],
                                        'failed': r['failed'], 'skipped': r['skipped'], 'in_use': r.get('in_use', 0),
@@ -1099,13 +1107,13 @@ class JunkEngine:
                                        'held': [h['app'] for h in r.get('held', [])],
                                        'partial_reason': r.get('partial_reason', ''), 'outside_review': r.get('outside_review', 0),
                                        **({'recycle': r['recycle']} if 'recycle' in r else {})} for r in outcome],
-                               failures=failures, details={'mode': 'permanent', 'cancelled': cancelled, **readings}, replaces=pending)
+                               failures=failures, details={'mode': 'permanent', 'cancelled': stopped, **readings}, replaces=pending)
             elif self.oplog is not None:
                 self.oplog.drop(pending)
             with self._lock:
                 for rule_id in rule_ids:
                     self.last_scan.pop(rule_id, None)
-        return {'rules': outcome, 'freed': total_freed, **readings}
+        return {'rules': outcome, 'freed': sum(r['freed'] for r in outcome), 'cancelled': stopped, **readings}
 
     def _clean_rule(self, rule: Rule, row: dict, cancel, progress, review, meter, estimate):
         def system_result(watch):
@@ -1220,6 +1228,7 @@ class JunkEngine:
                         size = fsops.file_size(root, st)
                     except OSError:
                         continue
+                    fsops.check_cancel(cancel)
                     fsops.remove_file(root, stats, size, reviewed=review.allows)
                     continue
                 fsops.delete_matching(root, target.accepts, min_age_seconds=target.min_age_hours * HOUR,

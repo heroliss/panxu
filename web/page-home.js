@@ -613,10 +613,10 @@
     const users = [...new Set(skipped.flatMap((s) => s.by || []))];
     const whole = skipped.filter((s) => s.path && !/其余/.test(s.reason || '')).length;   // left exactly as they were
     const ok = Object.values(r.items || {}).filter((x) => x.status === 'done' || x.status === 'partial').length;
-    const attention = problems.length || uncertain.count || r.restart_required || skipped.length;
+    const attention = r.cancelled || problems.length || uncertain.count || r.restart_required || skipped.length;
     const card = c.appendChild(h('section.result-card' + (attention ? '.has-problems' : ''),
       h('div.rc-head', PX.icon(attention ? 'warn' : 'check'),
-        h('b', problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : r.restart_required ? '清理完成，需重启 Windows' : skipped.length ? '清理结束，有项目已跳过' : r.outside_review ? '本次清理结束' : '清理完成'),
+        h('b', r.cancelled ? '已停止处理' : problems.length ? `清理结束，${problems.length} 项没有完成` : uncertain.count ? '清理结束，请核对回收站' : r.restart_required ? '清理完成，需重启 Windows' : skipped.length ? '清理结束，有项目已跳过' : r.outside_review ? '本次清理结束' : '清理完成'),
         h('span.muted', ok ? `处理了 ${ok} 项` : ''), h('span.grow'),
         r.recycled?.count || uncertain.count ? h('button.btn.small', { type: 'button',
           onclick: () => PX.api.call('open_system_page', { page: 'recyclebin' }).catch(PX.fail) }, PX.icon('trash'), '打开回收站') : null,
@@ -624,6 +624,7 @@
       figures.length ? h('div.rc-figures', figures.map(([kind, value, label, note]) =>
         h('div.rc-figure' + (kind ? '.' + kind : ''), h('div.rc-value', value), h('div.rc-label', label), h('div.rc-note', note))))
         : !attention && !r.outside_review && !r.space_change ? h('div.muted', '没有需要处理的内容') : null));
+    if (r.cancelled) card.appendChild(PX.notice('已完成的更改不会自动撤销。中途停止的清理项目请重新体检，尚未开始的项目可再次核对。', 'info'));
     if (r.space_change) card.appendChild(PX.spaceChange(r.space_change));
     if (r.unmeasured) card.appendChild(PX.notice(`有 ${r.unmeasured} 项没有完整的磁盘读数，未计入释放量。`
       + (r.bin_result && !r.deleted.bytes ? PX.recycleSummary(r.bin_result) : ''), 'info'));

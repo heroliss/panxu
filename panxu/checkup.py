@@ -1633,7 +1633,7 @@ def dup_progress(p: dict) -> tuple[float | None, str, str]:
 def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
     by_id = {i['id']: i for i in plan['items']}
     chosen = []
-    for item_id in item_ids:
+    for item_id in dict.fromkeys(item_ids):
         item = by_id.get(item_id)
         # a program is uninstalled by its own uninstaller from its row, never together with the rest
         if item is None or item['status'] != 'pending' or item['action'] in ('none', 'uninstall') or item['blocked']:
@@ -1641,7 +1641,6 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
         chosen.append(item)
     if not chosen:
         raise ValueError('没有可以执行的项目')
-    policy = backend.policy()
     report = {'deleted': {'count': 0, 'bytes': 0}, 'recycled': {'count': 0, 'bytes': 0}, 'disabled': [], 'services': [],
               'permanent': {'count': 0, 'bytes': 0, 'paths': []},
               'unconfirmed': {'count': 0, 'bytes': 0, 'paths': []},
@@ -1649,10 +1648,28 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
               # error (close the program and clean again)
               'failures': [], 'skipped': [], 'outside_review': 0, 'items': {}}
 
+    try:
+        _execute_selected(backend, chosen, job, report)
+    except fsops.Cancelled:
+        # Validation of a later stage can stop after earlier changes were committed.
+        report['cancelled'] = True
+    if job.cancel.is_set():
+        report['cancelled'] = True
+    plan['summary'] = summarize(plan)
+    report['summary'] = plan['summary']
+    return report
+
+
+def _execute_selected(backend, chosen, job, report):
+    policy = backend.policy()
+
     def done(item, status, note='', freed=None):
         """``note``: a few words on how it went; ``freed``: the bytes it gave back (the page writes the unit)."""
         item['status'] = status
         item['result'] = note
+        if item['kind'] == 'rule':
+            item.pop('review', None)  # release the private file index once it can no longer be reused
+            item['selected'] = False
         if freed is not None:
             item['freed'] = int(freed)
         report['items'][item['id']] = {'status': status, 'note': note, 'freed': item.get('freed')}
@@ -1663,6 +1680,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
         job.update(stage='junk', detail='清理垃圾文件')
         result = backend.junk.clean([i['rule'] for i in rules], cancel=job.cancel,
                                     reviews={i['rule']: i.get('review') for i in rules}, meter=backend.space_meter,
+                                    keep_partial=True,
                                     estimates={i['rule']: i.get('size') if i['rule'] != 'component_store' else None
                                                for i in rules},
                                     progress=lambda i, n, name, freed: job.update(detail=name, freed=freed))
@@ -1672,6 +1690,8 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
         rows = {r['id']: r for r in result['rules']}
         for item in rules:
             row = rows.get(item['rule'])
+            if row is None and result.get('cancelled'):
+                continue  # never started, still eligible for a fresh confirmation
             if row is None:
                 done(item, 'failed', '没有执行')
             elif row.get('error'):
@@ -1712,14 +1732,17 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
                         'reason': f'{len(names)} 个程序正在运行或无法确认占用，已保留缓存：' + '、'.join(names[:6])
                                   + (' 等' if len(names) > 6 else '')})
 
+        if result.get('cancelled'):
+            report['cancelled'] = True
+            return
+
     if job.cancel.is_set():
-        plan['summary'] = summarize(plan)
-        report['summary'] = plan['summary']
-        return report
+        return
 
     # 2. folders and personal files -> Recycle Bin (each path re-checked against the policy)
     to_recycle: list[tuple[dict, str]] = []
     for item in chosen:
+        fsops.check_cancel(job.cancel)
         if item['kind'] == 'paths':
             item_ok = False
             first_reason = ''
@@ -1860,9 +1883,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
         backend.forget_paths(recycled, stats.measured)
 
     if job.cancel.is_set():
-        plan['summary'] = summarize(plan)
-        report['summary'] = plan['summary']
-        return report
+        return
 
     # 3. startup items
     for item in chosen:
@@ -1880,9 +1901,7 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
             report['failures'].append({'title': item['title'], 'reason': str(exc)})
 
     if job.cancel.is_set():
-        plan['summary'] = summarize(plan)
-        report['summary'] = plan['summary']
-        return report
+        return
 
     # 4. services: not started at boot any more (the operation log keeps the old start type, so it can be undone)
     services = [i for i in chosen if i['kind'] == 'service']
@@ -1907,7 +1926,3 @@ def execute(backend, plan: dict, item_ids: list[str], job) -> dict:
         except (ValueError, PermissionError, RuntimeError, OSError) as exc:
             done(item, 'failed', str(exc))
             report['failures'].append({'title': item['title'], 'reason': str(exc)})
-
-    plan['summary'] = summarize(plan)
-    report['summary'] = plan['summary']
-    return report

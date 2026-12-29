@@ -129,6 +129,12 @@
     if (j.cancel && j.kind === 'dup_references') {
       return j.snapshot = { id, kind: j.kind, status: 'done', result: j.result((j.i - 1) / j.steps) };
     }
+    if (j.cancel && (j.kind === 'plan_execute' || j.kind === 'junk_clean')) {
+      const result = j.kind === 'junk_clean' ? { rules: [], freed: 0 } : {
+        deleted: { count: 0, bytes: 0 }, recycled: { count: 0, bytes: 0 }, disabled: [], services: [], items: {},
+      };
+      return j.snapshot = { id, kind: j.kind, status: 'done', result: { ...result, cancelled: true } };
+    }
     if (j.cancel) return j.snapshot = { id, kind: j.kind, status: 'cancelled' };
     if (j.i < j.steps) return j.snapshot = { id, kind: j.kind, status: 'running', progress: sampleProgress(j) };
     return j.snapshot = { id, kind: j.kind, status: 'done', result: typeof j.result === 'function' ? j.result() : j.result };

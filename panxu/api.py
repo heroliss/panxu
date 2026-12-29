@@ -1014,23 +1014,24 @@ class Backend:
                 job.update(index=i, total=total, current=name, freed=freed)
             available = [r for r in self.junk_rows or [] if r.get('available') and not r.get('scope_blocked')]
             result = self.junk.clean([str(r) for r in rule_ids], cancel=job.cancel, progress=progress,
-                                     reviews={r['id']: r.get('review') for r in available}, meter=self.space_meter,
+                                     reviews={r['id']: r.get('review') for r in available}, meter=self.space_meter, keep_partial=True,
                                      estimates={r['id']: r.get('size') for r in available})
             self._update_junk_rows_after_clean(result['rules'])
             if self.scan is not None and self.scan.complete:
                 self.scan.top_files = [f for f in self.scan.top_files if os.path.lexists(fsops.long_path(f['path']))]
             # Mirror tool-page failures on 首页 without calling them completed.
-            cleaned = {r['id']: r for r in result['rules'] if not r['skipped']}
+            cleaned = {r['id']: r for r in result['rules'] if not r['skipped'] or r.get('rescan')}
             for item in (self.plan or {}).get('items', []):
                 if item.get('kind') == 'rule' and item['rule'] in cleaned and item['status'] == 'pending':
                     row = cleaned[item['rule']]
-                    problem = row.get('error')
+                    problem = row.get('error') or row.get('skipped')
                     if problem and row.get('error_code'):
                         problem += f"（{row['error_code']}）"
                     partial = row.get('partial_reason')
                     note = '清理完成，需重启 Windows' if row.get('restart_required') else '已在「垃圾清理」清理'
                     if row.get('unmeasured'):
                         note += '，未测得完整的空间变化'
+                    item.pop('review', None)
                     item.update(status='failed' if problem else 'partial' if partial else 'done',
                                 result=problem or partial or note, freed=row.get('freed', 0), selected=False)
             if self.plan:

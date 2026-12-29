@@ -181,6 +181,10 @@ assert.ok(!PX.completedImpact({ recycled: { bytes: 200 } }).includes('直接释�
   assert.strictEqual(PX.junkStatus({ ...sys, admin: true }, { ...cache, size: 0 }, true).unknown, true);
   assert.strictEqual(PX.junkIssue(null), null);
   assert.strictEqual(PX.junkIssue(done), null);
+  assert.strictEqual(PX.junkOutcome([done], 15, true).title, '已停止清理');
+  assert.strictEqual(PX.junkOutcome([done], 15, true).tone, 'info');
+  assert.match(PX.junkOutcome([{ error: '失败' }], 0, true).title, /已停止.*出错/);
+  assert.match(PX.completedImpact({ cancelled: true, deleted: { bytes: 30 } }), /已停止处理.*30 B/);
   const retained = { ...done, outside_review: 3, partial_reason: '保留变动文件' };
   assert.match(PX.completedImpact(retained), /已保留 3 个扫描后/);
   assert.strictEqual(PX.junkOutcome([retained]).tone, 'info');

@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -460,6 +461,86 @@ class CheckupTest(TempDirTest):
         self.assertTrue(os.path.isfile(added))
         self.assertFalse(row['available'])
         self.assertIn('保留', row['error'])
+
+    def _stop_during_file_cleanup(self, home):
+        root = os.path.join(self.backend.env['LOCALAPPDATA'], 'Microsoft', 'Terminal Server Client', 'Cache')
+        self.assertEqual(os.path.commonpath([self.tmp, root]), self.tmp)
+        os.makedirs(root, exist_ok=True)
+        for i in range(3):
+            with open(os.path.join(root, f'stop-{i}.bmc'), 'xb') as fh:
+                fh.write(b'fixture')
+        plan = self.checkup(use_ai=False, space_scan=False, duplicates=False)
+        rules = {i['rule']: i for i in plan['items'] if i.get('rule')}
+        first = rules['rdp_cache']['id']
+        later = rules['user_temp']['id']
+        started, resume = threading.Event(), threading.Event()
+        original = fsops.remove_file
+
+        def after_one(path, stats, *args, **kwargs):
+            changed = original(path, stats, *args, **kwargs)
+            if changed:
+                started.set()
+                if not resume.wait(10):
+                    raise AssertionError('did not receive cancel')
+            return changed
+
+        with patch.object(fsops, 'remove_file', side_effect=after_one):
+            job = self.call('plan_execute', item_ids=[first, later]) if home else self.call(
+                'junk_clean', rule_ids=['rdp_cache', 'user_temp'])
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertTrue(self.call('cancel_job', job_id=job))
+            finally:
+                resume.set()
+            report = self.wait(job)
+        self.assertTrue(report['cancelled'])
+        self.assertEqual(len(os.listdir(root)), 2)
+        if home:
+            self.assertEqual(report['deleted']['count'], 1)
+            self.assertNotIn(later, report['items'])
+            size = report['deleted']['bytes']
+        else:
+            self.assertEqual(len(report['rules']), 1)
+            self.assertEqual(report['rules'][0]['files'], 1)
+            size = report['freed']
+        self.assertGreater(size, 0)
+        self.assertLess(size, report['space_change']['estimate'])
+        entry = self.backend.oplog.entries()[0]
+        self.assertTrue(entry['details']['cancelled'])
+        self.assertEqual(entry['freed'], size)
+        self.assertEqual(entry['details']['space_change'], report['space_change'])
+        current = {it['id']: it for it in self.call('plan')['items']}
+        self.assertEqual(current[first]['status'], 'partial')
+        self.assertIn('已停止', current[first]['result'])
+        self.assertFalse(current[first]['selected'])
+        self.assertNotIn('review', current[first])
+        self.assertEqual(current[later]['status'], 'pending')
+        rows = {r['id']: r for r in self.call('junk_result')}
+        self.assertFalse(rows['rdp_cache']['available'])
+        self.assertTrue(rows['rdp_cache']['scope_blocked'])
+        self.assertTrue(rows['user_temp']['available'])
+        old = self.wait(self.call('junk_clean', rule_ids=['rdp_cache']))
+        self.assertTrue(old['rules'][0]['rescan'])
+        self.assertEqual(len(os.listdir(root)), 2)
+
+    def test_stop_mid_file_cleanup_from_plan_keeps_completed_work_and_pauses_remaining_stages(self):
+        self._stop_during_file_cleanup(True)
+
+    def test_stop_mid_file_cleanup_from_junk_updates_the_plan_and_invalidates_touched_review(self):
+        self._stop_during_file_cleanup(False)
+
+    def test_stop_during_recycle_validation_keeps_the_previous_stage(self):
+        plan = self.checkup(use_ai=False)
+        cache = next(i for i in plan['items'] if i.get('rule') == 'user_temp')
+        directory = next(i for i in plan['items'] if i['kind'] == 'paths' and i.get('eligible')
+                         and i['source'] in ('ai', 'heuristic') and not i.get('blocked'))
+        with patch('panxu.checkup.cache_changes', side_effect=fsops.Cancelled):
+            result = self.wait(self.call('plan_execute', item_ids=[cache['id'], directory['id']]))
+        self.assertTrue(result['cancelled'])
+        self.assertGreater(result['deleted']['bytes'], 0)
+        self.assertNotIn(directory['id'], result['items'])
+        self.assertIn(cache['id'], result['items'])
+        self.assertTrue(os.path.isdir(directory['paths'][0]))
 
     def test_careful_selection(self):
         plan = self.checkup(auto_threshold=8)
