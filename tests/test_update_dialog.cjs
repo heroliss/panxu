@@ -14,7 +14,7 @@ const fixture = () => {
   const PX = context.PX = context.window.PX;
   const calls = [], subscriptions = {};
   Node.prototype.closest = () => null;
-  Node.prototype.append = function (...items) { this.children.push(...items); };
+  Node.prototype.append = function (...items) { this.children.push(...items.map(n => typeof n === 'string' ? document.createTextNode(n) : n)); };
   document.addEventListener = (name, cb) => { subscriptions[name] = cb; };
   document.removeEventListener = name => { delete subscriptions[name]; };
   const orig = document.createElement;
@@ -83,6 +83,83 @@ module.exports = (async () => {
   await busy.act();
   assert.strictEqual(busy.modal.canClose(), true);
   assert.match(busy.modal.body.querySelector('.release-error').textContent, /桌面不可用/);
+  const retry = busy.modal.buttons[1];
+  assert.match(retry.textContent, /重试并重启/);
+  assert.strictEqual(busy.modal.body.querySelector('.update-more').hidden, false);
+  assert.strictEqual(busy.modal.body.querySelector('.update-more').open, true);
+  assert.strictEqual(busy.modal.body.querySelector('.release-state').dataset.tone, 'error');
+  assert.strictEqual(busy.modal.canClose(), true);
+  let attempts = 0;
+  busy.PX.api.call = async name => { attempts++; assert.strictEqual(name, 'update_restart'); return true; };
+  await Promise.all([busy.act(), busy.act()]);
+  assert.strictEqual(attempts, 1);
+  assert.strictEqual(busy.modal.body.querySelector('.release-error').hidden, true);
+  assert.strictEqual(busy.modal.canClose(), false);
+
+  // Joining a short wait for the in-memory signature keeps the single confirmed action.
+  for (const reason of ['starting', '', 'busy']) {
+    const wait = fixture();
+    wait.open('idle');
+    wait.PX.api.call = async name => {
+      wait.calls.push(name);
+      if (name === 'update_prepare') return wait.snapshot('waiting', { reason, retry_at: 60 });
+      return true;
+    };
+    await wait.act();
+    wait.update('ready');
+    assert.deepStrictEqual(wait.calls, reason === 'starting' ? ['update_prepare', 'update_restart'] : ['update_prepare']);
+  }
+  const interrupted = fixture();
+  interrupted.open('preparing');
+  await interrupted.act();
+  interrupted.PX.updater.update({ ...interrupted.snapshot('preparing'), state: 'checking' });
+  assert.strictEqual(interrupted.modal.buttons[1].disabled, false, 'can still withdraw during a check');
+  await interrupted.act();
+  interrupted.update('ready');
+  assert.strictEqual(interrupted.calls.length, 0);
+
+  const checks = fixture();
+  const version = checks.document.createElement('button');
+  const topBar = checks.document.createElement('div');
+  checks.PX.updater.mount(topBar, version);
+  const cached = { current_version: '2.12.0', state: 'up_to_date', check_id: 0, checked_at: 11000,
+    automatic: { mode: 'notify', next_check: 11300 } };
+  checks.PX.updater.update(cached);
+  assert.match(version.title, /关于与更新.*上次成功检查.*5 分钟内已检查过/);
+  const getStatus = () => version.flat().map(n => n.textContent).join('');
+  assert.match(getStatus(), /刚检查过/);
+  checks.PX.updater.update({ ...cached, automatic: { mode: 'manual' } });
+  assert.match(version.title, /手动检查/);
+  assert.doesNotMatch(version.title, /自动检查/);
+  const pending = { ...cached, check_id: 1, state: 'checking' };
+  const found = { ...checks.snapshot('ready'), check_id: 1 };
+  let resolveRequest;
+  const toasts = [];
+  checks.PX.toast = message => toasts.push(message);
+  checks.PX.api.call = () => new Promise(resolve => { resolveRequest = resolve; });
+  const request = checks.PX.updater.check();
+  checks.PX.updater.update(cached);
+  assert.deepStrictEqual(toasts, [], 'a background poll cannot finish a pending manual check');
+  resolveRequest(pending);
+  await request;
+  assert.match(version.title, /正在检查/);
+  checks.PX.updater.update(cached);
+  assert.deepStrictEqual(toasts, []);
+  assert.strictEqual(checks.modal.buttons, undefined);
+  checks.PX.updater.update(found);
+  assert.match(checks.modal.title, /2\.10\.0/);
+  checks.PX.updater.update(pending);
+  assert.notStrictEqual(version.dataset.icon, 'refresh', 'a stale poll cannot turn a finished check back on');
+  assert.strictEqual(checks.modal.buttons[1].disabled, false);
+  const reused = fixture();
+  reused.PX.updater.update(cached);
+  reused.PX.toast = message => toasts.push(message);
+  reused.PX.api.call = async () => ({ ...cached, message: '当前已是最新版本' });
+  await reused.PX.updater.check();
+  assert.match(toasts.pop(), /1 分钟内已检查过.*最新版本/);
+  reused.PX.api.call = async () => ({ ...cached, check_id: 1, checked_at: 11200, message: '已是最新' });
+  await reused.PX.updater.check();
+  assert.strictEqual(toasts.pop(), '已是最新');
   const metered = fixture();
   metered.open('metered');
   metered.PX.confirm = async () => false;

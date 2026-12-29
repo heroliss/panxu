@@ -232,7 +232,7 @@
   PX.startActivity = async () => {
     const bar = PX.clear(document.getElementById('appbar'));
     let lastPress = null;
-    bar.appendChild(h('div.appbar-drag.pywebview-drag-region', { onmousedown: (e) => {
+    const drag = { onmousedown: (e) => {
       if (e.button !== 0 || !win.available || !win.custom) return;
       // Moving a native WebView between presses can reset Chromium's click count.
       const repeated = lastPress && e.timeStamp - lastPress.time < 500
@@ -241,8 +241,12 @@
       if (e.detail !== 2 && !repeated) return;
       lastPress = null;
       e.preventDefault(); e.stopPropagation(); windowAction('toggle_maximize');
-    } }, h('div.appbar-brand', PX.icon('mark'), h('b', '盘序'), h('span', 'v' + PX.state.init.version))));
-    PX.updater?.mount(bar);
+    } };
+    bar.appendChild(h('div.appbar-brand.pywebview-drag-region', drag, PX.icon('mark'), h('b', '盘序')));
+    const version = bar.appendChild(h('button.appbar-version', { type: 'button', title: '关于与更新',
+      onclick: () => PX.go('settings', { section: 'about' }) }, 'v' + PX.state.init.version));
+    bar.appendChild(h('div.appbar-drag.pywebview-drag-region', drag));
+    PX.updater?.mount(bar, version);
     PX.aiStatus?.mount(bar);
     statusButton = bar.appendChild(h('button.appbar-activity', { type: 'button', hidden: true, onclick: () => job && view(job) }));
     controls = bar.appendChild(h('div.window-controls', { hidden: true }));
