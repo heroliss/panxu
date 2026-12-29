@@ -357,12 +357,39 @@ class PreviewTests(unittest.TestCase):
         self.pair('ico', b'\0\0\1\0\3\0' + b''.join(rows) + images)
         self.read()
         single = self.codec.call_args.args[0]
-        self.assertEqual(struct.unpack_from('<H', single, 4)[0], 1)
-        self.assertEqual(struct.unpack_from('>II', single, 22 + 16), (256, 256))
-        self.assertEqual(single.count(b'IHDR'), 1)
+        self.assertEqual(single, icons.encode_png(256, 256, b'\x33\x88\xcc\xff' * 256 * 256))
         if os.name == 'nt':
             result = p.preview(self.server, **self.args)
             self.assertEqual(result['width'], 256)
+
+    def test_ico_png_uses_native_png_layout_and_checks_directory_dimensions(self):
+        import zlib
+
+        def chunk(tag, data):
+            return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
+
+        # A truecolor PNG with no alpha channel. WIC's ICO decoder can refuse it.
+        rgb = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>2I5B', 4, 3, 8, 2, 0, 0, 0))
+               + chunk(b'IDAT', zlib.compress((b'\0' + b'\x10\x40\xf0' * 4) * 3)) + chunk(b'IEND', b''))
+        icon = b'\0\0\1\0\1\0' + struct.pack('<4B2H2I', 4, 3, 0, 0, 0, 32, len(rgb), 22) + rgb
+        self.pair('ico', icon)
+        self.read(detail=True)
+        self.codec.assert_called_once_with(rgb, True)
+        if os.name == 'nt':
+            result = p.preview(self.server, **self.args)
+            self.assertEqual((result['width'], result['height']), (4, 3))
+        with self.assertRaises(UserError):
+            p.largest_icon(icon[:6] + b'\x05' + icon[7:])
+        with self.assertRaises(UserError):
+            p.largest_icon(icon[:19])
+
+    def test_ico_keeps_dib_mask_and_skips_mismatched_png(self):
+        dib = struct.pack('<IiiHHIIiiII', 40, 1, 2, 1, 32, 0, 4, 0, 0, 0, 0) + b'\x33\x88\xcc\xff' + bytes(4)
+        frame = png()
+        entries = struct.pack('<4B2H2I', 0, 0, 0, 0, 1, 32, len(frame), 38)
+        entry = struct.pack('<4B2H2I', 1, 1, 0, 0, 1, 32, len(dib), 38 + len(frame))
+        raw = b'\0\0\1\0\2\0' + entries + entry + frame + dib
+        self.assertEqual(p.largest_icon(raw), b'\0\0\1\0\1\0' + entry[:12] + struct.pack('<I', 22) + dib)
 
     def test_gif_only_first_frame_reaches_the_native_decoder(self):
         header = b'GIF89a\1\0\1\0\x80\0\0\0\0\0\xff\xff\xff'
