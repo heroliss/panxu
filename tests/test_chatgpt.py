@@ -360,6 +360,8 @@ class AccountTest(TempDirTest):
         self.assertEqual(transport.call_count, 1)
         self.assertTrue(self.manager.status()['accounts'][0]['paused'])
         self.assertEqual(self.manager.status()['accounts'][0]['pause_code'], 429)
+        self.assertEqual(self.manager.connection_state(client.ident), (client.marker, 429))
+        self.assertEqual(self.manager.connection_state('not-a-login'), ('', 0))
         self.assertTrue(self.manager.token(client.ident, client.marker, test=True))
 
     def test_permissions_are_not_reported_as_billing_limits_after_pause(self):
@@ -377,6 +379,7 @@ class AccountTest(TempDirTest):
             self.assertEqual(self.manager.status()['accounts'][0]['pause_code'], status)
             self.manager.pause(client.ident, client.marker, 0)
             self.assertEqual(self.manager.status()['accounts'][0]['pause_code'], 0)
+            self.assertEqual(self.manager.connection_state(client.ident), (client.marker, 0))
 
     def test_only_completed_output_and_no_partial_json(self):
         def read(*events):

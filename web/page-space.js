@@ -444,9 +444,12 @@
         : '部分小文件按移走时的大小估算，统计可能与实际有差异。';
       container.appendChild(PX.notice(note + '可在上方选取磁盘或文件夹重新扫描。', 'info'));
     }
-    if (stats && stats.denied && state.view !== 'changes') {
-      container.appendChild(PX.notice(PX.spaceReadNote(stats, PX.state.init.admin), 'info',
-        h('button.btn.small', { type: 'button', onclick: (e) => PX.spaceChart.showIssues(state.result, e.currentTarget) }, '查看未读位置')));
+    if ((stats?.denied || stats?.protected) && state.view !== 'changes') {
+      const text = PX.spaceReadNote(stats, PX.state.init.admin, state.result.before_elevation);
+      const detail = h('button.btn.small', { type: 'button',
+        onclick: (e) => PX.spaceChart.showIssues(state.result, e.currentTarget) }, stats.protected ? '查看跳过原因' : '查看未读位置');
+      container.appendChild(stats.denied ? PX.notice(text, 'info', detail) :
+        h('div.space-protected-note.small', PX.icon('shield'), h('span', text), detail));
     }
     const aiCount = state.ai.result ? state.ai.result.suggestions.filter((s) => !s.expanded).length : 0;
     const tabs = h('div.tabs', { role: 'tablist' },

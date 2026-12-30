@@ -16,7 +16,8 @@ import time
 import uuid
 
 from . import __version__, file_review, folder_review, fsops, paths
-from .scanner import ISSUE_SAMPLES, Node, SpaceScan
+from .scanner import ISSUE_SAMPLES, READ_OPERATIONS, Node, ReadSample, SpaceScan
+from .space_protection import Boundary
 
 MAX_BYTES = 256 * 1024 ** 2
 TTL = 600
@@ -42,9 +43,10 @@ def scan_data(scan):
     if scan is None or not scan.complete:
         return None
     return {**{k: getattr(scan, k) for k in ('multiple', 'roots', 'root_path', 'top_files', 'exts', 'stats', 'finished_at')},
-            # Only carry IDs of existing folder nodes, not the names of unread files.
+            # Keep the operation and numeric error but never the name of an unread file.
             'folder_marks': base64.b64encode(scan.folder_marks).decode('ascii'),
-            'read_folders': {k: [n.id for n, _ in v] for k, v in scan._read_samples.items()},
+            'read_folders': {k: [[s.node.id, s.operation, s.winerror] for s in v] for k, v in scan._read_samples.items()},
+            'protected': [b.path for b in scan.protected],
             # Keep explicit child lists: removed directories remain in nodes for stable IDs.
             'nodes': [[*[getattr(n, k) for k in VALUES], n.parent.id if n.parent else None,
                        [c.id for c in n.children or ()]] for n in scan.nodes]}
@@ -76,12 +78,25 @@ def restore_scan(data, backend):
     scan.folder_marks = bytearray(marks)
     for k in ('top_files', 'exts', 'stats', 'finished_at'):
         setattr(scan, k, data[k])
-    for reason, ids in data.get('read_folders', {}).items():
-        if reason not in scan.stats['read_issues'] or len(ids) > ISSUE_SAMPLES:
+    scan.before_elevation = True
+    for reason, samples in data.get('read_folders', {}).items():
+        if reason not in scan.stats['read_issues'] or len(samples) > ISSUE_SAMPLES:
             raise ValueError('invalid space issue references')
-        scan._read_samples[reason] = [(scan.node(i), None) for i in ids]
+        scan._read_samples[reason] = []
+        for i, op, code in samples:
+            if (type(i) is not int or op not in READ_OPERATIONS
+                    or (code is not None and not (type(code) is int and 0 < code <= 0xffffffff))):
+                raise ValueError('invalid space issue details')
+            scan._read_samples[reason].append(ReadSample(scan.node(i), None, op, code))
     from .checkup import space_skip
     scan.skip = space_skip(backend.env, backend.policy(), backend.app_dirs)
+    for path in data['protected']:
+        item = scan.skip(path)
+        if not isinstance(item, Boundary) or paths.key(item.path) != paths.key(path):
+            raise ValueError('invalid protected location')
+        scan.protected.append(item)
+    if len(set(scan.protected)) != scan.stats['protected'] or len(scan.protected) != scan.stats['protected']:
+        raise ValueError('invalid protected count')
     scan.complete = True
     return scan
 

@@ -552,6 +552,14 @@ Section "盘序主程序与开始菜单入口" Main
   ${If} $UpdateFrom != ""
     Call CheckRefresh
   ${EndIf}
+  ; Stage and rollback trees have longer names than the live app. Do not
+  ; extract a partial tree, even when we were called by an older client.
+  StrLen $0 "$Stage"
+  StrLen $1 "$Backup"
+  ${If} $0 > ${PX_SWAP_LIMIT}
+  ${OrIf} $1 > ${PX_SWAP_LIMIT}
+    !insertmacro PXFail 19 "程序路径过长，无法准备安装和回退文件。已保留原文件，请将免安装版完整解压到较浅的本机目录。"
+  ${EndIf}
   SetOutPath "$INSTDIR"
   !insertmacro PXCheckDir "$INSTDIR"
   System::Call 'kernel32::CreateDirectoryW(w "$Stage", p 0) i.r0'

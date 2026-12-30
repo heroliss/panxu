@@ -200,6 +200,40 @@
     return { panel, highlight, draw, resize() { if (mode === 'map') draw(); } };
   }
 
+  const areas = { defender: 'Defender 高级威胁防护', volume: '卷系统数据', windows: 'Windows 目录',
+    programdata: '程序数据', programs: '程序目录', profile: '当前用户目录', other: '其他位置' };
+
+  function issueRows(content, rows, denied, sampled) {
+    const area = (row) => Object.hasOwn(areas, row.area) ? row.area : 'other';
+    const groups = new Map();
+    if (denied) {
+      for (const r of rows) groups.set(area(r), (groups.get(area(r)) || 0) + 1);
+    }
+    const list = h('div');
+    const filters = h('div.space-issue-filter.area-filter', { role: 'group', 'aria-label': '按所在位置筛选' });
+    function select(key) {
+      const filtered = key ? rows.filter((row) => area(row) === key) : rows;
+      for (const el of filters.children) {
+        el.setAttribute('aria-pressed', String(el.value === key));
+        el.classList.toggle('on', el.value === key);
+      }
+      PX.clear(list).appendChild(PX.reviewList(filtered, (r) => h('div.row',
+        h('div.confirm-item', h('div.mono-path', PX.displayPath(r.path)),
+          h('div.small.muted', PX.spaceIssueDetail(r)), r.note ? h('div.small', r.note) : null),
+        PX.copyPathButton(r.path, '复制路径', 'button.btn.small'))));
+    }
+    if (groups.size > 1) {
+      const sorted = [...groups].sort((a, b) => b[1] - a[1]);
+      for (const [key, n] of [['', rows.length], ...sorted]) {
+        filters.appendChild(h('button.btn.small.quiet', { type: 'button', value: key, onclick: () => select(key) },
+          (key ? areas[key] : sampled ? '全部示例' : '全部位置') + ' ' + fmt.count(n)));
+      }
+      content.appendChild(filters);
+    }
+    content.appendChild(list);
+    select('');
+  }
+
   async function showIssues(result, button) {
     button.disabled = true;
     let db;
@@ -210,31 +244,41 @@
     const content = h('div');
     const tabs = h('div.space-issue-filter', { role: 'group', 'aria-label': '按原因筛选' });
     const groups = Object.entries(db.counts).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+    if (db.protected?.length) groups.push(['system', db.protected.length]);
     function choose(code) {
-      const rows = db.items.filter((r) => r.reason === code);
-      const advice = PX.spaceIssueLabel(code)[1];
       PX.clear(content);
       for (const choice of tabs.children) {
         const on = choice.value === code;
         choice.classList.toggle('on', on);
         choice.setAttribute('aria-pressed', String(on));
       }
+      if (code === 'system') {
+        content.append(h('p', '盘序按位置跳过已知的系统文件和服务目录，无需提权或重试。每个保护位置只计一次，普通隐藏文件仍会统计。'),
+          PX.reviewList(db.protected, (r) => h('div.row',
+            h('div.confirm-item', h('b', r.title), h('div.mono-path', PX.displayPath(r.path)),
+              h('div.small.muted', r.note)), PX.copyPathButton(r.path, '复制路径', 'button.btn.small'))));
+        return;
+      }
+      const rows = db.items.filter((r) => r.reason === code);
+      const advice = code !== 'denied' ? PX.spaceIssueLabel(code)[1]
+        : db.before_elevation ? '这些位置在提权前未能读全。可在「空间分析」重新扫描，核对当前权限。'
+        : db.admin ? '以管理员权限扫描。部分系统目录只允许特定服务列出内容。请保留原权限，无需反复重试。'
+          : '以普通权限扫描。可用管理员模式重扫，部分受保护目录可能仍无法读取。请保留原权限。';
       content.appendChild(h('p', advice));
       content.appendChild(h('div.muted.small', { role: 'status' },
         !rows.length ? '未保留位置示例，可重新扫描查看。' : rows.length < db.counts[code] ? `共 ${fmt.count(db.counts[code])} 处，仅保留 ${rows.length} 个位置示例。`
           : `共 ${fmt.count(rows.length)} 处，已列出全部位置。`));
-      if (rows.length) content.appendChild(PX.reviewList(rows, (r) => h('div.row',
-        h('div.confirm-item', h('div.mono-path', PX.displayPath(r.path)),
-          h('div.small.muted', r.entry ? '读取这一项时出错' : '该文件夹中有内容未能完整读取')),
-        PX.copyPathButton(r.path, '复制路径', 'button.btn.small'))));
+      if (rows.length) issueRows(content, rows, code === 'denied', rows.length < db.counts[code]);
+      content.appendChild(h('div.small.muted', '同一文件夹只记录最先遇到的读取问题。'));
     }
     for (const [code, n] of groups) {
       tabs.appendChild(h('button.btn.small', { type: 'button', value: code, onclick: () => choose(code) },
-        PX.spaceIssueLabel(code)[0] + ' ' + fmt.count(n)));
+        (code === 'system' ? '自动保护' : PX.spaceIssueLabel(code)[0]) + ' ' + fmt.count(n)));
     }
-    if (groups.length) choose(groups[0][0]);
-    PX.modal({ title: '未完整读取的位置', wide: true,
-      body: h('div.space-issues', h('p', '按本次扫描中每个文件夹最先遇到的问题统计。路径仅供核对，重新扫描后可能变化。'), tabs, content),
+    if (groups.length) choose(db.counts.denied ? 'denied' : groups[0][0]);
+    PX.modal({ title: '扫描范围说明', wide: true,
+      body: h('div.space-issues', h('p', '仅统计已读到的内容。未读部分的大小未知，不计入可释放空间。'),
+        tabs, content),
       actions: [{ label: '关闭' }] });
   }
   PX.spaceChart = { percent, compact, partition, create, showIssues };

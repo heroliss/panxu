@@ -24,8 +24,9 @@ module.exports = function dom() {
     get lastChild() { return this.children.at(-1); }
     prepend(...children) { this.children.unshift(...children); }
     appendChild(child) { this.children.push(child); return child; }
+    append(...children) { for (const child of children) this.appendChild(child instanceof Node ? child : document.createTextNode(child)); }
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); }
-    setAttribute(key, value) { this.attrs[key] = value; }
+    setAttribute(key, value) { this.attrs[key] = value; if (key === 'value' && this.tag === 'button') this.value = value; }
     getAttribute(key) { return this.attrs[key] ?? null; }
     removeAttribute(key) { delete this.attrs[key]; }
     querySelector(selector) { return this.flat().find(n => n.classList.contains(selector.slice(1))) || null; }

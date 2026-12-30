@@ -5,7 +5,7 @@ build/
 dist/
 data/
 userdata/
-# old 0.x verification artefacts (no longer tracked)
+# Local-only acceptance results, scan summaries and release staging
 verification/
 preview*.html
 model_settings.json

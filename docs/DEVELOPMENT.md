@@ -10,7 +10,7 @@ python run.py              # --debug 打开 WebView 开发者工具
 python run.py --sandbox    # 演练环境（默认在 %LOCALAPPDATA%\PanXu\sandbox，也可以指定文件夹）
 ```
 
-项目根目录的 `启动盘序.cmd` 用 `pythonw` 从源码启动，不留控制台窗口；启动出错会弹窗说明，详细信息写在 `%LOCALAPPDATA%\PanXu\panxu.log`。
+双击项目根目录的 `启动盘序.cmd` 会优先查找 `.venv`，再检查 PATH 上的 Python。依赖齐全时用同一环境的 `pythonw` 启动源码，没有 `pythonw` 时保留控制台。源码环境不可用时，只尝试文件清单与源码版本一致的 `dist\PanXu`，否则提示安装依赖。窗口启动错误会提示并写入 `%LOCALAPPDATA%\PanXu\panxu.log`。
 
 **桌面演练**只在专用演练目录内生成小型数据文件。C、D 盘样例总计不超过 48 MiB，应用和服务由模拟登记提供。只有开发测试需要程序占位文件或超大稀疏文件时才显式使用 `tools.sandbox_fixtures.FullSandbox`。运行 `tools/sandbox_e2e.py` 默认使用该压力数据，退出后自动移除，使用 `--keep` 时请预留独立的 NTFS 临时目录。
 
@@ -28,7 +28,8 @@ panxu/
   fsops.py        遍历和删除（不穿越链接），移到回收站并核对是否真的进了回收站
   junk.py         垃圾清理规则与执行
   devcache.py     工具缓存位置、文件格式、构建目录识别和只读建议
-  scanner.py      空间扫描
+  scanner.py      空间扫描、目录覆盖标记、按原因限量保留本机读取示例
+  space_protection.py  仅按可信基准目录匹配的自动跳过范围和本机说明
   knowledge.py    内置的位置知识（决定哪些不必问 AI）
   duplicates.py   重复文件：位置、工程引用检查、每份副本的风险
   preview.py      当前查重分组的本机预览、内容复验和 Windows 图像解码
@@ -49,7 +50,7 @@ panxu/
   chatgpt_callback.py  浏览器回调状态页，固定文案，不回显参数
   chatgpt_accounts.py  Windows 加密账号存储、并发刷新和撤销
   chatgpt_client.py    可见模型列表与文本 Responses 请求
-  ai_health.py    独立后台连接检测、配置失效与提醒冷却，不占用文件任务
+  ai_health.py    后台连接检测、启动授权复核、订阅暂停和异步结果顺序
   analyst.py      AI 分析流程、文件和重复文件复核、问 AI、缓存
   review_budget.py  复核任务请求计数与失败停止条件
   review_sample.py  固定虚构副本与一次结构化复核
@@ -71,7 +72,10 @@ web/              界面（原生 JS，无构建步骤；启动时内联成一�
   guide.js        工具与帮助检索、键盘导航和设置入口
   ui.js           共享选择、容量估计、对话框和列表控件
   live-scan.js    各页共用的阶段预览、暂停刷新和阶段切换
+  ai-status.js    本次连接状态、立即检测和独立的启动检测设置
+  update-status.js    更新状态、模式、手动下载与本机文件管理
   update-dialog.js    弹窗内的进度与一次性重启选择
+  space-chart.js / space-history.js  占用图、保护位置与读取详情、同范围比较
   page-dups.js    查重范围、待比对清单、暂停和分组复核
   dup-preview.js  列表与画廊共用的预览队列、单组预览和跨页键盘导航
   review-ui.js    AI 复核数据预览与结果说明
@@ -98,7 +102,7 @@ tests/            单元测试（只用临时目录里的夹具）
 
 ```powershell
 python -W error::ResourceWarning -m unittest discover -s tests -q   # 后端
-node tests/test_ui.cjs                                              # 界面的纯函数；改过的 JS 再跑 node --check
+node tests/test_ui.cjs                                              # 界面逻辑与交互，另用 node --check 检查脚本语法
 python tools/build_preview.py preview.html --page home              # 用假数据生成某个页面的预览（加 #sandbox 显示演练提示条）
 python tools/ui_harness.py                                          # 浏览器里把真实界面接到演练环境的真实后端：http://127.0.0.1:8766/
 python tools/ui_harness.py --dup-budget-mb 4 --stage-delay 0.5       # 缩小演练盘首轮预算，复现待比对、暂停与续查
@@ -124,6 +128,10 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 整目录与变化追踪可优先运行 `python -B -m unittest discover -s tests -p "test_folder_review.py"` 和 `python -B -m unittest discover -s tests -p "test_space_history.py"`。在桌面演练中选择一个文件夹，确认框出现后向其中加入模拟文件，核对保留原因，再重扫看差额。同一位置也应能在多盘体检和单独扫描间比较。只在演练环境或临时夹具中更改文件。实机 `--compare-space` 使用临时数据目录，额外复扫每个可用范围，对比统计只输出合计，体检主报告仍可能有个人路径。
 
 ### 体检界面回归要点
+
+- 用 `build_preview.py` 生成首页，加 `#ai-manual`。确认“AI 已配置”没有警告，顶栏只改启动检测时不会触发请求，手动检测后能看到结果。模拟重启时分别覆盖授权暂停、授权更换、自动检测关闭、真实复核先返回和重复初始化。确认设置页与顶栏同步。
+- 在空间页加 `#admin`，从「查看跳过原因」检查「自动保护」、错误码、位置筛选。旧体检不能套用后来扫描的路径，提权交接必须说明样例来自提权前。`SpaceScan` 的计数与本机明细分开返回。`real_check.py` 只审核数量和覆盖标记，报告不写入这些位置的样例。
+- 检查「设置 → 关于与更新」的盘序标志、Liss 署名、版本和离线指南。窄窗口下要能访问更新和体检范围操作。
 
 使用上面的预览或演练工具。操作性测试只使用演练数据。
 
@@ -169,14 +177,14 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 - `build.ps1` 默认跑后端测试，再构建文件夹版、ZIP 和校验清单。传入 `-MakeNSIS` 才构建安装程序。旧 `dist\PanXu` 会被改名保留，已有的同名发行包会让本次输出改到新的 `rebuild-*` 目录，验收时使用脚本最后打印的实际路径。保留旧版本的 `userdata`。
 - `tools/release_files.py` 从同一份清单生成打包、安装和卸载操作。拒绝链接、用户数据和危险文件名。`-VerifyRelease` 对照清单核对原生库、Python 归档、许可和构建工具，升级依赖后要先核实来源与再分发条件，更新 [第三方说明](../THIRD_PARTY_NOTICES.md)。
 - `package_smoke.py` 给临时解压文件逐个添加 Internet 来源标记，再用独立演练目录打开窗口。对话框不算通过，启动后还会核对文件内容。发布前检查 Windows 安全中心是否有与该程序有关的拦截。如有，停发该构建，保存摘要和事件供调查，不还原隔离项或关闭防护。`installer_smoke.ps1` 使用相同逻辑编译隔离安装程序，在临时目录、临时快捷方式和独立 HKCU 项中核对锁、降级防护、修复、文件摘要和卸载。还要按 [验收清单](ACCEPTANCE.md) 核对交互，记录实际运行和未验证的环境。
-- 版本号在 `panxu/__init__.py`。更新 [CHANGELOG](../CHANGELOG.md) 并核对 README。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
+- 版本号在 `panxu/__init__.py`。同步 [更新记录](../CHANGELOG.md)、README、预览数据、第三方说明和清单中的核对范围。用 `tests/test_documentation.py` 检查版本、链接、离线指南和界面入口，发行包内的真实依赖仍由 `-VerifyRelease` 复查。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
 
 ### 离线核对发行包
 
 如果想独立核对下载，可以使用已信任的盘序源码及安装了 `cryptography` 的 Python。先保存[下载站的签名清单](https://panxu-dl.lumaliss.com/stable.json)或[作品站备份](https://heroliss.github.io/liss-works/updates/panxu/stable.json)，并从发布记录确认预期版本。用实际版本号和原始文件名替换示例中的值。在源码目录执行，最后可仅列一个下载文件。
 
 ```powershell
-$version = '2.14.0'
+$version = python -c "import panxu; print(panxu.__version__)"
 python tools\verify_download.py --manifest .\stable.json --version $version "dist\PanXu-$version-setup-x64.exe" "dist\PanXu-$version-win-x64.zip"
 ```
 
@@ -221,6 +229,7 @@ $packages = @{
 - 已校验的程序副本通过 `--apply-update` 接收随机请求标识和本次凭据标识。管理员进程经当前桌面启动普通进程。仅在 `FindWindowSW` 返回暂时未就绪时，间隔 150、350、750 毫秒重新查找。`ShellExecute` 每次操作只调用一次。启动失败或确认超时后保留窗口。先确认普通进程能读取本次就绪凭据，再关闭窗口并通知普通进程。原进程持有单实例锁直到退出，接收方重新核验范围、程序文件、包摘要、下载标记和签名后才能启动安装程序。保留 Windows 安全提示。不得从前端接收路径或安装参数。
 - 以当前用户运行，选择重启更新、完全退出或下次普通启动时交给同一份正式安装程序的专用更新模式。安装版核验固定位置、注册表和程序标记。免安装版只支持固定磁盘、独立的 `PanXu` 文件夹，不写卸载信息。两种模式都不会重建快捷方式。演练、源码、调试、自定义数据目录和不同账户提权不自动替换。
 - `PanXu.files.json` 在程序签名后生成，记录所有发行文件的名称、长度和 SHA-256。NSIS 使用独立生成的编译期允许列表。变更依赖或移除旧文件名时，应验证旧版清单能被新版完整接管。不能安全接管时保留手动升级路径，不能扩大到按通配符删除目录。
+- 更新目录名保留完整的 32 位十六进制随机标识。按 Windows UTF-16 长度计算，临时和回退目录各最多 173 个单元，当前命名下父目录上限为 125。打包检查最长文件路径不超过 259、最长目录路径不超过 247，均包含分隔符。客户端在下载和切换前复核，安装器在解包前独立核对。路径过长时不修改系统长路径策略。
 - 自动更新独立存放在 `%LOCALAPPDATA%\PanXu\refresh\<副本标识>`，包含带签名的版本清单、该副本原有文件信息和本次随机标识。下载前写入 `preparing.json`，校验成功后改名 `ready.json`，在调用 Windows 前改为 `applying.json`。版本切换失败不循环启动。过期、取消、跳过、成功或失败时按清单回收，保留改动和不明文件。手动下载的 `updates` 单独管理。
 - 提供自动更新的正式版必须通过 `tools/installer_smoke.ps1` 的安装版、免安装版、文件占用、截断、回退、快捷方式与卸载测试。发布说明前 4096 字符内独占一行写入下面命令输出的兼容标记。它与发布信息一同签名，签发时再次比对 ZIP 内的清单。没有此标记时只允许手动更新。不能为缺少专用更新模式的安装程序添加标记。
 

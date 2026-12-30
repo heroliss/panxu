@@ -332,7 +332,8 @@ class ProtectionPolicy:
             subtrees += [ntpath.join(env['ProgramData'], 'Microsoft'), ntpath.join(env['ProgramData'], 'Package Cache')]
         if env.get('ProgramFiles'):
             subtrees += [ntpath.join(env['ProgramFiles'], 'WindowsApps'),
-                         ntpath.join(env['ProgramFiles'], 'Common Files'), ntpath.join(env['ProgramFiles'], 'Windows Defender')]
+                         ntpath.join(env['ProgramFiles'], 'Common Files'), ntpath.join(env['ProgramFiles'], 'Windows Defender'),
+                         ntpath.join(env['ProgramFiles'], 'Windows Defender Advanced Threat Protection')]
         if env.get('LOCALAPPDATA'):
             local = env['LOCALAPPDATA']
             subtrees += [ntpath.join(local, 'Packages'), ntpath.join(local, 'Microsoft', 'WindowsApps'),

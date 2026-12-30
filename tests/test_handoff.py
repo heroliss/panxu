@@ -10,7 +10,7 @@ from helpers import TempDirTest
 from tools.sandbox_fixtures import FullSandbox
 from panxu import app, handoff, sandbox
 from panxu.api import Backend, Bridge
-from panxu.scanner import SpaceScan
+from panxu.scanner import ReadSample, SpaceScan
 from panxu.settings import Settings
 
 
@@ -54,7 +54,7 @@ class HandoffTest(TempDirTest):
         gone_path = scan.path_of(victim)
         scan.remove_path(gone_path, victim.size, victim.files, victim.logical_size)
         scan.stats['read_issues'] = {'denied': 1}
-        scan._read_samples = {'denied': [(scan.nodes[1], 'sensitive-file-name.docx')]}
+        scan._read_samples = {'denied': [ReadSample(scan.nodes[1], 'sensitive-file-name.docx', 'entry', 5)]}
         self.assertNotIn('sensitive-file-name', json.dumps(handoff.scan_data(scan)))
         self.b.ai_results = {2: {'reason': 'kept'}}
         self.b.dup_ai = {'a': {'rank': 'keep'}}
@@ -75,7 +75,12 @@ class HandoffTest(TempDirTest):
         self.assertEqual(replacement.resume['selection'], self.b.restart_ui['selection'])
         self.assertIsNone(replacement.scan.find(gone_path), 'removed children must not come back')
         self.assertEqual(len(replacement.scan.nodes), len(scan.nodes))
-        sample = replacement.m_space_issues(scan.finished_at)['items'][0]
+        issues = replacement.m_space_issues(scan.finished_at)
+        self.assertTrue(issues['before_elevation'])
+        self.assertFalse(issues['admin'])
+        self.assertTrue(replacement.m_space_result()['before_elevation'])
+        sample = issues['items'][0]
+        self.assertEqual((sample['operation'], sample['winerror']), ('entry', 5))
         self.assertEqual(sample['path'], scan.path_of(scan.nodes[1]))
         self.assertFalse(sample['entry'])
         for expected, actual in zip(scan.nodes, replacement.scan.nodes):

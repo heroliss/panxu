@@ -179,6 +179,16 @@ class SpaceHistoryTest(TempDirTest):
         self.assertFalse(os.path.lexists(self.path))
         self.assertTrue(self.scan.complete)
 
+    def test_new_protection_rule_does_not_report_false_space_recovery(self):
+        from panxu import space_protection, paths
+        self.make('home/System Volume Information/managed.bin', 894)
+        self.record(scan=SpaceScan(self.home).run())
+        match = space_protection.matcher({}, [self.home])
+        scan = SpaceScan(self.home, skip=lambda p: match(paths.key(p))).run()
+        self.assertEqual(scan.stats['protected'], 1)
+        self.assertEqual(self.record(scan=scan)['scopes'][0]['prior'], 0)
+        self.assertEqual(self.record(scan=scan)['scopes'][0]['prior'], 1)
+
     def test_repeated_enable_before_loading_does_not_erase_previous_scans(self):
         self.record()
         again = self.history()

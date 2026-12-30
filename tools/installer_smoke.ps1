@@ -17,10 +17,13 @@ $Package = (Get-Item -LiteralPath $Package).FullName
 $MakeNSIS = (Get-Item -LiteralPath $MakeNSIS).FullName
 $nonce = 'test' + [guid]::NewGuid().ToString('N').Substring(0, 14)
 $temp = [IO.Path]::GetFullPath($env:TEMP)
-$work = Join-Path $temp "PanXu-Compiler-QA-$nonce"
+$work = Join-Path $temp "PXQ-$nonce"
 # NSIS starts the uninstaller from a copy named ~nsu1.tmp\Un.exe. Isolate
 # that bootstrap step too, before our installation-specific mutex exists.
 $trial = Join-Path $work "PanXu-Installer-QA-$nonce"
+if ((Join-Path $trial 'Portable test').Length + '\PanXu-incoming-'.Length + 32 -gt 173) {
+    throw 'The test TEMP path is too long for the portable upgrade. Select a shorter private TEMP folder for this test.'
+}
 $reg = "HKCU:\Software\PanXu-Installer-QA-$nonce"
 $payload = Join-Path $work 'payload.nsh'
 $src = Join-Path $root 'installer\PanXu.nsi'

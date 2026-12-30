@@ -11,6 +11,10 @@ import shutil
 import stat
 
 
+# Match the desktop preflight without relying on machine-wide long-path settings.
+SWAP_DIR_UNITS = 173
+
+
 _OTHER_PLATFORMS = {
     '_internal/webview/lib/pywebview-android.jar',
     '_internal/webview/lib/webbrowserinterop.x86.dll',
@@ -108,7 +112,11 @@ def inventory(root: Path, out: Path):
         raise ValueError('Incomplete application or unexpected system runtime files.')
     dirs = sorted({d for p in paths for d in p.parents if d.parts}, key=lambda d: (len(d.parts), d.as_posix()))
     kb = (sum((root / p).stat().st_size for p in paths) + 1023) // 1024
-    lines = [f'!define PX_SIZE {kb}', '!macro PXExtract']
+    # All payload names have already been checked for ASCII. Include the separator.
+    if (any(SWAP_DIR_UNITS + 1 + len(p.as_posix()) >= 260 for p in paths)
+            or any(SWAP_DIR_UNITS + 1 + len(d.as_posix()) >= 248 for d in dirs)):
+        raise ValueError('Payload path too long for the Windows update and rollback directories.')
+    lines = [f'!define PX_SIZE {kb}', f'!define PX_SWAP_LIMIT {SWAP_DIR_UNITS}', '!macro PXExtract']
     for d in [Path('.'), *dirs]:
         path = '' if not d.parts else '\\' + str(d.as_posix()).replace('/', '\\')
         lines.append(f'  SetOutPath "$Stage{path}"')

@@ -539,13 +539,24 @@
   PX.spaceIssueLabel = (code) => code === 'unreadable'
     ? ['未能读完', '未能确定原因。请确认设备仍连接、位置可用，在文件停止变动后重新扫描。']
     : ISSUE_CAUSE[code] || ['读取受限', '请核对后再处理。'];
-  PX.spaceReadNote = (stats, admin) => {
-    if (!stats?.denied) return '';
+  PX.spaceReadNote = (stats, admin, beforeElevation = false) => {
+    const omitted = stats?.protected ? `已自动跳过 ${PX.fmt.count(stats.protected)} 个保护位置。` : '';
+    if (!stats?.denied) return omitted;
     const reasons = Object.entries(stats.read_issues || {}).filter(([code, n]) =>
       ['denied', 'busy', 'missing', 'unreadable'].includes(code) && Number.isSafeInteger(n) && n > 0);
     const detail = reasons.map(([code, n]) => ISSUE_CAUSE[code][0] + ' ' + PX.fmt.count(n) + ' 处').join('、');
-    return `${PX.fmt.count(stats.denied)} 个文件夹未能完整读取${detail ? '（' + detail + '）' : ''}。只统计已读到的内容。` +
-      (admin || !stats.read_issues?.denied ? '' : '如需核对权限受限的系统目录，可用管理员模式重新扫描。');
+    return `${PX.fmt.count(stats.denied)} 个文件夹未能完整读取${detail ? '（' + detail + '）' : ''}。` + omitted +
+      (beforeElevation ? '这是提权前的扫描结果，重新扫描可核对当前权限。' :
+        !stats.read_issues?.denied ? '' : admin ? '管理员也可能无法列出受保护目录，无需修改权限。'
+          : '如需核对权限受限的系统目录，可用管理员模式重新扫描。');
+  };
+  PX.spaceIssueDetail = (row) => {
+    const stage = { attributes: '读取目录属性', list: '列出目录', enumerate: '列出目录时中断',
+      entry: row.entry ? '读取这一项的属性' : '读取目录内某一项的属性' };
+    const text = Object.hasOwn(stage, row.operation) ? stage[row.operation] : row.entry ? '读取这一项' : '读取文件夹';
+    const code = Number.isInteger(row.winerror) && row.winerror > 0 && row.winerror <= 0xffffffff
+      ? ' · Windows 错误 ' + row.winerror : '';
+    return (row.operation === 'enumerate' ? text : text + '失败') + code;
   };
   PX.readIssues = (stats) => Object.entries(stats?.read_issue_counts || {}).flatMap(([key, n]) => {
     const [stage, code] = key.split(':');
@@ -1082,11 +1093,13 @@
       { page: 'junk', name: '垃圾清理', status: cov.junk?.unavailable ? '有跳过项' : '已检查',
         note: `按缓存和临时文件规则检查${cov.junk ? ` · ${cov.junk.rules} 条规则` : ''}`
           + (cov.junk?.refreshed_at ? ' · 单独重扫于 ' + PX.fmt.datetime(cov.junk.refreshed_at) : '') },
-      { page: 'space', name: '空间分析 · 大文件', status: !space ? '未检查' : space.incomplete ? '有跳过项' : '已检查',
+      { page: 'space', name: '空间分析 · 大文件', status: !space ? '未检查'
+        : space.incomplete && (space.denied || !space.protected) ? '有跳过项' : '已检查',
         note: space ? [space.files != null && `已统计 ${PX.fmt.count(space.files)} 个文件`,
           space.denied > 0 && `${PX.fmt.count(space.denied)} 处无法读取`,
           space.cloud_files > 0 && `跳过 ${PX.fmt.count(space.cloud_files)} 个云端占位文件`,
-          space.incomplete && !space.denied && !space.cloud_files && '部分位置已跳过',
+          space.protected > 0 && `自动跳过 ${PX.fmt.count(space.protected)} 个保护位置`,
+          space.incomplete && !space.protected && !space.denied && !space.cloud_files && '部分位置已跳过',
           '大文件复用本次扫描'].filter(Boolean).join(' · ') : '本次未启用空间扫描', skipped: !space, extra: ['large', '大文件'] },
       { page: 'mine', name: '我的文件', status: personal.truncated || personal.accounts_denied?.length ? '部分完成' : '已检查',
         note: `已查看 ${PX.fmt.count(personal.files || plan.stats?.insight_files || 0)} 个文件 · 个人文件由你决定`

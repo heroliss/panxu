@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from panxu import installation
 from tools import release_audit as audit, release_files as release
 
 
@@ -30,6 +31,7 @@ class ReleaseInventoryTest(unittest.TestCase):
         release.stage(self.source, self.package)
         release.inventory(self.package, self.out)
         script = self.out.read_text('utf-8-sig')
+        self.assertIn(f'!define PX_SWAP_LIMIT {installation.SWAP_DIR_UNITS}\n', script)
         for name in ('System.Buffers.dll', 'netstandard.dll', 'Microsoft.Win32.Primitives.dll',
                      'api-ms-win-test.dll', 'ucrtbase.dll', 'pywebview-android.jar', 'WebBrowserInterop.x86.dll',
                      'x86\\ClrLoader.dll'):
@@ -51,6 +53,18 @@ class ReleaseInventoryTest(unittest.TestCase):
                         script.index('RMDir "$Work\\_internal"'))
         with self.assertRaises(ValueError):
             release.stage(self.source, self.package)
+
+    def test_future_payloads_must_fit_the_rollback_path_budget(self):
+        release.stage(self.source, self.package)
+        for relative in ['x' * 86, ('x' * 74) + '/x']:
+            with self.subTest(relative=relative):
+                extra = self.package / relative
+                extra.parent.mkdir(exist_ok=True)
+                extra.write_bytes(b'x')
+                with self.assertRaisesRegex(ValueError, 'path too long'):
+                    release.inventory(self.package, self.out)
+                self.assertFalse(self.out.exists())
+                extra.unlink()
 
     def test_missing_offline_guide_is_incomplete(self):
         release.stage(self.source, self.package)

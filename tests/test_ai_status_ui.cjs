@@ -4,19 +4,25 @@ const assert = require('assert');
 const vm = require('vm');
 const fs = require('fs');
 function fixture({ auto = true, page = 'home', modal = false, status = 'unconfigured', due = true, withBanner = false } = {}) {
-  const calls = [], prompts = [], toasts = [];
+  const calls = [], prompts = [], toasts = [], inputs = [], failures = [];
   const state = { state: status, notice_due: due, signature: 'config', message: '测试状态', help: '测试指引' };
   const view = { page, modal };
   const banner = withBanner ? { hidden: true, dataset: {}, nodes: [], append(...n) { this.nodes.push(...n); } } : null;
   const PX = { h: (tag, a, ...c) => ({ tag, a, c }), clear: (el) => { el.nodes = []; return el; },
     releaseDialog: { refresh() {}, open: (state) => prompts.push({ release: state }) },
-    state: { init: { settings: { ai_check_on_start: auto } } },
+    state: { init: { settings: { ai_check_on_start: auto, ai: {}, checkup: { use_ai: true } } } },
+    fail: (e) => failures.push(e),
+    switchEl: (checked, onchange, disabled) => {
+      const input = { checked, disabled, onchange };
+      inputs.push(input);
+      return { dataset: {}, input };
+    },
     currentPage: () => view.page, modal: (options) => prompts.push(options), toast: (...a) => toasts.push(a),
     api: { call: async (method, args) => { calls.push([method, args]); return { ...state }; } } };
-  vm.runInNewContext(fs.readFileSync(require.resolve('../web/ai-status.js'), 'utf8'), {
-    PX, document: { querySelectorAll: () => [], getElementById: (id) => (id === 'ai-health-banner' ? banner : null),
+  for (const file of ['ai-status', 'update-status']) vm.runInNewContext(fs.readFileSync(require.resolve('../web/' + file + '.js'), 'utf8'), {
+    PX, document: { querySelectorAll: (s) => s === '[data-ai-startup] input' ? inputs : [], getElementById: (id) => (id === 'ai-health-banner' ? banner : null),
       querySelector: () => view.modal ? {} : null }, setTimeout });
-  return { PX, calls, prompts, toasts, state, view, banner };
+  return { PX, calls, prompts, toasts, state, view, banner, inputs, failures };
 }
 module.exports = (async () => {
   const f = fixture({ modal: true });
@@ -59,6 +65,47 @@ module.exports = (async () => {
   }
 
   // Banner visibility: silent startup check and ready state keep banner hidden and empty; manual check avoids duplicate prefix
+  const opted = fixture({ auto: false, status: 'untested', withBanner: true });
+  let chip;
+  opted.PX.aiStatus.mount({ appendChild: (el) => (chip = Object.assign(el, { dataset: {}, setAttribute() {} })) });
+  await opted.PX.aiStatus.start();
+  assert.equal(chip.textContent, 'AI 已配置');
+  assert.match(chip.title, /启动检测已关闭/);
+  assert.ok(opted.banner.hidden, 'configured opt-out is not a warning');
+  assert.deepEqual(opted.calls.map(([m]) => m), ['ai_health']);
+  chip.a.onclick();
+  const popup = opted.prompts.at(-1);
+  assert.equal(popup.title, 'AI 连接状态');
+  assert.ok(popup.actions.some((action) => action.label === '现在检测'));
+  const settingsSwitch = opted.PX.aiStatus.startupToggle().input;
+  const first = opted.inputs[0];
+  assert.equal(first.checked, false);
+  opted.PX.api.call = async (method, params) => {
+    opted.calls.push([method, params]);
+    if (method === 'settings_save') {
+      assert.deepEqual(Object.keys(params.changes), ['ai_check_on_start']);
+      assert.ok(settingsSwitch.disabled);
+      return { settings: params.changes };
+    }
+    return { ...opted.state, revision: 3, state: 'ready' };
+  };
+  first.checked = true;
+  await first.onchange({ target: first });
+  assert.equal(settingsSwitch.checked, true);
+  assert.ok(!settingsSwitch.disabled);
+  assert.equal(opted.PX.state.init.settings.checkup.use_ai, true);
+  assert.match(chip.title, /启动检测已开启/);
+  assert.deepEqual(opted.calls.map(([m]) => m), ['ai_health', 'settings_save']);
+  assert.equal(await popup.actions.find((action) => action.label === '现在检测').onClick(), false);
+  assert.ok(opted.calls.at(-1)[1].manual);
+  opted.PX.aiStatus.update({ ...opted.state, revision: 2, state: 'checking' });
+  assert.equal(chip.textContent, 'AI 已连通', 'old heartbeat cannot reset a new result');
+  opted.PX.api.call = async () => { throw new Error('save failed'); };
+  settingsSwitch.checked = false;
+  await settingsSwitch.onchange({ target: settingsSwitch });
+  assert.ok(settingsSwitch.checked && first.checked, 'failed saves restore both controls');
+  assert.equal(opted.failures.length, 1);
+
   const b = fixture({ status: 'checking', due: false, withBanner: true });
   b.state.message = '正在检测模型连接';
   await b.PX.aiStatus.start();

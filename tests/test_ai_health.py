@@ -49,7 +49,7 @@ class HealthTest(TempDirTest):
         self.key()
         self.health.record(self.health.configuration()[0], error)
         self.assertFalse(self.health.status()['plan_limit'])
-        self.health.accounts = SimpleNamespace(marker=lambda _: 'approved')
+        self.health.accounts = SimpleNamespace(connection_state=lambda _: ('approved', 0))
         self.settings.update({'ai': {'preset': 'chatgpt', 'chatgpt_account': 'sample', 'model': 'model'}})
         signature = self.health.configuration()[0]
         for status, limited in ((429, True), (401, False), (403, False)):
@@ -166,8 +166,113 @@ class HealthTest(TempDirTest):
         observed.complete('a')
         self.assertEqual(self.health.status()['state'], 'untested')
 
+    def test_real_reply_wins_over_a_late_startup_timeout(self):
+        self.key()
+        started, release = threading.Event(), threading.Event()
+        def timeout(*_):
+            started.set()
+            release.wait(3)
+            raise TimeoutError()
+        self.health.probe = timeout
+        self.health.check(startup=True)
+        self.assertTrue(started.wait(1))
+        self.health.observe(SimpleNamespace(complete=lambda: 'ok')).complete()
+        success = self.health.status()
+        release.set()
+        self.assertEqual(self.finish(), success)
+        self.assertEqual(success['state'], 'ready')
+
+    def test_pending_probe_rechecks_destination_before_using_credentials(self):
+        self.key()
+        started, release = threading.Event(), threading.Event()
+        def probe(ai, key):
+            self.calls.append(ai['model'])
+            started.set()
+            release.wait(3)
+        self.health.probe = probe
+        original = self.settings.get()['ai']['model']
+        self.health.check()
+        self.assertTrue(started.wait(1))
+        self.settings.update({'ai': {'model': 'superseded'}})
+        self.health.check()
+        self.assertNotIn('test-secret', repr(self.health._pending))
+        self.settings.update({'ai': {'model': 'latest'}})
+        release.set()
+        self.assertEqual(self.finish()['state'], 'untested')
+        self.assertEqual(self.calls, [original])
+
+    def test_paused_subscription_after_restart_does_not_require_a_network_probe(self):
+        self.settings.update({'ai': {'preset': 'chatgpt', 'model': 'sample', 'chatgpt_account': 'sample'}})
+        pause = [429]
+        self.health.accounts = SimpleNamespace(connection_state=lambda _: ('demo-marker', pause[0]))
+        def retry(ai, key):
+            self.assertTrue(ai['_manual_test'])
+            self.calls.append(key)
+            pause[0] = 0
+            self.assertEqual(self.health.status()['state'], 'checking')
+            return {'reply': {'ok': True}}
+        self.health.probe = retry
+        first = self.health.check(startup=True)
+        self.assertTrue(first['plan_limit'])
+        self.assertEqual(first['state'], 'error')
+        self.assertIsNone(first['checked_at'])
+        self.assertFalse(self.calls)
+        self.assertNotIn('demo-marker', repr(first))
+        self.assertTrue(self.health.test()['reply']['ok'])
+        self.assertEqual(self.health.status()['state'], 'ready')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_local_failure_does_not_strand_a_check_or_disclose_error_text(self):
+        self.key()
+        with patch.object(self.health, '_probe_once', side_effect=OSError('sensitive')):
+            self.health.check()
+            state = self.finish()
+        self.assertEqual(state['state'], 'error')
+        self.assertNotIn('sensitive', repr(state))
+        self.assertTrue(self.health.test()['reply']['ok'])
+
 
 class HealthApiTest(TempDirTest):
+    def test_restart_preserves_separate_preferences_and_bills_at_most_once_on_start(self):
+        base = os.path.join(self.tmp, 'restart')
+        def reopen():
+            app = Backend(base, env=self.posix_env())
+            self.addCleanup(app.jobs.stop)
+            app.ai_health.probe = lambda *args: calls.append(1) or {'reply': {'ok': True}}
+            return app
+        calls = []
+        app = reopen()
+        app.m_settings_save({'ai': {'preset': 'ollama', 'model': 'test'}})
+        app.m_settings_save({'checkup': {'use_ai': True}})
+        self.assertTrue(app.m_ai_test()['reply']['ok'])
+        app = reopen()
+        self.assertIs(app.settings.get()['checkup']['use_ai'], True)
+        self.assertIs(app.settings.get()['ai_check_on_start'], False)
+        # A disabled UI starts with a local status call, then may reload after
+        # opt-in. The paid probe still has to wait for the next process.
+        self.assertEqual(app.m_ai_health()['state'], 'untested')
+        self.assertFalse(Bridge(app).call('ai_health_check', {'manual': 'false'})['ok'])
+        self.assertFalse(Bridge(app).call('settings_save', {'changes': {'ai_check_on_start': 'true'}})['ok'])
+        app.m_settings_save({'ai_check_on_start': True})
+        self.assertEqual(app.m_ai_health_check()['state'], 'untested')
+        self.assertEqual(len(calls), 1)
+        app.m_ai_test()
+        self.assertEqual(len(calls), 2)
+        app = reopen()
+        for _ in range(5):
+            app.m_ai_health_check()
+        with app.ai_health._done:
+            self.assertTrue(app.ai_health._done.wait_for(lambda: not app.ai_health._running, timeout=3))
+        self.assertEqual(app.m_ai_health_check()['state'], 'ready')
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(app.settings.get()['checkup']['use_ai'])
+        self.assertFalse(app.settings.get()['ai']['send_file_content'])
+
+    def test_invalid_saved_preference_never_enables_startup(self):
+        from panxu.settings import merge_settings, DEFAULTS
+        for value in ['false', 'true', None, 1, [], {}]:
+            self.assertIs(merge_settings(DEFAULTS, {'ai_check_on_start': value})['ai_check_on_start'], False)
+
     def test_remember_model_per_service_but_never_copy_permissions_or_key(self):
         base = os.path.join(self.tmp, 'data')
         backend = Backend(base, env=self.posix_env())

@@ -28,7 +28,7 @@ import stat
 import time
 import uuid
 
-from . import APP_NAME, devcache, file_review, folder_review, fsops, itemfacts, paths, winapi
+from . import APP_NAME, devcache, file_review, folder_review, fsops, itemfacts, paths, space_protection, winapi
 from .analyst import DUP_BATCH, newer_sibling
 from .duplicates import (AI_RANK, IN_USE, PLACE_RANK, DuplicateBacklog, find_duplicates, must_stay, place_label, removal_score,
                          verify_group)
@@ -251,12 +251,13 @@ def ordered_roots(env: dict, settings: dict, chosen: list[str]) -> list[str]:
 
 
 def space_skip(env: dict, policy, app_dirs=()):
-    """Space totals may include Windows/app data, but never another account or an exclusion."""
+    """True for private omissions, a Boundary for public rules, False for visible locations."""
     personal = [p for p in (env.get('USERPROFILE'), env.get('PUBLIC')) if p] + personal_roots(env, {})
     personal_keys = {paths.key(p) for p in personal}
     excluded = {paths.key(p) for p in list(policy.excluded) + list(app_dirs)}
     allowed = {paths.key(p) for p in policy.allowed_roots}
     native_drives = not policy.drive_roots
+    protected = space_protection.matcher(env, policy.drive_roots)
 
     def skip(path):
         k = paths.key(path)
@@ -271,8 +272,10 @@ def space_skip(env: dict, policy, app_dirs=()):
             under_users = len(parts) > 1 and parts[0].lower() == 'users'
         if not under_users:
             under_users = any(k.startswith(p + '\\') for p in policy.users_dirs)
-        return under_users and not any(k == p or k.startswith(p + '\\') or p.startswith(k + '\\')
-                                       for p in personal_keys)
+        if under_users and not any(k == p or k.startswith(p + '\\') or p.startswith(k + '\\')
+                                   for p in personal_keys):
+            return True
+        return protected(k)
     return skip
 
 
@@ -1538,6 +1541,7 @@ def run(backend, job, options: dict | None = None) -> dict:
                                            'accounts': ins.stats.get('accounts', []),
                                            'accounts_denied': ins.stats.get('accounts_denied', [])},
                          'coverage': {'space': scan.stats if scan else None,
+                                      'space_scanned_at': scan.finished_at if scan else None,
                                       'junk': {'rules': len(junk_rows), 'unavailable': sum(bool(r.get('error') or r.get('scope_blocked')) for r in junk_rows)},
                                       'startup': {'count': len(startup_items), 'error': startup_error, 'ai_count': len(startup_ai)},
                                       'apps': {'residues': scan is not None, 'folders': len(backend.app_residues['items']),

@@ -95,6 +95,8 @@ def merge_settings(base: dict, extra: dict | None) -> dict:
         elif k == 'auto_threshold':
             if type(v) is int:
                 out[k] = max(0, min(10, v))
+        elif k == 'ai_check_on_start':
+            out[k] = v is True  # A damaged opt-out cannot authorize a model request.
         elif isinstance(out[k], list) and not isinstance(v, list):
             continue
         elif isinstance(out[k], bool) and not isinstance(v, bool):

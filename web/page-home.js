@@ -598,7 +598,7 @@
       h('div', h('span.small.muted', name), h('b.num.metric-' + i, value)))));
     const hints = {
       junk: '程序占用中的缓存会保留。检查结束后可保存工作、退出程序再复查。',
-      space: '统计文件实际占用。云端占位文件不会主动下载，访问受限的位置会在结果中说明。',
+      space: '统计实际占用。自动跳过已知的系统保护位置，保留普通隐藏文件，不下载云端占位文件。结果中可查看跳过原因。',
       insights: '个人文件只给整理建议。以后要跳过的目录，可以在设置中排除。',
       dups: '首次体检限制读盘量。未查完的候选可以接着比对，工程引用单独核对。只读文件，不会自动处理副本。',
       apps: '只检查应用占用、使用线索与启动方式。卸载和服务更改都需要单独确认。',
@@ -738,7 +738,7 @@
     const incomplete = rows.filter((row) => !['已检查', '正在比对', '可深入比对'].includes(row.status));
     const scan = p.personal_scan || p.extra?.personal_scan;
     const lines = [];
-    if (space?.denied) lines.push(`空间统计跳过 ${fmt.count(space.denied)} 处`);
+    if (space?.denied) lines.push(`空间统计有 ${fmt.count(space.denied)} 处未读全`);
     if (space?.cloud_files) lines.push(`${fmt.count(space.cloud_files)} 个云端占位文件未下载`);
     if (scan?.truncated) lines.push('个人文件已达数量上限');
     if (scan?.accounts_denied?.length) lines.push('部分账户目录无法读取');
@@ -759,6 +759,9 @@
         detailed ? h('dl.small.muted.cv-note.cv-parts', row.details.map(([key, text]) =>
           h('div', h('dt', key), h('dd', text)))) : h('div.small.muted.cv-note', row.note),
         h('div.cv-actions', h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.page) }, row.action || (row.skipped ? '单独检查' : '查看结果')),
+          row.page === 'space' && (space?.denied || space?.protected) && coverage.space_scanned_at ? h('button.btn.quiet.small', { type: 'button',
+            onclick: (e) => PX.spaceChart.showIssues({ scanned_at: coverage.space_scanned_at }, e.currentTarget) },
+          space.protected ? '跳过原因' : '查看未读位置') : null,
           row.page === 'space' && space ? h('button.btn.quiet.small', { type: 'button', onclick: () => PX.space.changes() }, '占用变化') : null,
           row.extra ? h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.extra[0]) }, row.extra[1]) : null)));
     }

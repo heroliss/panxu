@@ -24,6 +24,10 @@
 .sample-judgment[data-verdict=delete] { color: var(--ink-2); }
 .sample-to { padding: 12px 14px; margin: 10px 0; border-radius: var(--r-m); background: var(--tint); overflow-wrap: anywhere; }
 .sample-to > * + * { margin-top: 3px; }
+.ai-startup-option { display: flex; align-items: center; gap: 12px; margin: 16px 0 6px; }
+.ai-startup-option .small, .ai-health-detail p { margin: 4px 0 0; }
+.ai-health-detail[data-state="ready"] b { color: var(--verdigris); }
+.ai-health-detail[data-state="error"] b { color: var(--amber); }
 .review-receipt { font-size: 13.5px; border-block: 1px solid var(--rule); margin: 0 0 16px; }
 .review-receipt summary, .review-receipt summary > span { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .review-receipt summary { cursor: pointer; color: var(--ink-2); padding: 11px 2px; list-style: none; }
