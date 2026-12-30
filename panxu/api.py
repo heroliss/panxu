@@ -505,7 +505,9 @@ class Backend:
         return self.ai_health.status()
 
     def m_ai_health_check(self, manual: bool = False):
-        return self.ai_health.check(force=True, manual=bool(manual))
+        if type(manual) is not bool:
+            raise UserError('请选择启动检测或手动检测')
+        return self.ai_health.check(force=manual, manual=manual, startup=not manual)
 
     def m_ai_health_ack(self, signature: str):
         return self.ai_health.acknowledge(signature)
@@ -2906,6 +2908,8 @@ class Backend:
             raise UserError('设置格式不正确')
         changes = {k: v for k, v in changes.items() if k not in (
             'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare', 'remember_space')}
+        if 'ai_check_on_start' in changes and type(changes['ai_check_on_start']) is not bool:
+            raise UserError('请选择是否在启动时检测模型连接')
         # Saved scan scopes have a dedicated, serialized opt-in and removal operation.
         if isinstance(changes.get('checkup'), dict):
             for key in ('split_managed_duplicates', 'fast_references'):

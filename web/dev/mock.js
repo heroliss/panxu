@@ -158,6 +158,7 @@
   const hasLogin = () => settings.ai.preset === 'chatgpt' && previewAccounts.some((a) => a.id === settings.ai.chatgpt_account && a.enabled);
   const readyAI = () => settings.ai.model && (settings.ai.preset === 'chatgpt' ? hasLogin()
     : ['ollama', 'lmstudio', 'local'].includes(settings.ai.preset) || hasKey());
+  settings.ai_check_on_start = !location.hash.includes('ai-manual');
   let mockAIState = 'untested';
   const profiles = new Map();
   let cacheSize = 32856;
@@ -628,8 +629,8 @@
       return { path: base + (alternate ? alt : '盘序.lnk'), where, exists, alternate: alternate ? '' : alt };
     },
     ai_health: () => ({ state: readyAI() ? mockAIState : 'unconfigured', signature: 'mock', model: settings.ai.model,
-      message: !settings.ai.model ? '请选择模型' : !readyAI() ? '请先配置连接' : mockAIState === 'ready' ? '模型连接正常' : '模型设置尚未验证',
-      help: readyAI() && mockAIState === 'ready' ? '当前为模拟连接，不会请求真实模型。' : '配置并测试模型后，可使用 AI 分析和问 AI。',
+      message: !settings.ai.model ? '请选择模型' : !readyAI() ? '请先配置连接' : mockAIState === 'ready' ? '模型连接正常' : '已配置模型，本次尚未检测',
+      help: readyAI() ? '当前为模拟连接，不会请求真实模型。' : '配置模型后可选 AI 复核。',
       notice_due: false }),
     ai_health_check: () => { mockAIState = 'ready'; return handlers.ai_health(); },
     ai_health_ack: () => handlers.ai_health(),

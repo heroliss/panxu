@@ -20,16 +20,20 @@ class AIHealth:
         self._state = {}
         self._running = False
         self._pending = None
-        self._active = None
         self._result = None
         self._done = threading.Condition(self._lock)
         self._read_at = None
+        # Enabling the switch in a running process applies next launch, even
+        # if its WebView is recreated after an initially disabled launch.
+        self._startup_seen = settings.get()['ai_check_on_start'] is not True
+        self._revision = 0
+        self._pause = 0
 
     def configuration(self):
         ai = self.settings.get()['ai']
         preset = PRESET_BY_ID.get(ai['preset'], {})
         if preset.get('requires_login'):
-            key = self.accounts.marker(ai.get('chatgpt_account')) if self.accounts else ''
+            key, ai['_pause_code'] = self.accounts.connection_state(ai.get('chatgpt_account')) if self.accounts else ('', 0)
         else:
             key = self.settings.get_secret('ai_key:' + ai['preset'], ai=ai)
         signature = self.signature(ai, key)
@@ -49,16 +53,26 @@ class AIHealth:
         fields = {k: ai.get(k) for k in ('preset', 'base_url', 'model', 'protocol', 'json_mode')}
         return hashlib.sha256(json.dumps([fields, key], sort_keys=True).encode()).hexdigest()
 
-    def _sync(self, config):
+    def _sync(self, config, *, reset=False):
         signature, ai, _, missing = config
-        if signature != self._signature:
+        pause = ai.get('_pause_code', 0)
+        # A manual test can lift a pause just before it returns. A concurrent
+        # heartbeat must not turn that in-flight success back into "untested".
+        if reset or signature != self._signature or (pause != self._pause and self._state['state'] != 'checking'):
             self._signature = signature
+            self._pause = pause
+            self._revision += 1
             self._result = None
             self._state = {'state': 'unconfigured' if missing else 'untested', 'checked_at': None,
                            'message': ('请登录 ChatGPT 并授权使用订阅' if 'ChatGPT 授权' in missing else
-                                       '请填写 ' + '、'.join(missing) if missing else '当前模型连接尚未验证'),
-                           'help': '基础扫描仍可使用；配置并测试模型后，才能使用 AI 分析和问 AI。',
+                                       '请填写 ' + '、'.join(missing) if missing else '已配置模型，本次尚未检测'),
+                           'help': ('基础扫描仍可使用。配置模型后可选 AI 复核。' if missing else
+                                    '可以直接使用 AI，首次请求返回后会更新连接状态。'),
                            'model': ai.get('model', ''), 'preset': ai['preset'], 'signature': signature}
+            if pause and not missing:
+                from .chatgpt_accounts import paused_error
+                message, help_text = self.error_text(paused_error(pause), 'chatgpt')
+                self._state.update(state='error', message=message, help=help_text, plan_limit=pause == 429)
 
     def status(self, *, heartbeat=False):
         # The activity poll runs every second. Reuse just public status between
@@ -68,13 +82,10 @@ class AIHealth:
         with self._lock:
             refresh = (not heartbeat or self._read_at is None or not self._state
                        or not 0 <= now - self._read_at < 30)
-        if refresh:
-            config = self.configuration()
-            with self._lock:
-                self._sync(config)
+            if refresh:
+                self._sync(self.configuration())
                 self._read_at = now
-        with self._lock:
-            s = dict(self._state)
+            s = dict(self._state, revision=self._revision)
         notice = self.settings.get().get('ai_status_notice')
         if not isinstance(notice, dict):
             notice = {}
@@ -128,50 +139,85 @@ class AIHealth:
             return '模型回答被截断', '思考内容过长导致未输出答案；可在设置中关闭或调低「深度思考」后重试。'
         return '模型暂时无法使用', '请检查网络、服务地址、模型名称和 API Key，再测试连接。'
 
-    def record(self, signature, error=None):
-        config = self.configuration()
+    def record(self, signature, error=None, *, probe_revision=None):
         with self._lock:
+            if probe_revision is not None and self._revision != probe_revision:
+                return False  # a real model response already superseded this background check
+            config = self.configuration()
             self._sync(config)
             if signature != self._signature:
-                return  # an old request must not certify different settings
+                return False  # an old request must not certify different settings
+            self._pause = config[1].get('_pause_code', 0)
+            if self._pause and not error:
+                from .chatgpt_accounts import paused_error
+                error = paused_error(self._pause)
             message, help_text = self.error_text(error, config[1]['preset']) if error else ('模型连接正常', 'AI 分析与问 AI 可以使用。')
             limit = config[1]['preset'] == 'chatgpt' and getattr(error, 'status', None) == 429
             self._state.update(state='error' if error else 'ready', message=message, help=help_text,
                                plan_limit=limit, checked_at=self.clock())
+            self._revision += 1
+            return True
 
-    def check(self, force=False, manual=False):
-        config = self.configuration()
-        if manual and config[1]['preset'] == 'chatgpt':
-            config[1]['_manual_test'] = True
+    def check(self, force=False, manual=False, *, startup=False):
         with self._lock:
+            config = self.configuration()
             self._sync(config)
+            if startup:
+                # A reloaded WebView or an outdated settings snapshot must not incur a charge.
+                if self._startup_seen:
+                    return self.status()
+                self._startup_seen = True
+                if self.settings.get()['ai_check_on_start'] is not True or self._state['state'] != 'untested':
+                    return self.status()
             if config[3] or (not force and self._state['state'] == 'ready'):
                 return self.status()
-            if self._running and self._active == config[0] and self._pending is None:
+            if self._running and self._state['state'] == 'checking':
                 return self.status()
-            self._pending = config
+            self._revision += 1
+            self._pending = (config[0], self._revision, manual, startup)
             self._state.update(state='checking', plan_limit=False, message='正在检测模型连接', help='仅发送固定测试消息，不包含文件名或文件内容。')
             if not self._running:
                 self._running = True
                 threading.Thread(target=self._run, daemon=True, name='ai-connection-check').start()
         return self.status()
 
+    def _probe_once(self, signature, revision, manual, startup):
+        # Only the fingerprint is queued. Verify destination and permission at dispatch.
+        with self._lock:
+            if revision != self._revision:
+                return
+            config = self.configuration()
+            self._sync(config)
+            if signature != self._signature:
+                return
+            if startup and (self.settings.get()['ai_check_on_start'] is not True or config[1].get('_pause_code')):
+                self._sync(config, reset=True)
+                return
+        if manual and config[1]['preset'] == 'chatgpt':
+            config[1]['_manual_test'] = True
+        try:
+            result = self.probe(config[1], config[2])
+        except Exception as exc:
+            self.record(signature, exc, probe_revision=revision)
+        else:
+            with self._lock:
+                if self.record(signature, probe_revision=revision):
+                    self._result = result
+
     def _run(self):
         while True:
             with self._lock:
-                config, self._pending = self._pending, None
-                self._active = config[0]
-            error = None
+                request, self._pending = self._pending, None
             try:
-                result = self.probe(config[1], config[2])
-            except Exception as exc:  # a transport failure must not stop the app or reveal raw data
-                error = exc
-            self.record(config[0], error)
+                self._probe_once(*request)
+            except Exception:  # A local settings read must not strand the worker or leak a raw error.
+                with self._lock:
+                    if self._revision == request[1]:
+                        self._revision += 1
+                        self._state.update(state='error', message='无法核对模型配置', help='请检查设置后手动测试连接。')
             with self._lock:
-                if not error and self._signature == config[0]:
-                    self._result = result
                 if self._pending is None:
-                    self._running, self._active = False, None
+                    self._running = False
                     self._done.notify_all()
                     return
 

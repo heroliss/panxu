@@ -34,7 +34,7 @@ const fixture = () => {
   PX.api = { call: async (name, args) => { calls.push([name, args]); return snapshot('preparing'); } };
   PX.confirm = async () => true;
   script('update-dialog');
-  script('ai-status');
+  script('update-status');
   const update = (phase, props) => PX.updater.update(snapshot(phase, props));
   const open = (phase, props) => { update(phase, props); PX.updater.openModal(); };
   const act = () => modal.actions[1].onClick(modal.buttons[1]);

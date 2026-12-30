@@ -496,6 +496,9 @@ class DemoAccounts:
     def marker(self, ident):
         return next((row['id'] for row in self.accounts if row['id'] == ident and row['enabled']), '')
 
+    def connection_state(self, ident):
+        return self.marker(ident), 0
+
     def login(self, ident, cancel):
         if not ident:
             ident = f'demo-{len(self.accounts) + 1}'

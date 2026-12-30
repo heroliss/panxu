@@ -124,13 +124,19 @@ class Accounts:
         return _public(self.vault.read())
 
     def marker(self, ident):
+        return self.connection_state(ident)[0]
+
+    def connection_state(self, ident):
+        """Read the active login and any local suspension in the same vault snapshot."""
         if not ident:
-            return ''
+            return '', 0
         try:
             row = self.vault.read()['accounts'].get(ident, {})
-            return row['session'] if _ready(row) else ''
+            if _ready(row):
+                return row['session'], _pause_code(row)
         except AIError:
-            return ''
+            pass
+        return '', 0
 
     def login(self, ident, cancel, *, grant=auth.browser_grant, exchange=auth._auth_request):
         with self.vault.edit() as data:

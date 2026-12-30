@@ -126,21 +126,20 @@
 
     // ---- model
     const sec1 = form.appendChild(h('section', { id: 'ai-model-settings' }, h('h2', '模型连接')));
-    const autoProbe = PX.switchEl(s.ai_check_on_start !== false, (e) => save({ ai_check_on_start: e.target.checked }),
-      false, '启动时检测模型连接并提示问题');
+    const autoProbe = PX.aiStatus.startupToggle();
     let autoReview;
     const contentPermission = PX.switchEl(ai.send_file_content, (e) => save({ ai: { send_file_content: e.target.checked } }),
       false, '读取文档内容');
     PX.connections.render(sec1, save, draw, field, () => {
       const updated = PX.state.init.settings;
-      autoProbe.querySelector('input').checked = updated.ai_check_on_start !== false;
+      autoProbe.querySelector('input').checked = updated.ai_check_on_start === true;
       contentPermission.querySelector('input').checked = !!updated.ai.send_file_content;
       if (autoReview) autoReview.checked = updated.checkup.use_ai !== false;
     });
     const privacy = form.appendChild(h('section', h('h2', '连接检测与文档权限')));
-    privacy.appendChild(field('启动检测', h('label.inline', autoProbe, h('span', '启动时检测模型连接并提示问题')),
-    init.sandbox ? '仅演示启动检测，不发送真实请求。更换服务、地址或订阅账号后默认关闭。'
-      : '仅发送固定测试消息，不包含文件名或文件内容，可能消耗少量额度。更换服务、地址或订阅账号后默认关闭。'));
+    privacy.appendChild(field('启动检测', h('div.inline', autoProbe, h('span', '启动时自动检测模型连接')),
+    init.sandbox ? '下次启动生效。演练不会发送真实请求。'
+      : '下次启动生效。仅发送固定测试消息，可能消耗少量额度。更换服务、地址、密钥或订阅账号后会关闭。关闭后仍可使用 AI 复核。'));
     privacy.appendChild(field('读取文档内容', h('label.inline', contentPermission,
       h('span.small.muted', '允许把文档开头约 800 字发给模型，帮你判断文件是什么')),
     '每次读取前会单独询问。更换服务、地址或订阅账号后默认关闭。一键体检从不发送文件内容。'));
@@ -249,7 +248,9 @@
     })));
 
     // ---- about
-    const sec5 = form.appendChild(h('section', h('h2', '关于盘序')));
+    const sec5 = form.appendChild(h('section',
+      h('div.about-product', PX.icon('mark'), h('div', h('h2', '盘序'),
+        h('div.about-byline', h('strong', 'Liss'), ' 出品 · Windows 磁盘空间管理工具')))));
     sec5.appendChild(field('版本', PX.updater ? PX.updater.panel() : h('span', '盘序 ' + init.version)));
     if (init.package) sec5.appendChild(field('当前程序', h('div.inline',
       h('span', init.package.kind === 'setup' ? '安装版' : '免安装版'),
