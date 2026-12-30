@@ -15,6 +15,8 @@ from .updater import DIGEST_RE, UpdateError
 
 INDEX = 'PanXu.files.json'
 PRODUCT = 'heroliss.panxu.1'
+# Reserve the full transaction ID and room for the longest NSIS payload paths.
+SWAP_DIR_UNITS = 173
 _TOP = {'PanXu.exe', 'PanXu.exe.config', 'QuickStart.html', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md'}
 _SETUP = {'Uninstall.exe', 'PanXu.install'}
 _CHANGED = '程序目录中有新增、缺少或改动过的文件，已保留原目录。请核对后手动更新'
@@ -99,6 +101,11 @@ class Installation:
             raise UpdateError(_CHANGED) from None
 
     def _verify(self, version, cancel):
+        sibling = self.root.parent / ('PanXu-incoming-' + '0' * 32)
+        if len(str(sibling).encode('utf-16-le', 'surrogatepass')) // 2 > SWAP_DIR_UNITS:
+            advice = ('完全退出盘序，把整个 PanXu 文件夹移到较浅的本机目录后重试'
+                      if self.portable else '请下载免安装版，完整解压到较浅的本机目录')
+            raise UpdateError(f'程序路径过长，无法安全准备更新和回退文件。{advice}')
         if fsops.has_reparse_ancestor(str(self.root)):
             raise UpdateError(_UNSAFE)
         doc = json.loads(read_small(self.root / INDEX))

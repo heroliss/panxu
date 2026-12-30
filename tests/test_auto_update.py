@@ -500,6 +500,23 @@ class RefreshTest(unittest.TestCase):
         self.assertIn(f'/PXPORTABLE="{portable.root}"', self.launch.call_args.args[1])
         self.assertFalse((portable.root / 'PanXu.install').exists())
 
+    def test_transaction_paths_are_checked_before_downloading(self):
+        # Equal Python string lengths, but a supplementary character needs two UTF-16 units.
+        width = 125 - len(str(self.base).encode('utf-16-le')) // 2 - 1
+        self.assertGreater(width, 0)
+        short = stage(self.base / ('x' * width) / 'PanXu', portable=True)
+        self.assertGreater(short.verify(CURRENT), 0)
+        long = stage(self.base / ('x' * (width - 1) + '\U0001f4c1') / 'PanXu', portable=True)
+        self.assertEqual(len(str(short.root)), len(str(long.root)))
+        store = RefreshStore(self.profile, long, CURRENT, transfer=self.transfer, clock=lambda: self.now,
+                             space=lambda _: SimpleNamespace(free=2 << 30))
+        with self.assertRaisesRegex(UpdateError, '程序路径过长.*整个 PanXu 文件夹'):
+            store.prepare(self.doc, self.job)
+        self.transfer.assert_not_called()
+        self.assert_clean()
+        with self.assertRaisesRegex(UpdateError, '程序路径过长.*免安装版'):
+            Installation(long.root, False).verify(CURRENT)
+
     def test_refuses_unknown_directories_changed_files_hardlinks_and_new_files(self):
         folder = self.setup.root
         (folder / 'notes').mkdir()
