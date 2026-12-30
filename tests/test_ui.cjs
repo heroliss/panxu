@@ -5,6 +5,8 @@ global.window = global;
 const PX = require('../web/ui.js');
 require('../web/guide.js');
 assert.strictEqual(PX.guide.find('Ｃ 盘满了')[0].page, 'space');
+assert.strictEqual(PX.guide.find('磁盘空间变化')[0].section, 'changes');
+assert.match(PX.guide.find('整目录删除')[0].tip, /核对目录树.*跳过/);
 assert.strictEqual(PX.guide.find('误删')[0].page, 'history');
 assert.strictEqual(PX.guide.find('相同照片')[0].page, 'dups');
 assert.strictEqual(PX.guide.find('继续查重')[0].page, 'dups');
@@ -40,6 +42,7 @@ const junkDone = require('./test_junk_ui.cjs');
 const deleteDone = require('./test_delete_ui.cjs');
 const recoveryDone = require('./test_recovery_ui.cjs');
 const spaceViewDone = require('./test_space_view_ui.cjs');
+const spaceHistoryDone = require('./test_space_history_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
@@ -896,6 +899,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, spaceViewDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, spaceViewDone, spaceHistoryDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

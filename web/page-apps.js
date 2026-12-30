@@ -101,7 +101,8 @@
       h('button.btn', { type: 'button', disabled: state.residueBusy, onclick: () => { for (const item of chosen) PX.sel.set(item, false); draw(); } }, '取消选择'),
       h('button.btn.primary', { type: 'button', disabled: state.residueBusy, onclick: async () => {
         const paths = chosen.flatMap((item) => item.paths);
-        const removed = await PX.deleteFlow({ paths, title: '将选中的软件残留移到回收站', allowPermanent: false, source: 'leftovers' });
+        const removed = await PX.deleteFlow({ paths, title: '将选中的软件残留移到回收站', allowPermanent: false, source: 'leftovers',
+          current: () => chosen.every(item => PX.sel.has(item)) });
         if (removed) {
           for (const item of chosen) if (item.paths.every((p) => removed.done.includes(p))) PX.sel.set(item, false);
           PX.refreshNav?.();
@@ -258,9 +259,9 @@
         onchange: (e) => { e.target.checked ? chosen.add(r.path) : chosen.delete(r.path); sum(); } }),
       h('div.ic-cell', PX.fileIcon(r.path, true), h('div',
         h('div.mono-path', PX.displayPath(r.path)),
-        h('div.small.muted', [r.where, `${fmt.count(r.files)} 个文件`, r.mtime ? '修改于 ' + fmt.date(r.mtime) : ''].filter(Boolean).join(' · ')),
+        h('div.small.muted', [r.where, r.files == null ? '未完整读取' : `${fmt.count(r.files)} 个文件`, r.mtime ? '修改于 ' + fmt.date(r.mtime) : ''].filter(Boolean).join(' · ')),
         r.blocked ? PX.tag(r.blocked, 'bad', 'lock') : r.caution ? PX.tag(r.caution, 'warn') : null)),
-      h('div.size', fmt.bytes(r.size)),
+      h('div.size', r.size == null ? '大小未知' : fmt.bytes(r.size)),
       PX.revealButton(r.path))));
     sum();
     PX.modal({ title: `「${removed.name}」留下的文件夹`, wide: true, body: h('div',
@@ -270,7 +271,9 @@
       const paths = scopedRows().map((r) => r.path);
       if (!paths.length) { PX.toast('还没有勾选'); return false; }
       setTimeout(async () => {
-        const r = await PX.deleteFlow({ paths, title: `把「${removed.name}」的残留移到回收站`, allowPermanent: false, source: 'leftovers' });
+        const r = await PX.deleteFlow({ paths, title: `把「${removed.name}」的残留移到回收站`, allowPermanent: false, source: 'uninstalled',
+          current: () => paths.every(path => chosen.has(path)),
+          pathWarnings: new Map(rows.filter(row => row.caution).map(row => [row.path, row.caution])) });
         if (r && r.done.length) { for (const path of r.done) chosen.delete(path); state.removed = null; draw(); }
       });
       return undefined;

@@ -4,6 +4,7 @@
     python tools/real_check.py --continue-duplicates  # explicit deep read, can take considerable time
     python tools/real_check.py --continue-duplicates --continue-references
     python tools/real_check.py --ai               # also ask the configured model (sends anonymised names)
+    python tools/real_check.py --compare-space    # read the same space scopes twice, no saved history
     python tools/real_check.py --save base.json   # keep a summary to compare with later
     python tools/real_check.py --compare base.json
     python tools/real_check.py --out report.txt --full-paths
@@ -67,6 +68,57 @@ def check_space(tree: dict, stats: dict, issues: dict) -> list[dict]:
             or dict(samples) != expected or len({r['folder'] for r in issues['items']}) != len(issues['items'])):
         problems.append({'level': 'severe', 'text': '未读位置的原因、受影响目录数与抽样数量不一致'})
     return problems
+
+
+def check_folders(plan, scan):
+    """Only complete, still identifiable folders can be actionable in the plan."""
+    for item in plan['items']:
+        if item.get('kind') != 'paths' or item.get('blocked') or item.get('status') != 'pending':
+            continue
+        if item.get('finding_kind') == 'empty_folders':
+            if any(not item.get('folder_marks', {}).get(path) for path in item['paths']):
+                return [{'level': 'severe', 'text': '可执行的空目录缺少初次检查记录'}]
+        elif item.get('source') in ('ai', 'knowledge', 'heuristic'):
+            if (len(item['paths']) != 1 or not item.get('folder_mark')
+                    or item['folder_mark'] != scan.folder_mark(scan.find(item['paths'][0]))):
+                return [{'level': 'severe', 'text': '可执行的整目录与空间扫描范围不一致'}]
+    return []
+
+
+def check_comparison(backend, expected):
+    """Read the same scopes once more. Return counts only, never directory labels."""
+    findings, records = [], []
+    first = backend.m_space_history()
+    if first['remember'] or first['stored']:
+        return [{'level': 'severe', 'text': '只读验收意外启用了空间记录保存'}], []
+    if not first['scopes'] or len(first['scopes']) != expected:
+        findings.append({'level': 'warn', 'text': '有扫描范围无法用于比较，请核对位置状态'})
+    for index, scope in enumerate(first['scopes'], 1):
+        print(f'…复扫空间范围 {index}/{len(first["scopes"])}', file=sys.stderr, flush=True)
+        ticket = backend.m_space_scan(scope['root'])
+        while (job := backend.m_job(ticket))['status'] == 'running':
+            time.sleep(.3)
+        if job['status'] != 'done':
+            findings.append({'level': 'severe', 'text': '空间复扫未能完成'})
+            continue
+        result = job['result']
+        row = next((s for s in result['history']['scopes'] if s['root'] == scope['root']), None)
+        if not row or not row['prior']:
+            findings.append({'level': 'warn', 'text': '原位置不再可比较，已保留为独立记录'})
+            continue
+        detail = backend.m_space_history_detail(row['id'], scope['id'])
+        unknown = detail['unknown']
+        parts = detail['increase'] - detail['decrease'] + unknown['after'] - unknown['before']
+        if (row['size'] != result['stats']['bytes'] or row['size'] - scope['size'] != detail['delta']
+                or parts != detail['delta'] or detail['counts']['up'] + detail['counts']['down'] != detail['counts']['all']
+                or len(detail['items']) > detail['limit'] or result['history']['stored']
+                or any(not backend.space_history.contains(backend.scan, row['id'], item['node_id'])
+                       for item in detail['items'])):
+            findings.append({'level': 'severe', 'text': '目录变化与总量、导航或会话范围不一致'})
+        records.append({'nodes': row['nodes'], 'limited': row['limited'], 'files': row['files'],
+                        'changes': detail['counts']['all'], 'gaps': unknown['areas'], 'free': detail['free_delta'] is not None,
+                        'seconds': result['stats']['seconds']})
+    return findings, records
 
 
 def check_plan(plan: dict, env: dict, insights: dict | None = None, junk_rows: list | None = None) -> list[dict]:
@@ -529,6 +581,7 @@ def main(argv=None) -> int:
     parser.add_argument('--ai', action='store_true', help='also ask the configured model (anonymised names are sent)')
     parser.add_argument('--threshold', type=int, default=DEFAULT_THRESHOLD, help='勾选门槛 0-10 (default %(default)s)')
     parser.add_argument('--careful', action='store_true', help='same as --threshold 8 (稳妥)')
+    parser.add_argument('--compare-space', action='store_true', help='repeat each space scope and audit deltas')
     parser.add_argument('--no-space', action='store_true', help='skip the local fixed drive scan')
     parser.add_argument('--no-other-drives', action='store_true', help='skip whole-disk enumeration of other drives; keep personal locations')
     duplicate_mode = parser.add_mutually_exclusive_group()
@@ -555,6 +608,8 @@ def main(argv=None) -> int:
     parser.add_argument('--full-paths', action='store_true', help='do not replace the user name in paths')
     parser.add_argument('--sandbox', help=argparse.SUPPRESS)  # run against a 演练环境 (tests of this tool)
     args = parser.parse_args(argv)
+    if args.compare_space and args.no_space:
+        parser.error('--compare-space requires space analysis')
     if args.fast_references and args.no_dups:
         parser.error('--fast-references requires duplicate checking')
     if args.all_duplicates and args.no_dups:
@@ -697,6 +752,14 @@ def main(argv=None) -> int:
             scan = backend.scan
             findings.extend(check_space(backend.m_space_treemap(scan.root.id), scan.stats,
                                         backend.m_space_issues(scan.finished_at)))
+            findings.extend(check_folders(plan, scan))
+            if args.compare_space:
+                expected = len(scan.roots)
+                del scan
+                checks, readings = check_comparison(backend, expected)
+                findings.extend(checks)
+                print(f'空间复查 {len(readings)}/{expected} 个范围，'
+                      f'变化区域 {sum(r["changes"] for r in readings)} 处', file=sys.stderr, flush=True)
         drive = next((d for d in bridge.call('drives')['data'] if d['system']), None)
         report = render(plan, findings, env, time.time() - started, args.full_paths, drive, bool(plan['ai'].get('used')))
         if args.compare:

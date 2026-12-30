@@ -5,6 +5,7 @@ with the launch arguments; the file is consumed only by the replacement process.
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import json
@@ -14,7 +15,7 @@ import stat
 import time
 import uuid
 
-from . import __version__, file_review, fsops, paths
+from . import __version__, file_review, folder_review, fsops, paths
 from .scanner import ISSUE_SAMPLES, Node, SpaceScan
 
 MAX_BYTES = 256 * 1024 ** 2
@@ -42,6 +43,7 @@ def scan_data(scan):
         return None
     return {**{k: getattr(scan, k) for k in ('multiple', 'roots', 'root_path', 'top_files', 'exts', 'stats', 'finished_at')},
             # Only carry IDs of existing folder nodes, not the names of unread files.
+            'folder_marks': base64.b64encode(scan.folder_marks).decode('ascii'),
             'read_folders': {k: [n.id for n, _ in v] for k, v in scan._read_samples.items()},
             # Keep explicit child lists: removed directories remain in nodes for stable IDs.
             'nodes': [[*[getattr(n, k) for k in VALUES], n.parent.id if n.parent else None,
@@ -68,6 +70,10 @@ def restore_scan(data, backend):
         if any(c.parent is not node for c in node.children or ()):
             raise ValueError('invalid children')
     scan.root = scan.nodes[0]
+    marks = base64.b64decode(data['folder_marks'], validate=True)
+    if len(marks) != len(scan.nodes) * folder_review.WIDTH:
+        raise ValueError('invalid folder review data')
+    scan.folder_marks = bytearray(marks)
     for k in ('top_files', 'exts', 'stats', 'finished_at'):
         setattr(scan, k, data[k])
     for reason, ids in data.get('read_folders', {}).items():

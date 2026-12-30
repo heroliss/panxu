@@ -190,6 +190,11 @@
     if (outside) body.appendChild(PX.notice(`含当前筛选外的 ${outside} 项。请核对完整清单，或取消并调整勾选。`, 'warn'));
     const guarded = chosen.filter((it) => it.manual_only && it.action === 'recycle');
     if (guarded.length) body.appendChild(PX.notice(`其中 ${guarded.length} 项需单独核对用途，请查看下方的路径和提示。`, 'warn'));
+    const whole = chosen.filter(it => it.folder_mark || it.finding_kind === 'empty_folders')
+      .reduce((n, it) => n + it.paths.length, 0);
+    if (whole) body.appendChild(h('div.folder-review', PX.icon('shield'), h('div',
+      h('b', `移入回收站前会复查 ${fmt.count(whole)} 个目录`),
+      h('div.small', '包括所有子目录。文件信息有变化、无法完整读取或原先的空目录有了内容时，保留对应目录。'))));
     const expanded = h('details.confirm-details', h('summary', PX.icon('chev'), `逐项核对已选清单（${chosen.length} 项）`),
       PX.reviewList(chosen, (it) => {
         const paths = it.paths || [];
@@ -754,6 +759,7 @@
         detailed ? h('dl.small.muted.cv-note.cv-parts', row.details.map(([key, text]) =>
           h('div', h('dt', key), h('dd', text)))) : h('div.small.muted.cv-note', row.note),
         h('div.cv-actions', h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.page) }, row.action || (row.skipped ? '单独检查' : '查看结果')),
+          row.page === 'space' && space ? h('button.btn.quiet.small', { type: 'button', onclick: () => PX.space.changes() }, '占用变化') : null,
           row.extra ? h('button.btn.quiet.small', { type: 'button', onclick: () => openTool(row.extra[0]) }, row.extra[1]) : null)));
     }
     const notes = disclosureBox.appendChild(h('div.coverage-notes.small.muted'));

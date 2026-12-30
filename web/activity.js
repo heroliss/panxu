@@ -28,12 +28,13 @@
     apps_measure_all: ['统计应用占用', 'apps', '正在统计应用占用…'],
     app_leftovers: ['查找卸载残留', 'apps', '正在查找卸载残留…'],
     delete: ['处理文件', null, '正在处理文件…'],
+    review_folders: ['核对文件夹', null, '正在核对文件夹…'],
     delete_paths: ['处理文件', null, '正在处理文件…'],
     dup_delete: ['清理重复副本', 'dups', '正在清理重复副本…'],
     insights_delete: ['移到回收站', 'mine', '正在移到回收站…'],
     plan_execute: ['执行清理方案', 'home', '正在执行清理方案…'],
   };
-  const MODAL_JOBS = new Set(['delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers',
+  const MODAL_JOBS = new Set(['review_folders', 'delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers',
     'chatgpt_login', 'chatgpt_logout', 'ai_sample_review', 'update_download']);
   const PAGES = { admin_refresh: ['home', 'junk', 'apps', 'startup'], checkup: ['home', 'junk', 'space', 'large', 'mine', 'dups', 'apps', 'startup'],
     junk_scan: ['junk'], space_scan: ['space', 'large'], insights_scan: ['mine'], dup_scan: ['dups', 'home'], dup_continue: ['dups', 'home'],

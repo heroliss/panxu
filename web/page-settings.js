@@ -200,6 +200,9 @@
       : t >= 7 ? '包含部分可以重建的开发和应用缓存。' : '可能包含更多旧版本与应用残留，请仔细核对。') +
     '个人文件和需单独选择的项目不会自动勾选。勾选后仍需确认，垃圾清理会永久删除文件。'));
 
+    secCk.appendChild(field('空间变化记录', PX.spaceHistory.settings(),
+      '在「空间分析 → 占用变化」比较同一位置的多次扫描。默认退出后不保留。'));
+
     // ---- 我的文件
     const ins = s.insights || {};
     const secMine = form.appendChild(h('section', h('h2', '我的文件')));
@@ -257,7 +260,7 @@
       '这里仅列出你手动下载的文件。自动更新会自行清理临时文件，设置、登录和记录会保留。'));
     sec5.appendChild(field('数据文件夹', h('div.inline', h('span.mono-path.small', init.data_dir),
       PX.revealButton(init.data_dir, '打开')),
-    '设置、操作记录和 AI 缓存保存在这里。'));
+    '设置、操作记录、AI 缓存和你选择保存的空间记录都在这里。'));
     sec5.appendChild(field('许可', h('span.small', 'PolyForm Noncommercial 1.0.0，© 2026 Liss')));
     const sections = { general: [launch, sec4], scope: [secCk, secMine], exclude: [sec3], ai: [sec1, privacy, sec2], about: [sec5] };
     function pick(key) {

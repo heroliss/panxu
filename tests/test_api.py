@@ -84,7 +84,12 @@ class BridgeTest(TempDirTest):
         target = node['children'][0]['path']
         checks = self.bridge.call('check_paths', {'items': [target]})['data']
         self.assertEqual(checks[0]['size'], 4000)
-        job = self.bridge.call('delete_paths', {'items': [target], 'mode': 'permanent'})['data']
+        reviewed = wait(self.bridge, self.bridge.call('review_folders', {
+            'items': [target], 'versions': {target: checks[0]['version']}})['data'])['result'][0]
+        self.assertFalse(reviewed['blocked'])
+        self.assertTrue(reviewed['permanent'])
+        job = self.bridge.call('delete_paths', {'items': [target], 'mode': 'permanent',
+                                                'versions': {target: reviewed['version']}})['data']
         res = wait(self.bridge, job)
         self.assertEqual(res['result']['freed'], 4000)
         self.assertFalse(os.path.exists(target))

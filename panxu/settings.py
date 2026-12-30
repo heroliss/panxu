@@ -63,6 +63,7 @@ DEFAULTS = {
     },
     'duplicates': {'min_size_mb': 1, 'preview_mode': 'images', 'remember_progress': False},
     'large_files': {'min_size_mb': 100},
+    'remember_space': False,
     'excluded_paths': [],
     'extra_personal_paths': [],  # more folders for 「我的文件」 (e.g. D:\\资料)
 }

@@ -272,8 +272,9 @@ class SandboxRunTest(TempDirTest):
         save = os.path.join(self.tmp, 'base.json')
         with redirect_stdout(out), redirect_stderr(err):
             code = real_check.main(['--sandbox', os.path.join(self.tmp, 'sb'), '--save', save,
-                                    '--out', os.path.join(self.tmp, 'r.txt')])
+                                    '--compare-space', '--out', os.path.join(self.tmp, 'r.txt')])
         report = out.getvalue()
+        self.assertIn('空间复查 2/2 个范围', err.getvalue())
         self.assertIn(code, (0, 1), report)
         self.assertNotIn('严重', report)
         self.assertNotIn('NTUSER', report.upper())
