@@ -462,7 +462,11 @@ class SpaceHistory:
                 if identity != scan.root_id(os.lstat(fsops.long_path(root))):
                     continue
                 disk_id, free, fixed = volume
-                scope = _digest('scope-v1', paths.key(root), disk_id, identity, settings)
+                # A newly excluded service tree must not appear as reclaimed bytes
+                # relative to a scan that still measured it. Keep unrelated scopes.
+                omitted = sorted(paths.key(b.path) for b in scan.protected if paths.is_within(b.path, root))
+                config = (*settings, omitted) if omitted else settings
+                scope = _digest('scope-v1', paths.key(root), disk_id, identity, config)
                 snapshots.append(_capture(scan, node, root, scope, free, fixed, cancel))
             except (OSError, ValueError, OverflowError):
                 continue

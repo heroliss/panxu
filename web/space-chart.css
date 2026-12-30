@@ -48,7 +48,13 @@
 .space-issues p { margin: 0 0 12px; }
 .space-issue-filter { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .space-issue-filter .on { background: var(--cobalt-tint); color: var(--cobalt); border-color: var(--cobalt); }
+.space-issue-filter.area-filter { margin: 10px 0 0; gap: 4px; }
+.space-issue-filter.area-filter .on { border-color: transparent; background: var(--cobalt-tint); color: var(--cobalt); }
 .space-issues .confirm-list { max-height: min(40vh, 410px); }
+.space-issues .confirm-item > * + * { margin-top: 3px; }
+.space-issues .mono-path { white-space: normal; overflow-wrap: anywhere; user-select: text; }
+.space-protected-note { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; color: var(--ink-2); margin-bottom: 10px; }
+.space-protected-note > svg { width: 16px; height: 16px; color: var(--cobalt); }
 @media (min-width: 851px) and (max-width: 920px), (min-width: 641px) and (max-width: 725px) {
   .space-files :is(.space-head, .space-row) { grid-template-columns: 18px minmax(0, 1fr) 66px 62px; gap: 6px; }
   .space-files :is(.space-head, .space-row) > :is(:nth-child(4), :nth-child(5)) { display: none; }

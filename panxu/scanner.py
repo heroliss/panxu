@@ -3,23 +3,26 @@
 Only directories are kept as nodes (with rolled-up sizes); individual files
 are not stored except for the largest few thousand, which feed the large-file
 view. A directory's own files are re-listed on demand when the user opens it.
-This keeps memory to tens of MB even for drives with millions of files.
+Memory scales mainly with folder count, path segments and concurrent work.
 """
 from __future__ import annotations
 
 import heapq
+import ntpath
 import os
 import queue
 import stat
 import threading
 import time
 from collections import Counter
+from typing import NamedTuple
 
 from . import folder_review, fsops, paths, winapi
+from .space_protection import Boundary, denied_note
 
 TOP_FILES = 5000
 ISSUE_SAMPLES = 60  # per reason, independent of the number of scanned entries
-FLAG_DENIED = 1     # could not list this directory
+FLAG_DENIED = 1     # any partial directory read; see read_issues for the actual cause
 FLAG_LINKS = 2      # contains junctions/symlinks that were not followed
 FLAG_CLOUD = 4      # contains cloud-only (online) files
 FLAG_PROGRAM = 8    # contains program files (.exe / .dll) somewhere below
@@ -58,8 +61,33 @@ class Node:
         self._local = None
 
 
+READ_OPERATIONS = ('attributes', 'list', 'enumerate', 'entry', 'unknown')
+
+
+class ReadSample(NamedTuple):
+    node: Node
+    entry: str | None
+    operation: str
+    winerror: int | None
+
+
+def issue_area(folder, env):
+    """Local display hints only. A path cannot prove the cause of an access decision."""
+    drive, tail = ntpath.splitdrive(paths.key(folder))
+    if len(drive) == 2 and tail == '\\system volume information':
+        return 'volume'
+    for base, parent in (('ProgramFiles', ''), ('ProgramFiles(x86)', ''), ('ProgramData', 'Microsoft')):
+        if env.get(base) and paths.is_within(folder, ntpath.join(env[base], parent, 'Windows Defender Advanced Threat Protection')):
+            return 'defender'
+    for base, code in (('SystemRoot', 'windows'), ('ProgramData', 'programdata'), ('ProgramFiles', 'programs'),
+                       ('ProgramFiles(x86)', 'programs'), ('USERPROFILE', 'profile')):
+        if env.get(base) and paths.is_within(folder, env[base]):
+            return code
+    return 'other'
+
+
 class _WorkerState:
-    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues', 'samples')
+    __slots__ = ('dirs', 'files', 'bytes', 'top', 'exts', 'cloud_bytes', 'cloud_files', 'denied', 'issues', 'samples', 'protected')
 
     def __init__(self):
         self.dirs = self.files = self.bytes = self.cloud_bytes = self.cloud_files = self.denied = 0
@@ -67,8 +95,14 @@ class _WorkerState:
         self.exts: dict = {}         # ext -> [count, bytes]
         self.issues = Counter()
         self.samples = {}
+        self.protected = set()
 
-    def read_error(self, node, exc, entry=None):
+    def omit(self, node, reason):
+        node.flags |= FLAG_EXCLUDED
+        if isinstance(reason, Boundary):
+            self.protected.add(reason)
+
+    def read_error(self, node, exc, entry=None, *, operation='unknown'):
         if not node.flags & FLAG_DENIED:
             node.flags |= FLAG_DENIED
             self.denied += 1
@@ -77,7 +111,9 @@ class _WorkerState:
             # One example per affected directory. Do not retain exceptions,
             # absolute path strings or tracebacks for the entire tree.
             if self.issues[reason] <= ISSUE_SAMPLES:
-                self.samples.setdefault(reason, []).append((node, entry))
+                code = getattr(exc, 'winerror', None)
+                code = code if type(code) is int and 0 < code <= 0xffffffff else None
+                self.samples.setdefault(reason, []).append(ReadSample(node, entry, operation, code))
 
 
 class SpaceScan:
@@ -101,10 +137,12 @@ class SpaceScan:
         self.exts: dict = {}
         self.stats: dict = {}
         self._read_samples: dict = {}
+        self.protected: list[Boundary] = []
         self.folder_marks = bytearray()
         self.local_gaps = bytearray()
         self.root_ids = {}
         self.finished_at = 0.0
+        self.before_elevation = False
         self.complete = False
 
     # -- scanning --------------------------------------------------------------
@@ -163,8 +201,8 @@ class SpaceScan:
     def _scan_dir(self, node: Node, path: str, work: queue.Queue, state: _WorkerState, cancel=None):
         state.dirs += 1
         try:
-            if self.skip and self.skip(path):
-                node.flags |= FLAG_EXCLUDED
+            if self.skip and (reason := self.skip(path)):
+                state.omit(node, reason)
                 return
             root_stat = os.lstat(fsops.long_path(path))
             if fsops.st_is_link(root_stat):
@@ -173,11 +211,15 @@ class SpaceScan:
             if getattr(root_stat, 'st_file_attributes', 0) & winapi.CLOUD_ATTRIBUTES:
                 node.flags |= FLAG_CLOUD
                 return
+        except OSError as exc:
+            state.read_error(node, exc, operation='attributes')
+            return
+        try:
             it = os.scandir(fsops.long_path(path))
             if node is self.root or (self.multiple and node.parent is self.root):
                 self.root_ids[path] = self.root_id(root_stat)
         except OSError as exc:
-            state.read_error(node, exc)
+            state.read_error(node, exc, operation='list')
             return
         children = []
         size = logical_size = files = 0
@@ -190,20 +232,21 @@ class SpaceScan:
             try:
                 yield from iterator
             except OSError as exc:
-                state.read_error(node, exc)
+                state.read_error(node, exc, operation='enumerate')
 
         with it as iterator:
             for index, entry in enumerate(entries(iterator)):
                 if cancel is not None and index & 1023 == 0 and cancel.is_set():
                     break
+                # Prune before querying attributes. A policy omission is not a failed read.
+                child_path = os.path.join(path, entry.name)
+                if self.skip and (reason := self.skip(child_path)):
+                    state.omit(node, reason)
+                    continue
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError as exc:
-                    state.read_error(node, exc, entry.name)
-                    continue
-                child_path = os.path.join(path, entry.name)
-                if self.skip and self.skip(child_path):
-                    node.flags |= FLAG_EXCLUDED
+                    state.read_error(node, exc, entry.name, operation='entry')
                     continue
                 if fsops.st_is_link(st):
                     node.flags |= FLAG_LINKS
@@ -322,11 +365,14 @@ class SpaceScan:
         self.top_files = [{'path': p, 'size': size, 'logical_size': logical, 'mtime': mtime}
                           for size, p, mtime, logical in merged]
         self.exts = exts
+        # Only the finite, built-in location catalogue can contribute here.
+        self.protected = sorted(set().union(*(s.protected for s in states)), key=lambda b: (b.title, paths.key(b.path)))
         self.stats = {
             'dirs': self._folder_count(), 'files': self.root.files, 'bytes': self.root.size,
             'logical_bytes': self.root.logical_size,
             'cloud_files': sum(s.cloud_files for s in states), 'cloud_bytes': sum(s.cloud_bytes for s in states),
             'read_issues': dict(sum((s.issues for s in states), Counter())),
+            'protected': len(self.protected),
             'denied': sum(s.denied for s in states), 'seconds': round(time.time() - started, 1),
             'roots': list(self.roots),
             'incomplete': bool(self.root.flags & COVERAGE),
@@ -379,14 +425,21 @@ class SpaceScan:
                 break
         return root
 
-    def read_samples(self) -> list[dict]:
+    def read_samples(self, env=None) -> list[dict]:
         """Expand examples only for the local drill-down, never for stats or logs."""
         rows = []
         for reason, samples in self._read_samples.items():
-            for node, entry in samples:
+            for node, entry, operation, code in samples:
                 folder = self.path_of(node)
-                rows.append({'reason': reason, 'path': os.path.join(folder, entry) if entry else folder,
-                             'folder': folder, 'entry': bool(entry)})
+                row = {'reason': reason, 'path': os.path.join(folder, entry) if entry else folder,
+                       'folder': folder, 'entry': bool(entry), 'operation': operation}
+                if code is not None:
+                    row['winerror'] = code
+                if reason == 'denied' and env is not None:
+                    row['area'] = issue_area(folder, env)
+                    if note := denied_note(folder, env):
+                        row['note'] = note
+                rows.append(row)
         return sorted(rows, key=lambda row: (row['reason'], row['path'].casefold()))
 
     def node(self, node_id: int) -> Node:

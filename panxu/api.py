@@ -44,6 +44,7 @@ from .knowledge import Knowledge
 from .oplog import OperationLog
 from .space_change import SpaceWatch
 from .space_history import SpaceHistory
+from .space_protection import Boundary
 from .scanner import FLAG_CLOUD, FLAG_DENIED, FLAG_EXCLUDED, FLAG_LINKS, SpaceScan
 from .services import START_TYPES, ServiceManager
 from .settings import PREVIEW_MODES, Settings
@@ -1103,10 +1104,16 @@ class Backend:
         if self.scan is None:
             return None
         return {'root': self._node_row(self.scan, self.scan.root), 'stats': self.scan.stats,
+                'before_elevation': self.scan.before_elevation,
                 'scanned_at': self.scan.finished_at, 'history': self.m_space_history()}
 
     def m_space_scan(self, root: str):
-        if not isinstance(root, str) or not os.path.isdir(root):
+        if not isinstance(root, str) or not root:
+            raise UserError('请选择一个存在的磁盘或文件夹')
+        initial = checkup.space_skip(self.env, self.policy(), self.app_dirs)(root)
+        if isinstance(initial, Boundary):
+            raise UserError(f'已自动跳过{initial.title}。{initial.note}')
+        if not os.path.isdir(root):
             raise UserError('请选择一个存在的磁盘或文件夹')
         if winapi.IS_WINDOWS:
             # canonical spelling (no 8.3 names, junctions or \\?\ prefixes) so every
@@ -1115,7 +1122,11 @@ class Backend:
 
         def run(job):
             policy = self.policy()
-            scan = SpaceScan(root, skip=checkup.space_skip(self.env, policy, self.app_dirs))
+            skip = checkup.space_skip(self.env, policy, self.app_dirs)
+            boundary = skip(root)
+            if isinstance(boundary, Boundary):
+                raise UserError(f'已自动跳过{boundary.title}。{boundary.note}')
+            scan = SpaceScan(root, skip=skip)
             scan.run(cancel=job.cancel, progress=lambda p: job.update(**p), preview=LiveScan(job))
             packet = self._prepare_space(scan, policy, job.cancel)
             fsops.check_cancel(job.cancel)
@@ -1166,8 +1177,10 @@ class Backend:
     def m_space_issues(self, scanned_at: float):
         scan = self._require_scan()
         if scanned_at != scan.finished_at:
-            raise UserError('空间扫描结果已更新，请重新查看未读位置')
-        return {'items': scan.read_samples(), 'counts': scan.stats['read_issues']}
+            raise UserError('空间扫描结果已更新，请在「空间分析」查看最新的未读位置')
+        return {'items': scan.read_samples(self.env), 'counts': scan.stats['read_issues'],
+                'protected': [b._asdict() for b in scan.protected],
+                'before_elevation': scan.before_elevation, 'admin': self.admin and not scan.before_elevation}
 
     def m_space_treemap(self, node_id: int, depth: int = 2, max_items: int = 160, history_id=None):
         scan = self._require_scan()

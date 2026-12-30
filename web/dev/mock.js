@@ -677,7 +677,8 @@
           suggested: plan.items.filter((i) => i.kind === 'app').length },
         services: opts.apps_services !== false ? { count: services.filter((x) => x.kind === 'third_party').length, all: services.length, error: '',
           ai_count: plan.ai.scopes.includes('services') ? 4 : 0, suggested: plan.items.filter((i) => i.kind === 'service').length } : null,
-        space: opts.space_scan !== false ? { roots: roots.includes('C:\\') ? roots : [U, ...roots], files: 1500000, incomplete: true, denied: 12 } : null,
+        space: opts.space_scan !== false ? { roots: roots.includes('C:\\') ? roots : [U, ...roots], files: 1500000, incomplete: true, denied: 6, protected: 3 } : null,
+        space_scanned_at: opts.space_scan !== false ? 1 : null,
         duplicates: opts.duplicates !== false ? duplicateResult.stats : null,
         omitted_drives: handlers.drives().map((d) => d.root).filter((r) => !roots.includes(r)) };
       return plan;
@@ -935,12 +936,20 @@
         largest: Math.abs(items[0].delta), offset, limit: 50, counts: { all: results.length, up: up.length, down: down.length },
         unknown: { areas: 4, before: 10, after: 10 } };
     },
-    space_result: () => ({ history: sampleHistory(), root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 }, scanned_at: 1 }),
-    space_scan: ({ root }) => job(6, () => ({ history: (compareCount = Math.min(12, compareCount + 1), sampleHistory()), root: row(tree), scanned_at: 1, stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 412, read_issues: { denied: 400, missing: 9, busy: 3 }, seconds: 74.2 } }),
+    space_result: () => ({ history: sampleHistory(), root: row(tree), stats: { dirs: 186204, files: 1203344, bytes: tree.size, denied: 6, protected: 3, read_issues: { denied: 4, missing: 1, busy: 1 }, seconds: 74.2 }, scanned_at: 1 }),
+    space_scan: ({ root }) => job(6, () => ({ history: (compareCount = Math.min(12, compareCount + 1), sampleHistory()), root: row(tree), scanned_at: 1, stats: { dirs: 186204, files: 1203344, bytes: tree.size, cloud_files: 0, cloud_bytes: 0, denied: 6, protected: 3, read_issues: { denied: 4, missing: 1, busy: 1 }, seconds: 74.2 } }),
       (f) => ({ dirs: Math.round(f * 186204), files: Math.round(f * 1203344), bytes: f * tree.size, elapsed: f * 74 })),
-    space_issues: () => ({ counts: { denied: 400, missing: 9, busy: 3 },
-      items: [{ reason: 'denied', path: 'C:\\System Volume Information' }, { reason: 'denied', path: 'C:\\Windows\\Protected' },
-        { reason: 'missing', path: 'C:\\Temp\\job.tmp', entry: true }, { reason: 'busy', path: 'C:\\Temp\\cache.db', entry: true }] }),
+    space_issues: () => ({ counts: { denied: 4, missing: 1, busy: 1 }, admin: handlers.init().admin,
+      protected: [{ path: 'C:\\System Volume Information', title: '卷系统信息', note: '可能包含还原点、卷影副本等卷数据。请在“系统保护”中管理还原点。' },
+        { path: 'C:\\ProgramData\\Microsoft\\Windows Defender Advanced Threat Protection', title: 'Defender 高级威胁防护', note: '防护服务管理的配置或运行数据。请在 Windows 安全中心查看防护状态。' },
+        { path: 'C:\\Windows\\CSC', title: 'Windows 脱机文件', note: '可能有尚未同步的工作文件。请在同步中心管理。' }],
+      items: [{ reason: 'denied', path: 'C:\\ProgramData\\Services\\ServiceData', area: 'programdata', operation: 'list', winerror: 5 },
+        { reason: 'denied', path: 'C:\\ProgramData\\Services\\Logs', area: 'programdata', operation: 'list', winerror: 5 },
+        { reason: 'denied', path: 'C:\\Windows\\SystemTemp\\PresentMonServiceEtl', area: 'windows', operation: 'list', winerror: 5,
+          note: '这个位置在系统临时目录内，可能有服务正在使用的跟踪日志。临时目录中的内容也需要逐项判断。' },
+        { reason: 'denied', path: 'C:\\Windows\\Protected', area: 'windows', operation: 'attributes', winerror: 5 },
+        { reason: 'missing', path: 'C:\\Temp\\job.tmp', entry: true, operation: 'entry', winerror: 2 },
+        { reason: 'busy', path: 'C:\\Temp\\cache.db', entry: true, operation: 'entry', winerror: 32 }] }),
     space_node: ({ node_id }) => {
       const n = nodes[node_id];
       const children = n.children.filter((c) => c.kind !== 'file').map(row);

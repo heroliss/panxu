@@ -125,6 +125,7 @@ class ScannerAllocationTest(TempDirTest):
         self.assertEqual((scan.root.files, scan.root.size, scan.stats['denied']), (1, 202, 1))
         self.assertTrue(scan.stats['incomplete'])
         self.assertEqual(scan.stats['read_issues'], {'denied': 1})
+        self.assertEqual(scan.read_samples()[0]['operation'], 'enumerate')
         self.assertTrue(scan.root.flags & scanner.FLAG_DENIED)
         self.assertEqual(scan.exts['.dat'], [1, 202])
 
@@ -146,7 +147,7 @@ class ScannerAllocationTest(TempDirTest):
         with mock.patch.object(scanner.os, 'scandir', side_effect=AssertionError()):
             found = backend.m_space_issues(scan.finished_at)
             self.assertEqual(found['counts'], {'missing': 1})
-            self.assertEqual(found['items'], [{'reason': 'missing', 'folder': scan.root_path, 'entry': True,
+            self.assertEqual(found['items'], [{'reason': 'missing', 'folder': scan.root_path, 'entry': True, 'operation': 'entry',
                                                'path': os.path.join(scan.root_path, 'gone')}])
             with self.assertRaises(UserError):
                 backend.m_space_issues(scan.finished_at - 1)
@@ -163,6 +164,34 @@ class ScannerAllocationTest(TempDirTest):
         scan._finish(states, 0)
         self.assertEqual(len(scan.read_samples()), scanner.ISSUE_SAMPLES + 2)
         self.assertEqual(scan.stats['read_issues'], {'missing': 2, 'denied': 2 * (scanner.ISSUE_SAMPLES + 7)})
+
+    def test_windows_failures_keep_operation_and_code_only_in_local_samples(self):
+        for func, phase in (('lstat', 'attributes'), ('scandir', 'list')):
+            scan = scanner.SpaceScan(self.tmp, threads=1)
+            err = PermissionError('private-provider-message')
+            err.winerror = 5
+            with mock.patch.object(scanner.os, func, side_effect=err):
+                scan.run()
+            rows = scan.read_samples({'USERPROFILE': self.tmp})
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]['area'], rows[0]['operation'], rows[0]['winerror']), ('profile', phase, 5))
+            self.assertNotIn('private-provider-message', repr(rows))
+            self.assertNotIn('winerror', scan.stats)
+            self.assertNotIn('operation', scan.stats)
+            self.assertNotIn('area', scan.stats)
+            self.assertTrue(scan.stats['incomplete'])
+
+    def test_location_hints_use_label_boundaries_and_real_environment_roots(self):
+        env = {'ProgramData': r'F:\Data', 'ProgramFiles': r'F:\Apps', 'SystemRoot': r'F:\Win'}
+        for path, expected in [
+            (r'C:\System Volume Information', 'volume'), (r'C:\demo\System Volume Information', 'other'),
+            (r'F:\data\Microsoft\Windows Defender Advanced Threat Protection\Task', 'defender'),
+            (r'F:\data\Windows Defender Advanced Threat Protection\Task', 'programdata'),
+            (r'F:\Apps\Windows Defender Advanced Threat Protection - copy', 'programs'),
+            (r'F:\Win\CSC', 'windows'), (r'F:\Windows\CSC', 'other'),
+            (r'F:\data\example', 'programdata'), (r'F:\Data-2\example', 'other'),
+        ]:
+            self.assertEqual(scanner.issue_area(path, env), expected, path)
 
     def test_live_listing_never_returns_stale_children_after_folder_disappears(self):
         from panxu.api import Backend

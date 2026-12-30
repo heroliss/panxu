@@ -67,6 +67,12 @@ def check_space(tree: dict, stats: dict, issues: dict) -> list[dict]:
     if (sum(breakdown.values()) != stats['denied'] or issues['counts'] != breakdown
             or dict(samples) != expected or len({r['folder'] for r in issues['items']}) != len(issues['items'])):
         problems.append({'level': 'severe', 'text': '未读位置的原因、受影响目录数与抽样数量不一致'})
+    protected = issues.get('protected', ())
+    if (len(protected) != stats.get('protected', 0)
+            or len({r['path'] for r in protected}) != len(protected)
+            or any(not r['title'] or not r['note'] for r in protected)
+            or (protected and not stats.get('incomplete'))):
+        problems.append({'level': 'severe', 'text': '主动跳过的保护位置、说明与覆盖范围不一致'})
     return problems
 
 
@@ -251,7 +257,7 @@ def summary(plan: dict) -> dict:
     duplicates = (plan.get('coverage') or {}).get('duplicates') or {}
     space = (plan.get('coverage') or {}).get('space') or {}
     return {'time': time.time(), 'categories': cats,
-            'space': {k: space[k] for k in ('files', 'dirs', 'denied', 'read_issues', 'seconds', 'bytes') if k in space},
+            'space': {k: space[k] for k in ('files', 'dirs', 'denied', 'read_issues', 'protected', 'seconds', 'bytes') if k in space},
             'duplicates': {k: v for k, v in duplicates.items()
                            if isinstance(v, (bool, int, float))
                            or k in ('managed_build_counts', 'read_issue_counts', 'reference_issue_counts',
@@ -304,6 +310,8 @@ def render(plan: dict, findings: list[dict], env: dict, seconds: float, full_pat
     if space:
         lines.append('空间扫描：' + '、'.join(show(r) for r in space.get('roots', []))
                      + f'；{space.get("files", 0):,} 个文件，{space.get("dirs", 0):,} 个目录。')
+        if space.get('protected'):
+            lines.append(f'按内置规则跳过 {space["protected"]:,} 个保护位置，未计入读取错误和可释放空间。')
         if space.get('read_issues'):
             counts = space['read_issues']
             labels = {'denied': '拒绝访问', 'busy': '占用中', 'missing': '已移动或不存在', 'unreadable': '其他读取错误'}

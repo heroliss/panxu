@@ -256,7 +256,8 @@ def _layout() -> tuple[list[_Spec], list[tuple[str, float]]]:
         sample(f'{folder}/演练说明.txt', '此处只保存演练说明。', 80)
     empty_dirs = [(f'{home}/Desktop/新建文件夹', 300), (f'{home}/Documents/项目A/旧草稿', 180),
                   (f'{home}/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup', 300),
-                  ('C/$Recycle.Bin', 400), ('C/Windows/System32', 1), ('C/ProgramData', 1)]
+                  ('C/$Recycle.Bin', 400), ('C/Windows/System32', 1), ('C/ProgramData', 1),
+                  ('C/System Volume Information', 1), ('C/Windows/CSC', 1)]
     if sum(f.size for f in files) > 48 * MB:
         raise RuntimeError('演练样例超出大小限制。')
     return files, empty_dirs

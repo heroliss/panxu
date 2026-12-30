@@ -42,6 +42,7 @@ const junkDone = require('./test_junk_ui.cjs');
 const deleteDone = require('./test_delete_ui.cjs');
 const recoveryDone = require('./test_recovery_ui.cjs');
 const spaceViewDone = require('./test_space_view_ui.cjs');
+const spaceIssuesDone = require('./test_space_issues_ui.cjs');
 const spaceHistoryDone = require('./test_space_history_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
@@ -278,6 +279,12 @@ assert.strictEqual(coverage.find((r) => r.page === 'apps').status, '未覆盖');
 const partial = PX.checkupCoverage({ options: { cross_drive_duplicates: false },
   personal_scan: { truncated: true }, coverage: { space: { incomplete: true }, duplicates: { truncated: true } } });
 assert.strictEqual(partial.find((r) => r.page === 'space').status, '有跳过项');
+const guardedSpace = { incomplete: true, files: 734, protected: 12 };
+const guardedCard = PX.checkupCoverage({ coverage: { space: guardedSpace } }).find(r => r.page === 'space');
+assert.equal(guardedCard.status, '已检查');
+assert.match(guardedCard.note, /自动跳过 12 个保护位置/);
+assert.doesNotMatch(PX.spaceReadNote(guardedSpace, true), /拒绝访问|读取失败|提权/);
+assert.match(PX.guide.find('系统隐藏文件')[0].tip, /自动保护.*普通隐藏文件/);
 assert.strictEqual(partial.find((r) => r.page === 'mine').status, '部分完成');
 assert.strictEqual(partial.find((r) => r.page === 'dups').status, '部分完成');
 assert.match(partial.find((r) => r.page === 'dups').note, /同一磁盘/);
@@ -449,6 +456,12 @@ assert.match(PX.referenceGaps(skippedRef.refs), /时间上限.*2 MiB/);
   assert.match(PX.referenceBoundaryHint('outside_scope'), /完整工程/);
   assert.match(PX.spaceReadNote({ denied: 2, read_issues: { denied: 1, missing: 1 } }), /拒绝访问 1 处.*位置已不存在 1 处.*管理员/);
   assert.doesNotMatch(PX.spaceReadNote({ denied: 1, read_issues: { missing: 1 } }), /管理员|权限/);
+  assert.match(PX.spaceReadNote({ denied: 1, read_issues: { denied: 1 } }, true), /管理员也可能.*无需修改权限/);
+  assert.match(PX.spaceReadNote({ denied: 1, read_issues: { denied: 1 } }, true, true), /提权前/);
+  assert.equal(PX.spaceIssueDetail({ operation: 'list', winerror: 5 }), '列出目录失败 · Windows 错误 5');
+  assert.equal(PX.spaceIssueDetail({ operation: 'entry', entry: false }), '读取目录内某一项的属性失败');
+  assert.equal(PX.spaceIssueDetail({ operation: 'enumerate', winerror: 'secret' }), '列出目录时中断');
+  assert.equal(PX.spaceIssueDetail({ operation: 'attributes', winerror: -1 }), '读取目录属性失败');
   const more = PX.reviewLocations([{ files: [skippedRef, loc('full', ['timeout']), loc('ended', ['budget']),
     loc('stale', ['timeout']), loc('unavailable', ['unreadable']), loc('other', ['budget'])] }]);
   const reports = new Map([['full', { complete: true, finished: true, copies: {} }],
@@ -899,6 +912,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, spaceViewDone, spaceHistoryDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, spaceViewDone, spaceIssuesDone, spaceHistoryDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });
