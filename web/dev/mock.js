@@ -548,16 +548,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.13.0', latest_version: '2.14.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.14.0',
+    ? { state: 'available', current_version: '2.14.0', latest_version: '2.14.1', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.14.1',
       published_at: '2026-12-30',
-      packages: [{ kind: 'setup', name: 'PanXu-2.14.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.14.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['整目录处理前复查子目录和文件信息，发现变化就保留', '查看相同位置两次扫描间的占用变化，区分目录增减和整盘可用空间', '默认只比较本次运行，按需在本机加密保存记录'], message: '发现新版本 v2.14.0' }
-    : { state: 'up_to_date', current_version: '2.14.0', latest_version: '2.14.0', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.14.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.14.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['从顶栏查看模型状态并设置启动检测', '自动跳过已知保护位置并解释用途', '按出错环节和所在位置查看未读目录'], message: '发现新版本 v2.14.1' }
+    : { state: 'up_to_date', current_version: '2.14.1', latest_version: '2.14.1', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.14.0' };
+      message: '当前已是最新版本 v2.14.1' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0, failRestart = location.hash.includes('setup-admin-retry');

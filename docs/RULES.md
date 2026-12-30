@@ -1,6 +1,6 @@
-# 维护规则：加清理规则、修误报
+# 清理规则与保护边界
 
-盘序的判断大多来自几张「规则表」。这份说明写给以后来改规则的人（包括 Claude Code、Codex 等），保证每次都按同样的步骤做、不漏测试。约束见 [AGENTS.md](../AGENTS.md)，设计见 [DESIGN.md](DESIGN.md)。
+本页给维护者说明如何选择规则类型、避免误报，以及如何验证处理范围。先核对文件归属、正在使用的程序和保留需求，再决定提供清理、仅给说明或自动保护。
 
 ## 什么时候需要改
 
@@ -16,11 +16,12 @@
 |---|---|---|
 | 新增一类可以清理的缓存 | `panxu/junk.py` 的 `RULES` | `tests/test_cleanup.py`（目录检查自动覆盖新规则） |
 | 只给某个位置加说明（不确定能不能删） | `panxu/knowledge.py` 的 `ENTRIES` | 视情况在 `tests/test_core.py` 加断言 |
+| 空间分析跳过系统保护位置 | `panxu/space_protection.py`、`checkup.space_skip` | `tests/test_space_protection.py`、`tests/test_space_history.py` |
 | 「我的文件」漏报或误报 | `panxu/insights.py`（版本标记、`managed_dir`、各类发现） | `tests/test_insights.py` |
 | 自动勾选太松或太紧 | `panxu/checkup.py`（各来源的分数和 `eligible`、`_folder_guards`、`NEVER_AUTO_RULES`） | `tests/test_checkup.py` |
 | 某个程序文件夹被误认成卸载残留 | `panxu/apps.py`（`match_folder`、`_GENERIC`）或 `insights.ALIASES` | `tests/test_apps.py` |
 
-## 先判断：清理规则，还是只加说明？
+## 何时只加说明
 
 只有**公认可以重建**的东西才能做成清理规则：缓存、临时文件、日志、下载后的安装包残留。删掉以后程序会自己重新生成或重新下载，用户不会丢任何东西。
 
@@ -81,9 +82,9 @@
 
 建议在 Windows 大版本更新后、换电脑后、装了一批新软件后各跑一次。
 
-## 2026-11-06：新增缓存与评分依据
+## 缓存目标与评分
 
-新增规则只扩展到明确的产品目录，不把任意名为 Cache 的文件夹变成清理目标：
+只在明确的产品目录和经过结构验证的缓存位置定义目标。目录名中出现 Cache 不足以证明它可以清理。
 
 | 规则 | 位置与依据 | 保留内容 |
 |---|---|---|
@@ -93,9 +94,9 @@
 
 渲染缓存名称依据 [Electron 的 app.getPath 文档](https://www.electronjs.org/docs/latest/api/app#appgetpathname)。这些规则要求先关闭对应程序；重新运行会重建缓存。沙箱包含对应缓存和必须保留的相邻资料。
 
-规则评分由 `checkup.rule_assessment` 集中生成：符合期限的临时数据基础 95 分，浏览器/界面缓存 85，下载缓存 70，重建成本较高的着色器/媒体/构建缓存 60。最近 7 天新增/修改的占用超过一半减 10；至少八成超过 90 天未变加 5。不可还原的操作仍单独确认，Maven 本地仓库可能有用户自产包，降到 30 且永不自动勾选。文件大小只影响排序和释放量，不提高可丢弃的把握。
+`checkup.rule_assessment` 统一给出原始分和自动勾选资格。常规临时数据、默认浏览器缓存、按结构识别的界面缓存、一般可重建下载和重建成本较高的着色器缓存分别以 95、85、80、70 和 60 分为常见起点。特殊规则单独赋值。对于允许预选的浏览器、应用和开发缓存，至少一半占用来自最近 7 天时减 10，至少八成超过 90 天未变时加 5。是否能自动勾选还要看 `NEVER_AUTO_RULES`、读取状态、保留条件和用户门槛。体积只用于排序和容量估计。
 
-新实现保留 `eligible + 分数门槛` 的单一自动勾选规则。扫描和清理都遵守用户排除目录；整目录建议不能再覆盖已由规则计入的位置。老版本目录含规则日志时只继续建议未覆盖的子目录，不删除父目录来绕过日志保留期限。
+首页和单项工具共用 `eligible + 分数门槛` 的单一自动勾选规则。扫描和清理都遵守用户排除目录；整目录建议不能再覆盖已由规则计入的位置。老版本目录含规则日志时只继续建议未覆盖的子目录，不删除父目录来绕过日志保留期限。
 
 ## 盘符根目录中由应用管理的位置
 
@@ -103,25 +104,32 @@
 - [微软的性能监视器说明](https://learn.microsoft.com/en-us/troubleshoot/windows-server/support-tools/troubleshoot-issues-performance-monitor/)使用 `PerfLogs` 保存诊断日志。[Trellix 产品指南](https://help.uis.cam.ac.uk/files/trellix_endpoint_security_ens_10_7_x_product_guide_-_windows_2025-08-28-11-19-29.pdf#page=113)说明 `$MfeDeepRem` 可存放恢复备份。空间分析可显示可读部分的占用和本机说明，保持原有权限。
 - 维护 `paths.MANAGED_DRIVE_FOLDERS` 时，同时核对个人扫描、重复文件、空间分析、AI 复核范围与删除前保护。目录名对识别上级工程仍然有用，遍历器进入目录前要重新判断范围。普通目录的拒绝访问仍计为读取异常。见 `tests/test_personal_scope.py` 与 `tests/test_space.py`。
 
+## 空间分析的自动保护
+
+- 只匹配真实系统基准目录下的完整路径段或本机卷根位置。不得凭隐藏属性、通用目录名、文件大小或一次拒绝访问把整个类别排除。为每个内置位置写明名称、管理方式和保护原因。作用范围限定在空间扫描，不能借此增加清理目标。
+- 盘符根目录下的 [System Volume Information](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcreatesystemvolumeinformationfolder)、系统脱机文件、登录数据和部分防护服务目录无需逐层列举。分页、休眠和交换相关的大文件仍应显示占用信息。用户排除和其他账户路径不进入内置说明。
+- 扫描时先检查边界，再读取属性。命中时只计一次保护位置，向上标记范围不全。给同名普通文件夹、扩展路径、前缀相近的目录、不同系统盘和直接指定子目录分别写回归测试。连续比较时，受影响的范围应重新建立基线。
+- 未识别的服务目录仍遵守 Windows 的访问检查。可以在实际读取失败时补充位置提示，不能用“自动保护”掩盖错误。无需接管目录、放宽权限或反复重试。详见[微软访问检查说明](https://learn.microsoft.com/en-us/windows/win32/secauthz/how-dacls-control-access-to-an-object)。
+
 ## 管理员检查中的系统文件
 
-- **更新下载只解释占用。** 删除旧规则 `wu_download`。超过 24 小时不能说明一个包已经装完。仅当本次空间分析确实读到了目录时显示大小，引导用户先完成更新，再查看 Windows 存储设置。不把[更新故障排查中的重置步骤](https://support.microsoft.com/en-us/windows/deployment/updates-lifecycle/troubleshoot-problems-updating-windows)当作日常清理。
+- **更新下载只解释占用。** 超过 24 小时不能说明一个包已经装完。仅当本次空间分析确实读到了目录时显示大小，引导用户先完成更新，再查看 Windows 存储设置。不把[更新故障排查中的重置步骤](https://support.microsoft.com/en-us/windows/deployment/updates-lifecycle/troubleshoot-problems-updating-windows)当作日常清理。
 - **诊断记录由用户决定。** 按 [Windows 错误报告存储类型](https://learn.microsoft.com/en-us/windows/win32/api/werapi/ne-werapi-report_store_types)分开待处理与归档记录，仅匹配 `ReportArchive` 中超过 7 天的 `.wer` 文件。保留 `ReportQueue`、临时目录和其他附件。按 [Windows 更新日志说明](https://learn.microsoft.com/en-us/windows/deployment/update/windows-update-logs)保留当前 CBS 日志，只列出超过 7 天、文件名为 `CbsPersist_` 加 14 位数字的 `.log` 或 `.cab`。组件维护进程运行时跳过。
 - **系统工具均不自动勾选。** [传递优化清理命令](https://learn.microsoft.com/en-us/powershell/module/deliveryoptimization/delete-deliveryoptimizationcache?view=windowsserver2025-ps)按系统范围运行，不提供逐文件选择。默认缓存目录为空、无法完整估算、与排除目录重叠或未经本轮检查时禁止运行。清理前再核对路径、大小、时间和文件标识，发生变化需重扫。估算无法反映重定向、固定项目等所有系统行为。安装日志、Gradle 离线依赖和自动化测试浏览器也需手动选择。
 - **大目录说明用途。** [驱动程序库](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/driver-store)、[Windows Installer 缓存](https://learn.microsoft.com/en-us/troubleshoot/windows-client/application-management/missing-windows-installer-cache)、[安装包缓存](https://learn.microsoft.com/en-us/visualstudio/install/disable-or-move-the-package-cache)和[恢复环境](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-recovery-environment--windows-re--technical-reference?view=windows-11)只展示实测占用，不计入预计释放。
 
-## 2026-11-06：软件残留及系统缓存补充
+## 软件残留与系统缓存
 
 - 新版 Teams：微软的[缓存维护说明](https://learn.microsoft.com/en-us/troubleshoot/microsoftteams/teams-administration/clear-teams-cache)确认新版独立包的 LocalCache 路径。本规则进一步仅取 EBWebView/Default 下 Cache、Code Cache、GPUCache，保留 Cookies、Local Storage 和其他应用资料；进程 ms-teams.exe 存在时不执行。目录子项白名单依据 WebView/Chromium 的缓存用途，不能扩大为整个 LocalCache 或应用重置。
 - NVIDIA：[官方着色器缓存说明](https://nvidia.custhelp.com/app/answers/detail/a_id/5735)列出 Local/NVIDIA Corporation/NV_Cache，补入现有着色器缓存规则。重新编译可能使首次游戏运行变慢，继续按较高重建成本评分。
 - DISM：[官方日志说明](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/deployment-image-servicing-and-management--dism--best-practices)区分当前 dism.log 与轮换的 .bak。仅匹配 dism.log.bak、保留 7 天并检查维护进程；诊断历史不可重建，列为手动确认且永不自动勾选。不会清理当前日志、其他备份或系统事件日志。
 - 失效登记仅供核实，不把全注册表里陌生、空或过时的键批量当成垃圾。软件的修复、卸载元数据仍受保护；Windows 维护组件、Installer、DriverStore 等继续通过系统工具或说明入口处理。
 
-## 2026-11-11：按结构识别的应用界面缓存
+## 按结构识别应用界面缓存
 
-2026-11-06 的原则是「不把任意名为 Cache 的文件夹变成清理目标」，这条仍然成立。但逐个产品写规则跟不上：在维护者的电脑上只读排查，`%APPDATA%` 和 `%LOCALAPPDATA%` 里有 37 个程序各带一套 Chromium 缓存（哔哩哔哩、Cursor、Unity Hub、Steam、有道、Claude、各种 WebView2 小工具……），合计 2.4 GB，此前只有 VS Code、Slack 等几个有规则，其余靠 AI 当成普通文件夹建议、整个移进回收站。
+许多桌面程序使用 Chromium 内核，安装路径和程序名各不相同。这里用目录结构和缓存格式共同判断，限制扫描深度并保留登录数据、配置和离线资料。
 
-新规则 `app_web_cache`（`Rule.finder='chromium'`，`junk.find_chromium_caches`）不看名字，要求两个条件同时成立：
+`app_web_cache` 通过 `Rule.finder` 调用 `junk.find_chromium_caches`。必须同时满足以下两个条件。
 
 1. **上一级是 Chromium 的用户资料目录**：里面有 `Local State` 或 `Preferences`，或者同时有 `Network`、`Local Storage`、`Session Storage` 中的两个。
 2. **文件夹本身是缓存的固定格式**：
@@ -133,15 +141,15 @@
 
 范围：只在当前用户的 `%APPDATA%`、`%LOCALAPPDATA%` 里找，最深 4 层，不进入 `Packages`、`Programs`、`Temp`、`Microsoft\Windows` 等受保护或另有规则的位置；找到的位置必须在应用数据里至少两层深、通过和固定规则相同的运行时检查，并且不与任何固定路径规则重叠（浏览器、VS Code 等仍由各自的规则处理，不会重复计数）。
 
-**正在运行的程序整个跳过**（`JunkEngine.running_apps`）。这类规则没有固定的进程名单可等，所以清理时逐个程序判断，两个信号任一成立即算在运行：Windows 的重启管理器说有程序打开了缓存的索引文件（`index` / `data_0`，Chromium 运行期间一直开着）；或者有进程的名字和这个程序的文件夹名一致。只问索引文件是实测的结果：把一个程序的全部缓存文件都拿去问，在真实电脑上用了六分钟（每个被打开的文件都会拖慢回答），只问索引文件是十秒左右，认出的程序相同。
+**运行中跳过整个程序。** `JunkEngine.running_apps` 按应用检查缓存索引（如 `index`、`data_0`）是否正在使用，同时核对进程名和程序文件夹名。任一信号命中就保留该程序的缓存。优先检查索引有助于控制大目录的检查成本。
 
 评分 80（界面缓存，可重建），与其他规则一样再按近期活动调整；达到门槛会自动勾选。演练环境里有两个 Electron 程序、一个 WebView2 程序和一个只是名字叫 Cache 的反例。
 
-同时新增三条开发缓存规则（都默认不勾）：`pnpm`（`%LOCALAPPDATA%\pnpm-cache`，元数据缓存，不含 store）、`browser_downloads`（Puppeteer 的 `%USERPROFILE%\.cache\puppeteer` 和 Playwright 的 `%LOCALAPPDATA%\ms-playwright`，可重新下载，55 分）、`cpptools_ipch`（VS Code C/C++ 扩展的预编译头缓存）。
+开发缓存包括 `pnpm` 元数据（不含 store）、`browser_downloads` 测试浏览器和 `cpptools_ipch` 预编译头。测试浏览器可能是构建依赖，要求单独确认。其余项目使用统一的建议分和预选门槛。
 
-排查时看到但**没有**做成规则的：`.cache\codex-runtimes`（2 GB，不确定能否随时重建）、`.cache\huggingface`（模型，重新下载成本高）、各程序的 `logs`（新版 Outlook、微信等，格式和保留需求各不相同）、浏览器的 `Service Worker\CacheStorage`（离线数据）、`.vscode\extensions`、`%ProgramData%\Package Cache`（卸载和修复需要）。
+保留未确认可重建的工具运行时、下载成本高的模型、用途不明的日志、浏览器离线数据、编辑器扩展和卸载修复需要的 `%ProgramData%\Package Cache`。
 
-## 2026-12-27 · 多磁盘开发环境和临时目录
+## 多磁盘开发环境和临时目录
 
 ### 扫描到的占用与可以清理的内容
 
