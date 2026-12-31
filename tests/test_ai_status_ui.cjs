@@ -53,6 +53,17 @@ module.exports = (async () => {
   settings.PX.aiStatus.update({ ...settings.state });
   assert.strictEqual(settings.prompts.length, 1);
 
+  const monitor = fixture({ page: 'resources', withBanner: true });
+  await monitor.PX.aiStatus.start();
+  assert.strictEqual(monitor.prompts.length, 0);
+  assert.ok(monitor.banner.hidden, 'an optional model is not a warning on the local performance page');
+  monitor.view.page = 'home';
+  monitor.PX.aiStatus.update({ ...monitor.state });
+  assert.strictEqual(monitor.prompts.length, 1, 'deferred setup was not acknowledged silently');
+  const failed = fixture({ page: 'resources', status: 'error', withBanner: true });
+  await failed.PX.aiStatus.start();
+  assert.strictEqual(failed.banner.hidden, false, 'genuine AI failures remain visible');
+
   for (const options of [{ auto: false }, { due: false }, { status: 'ready' }]) {
     const disabled = fixture(options);
     await disabled.PX.aiStatus.start();

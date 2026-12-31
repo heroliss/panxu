@@ -50,6 +50,14 @@
 
   // --- icons (static, trusted markup) ---
   const P = {
+    pulse: '<path d="M2 12h5l3-8 4 16 3-8h5"/>',
+    meter: '<rect x="3" y="4" width="18" height="14" rx="3"/><path d="M8 21h8M7 11h2l2-4 3 8 1-4h2"/>',
+    memory: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 9v4m4-4v4m4-4v4m4-4v4M5 18v2m4-2v2m6-2v2m4-2v2"/>',
+    chip: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
+    gpu: '<rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="10" cy="12" r="3"/><path d="M17 10v4M3 4v16m5-2v2h7v-2"/>',
+    network: '<path d="M7 20V4m-4 4 4-4 4 4m6-4v16m-4-4 4 4 4-4"/>',
+    pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>',
+    play: '<path d="m6 4 13 8-13 8z"/>',
     mark: '<use href="#px-mark" width="24" height="24" stroke="none"/>',
     // Type art for unopened files. Static paths only, never the contents of a file.
     coverApp: '<rect x="1.5" y="3" width="21" height="18" rx="3.5" fill="currentColor" stroke="none"/><path fill="#fff" opacity=".22" stroke="none" d="M2 8h20v10a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 18Z"/><path stroke="white" stroke-width="1.4" d="M4.4 5.6h.1m2.3 0h.1m2.3 0h.1"/><path fill="white" stroke="none" d="M6 11h5v6H6zm7 0h5v2h-5zm0 4h4v2h-4z"/>',

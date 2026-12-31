@@ -100,6 +100,9 @@
       } });
     launch.appendChild(field('系统托盘', h('label.check', minimize, '最小化时收起到系统托盘'),
       '桌面版可从标题栏单次收起。任务会继续，点击托盘图标或再次打开盘序即可返回。任务中关闭窗口会先询问。'));
+    launch.appendChild(field('性能监控', h('button.btn.small', { type: 'button',
+      onclick: () => PX.go('resources', { top: true, section: 'options' }) }, PX.icon('meter'), '管理悬浮窗和轻量模式'),
+    '设置更新间隔、全屏隐藏和空闲要求。可选择下次先开原生悬浮窗，点开详情时才加载完整界面。'));
     async function shortcut(where, alternate = false) {
       const r = await PX.api.call('create_shortcut', { where, alternate });
       if (!r.exists) { PX.toast(`已生成快捷方式：${PX.displayPath(r.path)}`); return; }

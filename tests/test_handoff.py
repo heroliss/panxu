@@ -285,7 +285,7 @@ class ElevationStartupTest(TempDirTest):
                     patch.object(app, 'setup_logging'), \
                     patch.object(app.winapi, 'SingleInstance', return_value=instance), \
                     patch.object(app, 'auto_elevate', return_value=accepted), \
-                    patch.object(app, 'Backend') as backend, patch.object(app, 'create_app_window'):
+                    patch('panxu.api.Backend') as backend, patch.object(app, 'create_app_window'):
                 self.assertEqual(app.main(['--data-dir', self.tmp]), 0)
                 self.assertEqual(webview.start.called, not accepted)
                 self.assertEqual(backend.called, not accepted)

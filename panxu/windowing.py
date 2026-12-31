@@ -17,9 +17,11 @@ class WindowControls:
         self.minimize_to_tray = minimize_to_tray or (lambda: False)
         self.tray_factory = tray_factory
         self.tray = None
+        self.on_performance = None
         self.maximized = False
         self.custom = True
         self._frame_ready = False
+        self._is_hidden = None
 
     def bind(self, window):
         window.events.maximized += lambda: self._maximized(True)
@@ -49,6 +51,26 @@ class WindowControls:
 
     def _maximized(self, value):
         self.maximized = value
+
+    def background(self):
+        # WinForms.Hide can leave document.hidden false in a windowed WebView2.
+        # The HWND belongs to this form. Never query a different app's state here.
+        return self._is_hidden() if self._is_hidden else False
+
+    def show(self):
+        """Restore on the WinForms UI thread, including a hidden or maximized main window."""
+        from System import Action
+        from System.Windows.Forms import FormWindowState
+        form = self.provider().native
+        def restore():
+            if self.tray:
+                self.tray.restore()
+            else:
+                form.Show()
+                if str(form.WindowState) == 'Minimized':
+                    form.WindowState = FormWindowState.Normal
+                form.Activate()
+        form.BeginInvoke(Action(restore))
 
     def state(self):
         return {'available': self.provider() is not None, 'maximized': self.maximized, 'custom': self.custom,
@@ -83,6 +105,7 @@ class WindowControls:
             def configure():
                 user = _user32()
                 hwnd = native.Handle.ToInt64()
+                self._is_hidden = lambda: not user.IsWindowVisible(hwnd) or bool(user.IsIconic(hwnd))
                 if not self._frame_ready:
                     style = user.GetWindowLongPtrW(hwnd, -16)
                     user.SetWindowLongPtrW(hwnd, -16, (style | 0x00040000 | 0x00020000 | 0x00010000 | 0x00080000) & ~0x00C00000)
@@ -93,6 +116,8 @@ class WindowControls:
                     try:
                         from .tray import TrayIcon
                         self.tray = (self.tray_factory or TrayIcon)(native, self.running)
+                        if self.on_performance and hasattr(self.tray, 'monitor_link'):
+                            self.tray.monitor_link(self.on_performance)
                     except Exception:
                         log.exception('system tray unavailable, keeping taskbar controls')
                 update_max_bounds()
@@ -176,4 +201,7 @@ def _user32():
     user.SetWindowLongPtrW.restype = ctypes.c_ssize_t
     user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
     user.SetWindowPos.restype = wintypes.BOOL
+    for fn in (user.IsWindowVisible, user.IsIconic):
+        fn.argtypes = [wintypes.HWND]
+        fn.restype = wintypes.BOOL
     return user

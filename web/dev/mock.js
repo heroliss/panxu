@@ -147,6 +147,7 @@
 
   const settings = { theme: 'system', update_mode: 'default', portable_update_mode: 'default', ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
     json_mode: true, thinking: 'low', anonymize_paths: true, send_file_content: false, max_requests: 8, min_dir_mb: 0, timeout: 120 },
+  monitor: { widget: false, start_light: false, compact: false, fullscreen: true, interval: 2, idle: 60, adapt: true, x: 1000, y: 1000, screen: -1 },
   checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, split_managed_duplicates: true, fast_references: false, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
@@ -548,16 +549,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.14.0', latest_version: '2.14.1', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.14.1',
+    ? { state: 'available', current_version: '2.14.1', latest_version: '2.15.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.15.0',
       published_at: '2026-12-30',
-      packages: [{ kind: 'setup', name: 'PanXu-2.14.1-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.14.1-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['从顶栏查看模型状态并设置启动检测', '自动跳过已知保护位置并解释用途', '按出错环节和所在位置查看未读目录'], message: '发现新版本 v2.14.1' }
-    : { state: 'up_to_date', current_version: '2.14.1', latest_version: '2.14.1', has_update: false, ignored: false,
+      packages: [{ kind: 'setup', name: 'PanXu-2.15.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.15.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['在性能监控查看五项整机趋势', '轻量模式只显示原生悬浮窗', '可手动整理本次允许的空闲应用'], message: '发现新版本 v2.15.0' }
+    : { state: 'up_to_date', current_version: '2.15.0', latest_version: '2.15.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.14.1' };
+      message: '当前已是最新版本 v2.15.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0, failRestart = location.hash.includes('setup-admin-retry');
@@ -594,10 +595,127 @@
       scopes: current ? [{ ...current, root: tree.path, fixed: true, saved: keepSpace, prior: all.length - 1,
         delta: all.length > 1 ? current.size - all.at(-2).size : null }] : [] };
   }
+  // Browser-only performance fixtures. The real, isolated desktop demo lives in sandbox.py.
+  const desktop = [[1104, '创作工作台.exe', 2360, 10, 'foreground'], [2096, '示例浏览器.exe', 1480, 0, ''],
+    [3312, '渲染助手.exe', 910, 15, 'busy'], [4008, '素材查看器.exe', 442, 0, ''],
+    [5712, 'PanXu.exe', 196, 0.2, 'panxu'], [6232, '系统桌面.exe', 138, 0, 'system']]
+    .map(([pid, name, mb, cpu, reason]) => ({ token: 'demo' + pid, name, pid, working: mb * MB, private: (mb + 312) * MB,
+      cpu, protected: ['panxu', 'system'].includes(reason), allowed: false, grant: '', reason, idle: 220, status: '' }));
+  let trimResult = null, resourceRevision = 0;
+  let inspecting = null, ticketSeq = 0;
+  const closing = new Map();
+  function taskDetail({ token }) {
+    const row = desktop.find(r => r.token === token);
+    if (!row) throw Error('演练应用已退出');
+    const browser = row.pid === 2096;
+    const protectedApp = ['system', 'panxu', 'foreground'].includes(row.reason);
+    const elapsed = closing.has(token) ? Date.now() - closing.get(token) : -1;
+    const wait = elapsed < 0 ? 0 : Math.max(0, Math.ceil((8000 - elapsed) / 1000));
+    const action = protectedApp || wait ? '' : elapsed < 0 || elapsed >= 120000 ? 'close' : 'force';
+    const role = protectedApp ? '受保护的应用' : browser ? '浏览器' : row.pid === 3312 ? '创作与渲染' : '媒体与查看器';
+    const detail = { ...row, ticket: String(++ticketSeq), action, wait, role, age: 1, path: 'C:\\Demo\\' + row.name,
+      description: browser ? '显示网页。多个标签页、扩展和视频常由独立进程处理。' : '这是演练中的虚构示例，所有操作仅在预览中模拟。',
+      effect: protectedApp ? '请先在应用中确认工作状态。' : browser ? '先保存表单和下载，关闭不用的标签页。关闭主窗口可能同时关掉多个页面。' : '先检查是否正在导出、播放或保存文件。',
+      note: protectedApp ? '演练中的前台或受保护应用，请保留。' : wait ? '已请求正常关闭。请先检查应用内的提示。'
+        : action === 'force' ? '原窗口仍在，不能据此认定它卡死了。' : '先保存工作。演练不会关闭真实应用。',
+      signals: [row.reason === 'busy' ? '仍有后台活动，请先检查任务队列。' : '不要仅凭内存读数决定是否关闭。'],
+      started: now - 3900, windows: 1, threads: 17, handles: 222, company: 'Liss · 虚构示例', product: '盘序演练应用',
+      minimized: !protectedApp, status: protectedApp ? '请保留' : elapsed >= 0 ? '已请求关闭，暂停整理'
+        : row.status || (row.reason === 'busy' ? '仍有后台活动' : '符合空闲条件'),
+      span: 60, delta: MB * 3, io_rate: row.reason === 'busy' ? 520 * KB : 0,
+      children: browser ? [{ name: '网页渲染.exe', pid: 9712, working: 251 * MB }] : [], omitted: 0,
+      about: { '本地推测类别': role, '主进程 CPU': row.cpu + '%', '工作集': Math.round(row.working / MB) + ' MiB' } };
+    inspecting = detail;
+    return detail;
+  }
+  function checkTask({ token, ticket }) {
+    if (!inspecting || inspecting.token !== token || inspecting.ticket !== ticket) throw Error('请刷新演练读数');
+    return inspecting;
+  }
+  function resources({ previous }) {
+    for (const [token, at] of closing) {
+      if (Date.now() - at >= 120000) { closing.delete(token); resourceRevision++; }
+    }
+    const interval = settings.monitor.interval;
+    const t = Math.floor((Date.now() / 1000 - now) / interval) * interval;
+    const revision = resourceRevision + '-' + t;
+    if (previous === revision) return { same: true };
+    const low = location.hash.includes('ramlow'), noGpu = location.hash.includes('nogpu');
+    const history = Array.from({ length: 300 / interval + 1 }, (_, i) => {
+      const age = 300 - i * interval, wave = n => (1 + Math.sin((t - age) / n)) / 2;
+      return [age, (low ? 94 : 66) + (low ? 1 : 10) * wave(7) + (low ? 2 : 6) * wave(2),
+        9 + 28 * wave(4) + 8 * wave(0.65), noGpu ? null : 12 + 20 * wave(8),
+        (3 + wave(1.5) * 16) * MB, wave(2) * 4 * MB, wave(2.6) * 6 * MB, wave(3) * 240 * KB];
+    });
+    const [, ram, cpu, gpu, read, write, receive, send] = history.at(-1);
+    return { revision, prefs: settings.monitor, history, apps: desktop.map(r => closing.has(r.token)
+      ? { ...r, protected: true, reason: 'closing', status: '已请求关闭，暂停整理' } : { ...r }), apps_seq: resourceRevision + 1,
+      sample: { ram, cpu, gpu, read, write, receive, send, available: 16 * GB * (1 - ram / 100), total: 16 * GB,
+        cache: 3 * GB, commit: 19 * GB, limit: 32 * GB, processes: 217, threads: 3280,
+        dedicated: noGpu ? null : 2640 * MB, shared: noGpu ? null : 248 * MB },
+      advice: low ? ['low', '可用内存持续偏低', '先保存工作，关闭确实不用的窗口。也可以整理已允许的空闲应用，重新切回时可能稍慢。']
+        : ['normal', '内存余量充足', 'Windows 会按需复用待机缓存。现在无需整理，保留缓存能让应用更快恢复。'],
+      outcome: trimResult };
+  }
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
       .map(([id, j]) => j.snapshot || { id, kind: j.kind, status: 'running', progress: {} }), window: { available: false },
-      ai_health: handlers.ai_health(), update: demoUpdate() }),
+      meter: { available: false, prefs: settings.monitor }, ai_health: handlers.ai_health(), update: demoUpdate() }),
+    resource_status: resources,
+    resource_own_memory: () => ({ host: 70 * MB, views: 125 * MB, count: 6, partial: false }),
+    resource_leave: () => { inspecting = null; closing.clear(); return true; },
+    resource_detail: taskDetail,
+    resource_detail_preview: params => ({ token: 'demo-task', about: checkTask(params).about }),
+    resource_control: params => {
+      const { token, action } = checkTask(params);
+      const row = desktop.find(r => r.token === token);
+      if (!row || !action || params.confirm !== true || action !== params.operation ||
+        params.accept_loss !== (action === 'force')) throw Error('请另行确认演练操作');
+      inspecting = null;
+      row.allowed = false; row.grant = '';
+      const exited = row.pid !== 2096 || action === 'force';
+      if (exited) desktop.splice(desktop.indexOf(row), 1);
+      else closing.set(token, Date.now());
+      resourceRevision++;
+      return { exited, operation: action };
+    },
+    resource_settings: ({ changes }) => { resourceRevision++; return Object.assign(settings.monitor, changes); },
+    resource_allow: ({ token, allowed }) => {
+      const row = desktop.find(r => r.token === token);
+      if (!row || row.protected || (allowed && closing.has(token))) throw Error('该项目受保护');
+      row.allowed = allowed;
+      row.grant = allowed && !row.reason ? token + 'grant' : '';
+      resourceRevision++;
+      return true;
+    },
+    resource_revoke: () => {
+      desktop.filter(r => r.allowed).forEach(r => handlers.resource_allow({ token: r.token, allowed: false }));
+      return true;
+    },
+    resource_tidy: ({ grants }) => {
+      const items = desktop.filter(r => r.allowed && r.grant && grants.includes(r.grant)).map(r => {
+        const before = r.working;
+        r.working = 128 * MB; r.grant = ''; r.reason = 'cooldown'; r.status = '刚整理过，5 分钟内不会重复整理';
+        return { name: r.name, before, after: r.working, reason: 'ok' };
+      });
+      resourceRevision++;
+      trimResult = { time: Math.floor(Date.now() / 1000), done: items.length, items, before: 3680 * MB, after: 3920 * MB };
+      return job(2, trimResult);
+    },
+    resource_preview: () => {
+      const { sample: s, history } = resources({});
+      const minute = history.filter(row => row[0] <= 60);
+      const size = n => Math.round(n / MB) + ' MiB', percent = n => n.toFixed(1) + '%';
+      const peak = key => Math.max(...minute.map(row => row[key]));
+      const about = { '内存使用率': percent(s.ram), 'CPU 使用率': percent(s.cpu), '物理内存': size(s.total),
+        '可用内存': size(s.available), '已提交': size(s.commit), '提交上限': size(s.limit),
+        '磁盘读写合计': ((s.read + s.write) / MB).toFixed(2) + ' MiB/s',
+        '网络传输合计': ((s.send + s.receive) / MB).toFixed(2) + ' MiB/s', '最近观测时长': '60 秒',
+        '期间最低可用内存': size(s.total * (1 - peak(1) / 100)), '期间 CPU 峰值': percent(peak(2)) };
+      if (s.gpu != null) Object.assign(about, { '最忙 GPU 引擎': percent(s.gpu),
+        '专用显存占用': size(s.dedicated), '期间 GPU 峰值': percent(peak(3)) });
+      return { token: 'demo', about };
+    },
     update_status: demoUpdate,
     update_files: () => [],
     update_download: ({ kind }) => {
@@ -855,6 +973,8 @@
       ];
     }),
     ai_ask: ({ target, messages }) => {
+      if (target?.type === 'process') return job(2, { answer: '（预览模拟回答）资源占用不代表异常。请先检查编辑、下载和保存状态，再决定是否正常退出。', cached: false });
+      if (target?.type === 'performance') return job(2, { answer: '（预览模拟回答）请先结合可用内存和提交量判断压力。暂时不用的应用可以保留缓存，切回时会更快。', cached: false });
       const rule = target?.type === 'rule' && catalogue.find(r => r.id === target.id);
       const answer = rule ? [rule.name, rule.description, rule.note].filter(Boolean).join('\n')
         : messages.length > 1 ? '可根据前面的说明继续核对用途和影响，拿不准时先保留。' : '请先确认用途，重要文件应保留备份。';

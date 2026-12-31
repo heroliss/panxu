@@ -11,6 +11,7 @@ _NAMES = {
     'junk_clean': '清理文件', 'delete': '处理文件', 'plan_execute': '执行方案',
     'chatgpt_login': '等待浏览器授权', 'chatgpt_logout': '退出账号', 'ai_ask': '等待 AI 回答',
     'update_download': '下载更新',
+    'resource_tidy': '整理空闲应用内存',
 }
 
 
@@ -49,6 +50,22 @@ class TrayIcon:
         form.VisibleChanged += self._shown
         form.FormClosed += self.dispose
 
+    def monitor_link(self, callback):
+        button = self.menu.Items.Add('打开性能监控')
+        self.menu.Items.Remove(button)
+        self.menu.Items.Insert(2, button)
+        button.Click += lambda *_: callback()
+
+    def _inactive(self, hidden):
+        # An engine hint, never a process trim. Keep task polling and close/restart
+        # confirmations alive. Older runtimes can safely ignore this optimization.
+        try:
+            core = self.form.webview.CoreWebView2
+            level = type(core.MemoryUsageTargetLevel)
+            core.MemoryUsageTargetLevel = level.Low if hidden else level.Normal
+        except Exception:
+            pass
+
     def _update(self, *_):
         try:
             active = self.running()
@@ -76,9 +93,11 @@ class TrayIcon:
         self.visible = True
         self.timer.Start()
         self.form.Hide()
+        self._inactive(True)
 
     def _shown(self, *_):
         if self.form.Visible and self.visible:
+            self._inactive(False)
             self.visible = False
             self.timer.Stop()
             self.icon.Visible = False

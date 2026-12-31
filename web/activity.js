@@ -33,6 +33,7 @@
     dup_delete: ['清理重复副本', 'dups', '正在清理重复副本…'],
     insights_delete: ['移到回收站', 'mine', '正在移到回收站…'],
     plan_execute: ['执行清理方案', 'home', '正在执行清理方案…'],
+    resource_tidy: ['整理空闲应用内存', 'resources', '正在复查并整理内存…'],
   };
   const MODAL_JOBS = new Set(['review_folders', 'delete', 'delete_paths', 'dup_delete', 'insights_delete', 'app_leftovers',
     'chatgpt_login', 'chatgpt_logout', 'ai_sample_review', 'update_download']);
@@ -269,6 +270,7 @@
         const result = await PX.api.call('activity');
         updateWindow(result.window);
         offerExit(result.exit_request);
+        PX.resources?.onMeter(result.meter);
         PX.updater?.update(result.update);
         PX.aiStatus?.update(result.ai_health);
         const active = result.jobs?.[0];

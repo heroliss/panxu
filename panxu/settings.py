@@ -12,10 +12,31 @@ from . import winapi
 
 SETTINGS_VERSION = 6
 PREVIEW_MODES = ('images', 'rich', 'manual')
+MONITOR_DEFAULTS = {
+    'widget': False, 'start_light': False, 'compact': False, 'fullscreen': True, 'interval': 2,
+    'idle': 60, 'adapt': True, 'screen': -1, 'x': 1000, 'y': 1000,
+}
+
+
+def monitor_setting(key, value):
+    if key not in MONITOR_DEFAULTS or type(value) is not type(MONITOR_DEFAULTS[key]):
+        return False
+    if key in ('x', 'y'):
+        return 0 <= value <= 1000
+    if key == 'screen':
+        return -1 <= value <= 63
+    if key == 'interval':
+        return value in (1, 2, 5)
+    if key == 'idle':
+        return value in (30, 60, 180)
+    return True
+
+
 DEFAULTS = {
     'version': SETTINGS_VERSION,
     'theme': 'system',  # system | light | dark
     'minimize_to_tray': False,
+    'monitor': MONITOR_DEFAULTS,
     'admin_on_start': True,  # request UAC once; a refusal still opens the app normally
     'ai_check_on_start': True,
     'ai_status_notice': {'signature': '', 'state': '', 'message': '', 'time': 0},
@@ -79,7 +100,10 @@ def merge_settings(base: dict, extra: dict | None) -> dict:
             continue
         # A stale flag in place of a whole section must not break every poll
         # of the task center, or erase choices when applying a partial patch.
-        if isinstance(out[k], dict):
+        if k == 'monitor':
+            if isinstance(v, dict):
+                out[k].update({key: value for key, value in v.items() if monitor_setting(key, value)})
+        elif isinstance(out[k], dict):
             if isinstance(v, dict):
                 out[k] = merge_settings(out[k], v)
         elif k == 'preview_mode':

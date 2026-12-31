@@ -587,6 +587,13 @@ class DemoModel:
                 about = json.loads(raw).get('about', {})
             except (ValueError, AttributeError):
                 about = {}
+            if isinstance(about, dict) and about.get('type') == '进程快照':
+                return ('（演练模拟回答）本地推测它属于「' + about.get('本地推测类别', '待核实的桌面应用') +
+                        '」。占用较高不一定是异常。先检查正在编辑的内容和传输任务，保存后再按需正常退出。')
+            if isinstance(about, dict) and about.get('type') == '性能快照':
+                return ('（演练模拟回答）当前可用内存为 ' + about.get('可用内存', '未知') +
+                        '。Windows 会按需复用待机缓存。观察内存趋势，只有持续紧张时才需要考虑整理已允许的空闲应用。'
+                        '缩减工作集不会降低已提交量，重新切换到应用时可能稍慢。')
             if isinstance(about, dict) and about.get('type') == '垃圾清理规则':
                 return '（演练模拟回答）' + '\n'.join(about[k] for k in ('name', 'description', 'note')
                                                if isinstance(about.get(k), str) and about[k])
@@ -600,6 +607,86 @@ class DemoModel:
         if want_json:
             return json.dumps(self.complete_json(system, user), ensure_ascii=False)
         return self.chat(system, [{'role': 'user', 'content': user}])
+
+
+class DemoResources:
+    """A repeatable, completely local desktop. Even the working-set operation is simulated."""
+    cores = 8
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.metrics = self.desktop = self
+        self.started = clock()
+        self.working = {1104: 2360, 2096: 1480, 3312: 910, 4008: 442, 5712: 196, 6232: 138}
+        self.trimmed = 0
+        self.exited = set()
+
+    def own_memory(self):
+        return dict(host=70 * MB, views=125 * MB, count=6, partial=False)
+
+    def memory(self):
+        return dict(total=16 * GB, available=(3680 + self.trimmed) * MB,
+                    commit=19 * GB, limit=32 * GB, cache=3 * GB, nonpaged=530 * MB,
+                    processes=217, threads=3280)
+
+    def sample(self, at=None):
+        import math
+        t = (at if at is not None else self.clock()) - self.started
+        def wave(period):
+            return (1 + math.sin(t / period)) / 2
+        m = self.memory()
+        m['available'] += int((wave(7) * 1180 + wave(1.8) * 420 - 600) * MB)
+        return dict(m, cpu=round(9 + 28 * wave(4) + 8 * wave(0.65), 1), gpu=round(12 + 20 * wave(8), 1),
+                    dedicated=2640 * MB, shared=248 * MB,
+                    read=int((3 + wave(1.5) * 16) * MB), write=int(wave(2) * 4 * MB),
+                    send=int(wave(3) * 240 * KB), receive=int(wave(2.6) * 6 * MB))
+
+    def apps(self, restrict=None, at=None):
+        from .resource_policy import App
+        t = (at if at is not None else self.clock()) - self.started + 400
+        apps = [(1104, '创作工作台.exe', False, 'foreground'), (2096, '示例浏览器.exe', True, ''),
+                (3312, '渲染助手.exe', True, 'busy'), (4008, '素材查看器.exe', True, ''),
+                (5712, 'PanXu.exe', False, 'panxu'), (6232, '系统桌面.exe', False, 'system')]
+        return [App(pid, pid * 100, 'C:\\Demo\\' + name, self.working[pid] * MB, (self.working[pid] + 315) * MB,
+                    t * {'busy': 1.2, 'foreground': 0.8}.get(state, 0.001), 10 * KB, mini,
+                    state == 'foreground', state if state in ('panxu', 'system') else '')
+                for pid, name, mini, state in apps if pid not in self.exited and (restrict is None or pid in restrict)]
+
+    def inspect_desktop(self, app, operation='', expected=None):
+        # No native APIs even for a deliberately unresponsive test app.
+        current = next((a for a in self.apps() if a.identity == app.identity), None)
+        if not current:
+            raise OSError('Demo window changed')
+        window = (app.pid, 1)
+        if not operation:
+            children = ([dict(name='网页渲染.exe', pid=9712, working=251 * MB)] if app.pid == 2096 else [])
+            return dict(window=window, windows=1, block='演练中的前台应用，请先保存工作。' if current.foreground else '',
+                        children=children, omitted=0, handles=222, threads=17, started=int(time.time() - 3900),
+                        product='盘序演练应用', company='Liss · 虚构示例', description_file='仅供演练，不操作真实进程')
+        if current.protected or current.foreground or expected != window or operation not in ('close', 'force'):
+            raise OSError('Demo window unavailable')
+        if app.pid != 2096 or operation == 'force':
+            self.exited.add(app.pid)
+        return dict(exited=app.pid in self.exited)
+
+    def seed(self, monitor, now):
+        if not monitor._history:
+            for dt in range(120, 0, -2):
+                monitor._reading(now - dt, self.sample(now - dt))
+        if not monitor._policy.entries:
+            for dt in range(200, 0, -4):
+                monitor._policy.observe(self.apps(at=now - dt), now - dt, True)
+
+    def trim(self, app, sampled):
+        if app.pid not in (2096, 4008):
+            return 'denied', None, None
+        before = self.working[app.pid]
+        self.working[app.pid] = min(128, before)
+        self.trimmed += (before - self.working[app.pid]) // 2
+        return 'ok', before * MB, self.working[app.pid] * MB
+
+    def close(self):
+        pass
 
 
 class Sandbox:
@@ -745,6 +832,10 @@ class Sandbox:
             self.save()
 
     # -- winapi hooks -----------------------------------------------------------------
+    @staticmethod
+    def resources():
+        return DemoResources()
+
     @staticmethod
     def chatgpt_accounts():
         return DemoAccounts()

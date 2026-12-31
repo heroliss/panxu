@@ -32,6 +32,8 @@ from .jobs import BusyError, JobManager, UserError
 from .live_scan import LiveScan
 from .windowing import WindowControls
 from .window_exit import WindowExit
+from .resource_meter import MeterController
+from .resource_monitor import ResourceMonitor, WindowsSource
 from .ai_health import AIHealth
 from .review_budget import request_limit
 from . import recovery, review_sample
@@ -61,7 +63,7 @@ SERIAL_METHODS = frozenset('''checkup junk_scan space_scan space_history_clear s
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean review_folders delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
-    chatgpt_login chatgpt_logout ai_sample_review update_download update_discard'''.split())
+    chatgpt_login chatgpt_logout ai_sample_review update_download update_discard resource_tidy resource_control'''.split())
 
 SETTINGS_URIS = {
     'storage': 'ms-settings:storagesense',
@@ -96,7 +98,7 @@ def distribution(executable: str, local: str, *, is_file=os.path.isfile) -> dict
 
 class Backend:
     def __init__(self, data_dir: str, window_provider=None, relaunch=None, sandbox=None, env: dict | None = None,
-                 *, refresh_store=None):
+                 *, refresh_store=None, resources=None, light_launcher=None):
         """``sandbox``: a sandbox.Sandbox — every system access then goes to the simulation (演练环境).
         ``env`` overrides the base folders (tests)."""
         self.data_dir = data_dir
@@ -162,6 +164,14 @@ class Backend:
         self.window_controls = WindowControls(window_provider, self.jobs.running,
                                               lambda: self.settings.get()['minimize_to_tray'])
         self.window_exit = WindowExit(self.jobs, self.window_controls)
+        source = sandbox.resources if sandbox is not None else resources
+        if source is None and winapi.IS_WINDOWS and env is None and winapi.simulation() is None:
+            source = lambda: WindowsSource(self.env)
+        self.resources = ResourceMonitor(self.settings, source)
+        self.meter = MeterController(self.resources, self.window_controls, sandbox is not None)
+        self.window_controls.on_performance = self.meter.show_details
+        self._light_launcher = light_launcher
+        self.going_light = self.from_light = False
         self._relaunch = relaunch
         self.restart_ui = {}
         self.resume = None
@@ -400,6 +410,7 @@ class Backend:
                    if self.sandbox is None and getattr(sys, 'frozen', False) else None)
         return {
             'version': __version__, 'admin': self.admin, 'windows': winapi.IS_WINDOWS, 'resume': self.resume,
+            'from_light': self.from_light, 'can_light': bool(self._light_launcher),
             'package': package,
             **self._public_settings(s),
             'presets': ai_client.PRESETS, 'drives': self.m_drives(), 'rules': self.junk.catalogue(),
@@ -498,6 +509,7 @@ class Backend:
 
     def m_activity(self):
         return {'jobs': [j for j in self.jobs.running() if j.get('synchronized')],
+                'meter': self.meter.state(),
                 'window': self.window_controls.state(), 'exit_request': self.window_exit.pending(),
                 'ai_health': self.ai_health.status(heartbeat=True),
                 'update': self.update_service.status()}
@@ -650,6 +662,68 @@ class Backend:
 
     def m_window_action(self, action: str):
         return self.window_controls.perform(action)
+
+    def m_resource_status(self, previous=None):
+        if self.window_controls.background():
+            self.resources.leave()
+            return {'background': True}
+        return self.resources.status(previous)
+
+    def m_resource_own_memory(self):
+        return self.resources.own_memory()
+
+    def m_resource_leave(self):
+        self.resources.leave()
+        return True
+
+    def m_resource_settings(self, changes):
+        prefs = self.resources.configure(changes)
+        if 'widget' in changes:
+            self.meter.sync()
+        return prefs
+
+    def m_resource_allow(self, token, allowed):
+        self.resources.allow(token, allowed)
+        return True
+
+    def m_resource_revoke(self):
+        self.resources.revoke_all()
+        return True
+
+    def m_resource_tidy(self, grants):
+        order = self.resources.order(grants)
+        return self.jobs.start('resource_tidy', self.resources.tidy, order)
+
+    def m_resource_preview(self):
+        return self.resources.preview()
+
+    def m_resource_detail(self, token):
+        return self.resources.detail(token)
+
+    def m_resource_detail_preview(self, token, ticket):
+        return self.resources.detail_preview(token, ticket)
+
+    def m_resource_control(self, token, ticket, operation, confirm=False, accept_loss=False):
+        if not self.meter.enabled or self.window_controls.background():
+            raise UserError('只能在盘序桌面窗口中核对并操作应用。')
+        return self.resources.control(token, ticket, operation, confirm, accept_loss)
+
+    def m_resource_light(self, confirm=False):
+        window = self._window() if self._window else None
+        if confirm is not True or not self._light_launcher or not window or not self.meter.enabled:
+            raise UserError('请在桌面版确认切换到轻量模式')
+        with self.jobs.submission():
+            self.window_exit.reserve_restart()
+        try:
+            self._light_launcher()
+            self.going_light = True
+            self.window_exit.release_restart()
+            window.destroy()
+        except Exception:
+            self.going_light = False
+            self.window_exit.release_restart(cancel=True)
+            raise UserError('未能切换到轻量模式，已保留窗口。可先收起到系统托盘。') from None
+        return True
 
     def m_window_exit(self, ticket: str, choice: str):
         return self.window_exit.reply(ticket, choice)
@@ -2505,7 +2579,8 @@ class Backend:
 
         def run(job):
             try:
-                res = self.analyst.ask(client, context, messages, use_cache='excerpt' not in context.get('about', {}))
+                about = context.get('about', {})
+                res = self.analyst.ask(client, context, messages, use_cache='excerpt' not in about)
                 return {**res, 'model': res.get('model') or client.model}
             except (ai_client.AIError, ValueError) as exc:
                 raise UserError(str(exc)) from None
@@ -2562,6 +2637,10 @@ class Backend:
 
     def _ask_context(self, target: dict, page: str, include_content: bool) -> dict:
         kind = target.get('type')
+        if kind == 'performance':
+            return {'about': self.resources.facts(target.get('token'))}
+        if kind == 'process':
+            return {'about': self.resources.facts(target.get('token'), '进程快照')}
         ctx: dict = {'current_page': page} if page else {}
         if kind == 'path' and isinstance(target.get('path'), str):
             ctx['about'] = self._path_context(target['path'])
@@ -2920,7 +2999,7 @@ class Backend:
         if not isinstance(changes, dict):
             raise UserError('设置格式不正确')
         changes = {k: v for k, v in changes.items() if k not in (
-            'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare', 'remember_space')}
+            'version', 'model_profiles', 'update_state', 'update_prepare', 'portable_update_prepare', 'remember_space', 'monitor')}
         if 'ai_check_on_start' in changes and type(changes['ai_check_on_start']) is not bool:
             raise UserError('请选择是否在启动时检测模型连接')
         # Saved scan scopes have a dedicated, serialized opt-in and removal operation.

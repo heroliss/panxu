@@ -296,7 +296,7 @@ a { color: var(--cobalt); }
 .btn.quiet:hover { background: var(--cobalt-tint); }
 .btn.small { min-height: 30px; height: auto; padding: 0 10px; font-size: 13px; }
 .btn.large { height: 42px; padding: 0 22px; font-size: 15px; }
-input[type=text], input[type=password], input[type=number], select, textarea {
+input[type=text], input[type=search], input[type=password], input[type=number], select, textarea {
   height: 34px; padding: 0 10px; border: 1px solid var(--rule); border-radius: var(--r-m);
   background: var(--raise); min-width: 0; caret-color: var(--cobalt);
 }

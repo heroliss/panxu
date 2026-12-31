@@ -13,6 +13,7 @@
 param(
     [string]$Python = 'python',
     [string]$MakeNSIS = '',
+    [string]$UpgradeFrom = '',
     [switch]$VerifyRelease,
     [string]$SigningThumbprint,
     [string]$TimestampUrl,
@@ -159,7 +160,13 @@ if ($signer) { Invoke-PanXuSign -Signer $signer -Path $exe }
 Invoke-Python tools\release_files.py manifest $package $version
 if ($LASTEXITCODE -ne 0) { throw 'Cannot index the final application files.' }
 $inventory = Join-Path $build 'payload.nsh'
-Invoke-Python tools\release_files.py inventory $package $inventory
+$inventoryArgs = @('tools\release_files.py', 'inventory', $package, $inventory)
+if ($UpgradeFrom) {
+    $inventoryArgs += @('--upgrade-from', (Get-Item -LiteralPath $UpgradeFrom -ErrorAction Stop).FullName)
+} elseif ($VerifyRelease) {
+    Write-Warning 'Previous release layout not checked. Use -UpgradeFrom with a verified previous ZIP extraction before publishing automatic updates.'
+}
+Invoke-Python @inventoryArgs
 if ($LASTEXITCODE -ne 0) { throw 'Cannot verify packaged files.' }
 $zip = Join-Path $dist "PanXu-$version-win-x64.zip"
 $setup = Join-Path $dist "PanXu-$version-setup-x64.exe"

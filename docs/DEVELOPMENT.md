@@ -8,6 +8,7 @@
 python -m pip install -r requirements.txt
 python run.py              # --debug 打开 WebView 开发者工具
 python run.py --sandbox    # 演练环境（默认在 %LOCALAPPDATA%\PanXu\sandbox，也可以指定文件夹）
+python run.py --sandbox --monitor    # 从模拟的原生性能悬浮窗开始
 ```
 
 双击项目根目录的 `启动盘序.cmd` 会优先查找 `.venv`，再检查 PATH 上的 Python。依赖齐全时用同一环境的 `pythonw` 启动源码，没有 `pythonw` 时保留控制台。源码环境不可用时，只尝试文件清单与源码版本一致的 `dist\PanXu`，否则提示安装依赖。窗口启动错误会提示并写入 `%LOCALAPPDATA%\PanXu\panxu.log`。
@@ -60,6 +61,13 @@ panxu/
   checkup.py      一键体检、清理方案、评分、执行
   windowing.py    本程序窗口的统一顶栏控制与 Windows 边框兼容
   window_exit.py  窗口关闭确认和安全停止
+  resource_monitor.py  共用采样线程、短期趋势、快照和整理请求
+  resource_metrics.py  Windows 内存、CPU、GPU、磁盘、网络和本程序的独占内存
+  resource_apps.py     桌面进程身份、窗口、活动和同一句柄上的执行前复查
+  resource_policy.py   实例授权、空闲观察、冷却与建议
+  resource_tasks.py    进程用途、读数解释与分步关闭条件
+  resource_meter.py    Win32 小窗、菜单、显示器和轻量启动
+  meter_drawing.py     悬浮窗的双缓冲绘制
   view_cache.py   隔离的 WebView2 临时目录
   handoff.py      提权交接的临时结果与过期清理
   insights.py     我的文件
@@ -77,6 +85,8 @@ web/              界面（原生 JS，无构建步骤；启动时内联成一�
   update-dialog.js    弹窗内的进度与一次性重启选择
   space-chart.js / space-history.js  占用图、保护位置与读取详情、同范围比较
   page-dups.js    查重范围、待比对清单、暂停和分组复核
+  page-resources.js   监控选项、授权和单次整理明细
+  resource-chart.js   按实际采样间隔绘制的性能趋势图
   dup-preview.js  列表与画廊共用的预览队列、单组预览和跨页键盘导航
   review-ui.js    AI 复核数据预览与结果说明
   app.css         主题、窗口和各工具布局
@@ -126,6 +136,14 @@ python tools/real_check.py                                          # 在真实�
 Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Windows 上确认；打包成功、演练环境通过都不等于 Windows 验收通过，验收按 [ACCEPTANCE.md](ACCEPTANCE.md) 走。
 
 整目录与变化追踪可优先运行 `python -B -m unittest discover -s tests -p "test_folder_review.py"` 和 `python -B -m unittest discover -s tests -p "test_space_history.py"`。在桌面演练中选择一个文件夹，确认框出现后向其中加入模拟文件，核对保留原因，再重扫看差额。同一位置也应能在多盘体检和单独扫描间比较。只在演练环境或临时夹具中更改文件。实机 `--compare-space` 使用临时数据目录，额外复扫每个可用范围，对比统计只输出合计，体检主报告仍可能有个人路径。
+
+### 性能监控回归要点
+
+- `python -B -W error::ResourceWarning -m unittest discover -s tests -p "test_resource*.py" -q` 覆盖测量差值、计数器缺失、进程身份、撤回、休眠、整理、轻量交接、关闭复查和 AI 摘要。`node tests/test_ui.cjs` 同时验证曲线、搜索、授权、两次确认、重复点击和页面离开。
+- `python tools/build_preview.py preview.html --page resources --theme dark` 生成离线样例。地址末尾加 `#ramlow-nogpu` 模拟内存紧张和显卡缺少读数。浏览器演示不启用 Windows 悬浮窗。用 `python run.py --sandbox` 验证实际窗口和原生菜单。
+- 实机基准记录处理器数、刷新间隔、窗口状态、是否为演练数据和测量时段。主进程和它启动的 WebView2 子进程按 USS 分开测量，不相加共享工作集，不把虚拟提交量当常驻内存。核对轻量模式无界面子进程，再打开主窗口，应保留最近整机趋势并重新观察应用。
+- 自动测试只使用假进程。Windows 整理验证另建专用的可丢弃窗口程序，限制为该次创建的实例，检查工作集、进程存活和已知内容完整性。禁止拿使用中的真实应用试整理。核对记录只保留测试数字，无须提交进程表或截图。
+- 演练中「素材查看器」接受正常关闭，「示例浏览器」保留主窗口以便验证二次确认。实机只用专门创建、会自行退出且无用户数据的窗口测试关闭。核对正常退出、保存对话框拦截、取消确认和原窗口仍在时的独立强制结束。
 
 ### 体检界面回归要点
 
@@ -178,6 +196,14 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 - `tools/release_files.py` 从同一份清单生成打包、安装和卸载操作。拒绝链接、用户数据和危险文件名。`-VerifyRelease` 对照清单核对原生库、Python 归档、许可和构建工具，升级依赖后要先核实来源与再分发条件，更新 [第三方说明](../THIRD_PARTY_NOTICES.md)。
 - `package_smoke.py` 给临时解压文件逐个添加 Internet 来源标记，再用独立演练目录打开窗口。对话框不算通过，启动后还会核对文件内容。发布前检查 Windows 安全中心是否有与该程序有关的拦截。如有，停发该构建，保存摘要和事件供调查，不还原隔离项或关闭防护。`installer_smoke.ps1` 使用相同逻辑编译隔离安装程序，在临时目录、临时快捷方式和独立 HKCU 项中核对锁、降级防护、修复、文件摘要和卸载。还要按 [验收清单](ACCEPTANCE.md) 核对交互，记录实际运行和未验证的环境。
 - 版本号在 `panxu/__init__.py`。同步 [更新记录](../CHANGELOG.md)、README、预览数据、第三方说明和清单中的核对范围。用 `tests/test_documentation.py` 检查版本、链接、离线指南和界面入口，发行包内的真实依赖仍由 `-VerifyRelease` 复查。确认 `main` 与验收版本内容一致后创建 `v<版本>`，先将 ZIP、安装程序及 `PanXu-<版本>-SHA256SUMS.txt` 上传到草稿。重新下载比对两个包和清单，确认安全扫描结果，再发布正式版。发布后通过匿名最新版本接口检查资产摘要，并从公开地址复核。
+
+### 发布前核对跨版更新
+
+先用上一版签名清单验证旧 ZIP，在独立临时目录解压。构建时给 `build.ps1` 增加 `-UpgradeFrom '旧版解压目录\PanXu'`，指向该免安装文件夹。新安装器只认识本次发行清单中的精确路径，旧文件少一条也可能被识别为额外内容并中止自动更新。这个参数只做差集检查，不会把旧目录提供的路径添加到可删除范围。
+
+2.15.0 的发布环境用独立构建目录显式安装 `cryptography==50.0.2` 和 `MarkupSafe==3.0.3`，同时安装项目依赖及构建工具。仅由其他包间接安装时，pip 可能省去 `.dist-info/REQUESTED`。即使版本相同也要检查上一版实际文件布局。日后升级依赖或移除旧文件时，应先审查差异和迁移方式。不要用空文件占位、通配删除或关闭未知文件检查来通过测试。
+
+随后把上一版和本版的正式载荷分别编译为同一随机 `PX_TEST` 标识的隔离安装器，按 `installer_smoke.ps1` 的方式在专用临时目录验证安装版与免安装版升级。核对全部文件、卸载注册、快捷方式和残留。此项补充常规的故障与回退测试。
 
 ### 离线核对发行包
 

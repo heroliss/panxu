@@ -13,7 +13,6 @@ import time
 import traceback
 
 from . import APP_NAME, __version__, paths, ui_bundle, winapi
-from .api import Backend, Bridge
 
 log = logging.getLogger('panxu')
 SANDBOX_MUTEX = r'Local\PanXu-SandboxInstance'
@@ -125,6 +124,7 @@ def _initial_dark(backend) -> bool:
 
 def create_app_window(backend, title):
     """Shared by the desktop app and the isolated native UI harness."""
+    from .api import Bridge
     import webview
     dark = _initial_dark(backend)
     window = webview.create_window(title, html=ui_bundle.build(theme='dark' if dark else 'light'), js_api=Bridge(backend),
@@ -132,14 +132,49 @@ def create_app_window(backend, title):
                                    background_color='#141819' if dark else '#ECEEEB',
                                    frameless=True, easy_drag=False, shadow=True)
     backend.window_controls.bind(window)
+    window.events.shown += backend.meter.attach
+    window.events.closed += backend.meter.close
     window.events.closing += backend.window_exit.closing
     return window
+
+
+def _light_launcher(sandbox):
+    """Restart only our own desktop executable. Never pass a target, PID or an arbitrary profile."""
+    if paths.is_foreign_user() or (winapi.simulation() is not None and sandbox is None):
+        raise OSError('Different user environment')
+    exe, prefix = _self_command()
+    args = [*prefix, '--monitor', '--after-window']
+    if sandbox is not None:
+        args.extend(['--sandbox', sandbox.root])
+    if sandbox is None and winapi.is_admin():
+        from pathlib import Path
+        from .update_restart import _desktop_start
+        _desktop_start(Path(exe), subprocess.list2cmdline(args))
+    elif not winapi.shell_execute(exe, subprocess.list2cmdline(args)):
+        raise OSError('Could not start the performance meter')
+
+
+def _light_mode(settings, sandbox, trend):
+    """No AI, update service, WebView, startup entries or app sampling in this mode."""
+    from .resource_monitor import ResourceMonitor, WindowsSource
+    from .resource_meter import NativeMeter
+    factory = sandbox.resources if sandbox is not None else lambda: WindowsSource(paths.environment())
+    resources = ResourceMonitor(settings, factory)
+    meter = NativeMeter(resources, demo=sandbox is not None)
+    try:
+        opened = meter.run()
+        trend.extend(meter.trend)
+        return opened
+    finally:
+        resources.stop()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='盘序：Windows 磁盘清理助手')
     parser.add_argument('--data-dir')
     parser.add_argument('--debug', action='store_true', help='enable WebView developer tools')
+    parser.add_argument('--monitor', action='store_true', help='只打开轻量性能悬浮窗')
+    parser.add_argument('--after-window', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--elevated', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--apply-update', help=argparse.SUPPRESS)
     parser.add_argument('--finish-update', action='store_true', help=argparse.SUPPRESS)
@@ -148,6 +183,12 @@ def main(argv=None):
     parser.add_argument('--sandbox', nargs='?', const='', metavar='DIR',
                         help=r'演练环境: run against a simulated PC (default %%LOCALAPPDATA%%\PanXu\sandbox)')
     args = parser.parse_args(argv)
+
+    if args.after_window and not args.monitor:
+        return 1
+    if args.monitor and (args.elevated or args.apply_update is not None or args.finish_update
+                         or args.user_env or args.resume or args.debug or args.data_dir):
+        return 1
 
     if args.apply_update is not None:
         if (args.finish_update or args.sandbox is not None or args.data_dir or args.debug
@@ -175,16 +216,18 @@ def main(argv=None):
     # One real window (including its UAC hand-off), plus one isolated practice window.
     # Check first: a second launch must not initialize another simulation on disk.
     instance = winapi.SingleInstance(SANDBOX_MUTEX) if demo else winapi.SingleInstance()
-    deadline = time.time() + (15 if args.elevated or args.apply_update else 0)
+    deadline = time.time() + (15 if args.elevated or args.apply_update or args.after_window else 0)
     while not instance.acquire():
         if time.time() >= deadline:
-            if args.finish_update or args.apply_update:
+            if args.finish_update or args.apply_update or args.after_window:
                 return 0
             if args.resume and not demo:
                 from . import handoff
                 handoff.discard(data_dir, args.resume)
             if not winapi.focus_window(title):
-                winapi.message_box(title + '已经在运行。', title)
+                from .resource_meter import activate_light
+                if not activate_light(demo):
+                    winapi.message_box(title + '已经在运行。', title)
             return 0
         time.sleep(0.3)  # the previous (non-elevated) instance is still closing
 
@@ -207,6 +250,18 @@ def _run_window(args, data_dir, title):
             winapi.message_box(f'无法打开演练环境。{exc}', title)
             return 1
 
+    from .settings import Settings
+    from_light = False
+    trend = []
+    normal_launch = not (args.apply_update or args.finish_update or args.elevated or args.user_env or args.resume
+                         or args.debug or args.data_dir)
+    if normal_launch and winapi.IS_WINDOWS:
+        settings = Settings(data_dir, session_secrets=sb is not None)
+        if args.monitor or settings.get()['monitor']['start_light']:
+            if not _light_mode(settings, sb, trend):
+                return 0
+            from_light = True
+
     from .auto_update import apply_ready
     from .installation import Installation
     from .refresh import RefreshStore
@@ -217,8 +272,7 @@ def _run_window(args, data_dir, title):
             store = RefreshStore(data_dir, installation, __version__)
     if args.finish_update:
         return 0 if store and store.finish() else 1
-    if store and not args.elevated and not args.resume and not args.user_env and not winapi.is_admin():
-        from .settings import Settings
+    if store and not from_light and not args.elevated and not args.resume and not args.user_env and not winapi.is_admin():
         from .updater import reconfirm_cached
         if os.path.lexists(store.root.parent) and apply_ready(Settings(data_dir), store, reopen=True,
                                                               confirm=reconfirm_cached,
@@ -227,7 +281,7 @@ def _run_window(args, data_dir, title):
         if getattr(args, 'apply_update', None):
             winapi.message_box('未能切换版本，将重新打开当前版本。请到「设置 → 关于」检查更新状态。', title)
 
-    if auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
+    if not from_light and auto_elevate(data_dir, attempted=args.elevated, sandbox=sb, debug=args.debug):
         return 0
 
     setup_logging(data_dir, args.debug)
@@ -262,8 +316,15 @@ def _run_window(args, data_dir, title):
             window.destroy()
         return True
 
+    from .api import Backend
+    launcher = None if paths.is_foreign_user() or args.data_dir and sb is None and not args.elevated else (
+        lambda: _light_launcher(sb))
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
-                      refresh_store=store)
+                      refresh_store=store, light_launcher=launcher)
+    backend.from_light = from_light
+    if trend:
+        backend.resources.restore_trend(trend)
+        trend.clear()
     if sb is None:
         from . import handoff
         handoff.sweep_stale(data_dir)
@@ -286,7 +347,10 @@ def _run_window(args, data_dir, title):
         with private_storage(data_dir, winapi.is_admin()) as storage:
             webview.start(storage_path=storage, **options)
     finally:
+        backend.meter.close()
         stopped = backend.update_service.stop()
+    if backend.going_light:
+        return 0
     if backend.update_service.finish_restart(commit=stopped and not backend.jobs.running()):
         return 0
     if (store and stopped and not backend.restart_ui and not backend.jobs.running()
