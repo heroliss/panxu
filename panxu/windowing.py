@@ -21,6 +21,7 @@ class WindowControls:
         self.maximized = False
         self.custom = True
         self._frame_ready = False
+        self._is_hidden = None
 
     def bind(self, window):
         window.events.maximized += lambda: self._maximized(True)
@@ -50,6 +51,11 @@ class WindowControls:
 
     def _maximized(self, value):
         self.maximized = value
+
+    def background(self):
+        # WinForms.Hide can leave document.hidden false in a windowed WebView2.
+        # The HWND belongs to this form. Never query a different app's state here.
+        return self._is_hidden() if self._is_hidden else False
 
     def show(self):
         """Restore on the WinForms UI thread, including a hidden or maximized main window."""
@@ -99,6 +105,7 @@ class WindowControls:
             def configure():
                 user = _user32()
                 hwnd = native.Handle.ToInt64()
+                self._is_hidden = lambda: not user.IsWindowVisible(hwnd) or bool(user.IsIconic(hwnd))
                 if not self._frame_ready:
                     style = user.GetWindowLongPtrW(hwnd, -16)
                     user.SetWindowLongPtrW(hwnd, -16, (style | 0x00040000 | 0x00020000 | 0x00010000 | 0x00080000) & ~0x00C00000)
@@ -194,4 +201,7 @@ def _user32():
     user.SetWindowLongPtrW.restype = ctypes.c_ssize_t
     user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
     user.SetWindowPos.restype = wintypes.BOOL
+    for fn in (user.IsWindowVisible, user.IsIconic):
+        fn.argtypes = [wintypes.HWND]
+        fn.restype = wintypes.BOOL
     return user

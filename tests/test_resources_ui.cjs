@@ -160,6 +160,14 @@ module.exports = (async () => {
   assert.doesNotMatch(content(modal.body), /demo.exe/);
   assert.deepEqual(JSON.parse(JSON.stringify(asks[0][0])), { type: 'performance', token: 'numbers' });
   assert.equal(errors.length, 0);
+  // A hidden WinForms host need not trigger document.visibilitychange.
+  PX.resources.onMeter({ background: true, prefs });
+  assert.equal(timers.size, 0);
+  assert.equal(calls.at(-1)[0], 'resource_leave');
+  PX.resources.onMeter({ background: false, prefs });
+  await tick();
+  assert.equal(calls.at(-1)[0], 'resource_status');
+  assert.equal(timers.size, 1);
   document.hidden = true;
   events.visibilitychange();
   assert.equal(timers.size, 0);

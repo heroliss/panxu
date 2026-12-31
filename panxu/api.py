@@ -664,6 +664,9 @@ class Backend:
         return self.window_controls.perform(action)
 
     def m_resource_status(self, previous=None):
+        if self.window_controls.background():
+            self.resources.leave()
+            return {'background': True}
         return self.resources.status(previous)
 
     def m_resource_own_memory(self):

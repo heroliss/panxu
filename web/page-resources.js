@@ -163,8 +163,9 @@
   function render(root, opts = {}) {
     let snapshot = null, previous = '', paused = false, busy = false, loading = false, refreshAgain = false;
     let timer = 0, observer = null, saving = false, measuring = false, failed = false, lastReceipt = '', lastTable = '';
-    const session = current = { controls, refresh, leave, revoked };
+    const session = current = { controls, refresh, leave, revoked, visibility };
     const valid = () => current === session;
+    const hidden = () => document.hidden || meter.background;
     const pause = button('暂停', togglePause, 'pause', '.quiet');
     const rate = h('span'), pulse = h('span.res-signal', rate);
     const widget = button('开启悬浮窗', toggleWidget, 'meter');
@@ -226,7 +227,7 @@
           h('div.res-facts', data.map(([label, value]) => h('div', h('span', label), h('b', value)))),
           info.partial && h('p.muted', '部分界面进程未能核实或已退出，合计可能偏低。'),
           h('p', '这里只算各进程独占的物理内存。下方列表的工作集还包括共享页面，所以数字会有差异。'),
-          h('p.muted', '收起到托盘会保留本次工作和主界面。只需常驻监控时，轻量模式可以关闭主界面并卸下 WebView2。')),
+          h('p.muted', '收起到托盘会保留本次工作和主界面。只想常驻监控时，可以切换到轻量模式，关闭盘序的 WebView2 进程。')),
         actions: [{ label: '知道了' }] });
       } catch (error) { if (valid()) PX.fail(error); }
       finally { measuring = false; if (valid()) drawApps(); }
@@ -251,7 +252,8 @@
       widget.setAttribute('aria-pressed', String(active));
       widget.disabled = saving || meter.available === false;
       widget.title = meter.available === false ? '桌面版可使用原生悬浮窗' : '左键查看详情，按住拖动，右键设置';
-      rate.textContent = paused ? '已暂停' : failed ? '正在重试' : '每 ' + prefs.interval + ' 秒';
+      const message = paused ? '已暂停' : failed ? '正在重试' : '每 ' + prefs.interval + ' 秒';
+      if (rate.textContent !== message) rate.textContent = message;
       pulse.classList.toggle('off', paused || failed);
     }
     async function toggleWidget() {
@@ -391,12 +393,17 @@
       if (issue.textContent !== notes.join(' ')) issue.textContent = notes.join(' ');
     }
     async function refresh(force = false) {
-      if (!valid() || paused || document.hidden) return;
+      if (!valid() || paused || hidden()) return;
       if (loading) { refreshAgain = true; return; }
       loading = true; clearTimeout(timer);
       try {
         const data = await call('status', { previous: force || failed ? '' : previous });
-        if (!valid() || paused || document.hidden || data.same) return;
+        if (!valid() || paused || hidden() || data.same) return;
+        if (data.background) {
+          meter = { ...meter, background: true };
+          stopPolling();
+          return;
+        }
         previous = data.revision; snapshot = data;
         PX.state.init.settings.monitor = data.prefs;
         failed = false;
@@ -414,7 +421,7 @@
         failed = true; controls(PX.state.init.settings.monitor); report(); drawApps(true);
       } finally {
         loading = false;
-        if (valid() && !paused && !document.hidden) {
+        if (valid() && !paused && !hidden()) {
           const again = refreshAgain; refreshAgain = false;
           timer = setTimeout(() => refresh(again), again ? 0 : failed ? 3500 : !snapshot?.sample?.total ? 350 : 1000);
         }
@@ -426,13 +433,13 @@
       for (const row of snapshot?.apps || []) row.grant = '';
     }
     function visibility() {
-      if (document.hidden) stopPolling();
+      if (hidden()) stopPolling();
       else if (!paused) { drawApps(true); refresh(true); }
     }
     let frame;
     function repaint() {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => { if (valid()) drawGraphs(); });
+      frame = requestAnimationFrame(() => { if (valid() && !hidden()) drawGraphs(); });
     }
     const theme = new MutationObserver(repaint);
     function leave() {
@@ -454,7 +461,10 @@
   PX.pages.resources = { render, leave: () => current?.leave() };
   PX.resources = { candidates, options, onMeter(next) {
     if (!next) return;
+    const changed = !!meter.background !== !!next.background;
     meter = next;
+    if (changed) current?.visibility();
+    if (meter.background) return;
     if (next.prefs) {
       PX.state.init.settings.monitor = next.prefs;
       current?.controls(next.prefs);
@@ -463,7 +473,8 @@
     if (next.open && next.open !== seen && PX.currentPage() && !document.querySelector('.backdrop')) {
       seen = next.open;
       PX.advisor?.close();
-      PX.go('resources', { top: true });
+      if (PX.currentPage() === 'resources') document.getElementById('main')?.scrollTo({ top: 0 });
+      else PX.go('resources', { top: true });
     }
   } };
 })();

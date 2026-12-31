@@ -366,7 +366,7 @@ class MeterController:
 
     def state(self):
         return {'available': self.enabled, 'error': bool(self.meter and self.meter.error),
-                'open': self.navigation, 'prefs': self.monitor.prefs}
+                'background': self.controls.background(), 'open': self.navigation, 'prefs': self.monitor.prefs}
 
     def close(self):
         self.enabled = False

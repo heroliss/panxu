@@ -411,6 +411,19 @@ class ResourceBridgeTests(TempDirTest):
         b.m_settings_save({'monitor': {'widget': True}})
         self.assertFalse(b.settings.get()['monitor']['widget'])
 
+    def test_hidden_native_window_ends_page_lease_even_if_renderer_keeps_polling(self):
+        factory = Mock(side_effect=AssertionError('must not open desktop counters'))
+        b = Backend(self.tmp, env={'USERPROFILE': self.tmp}, resources=factory)
+        self.addCleanup(b.meter.close)
+        b.resources._page_until = time.monotonic() + 12
+        b.window_controls._is_hidden = lambda: True
+        self.assertTrue(b.m_activity()['meter']['background'])
+        self.assertEqual(b.m_resource_status(), {'background': True})
+        self.assertIsNone(b.resources._page_until)
+        factory.assert_not_called()
+        b.window_controls._is_hidden = lambda: False
+        self.assertFalse(b.m_activity()['meter']['background'])
+
     def test_light_switch_cannot_overlap_a_job_or_override_an_exit(self):
         signal = threading.Event()
         launcher, window = Mock(), Mock()
