@@ -14,7 +14,7 @@ from panxu import app, sandbox
 from panxu.api import Backend, Bridge
 from panxu.jobs import Job, UserError
 from panxu.resource_apps import DesktopApps, protected_image
-from panxu.resource_meter import layout, position
+from panxu.resource_meter import NativeMeter, layout, position
 from panxu.resource_metrics import WindowsMetrics, gpu_load, own_memory, rates
 from panxu.resource_monitor import ResourceMonitor
 from panxu.resource_policy import App, AppPolicy, MIB, activity, memory_advice
@@ -95,6 +95,65 @@ class MetricTests(unittest.TestCase):
                         # With no room to move, several relative positions represent the same pixel.
                         again = position(area, dpi, prefs, x, y)
                         self.assertEqual(layout(area, dpi, {**prefs, **again}), (x, y, w, h))
+
+
+class MeterInputTests(unittest.TestCase):
+    """Drive the meter's controller without a real desktop, handles or mouse events."""
+    def meter(self, light=False):
+        monitor = Mock(prefs=dict(MONITOR_DEFAULTS, widget=True))
+        meter = NativeMeter(monitor, demo=True, on_open=None if light else Mock())
+        meter.hwnd = 99
+        for name in ('destroy', 'release', 'move', '_update', 'focus', 'addmenu', 'post', 'rmmenu'):
+            setattr(meter, name, Mock())
+        meter._pointer = Mock(return_value=(22, 22))
+        meter.drag, meter.dragged = (20, 20, 12, 10), False
+        return meter
+
+    def test_click_light_transfers_trend_full_opens_without_destroy(self):
+        light = self.meter(light=True)
+        light.monitor.trend.return_value = [(100, {'ram': 42})]
+        light._event(light.hwnd, 0x202, 0, 0)
+        self.assertTrue(light.open_detail)
+        self.assertEqual(light.trend, [(100, {'ram': 42})])
+        light.destroy.assert_called_once_with(99)
+        full = self.meter()
+        full._event(full.hwnd, 0x202, 0, 0)
+        full.on_open.assert_called_once_with()
+        full.destroy.assert_not_called()
+        full.monitor.configure.assert_not_called()
+
+    def test_drag_stays_on_destination_screen_and_never_opens_details(self):
+        meter = self.meter()
+        left = (-1280, 0, 0, 1000)
+        meter.displays = [(1, (0, 0, 1920, 1080), (0, 0, 1920, 1032), 96), (2, left, left, 144)]
+        meter._pointer.return_value = (-1100, 750)
+        meter._event(99, 0x200, 0, 0)
+        meter.move.assert_called_once()
+        meter.monitor.configure.assert_not_called()
+        meter._event(99, 0x202, 0, 0)
+        meter.monitor.configure.assert_called_once_with(
+            dict(screen=1, **position(left, 144, meter.monitor.prefs, -1108, 740)))
+        meter.release.assert_called_once()
+        meter.on_open.assert_not_called()
+        self.assertIsNone(meter.drag)
+
+    def test_context_menu_only_changes_display_or_navigates(self):
+        for choice, change in [(0, None), (1, None), (2, {'compact': True}), (3, {'fullscreen': False}),
+                               (4, {'screen': -1, 'x': 1000, 'y': 1000}), (5, {'widget': False})]:
+            for light in (False, True):
+                with self.subTest(choice=choice, light=light):
+                    meter = self.meter(light)
+                    meter.mkmenu = Mock(return_value=25)
+                    meter.track = Mock(return_value=choice)
+                    meter._event(99, 0x205, 0, 0)
+                    meter.rmmenu.assert_called_once_with(25)
+                    self.assertEqual(meter.destroy.called, choice == 5 or light and choice == 1)
+                    self.assertEqual(meter.open_detail if light else meter.on_open.called, choice == 1)
+                    if change and not (light and choice == 5):
+                        meter.monitor.configure.assert_called_once_with(change)
+                    else:
+                        meter.monitor.configure.assert_not_called()
+                    self.assertLessEqual({name for name, *_ in meter.monitor.method_calls}, {'trend', 'configure'})
 
 
 class PolicyTests(unittest.TestCase):

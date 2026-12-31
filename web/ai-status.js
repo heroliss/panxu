@@ -8,6 +8,8 @@
   const bannerKey = () => JSON.stringify([state?.state, state?.signature, state?.message]);
   const dismiss = () => { dismissed = bannerKey(); render(); };
   const problem = () => ['unconfigured', 'error'].includes(state?.state);
+  // The native meter opens a local view. Keep AI setup in the title bar until it is relevant.
+  const deferSetup = () => state?.state === 'unconfigured' && PX.currentPage?.() === 'resources';
   const openSettings = () => PX.go('settings', { top: true, section: 'ai' });
   const manageUsage = () => ({ label: '管理用量', kind: 'primary', onClick: () => PX.connections.openPage('usage') });
   const autoEnabled = () => PX.state.init.settings.ai_check_on_start === true;
@@ -76,7 +78,7 @@
     const banner = document.getElementById('ai-health-banner');
     if (banner) {
       const hideBanner = state.state === 'ready' || state.state === 'untested' || dismissed === bannerKey() || PX.currentPage?.() === 'settings'
-        || (state.state === 'checking' && !manual);
+        || deferSetup() || (state.state === 'checking' && !manual);
       banner.hidden = hideBanner;
       banner.dataset.state = state.state;
       PX.clear(banner);
@@ -99,7 +101,7 @@
     if (!startupPending || !state || state.state === 'checking') return;
     if (state.state === 'ready') { startupPending = false; return; }
     if (problem() && !state.notice_due) { startupPending = false; return; }
-    if (!problem() || !state.notice_due || PX.currentPage?.() === 'settings' || document.querySelector('.modal')) return;
+    if (!problem() || !state.notice_due || deferSetup() || PX.currentPage?.() === 'settings' || document.querySelector('.modal')) return;
     startupPending = false;
     const signature = state.signature;
     const local = state.state === 'unconfigured';

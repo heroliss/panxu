@@ -36,19 +36,19 @@
   const explain = (key) => PX.modal({ title: facts[key][0], body: h('div.res-help',
     facts[key][1].map(([label, copy]) => h('div', h('b', label), h('p', copy)))), actions: [{ label: '知道了' }] });
 
-  function details(key, sample, history) {
-    const s = sample, recent = chart.slots(history, 60);
+  function details(key, sample, history, range) {
+    const s = sample, recent = chart.slots(history, range), period = range / 60 + ' 分钟';
     const peak = i => { const values = recent.map(row => row[i]).filter(Number.isFinite); return values.length ? Math.max(...values) : null; };
     const pair = (a, b) => a != null && b != null ? size(a) + ' / ' + size(b) : '—';
     switch (key) {
-      case 'cpu': return [['当前负载', chart.pct(s.cpu)], ['近一分钟峰值', chart.pct(peak(2))],
+      case 'cpu': return [['当前负载', chart.pct(s.cpu)], ['近 ' + period + '峰值', chart.pct(peak(2))],
         ['进程', s.processes ? fmt.count(s.processes) : '—'], ['线程', s.threads ? fmt.count(s.threads) : '—']];
-      case 'gpu': return [['最忙引擎', chart.pct(s.gpu)], ['近一分钟峰值', chart.pct(peak(3))],
+      case 'gpu': return [['最忙引擎', chart.pct(s.gpu)], ['近 ' + period + '峰值', chart.pct(peak(3))],
         ['专用显存', size(s.dedicated)], ['共享显存', size(s.shared)]];
       case 'net': case 'disk': {
         const [, , , [one, two], [a, b]] = chart.series[key];
         return [[a, chart.rate(key === 'net' ? s.receive : s.read)], [b, chart.rate(key === 'net' ? s.send : s.write)],
-          [a + '峰值 · 1 分钟', chart.rate(peak(one))], [b + '峰值 · 1 分钟', chart.rate(peak(two))]];
+          [a + '峰值 · ' + period, chart.rate(peak(one))], [b + '峰值 · ' + period, chart.rate(peak(two))]];
       }
       default: return [['可用内存', size(s.available)], ['已用 / 总量', pair(s.total - s.available, s.total)],
         ['提交量 / 上限', pair(s.commit, s.limit)], ['系统缓存', size(s.cache)]];
@@ -234,7 +234,7 @@
     }
     const appHelp = button('整理规则', () => PX.modal({ title: '一键整理如何保护应用', body: h('div.res-help',
       h('p', '只请求 Windows 缩减当前允许且符合条件的主进程工作集。不结束应用，不清空待机列表，不修改虚拟内存。'),
-      h('p', '盘序、界面子进程、系统和高权限进程始终受保护。仅列出当前账户能核实的桌面窗口主进程，不合计子进程和共享页面。'),
+      h('p', '盘序、界面子进程、系统和高权限进程始终受保护。仅列出当前账户能核实的桌面窗口主进程，不合计子进程。'),
       h('p', '所有窗口须最小化，工作集至少 64 MiB。持续观察 CPU、读写和可用的 GPU 负载。检测不到的后台任务仍可能存在，运行重要任务的应用请勿允许。'),
       h('p', '已允许的应用在悬浮窗运行时也会复查。等待时间不包含监控中断。整理后的 5 分钟内会跳过，快速恢复占用时会按偏好保护。'),
       h('p.muted', 'CPU 按整机能力折算。列表按工作集排序，共享内存可能在多个进程中出现，不能直接相加。')),
@@ -279,7 +279,7 @@
         chart.mini(card.canvas, key, rows);
       }
       graph.update(state.selected, rows, state.range, sample);
-      const items = details(state.selected, sample, rows);
+      const items = details(state.selected, sample, rows, state.range);
       if (!readings.children.length) for (const _ of items) readings.appendChild(h('div', h('span'), h('b')));
       items.forEach(([label, number], index) => {
         const row = readings.children[index];

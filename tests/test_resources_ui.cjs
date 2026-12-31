@@ -44,7 +44,8 @@ const apps = [base, { ...base, name: 'PanXu.exe', protected: true, pid: 55, toke
   { ...base, name: '<busy>.exe', reason: 'busy', token: 'two', pid: 80 }];
 let outcome = null;
 const status = () => ({ revision: String(++counter), apps: apps.map(r => ({ ...r })), apps_seq: counter, prefs,
-  sample: { total: 1024 * MB, available: 256 * MB, ram: 75 }, history: [[5, 65], [0, 75]],
+  sample: { total: 1024 * MB, available: 256 * MB, ram: 75, cpu: 4 },
+  history: [[180, 60, 93], [5, 65, 23], [0, 75, 4]],
   advice: ['normal', '余量充足', '无需处理'], outcome });
 PX.api = { async call(name, params) {
   calls.push([name, params]);
@@ -115,6 +116,13 @@ module.exports = (async () => {
   PX.pages.resources.render(root);
   await tick();
   const row = name => root.flat().find(n => n.classList.contains('res-row') && content(n).includes(name));
+  const metric = key => root.flat().find(n => n.tag === 'button' && n.dataset.metric === key);
+  metric('cpu').click();
+  const readings = find(root, 'res-readings');
+  assert.match(content(readings), /近 1 分钟峰值23%/);
+  find(root, 'res-range').listeners.change({ target: { value: '300' } });
+  assert.match(content(readings), /近 5 分钟峰值93%/);
+  metric('ram').click();
   assert.ok(content(row('PanXu.exe')).includes('盘序自身受保护'));
   assert.ok(row('PanXu.exe').flat().find(n => n.tag === 'button').hidden);
   assert.ok(content(row('<busy>.exe')).includes('仍有后台活动'));
