@@ -66,7 +66,11 @@ panxu/
   resource_apps.py     桌面进程身份、窗口、活动和同一句柄上的执行前复查
   resource_policy.py   实例授权、空闲观察、冷却与建议
   resource_tasks.py    进程用途、读数解释与分步关闭条件
-  resource_meter.py    Win32 小窗、菜单、显示器和轻量启动
+  resource_meter.py    Win32 小窗、菜单、显示器和桌面常驻
+  meter_styles.py      共享图形指令、数据格式和布局
+  native_tray.py       Windows 通知区图标、回调与资源生命周期
+  resident.py          窗口与原生监控的短时数值交接
+  resource_thermal.py  可选的本地 CPU 和 GPU 温度来源
   meter_drawing.py     悬浮窗的双缓冲绘制
   view_cache.py   隔离的 WebView2 临时目录
   handoff.py      提权交接的临时结果与过期清理
@@ -139,9 +143,9 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 
 ### 性能监控回归要点
 
-- `python -B -W error::ResourceWarning -m unittest discover -s tests -p "test_resource*.py" -q` 覆盖测量差值、计数器缺失、进程身份、撤回、休眠、整理、轻量交接、关闭复查和 AI 摘要。`node tests/test_ui.cjs` 同时验证曲线、搜索、授权、两次确认、重复点击和页面离开。
+- `python -B -W error::ResourceWarning -m unittest discover -s tests -p "test_resource*.py" -q` 覆盖测量差值、计数器缺失、进程身份、撤回、休眠、整理、关闭复查和 AI 摘要。用同一命令将文件模式改为 `test_resident.py` 验证原生常驻、图标释放、温度来源、指标顺序和交接竞争。`node tests/test_ui.cjs` 同时验证曲线、搜索、授权、两次确认、重复点击和页面离开。
 - `python tools/build_preview.py preview.html --page resources --theme dark` 生成离线样例。地址末尾加 `#ramlow-nogpu` 模拟内存紧张和显卡缺少读数。浏览器演示不启用 Windows 悬浮窗。用 `python run.py --sandbox` 验证实际窗口和原生菜单。
-- 实机基准记录处理器数、刷新间隔、窗口状态、是否为演练数据和测量时段。主进程和它启动的 WebView2 子进程按 USS 分开测量，不相加共享工作集，不把虚拟提交量当常驻内存。核对轻量模式无界面子进程，再打开主窗口，应保留最近整机趋势并重新观察应用。
+- 实机基准记录处理器数、刷新间隔、窗口状态、是否为演练数据和测量时段。主进程和它启动的 WebView2 子进程按 USS 分开测量，不相加共享工作集，不把虚拟提交量当常驻内存。核对空闲收起后无界面子进程，再打开主窗口，应保留最近整机趋势并重新观察应用。检查有勾选、任务、设置页未保存的输入、过期快照的提问草稿或临时允许时保留工作。另测四边停靠与任务栏多图标切换、放大预览和返回设置。
 - 自动测试只使用假进程。Windows 整理验证另建专用的可丢弃窗口程序，限制为该次创建的实例，检查工作集、进程存活和已知内容完整性。禁止拿使用中的真实应用试整理。核对记录只保留测试数字，无须提交进程表或截图。
 - 演练中「素材查看器」接受正常关闭，「示例浏览器」保留主窗口以便验证二次确认。实机只用专门创建、会自行退出且无用户数据的窗口测试关闭。核对正常退出、保存对话框拦截、取消确认和原窗口仍在时的独立强制结束。
 
@@ -201,7 +205,7 @@ Get-FileHash -Algorithm SHA256 "dist\PanXu-$version-win-x64.zip", "dist\PanXu-$v
 
 先用上一版签名清单验证旧 ZIP，在独立临时目录解压。构建时给 `build.ps1` 增加 `-UpgradeFrom '旧版解压目录\PanXu'`，指向该免安装文件夹。新安装器只认识本次发行清单中的精确路径，旧文件少一条也可能被识别为额外内容并中止自动更新。这个参数只做差集检查，不会把旧目录提供的路径添加到可删除范围。
 
-2.15.0 的发布环境用独立构建目录显式安装 `cryptography==50.0.2` 和 `MarkupSafe==3.0.3`，同时安装项目依赖及构建工具。仅由其他包间接安装时，pip 可能省去 `.dist-info/REQUESTED`。即使版本相同也要检查上一版实际文件布局。日后升级依赖或移除旧文件时，应先审查差异和迁移方式。不要用空文件占位、通配删除或关闭未知文件检查来通过测试。
+自 2.15.0 起，发布环境用独立构建目录显式安装 `cryptography==50.0.2` 和 `MarkupSafe==3.0.3`，同时安装项目依赖及构建工具。仅由其他包间接安装时，pip 可能省去 `.dist-info/REQUESTED`。即使版本相同也要检查上一版实际文件布局。日后升级依赖或移除旧文件时，应先审查差异和迁移方式。不要用空文件占位、通配删除或关闭未知文件检查来通过测试。
 
 随后把上一版和本版的正式载荷分别编译为同一随机 `PX_TEST` 标识的隔离安装器，按 `installer_smoke.ps1` 的方式在专用临时目录验证安装版与免安装版升级。核对全部文件、卸载注册、快捷方式和残留。此项补充常规的故障与回退测试。
 
