@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import nullcontext
@@ -98,7 +99,7 @@ def distribution(executable: str, local: str, *, is_file=os.path.isfile) -> dict
 
 class Backend:
     def __init__(self, data_dir: str, window_provider=None, relaunch=None, sandbox=None, env: dict | None = None,
-                 *, refresh_store=None, resources=None, light_launcher=None):
+                 *, refresh_store=None, resources=None, resident_launcher=None, resident_service=None):
         """``sandbox``: a sandbox.Sandbox — every system access then goes to the simulation (演练环境).
         ``env`` overrides the base folders (tests)."""
         self.data_dir = data_dir
@@ -112,7 +113,7 @@ class Backend:
         # Tests supplying an arbitrary environment must never query host disks.
         self.space_meter = SpaceWatch if sandbox is not None or env is None else None
         self._bin_review = sandbox is not None or (env is None and not paths.is_foreign_user())
-        self.settings = Settings(data_dir, session_secrets=sandbox is not None)
+        self.settings = resident_service.settings if resident_service else Settings(data_dir, session_secrets=sandbox is not None)
         self.oplog = OperationLog(os.path.join(data_dir, 'history.jsonl'))
         self.jobs = JobManager(synchronize=True)
         self.knowledge = Knowledge(self.env)
@@ -164,22 +165,32 @@ class Backend:
         self.window_controls = WindowControls(window_provider, self.jobs.running,
                                               lambda: self.settings.get()['minimize_to_tray'])
         self.window_exit = WindowExit(self.jobs, self.window_controls)
+        self.window_controls.confirm_exit = self.window_exit.closing
+        self.window_controls.close_to_tray = lambda: self.settings.get()['close_to_tray']
+        self.window_controls.exiting = lambda: self.jobs.exiting
         source = sandbox.resources if sandbox is not None else resources
         if source is None and winapi.IS_WINDOWS and env is None and winapi.simulation() is None:
             source = lambda: WindowsSource(self.env)
         self.resources = ResourceMonitor(self.settings, source)
         self.meter = MeterController(self.resources, self.window_controls, sandbox is not None)
         self.window_controls.on_performance = self.meter.show_details
-        self._light_launcher = light_launcher
-        self.going_light = self.from_light = False
+        self.window_controls.on_meter_options = lambda: self.meter.command('options')
+        self.window_controls.numeric_tray = self.meter.has_numeric_icon
+        self._resident_launcher = resident_launcher
+        self._parking = threading.Lock()
+        self.transfer = None
+        self.from_resident = False
+        self.open_page = 'home'
         self._relaunch = relaunch
         self.restart_ui = {}
         self.resume = None
         self.accounts = sandbox.chatgpt_accounts() if sandbox is not None else Accounts(Vault(data_dir))
         self.ai_health = AIHealth(self.settings, self._probe_ai, accounts=self.accounts)
-        self.updater = UpdateChecker(self.settings, __version__, self._probe_update)
-        self.update_service = AutoUpdate(self.updater, store=refresh_store if sandbox is None else None,
-                                         busy=lambda: bool(self.jobs.running()), admin=self.admin)
+        self.updater = (resident_service.checker if resident_service else
+                        UpdateChecker(self.settings, __version__, self._probe_update))
+        self.update_service = resident_service or AutoUpdate(
+            self.updater, store=refresh_store if sandbox is None else None, admin=self.admin)
+        self.update_service.busy = lambda: bool(self.jobs.running())
         self.app_dirs = [os.path.dirname(os.path.abspath(__file__)), data_dir]
         if getattr(sys, 'frozen', False):
             self.app_dirs.append(os.path.dirname(sys.executable))
@@ -410,7 +421,7 @@ class Backend:
                    if self.sandbox is None and getattr(sys, 'frozen', False) else None)
         return {
             'version': __version__, 'admin': self.admin, 'windows': winapi.IS_WINDOWS, 'resume': self.resume,
-            'from_light': self.from_light, 'can_light': bool(self._light_launcher),
+            'from_resident': self.from_resident, 'open_page': self.open_page,
             'package': package,
             **self._public_settings(s),
             'presets': ai_client.PRESETS, 'drives': self.m_drives(), 'rules': self.junk.catalogue(),
@@ -669,6 +680,11 @@ class Backend:
             return {'background': True}
         return self.resources.status(previous)
 
+    def m_resource_icons(self, tokens):
+        if not self.meter.enabled or self.window_controls.background():
+            return {}
+        return self.resources.icons(tokens, self._icon)
+
     def m_resource_own_memory(self):
         return self.resources.own_memory()
 
@@ -676,10 +692,18 @@ class Backend:
         self.resources.leave()
         return True
 
+    def m_resource_layout(self, style, metrics, side, tray_count=1):
+        """A mock layout from the same primitives used by the GDI renderer. No sensor reads."""
+        from .meter_styles import example
+        from .settings import monitor_setting
+        prefs = dict(style=style, metrics=metrics, side=side, tray_count=tray_count)
+        if not all(monitor_setting(k, v) for k, v in prefs.items()):
+            raise UserError('请选择有效的显示方式和指标')
+        return example(prefs)
+
     def m_resource_settings(self, changes):
         prefs = self.resources.configure(changes)
-        if 'widget' in changes:
-            self.meter.sync()
+        self.meter.sync()
         return prefs
 
     def m_resource_allow(self, token, allowed):
@@ -694,8 +718,8 @@ class Backend:
         order = self.resources.order(grants)
         return self.jobs.start('resource_tidy', self.resources.tidy, order)
 
-    def m_resource_preview(self):
-        return self.resources.preview()
+    def m_resource_preview(self, metric='ram', seconds=60):
+        return self.resources.preview(metric, seconds)
 
     def m_resource_detail(self, token):
         return self.resources.detail(token)
@@ -708,22 +732,77 @@ class Backend:
             raise UserError('只能在盘序桌面窗口中核对并操作应用。')
         return self.resources.control(token, ticket, operation, confirm, accept_loss)
 
-    def m_resource_light(self, confirm=False):
-        window = self._window() if self._window else None
-        if confirm is not True or not self._light_launcher or not window or not self.meter.enabled:
-            raise UserError('请在桌面版确认切换到轻量模式')
-        with self.jobs.submission():
-            self.window_exit.reserve_restart()
+    def _disposable(self):
+        # This is deliberately stricter than “no jobs right now”. Finished jobs
+        # can still have selections or results in the UI, including AI replies.
+        return (self._resident_launcher and not self.jobs.started_work and not self.restart_ui
+                and not self.resume and self.plan is self.scan is self.dups is self.junk_rows is self.insights is None
+                and not self._folder_approvals and self.resources.can_release()
+                and not self.settings.has_session_secrets())
+
+    def m_window_idle(self, ticket, page, disposable=False):
+        """Keep work in place or release the idle UI. A bridge call alone cannot hide or close it."""
+        from . import resident
+        controls = self.window_controls
+        tray = controls.tray
+
+        def hidden():
+            return (self.meter.enabled and tray and type(ticket) is str and tray.owns(ticket)
+                    and tray.idle_ticket == ticket and controls.background())
+
+        if not hidden() or not self._parking.acquire(blocking=False):
+            return False
         try:
-            self._light_launcher()
-            self.going_light = True
+            if (self.jobs.running() or self.jobs.exiting or self.window_exit.pending()
+                    or self.ai_health.status(heartbeat=True)['state'] == 'checking'):
+                return False
+            self.resources.leave()
+            if disposable is True and page in resident.PAGES and self._disposable():
+                # Keep the idle ticket alive across a short update check. Suspending
+                # the renderer here would prevent its final readiness check.
+                state = self.update_service.status()
+                if state['state'] == 'checking' or state['automatic']['phase'] == 'preparing':
+                    return False
+                if state['automatic']['phase'] != 'ready' and self._transfer_resident(ticket, page, hidden):
+                    return True
+            if hidden():
+                tray.rest(ticket)
+            return False
+        finally:
+            self._parking.release()
+
+    def _transfer_resident(self, ticket, page, hidden):
+        from .resident import prepare
+        prepared = None
+        reserved = paused = accepted = False
+        try:
+            prepared = prepare(self._resident_launcher, page, self.resources.trend(), hidden)
+            if not prepared or not hidden() or not self._disposable():
+                return False
+            paused = self.update_service.reserve_resident()
+            if not paused:
+                return False
+            with self.jobs.submission():
+                if not hidden() or not self._disposable():
+                    return False
+                self.window_exit.reserve_restart()
+                reserved = True
+            self.transfer = prepared
             self.window_exit.release_restart()
-            window.destroy()
+            accepted = self.window_controls.complete_transfer(ticket)
+            return accepted
         except Exception:
-            self.going_light = False
-            self.window_exit.release_restart(cancel=True)
-            raise UserError('未能切换到轻量模式，已保留窗口。可先收起到系统托盘。') from None
-        return True
+            log.warning('Keeping current tray and window after a cancelled hand-off', exc_info=True)
+            return False
+        finally:
+            if not accepted:
+                self.transfer = None
+                if reserved:
+                    self.window_exit.release_restart(cancel=True)
+                if paused:
+                    self.update_service.cancel_resident()
+                if prepared:
+                    prepared.finish(False)
 
     def m_window_exit(self, ticket: str, choice: str):
         return self.window_exit.reply(ticket, choice)

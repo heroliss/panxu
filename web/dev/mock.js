@@ -147,7 +147,9 @@
 
   const settings = { theme: 'system', update_mode: 'default', portable_update_mode: 'default', ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
     json_mode: true, thinking: 'low', anonymize_paths: true, send_file_content: false, max_requests: 8, min_dir_mb: 0, timeout: 120 },
-  monitor: { widget: false, start_light: false, compact: false, fullscreen: true, interval: 2, idle: 60, adapt: true, x: 1000, y: 1000, screen: -1 },
+  close_to_tray: true, minimize_to_tray: false,
+  monitor: { widget: true, start_light: false, style: 'strip', palette: 'harbor', scale: 100, tray_count: 1,
+    metrics: ['ram', 'cpu', 'gpu'], side: 'bottom', locked: false, fullscreen: true, interval: 2, idle: 60, adapt: true, x: 1000, y: 1000, screen: -1 },
   checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, split_managed_duplicates: true, fast_references: false, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
@@ -549,16 +551,16 @@
 
   const shortcuts = new Set(location.hash.includes('links') ? ['desktop', 'start_menu', 'start_menu-alt'] : []);
   let mockUpdate = location.hash.includes('update')
-    ? { state: 'available', current_version: '2.14.1', latest_version: '2.15.0', has_update: true, ignored: false,
-      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.15.0',
-      published_at: '2026-12-30',
-      packages: [{ kind: 'setup', name: 'PanXu-2.15.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
-        { kind: 'portable', name: 'PanXu-2.15.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
-      notes: ['在性能监控查看五项整机趋势', '轻量模式只显示原生悬浮窗', '可手动整理本次允许的空闲应用'], message: '发现新版本 v2.15.0' }
-    : { state: 'up_to_date', current_version: '2.15.0', latest_version: '2.15.0', has_update: false, ignored: false,
+    ? { state: 'available', current_version: '2.15.0', latest_version: '2.16.0', has_update: true, ignored: false,
+      checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/tag/v2.16.0',
+      published_at: '2026-12-31',
+      packages: [{ kind: 'setup', name: 'PanXu-2.16.0-setup-x64.exe', size_label: '19.1 MB', size: 20000000, sha256: '1'.repeat(64) },
+        { kind: 'portable', name: 'PanXu-2.16.0-win-x64.zip', size_label: '15.5 MB', size: 16254835, sha256: '2'.repeat(64) }],
+      notes: ['贴边条和任务栏数字可自由切换', '关闭窗口默认收起到托盘', 'AI 解读跟随当前图表'], message: '发现新版本 v2.16.0' }
+    : { state: 'up_to_date', current_version: '2.16.0', latest_version: '2.16.0', has_update: false, ignored: false,
       checked_at: now, release_url: 'https://github.com/heroliss/panxu/releases/latest',
       packages: [], published_at: '', notes: [],
-      message: '当前已是最新版本 v2.15.0' };
+      message: '当前已是最新版本 v2.16.0' };
 
   const portableUpdate = !location.hash.includes('setup');
   let preparingAt = 0, failRestart = location.hash.includes('setup-admin-retry');
@@ -600,6 +602,8 @@
     [3312, '渲染助手.exe', 910, 15, 'busy'], [4008, '素材查看器.exe', 442, 0, ''],
     [5712, 'PanXu.exe', 196, 0.2, 'panxu'], [6232, '系统桌面.exe', 138, 0, 'system']]
     .map(([pid, name, mb, cpu, reason]) => ({ token: 'demo' + pid, name, pid, working: mb * MB, private: (mb + 312) * MB,
+      role: ({ 1104: '创作与渲染', 2096: '浏览器', 3312: '创作与渲染', 4008: '媒体与查看器',
+        5712: '盘序及界面', 6232: '受保护的进程' })[pid],
       cpu, protected: ['panxu', 'system'].includes(reason), allowed: false, grant: '', reason, idle: 220, status: '' }));
   let trimResult = null, resourceRevision = 0;
   let inspecting = null, ticketSeq = 0;
@@ -650,7 +654,8 @@
     const [, ram, cpu, gpu, read, write, receive, send] = history.at(-1);
     return { revision, prefs: settings.monitor, history, apps: desktop.map(r => closing.has(r.token)
       ? { ...r, protected: true, reason: 'closing', status: '已请求关闭，暂停整理' } : { ...r }), apps_seq: resourceRevision + 1,
-      sample: { ram, cpu, gpu, read, write, receive, send, available: 16 * GB * (1 - ram / 100), total: 16 * GB,
+      sample: { ram, cpu, gpu, read, write, receive, send, cpu_temp: 59, gpu_temp: noGpu ? null : 63, battery: 84,
+        available: 16 * GB * (1 - ram / 100), total: 16 * GB,
         cache: 3 * GB, commit: 19 * GB, limit: 32 * GB, processes: 217, threads: 3280,
         dedicated: noGpu ? null : 2640 * MB, shared: noGpu ? null : 248 * MB },
       advice: low ? ['low', '可用内存持续偏低', '先保存工作，关闭确实不用的窗口。也可以整理已允许的空闲应用，重新切回时可能稍慢。']
@@ -662,6 +667,15 @@
       .map(([id, j]) => j.snapshot || { id, kind: j.kind, status: 'running', progress: {} }), window: { available: false },
       meter: { available: false, prefs: settings.monitor }, ai_health: handlers.ai_health(), update: demoUpdate() }),
     resource_status: resources,
+    resource_icons: () => ({}),
+    resource_layout: ({ style, metrics, side, tray_count }) => {
+      const samples = /* build:meter-samples */ {};
+      if (style === 'tray' && samples.tray) {
+        return { icons: metrics.slice(0, tray_count).map((key, i) => samples.tray[key][i]) };
+      }
+      const kind = style === 'edge' && ['left', 'right'].includes(side) ? 'vertical' : style;
+      return samples[kind + ':' + metrics.join(',')] || null;
+    },
     resource_own_memory: () => ({ host: 70 * MB, views: 125 * MB, count: 6, partial: false }),
     resource_leave: () => { inspecting = null; closing.clear(); return true; },
     resource_detail: taskDetail,
@@ -702,19 +716,23 @@
       trimResult = { time: Math.floor(Date.now() / 1000), done: items.length, items, before: 3680 * MB, after: 3920 * MB };
       return job(2, trimResult);
     },
-    resource_preview: () => {
+    resource_preview: ({ metric = 'ram', seconds = 60 } = {}) => {
       const { sample: s, history } = resources({});
-      const minute = history.filter(row => row[0] <= 60);
+      const minute = history.filter(row => row[0] <= seconds);
+      const focus = { ram: '内存', cpu: 'CPU', gpu: 'GPU', disk: '磁盘读写', net: '网络收发' }[metric];
       const size = n => Math.round(n / MB) + ' MiB', percent = n => n.toFixed(1) + '%';
       const peak = key => Math.max(...minute.map(row => row[key]));
-      const about = { '内存使用率': percent(s.ram), 'CPU 使用率': percent(s.cpu), '物理内存': size(s.total),
+      const about = { '本次关注': focus, '图表范围': '近 ' + seconds / 60 + ' 分钟', '内存使用率': percent(s.ram), 'CPU 使用率': percent(s.cpu), '物理内存': size(s.total),
         '可用内存': size(s.available), '已提交': size(s.commit), '提交上限': size(s.limit),
         '磁盘读写合计': ((s.read + s.write) / MB).toFixed(2) + ' MiB/s',
-        '网络传输合计': ((s.send + s.receive) / MB).toFixed(2) + ' MiB/s', '最近观测时长': '60 秒',
+        '网络传输合计': ((s.send + s.receive) / MB).toFixed(2) + ' MiB/s', '最近观测时长': seconds + ' 秒',
         '期间最低可用内存': size(s.total * (1 - peak(1) / 100)), '期间 CPU 峰值': percent(peak(2)) };
       if (s.gpu != null) Object.assign(about, { '最忙 GPU 引擎': percent(s.gpu),
         '专用显存占用': size(s.dedicated), '期间 GPU 峰值': percent(peak(3)) });
-      return { token: 'demo', about };
+      if (['cpu', 'gpu'].includes(metric) && settings.monitor.metrics.includes(metric + '_temp') && s[metric + '_temp'] != null) {
+        about[metric === 'cpu' ? 'CPU 封装温度' : '可读 GPU 最高主温度'] = s[metric + '_temp'] + ' °C';
+      }
+      return { token: 'demo-' + metric + '-' + (++ticketSeq), about };
     },
     update_status: demoUpdate,
     update_files: () => [],
@@ -974,7 +992,13 @@
     }),
     ai_ask: ({ target, messages }) => {
       if (target?.type === 'process') return job(2, { answer: '（预览模拟回答）资源占用不代表异常。请先检查编辑、下载和保存状态，再决定是否正常退出。', cached: false });
-      if (target?.type === 'performance') return job(2, { answer: '（预览模拟回答）请先结合可用内存和提交量判断压力。暂时不用的应用可以保留缓存，切回时会更快。', cached: false });
+      if (target?.type === 'performance') {
+        const focus = target.token?.split('-')[1];
+        const answer = { cpu: '请对比 CPU 峰值与近期平均，在应用列表按 CPU 排序核对任务。',
+          gpu: '最忙引擎和温度可能来自不同显卡。单次读数无法判断散热，请观察渲染任务前后的变化。',
+          net: '收发量包含局域网流量，不能用它判断延迟。', disk: '读写速度并不反映排队时间，请一起核对活动时间。' }[focus];
+        return job(2, { answer: '（预览模拟回答）' + (answer || '请先结合可用内存和提交量判断压力。'), cached: false });
+      }
       const rule = target?.type === 'rule' && catalogue.find(r => r.id === target.id);
       const answer = rule ? [rule.name, rule.description, rule.note].filter(Boolean).join('\n')
         : messages.length > 1 ? '可根据前面的说明继续核对用途和影响，拿不准时先保留。' : '请先确认用途，重要文件应保留备份。';

@@ -591,6 +591,30 @@ class DemoModel:
                 return ('（演练模拟回答）本地推测它属于「' + about.get('本地推测类别', '待核实的桌面应用') +
                         '」。占用较高不一定是异常。先检查正在编辑的内容和传输任务，保存后再按需正常退出。')
             if isinstance(about, dict) and about.get('type') == '性能快照':
+                focus = about.get('本次关注')
+                if focus in ('CPU', 'GPU'):
+                    cpu = focus == 'CPU'
+                    label = 'CPU 使用率' if cpu else '最忙 GPU 引擎'
+                    temp = 'CPU 封装温度' if cpu else '可读 GPU 最高主温度'
+                    answer = '（演练模拟回答）' + label + '为 ' + about.get(label, '未知') + '。'
+                    if focus + ' 样本均值' in about:
+                        answer += '有效样本平均 ' + about[focus + ' 样本均值'] + '，峰值 ' + about[focus + ' 观测峰值'] + '。'
+                    if temp in about:
+                        answer += temp + '为 ' + about[temp] + '。单次温度不足以判断过热，请比较任务开始和结束后的变化。'
+                        if not cpu:
+                            answer += '多张显卡时，最忙引擎和最高温度可能来自不同显卡。'
+                    elif '温度' in q or '散热' in q:
+                        answer += '这份快照没有对应的温度，无法据此判断散热。可以在监控选项中添加温度指标，等待读数后重新查看。'
+                    else:
+                        answer += ('可在应用列表按 CPU 排序，核对正在进行的工作。' if cpu else
+                                   '最忙引擎可能在处理视频或渲染，短暂升高可以先观察。')
+                    return answer
+                if focus in ('磁盘读写', '网络收发'):
+                    disk = focus == '磁盘读写'
+                    value = about.get('磁盘读写合计' if disk else '网络传输合计')
+                    return ('（演练模拟回答）' + focus + ('合计为 ' + value if value else '暂时没有有效读数') +
+                            '。' + ('单看速度不能判断排队时间，请核对复制和同步任务。' if disk else
+                                    '局域网和虚拟网卡也可能计入，速度无法反映延迟。'))
                 return ('（演练模拟回答）当前可用内存为 ' + about.get('可用内存', '未知') +
                         '。Windows 会按需复用待机缓存。观察内存趋势，只有持续紧张时才需要考虑整理已允许的空闲应用。'
                         '缩减工作集不会降低已提交量，重新切换到应用时可能稍慢。')
@@ -640,6 +664,10 @@ class DemoResources:
                     dedicated=2640 * MB, shared=248 * MB,
                     read=int((3 + wave(1.5) * 16) * MB), write=int(wave(2) * 4 * MB),
                     send=int(wave(3) * 240 * KB), receive=int(wave(2.6) * 6 * MB))
+
+    def extras(self, keys):
+        values = {'cpu_temp': 61.5, 'gpu_temp': 54.2, 'battery': 86}
+        return {key: values[key] for key in keys.intersection(values)}
 
     def apps(self, restrict=None, at=None):
         from .resource_policy import App

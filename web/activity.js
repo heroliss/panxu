@@ -45,7 +45,7 @@
     delete: ['home', 'space', 'large', 'mine', 'dups', 'apps'] };
   const finished = new Set();
   const jobOrigin = {};
-  let job = null, win = {}, statusButton, maxButton, trayButton, controls, polling = false;
+  let job = null, win = {}, statusButton, maxButton, closeButton, controls, polling = false;
   let lastExit = '', exitDialog = null;
   const label = (j) => LABELS[j.kind]?.[0] || '检查';
   const ownerPage = (j) => (j ? j.originPage || jobOrigin[j.id] || LABELS[j.kind]?.[1] || null : null);
@@ -148,7 +148,7 @@
   async function windowAction(action) {
     try {
       updateWindow(await PX.api.call('window_action', { action }));
-      if (action === 'close') offerExit((await PX.api.call('activity')).exit_request);
+      if (action === 'close' || action === 'quit') offerExit((await PX.api.call('activity')).exit_request);
     } catch (e) { PX.fail(e); }
   }
   PX.exitInfo = (items) => {
@@ -214,14 +214,35 @@
   }
 
   PX.trayAvailable = () => !!win.tray;
+  PX.quitApp = () => windowAction('quit');
+  let notifiedFailure = false;
+  // A hidden window can be shed only on simple, reconstructible surfaces.
+  // Backend jobs, grants and unsaved results have independent guards.
+  PX.disposableWindow = () => {
+    const page = PX.currentPage?.();
+    if (!['home', 'resources', 'settings'].includes(page) || job || PX.advisor?.hasWork?.()
+        || document.querySelector('.backdrop, .drawer-open, [aria-modal="true"]')) return false;
+    if (page === 'settings' && !PX.pages.settings.disposable?.()) return false;
+    if (page === 'resources' && !PX.resources.disposable?.()) return false;
+    return !PX.home?.state?.plan && !PX.home?.state?.report &&
+      !['rules', 'paths', 'items'].some(k => PX.sel?.[k]?.size);
+  };
   function updateWindow(state) {
     win = state || {};
     if (!controls) return;
     controls.hidden = !win.available || !win.custom;
     document.body.classList.toggle('native-controls', !controls.hidden);
-    trayButton.hidden = !win.tray;
-    const option = document.getElementById('minimize-to-tray');
-    if (option) option.disabled = !win.tray;
+    if (win.tray_failed && !notifiedFailure) {
+      notifiedFailure = true;
+      PX.toast('系统托盘暂不可用，已保留任务栏窗口。可在设置中退出盘序。', true);
+    }
+    const action = win.tray && PX.state.init.settings.close_to_tray ? '关闭窗口并收起到托盘' : '退出盘序';
+    closeButton.title = action;
+    closeButton.setAttribute('aria-label', action);
+    for (const id of ['minimize-to-tray', 'close-to-tray']) {
+      const option = document.getElementById(id);
+      if (option) option.disabled = !win.tray;
+    }
     const title = win.maximized ? '还原窗口' : '最大化';
     if (maxButton.title !== title) {
       maxButton.title = title;
@@ -258,11 +279,9 @@
       el.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${svg}</svg>`;
       return el;
     };
-    trayButton = button('收起到系统托盘', 'tray', '<path d="M8 1v8M4.5 5.5 8 9l3.5-3.5M2 10v3h12v-3"/>');
-    trayButton.hidden = true;
     button('最小化', 'minimize', '<path d="M2 8h12"/>');
     maxButton = button('最大化', 'toggle_maximize', '<path d="M2 2h12v12H2z"/>');
-    button('关闭窗口', 'close', '<path d="m3 3 10 10M13 3 3 13"/>', '.window-close');
+    closeButton = button('关闭窗口', 'close', '<path d="m3 3 10 10M13 3 3 13"/>', '.window-close');
     async function poll() {
       if (polling) return;
       polling = true;
@@ -276,6 +295,10 @@
         const active = result.jobs?.[0];
         if (active) PX.trackJob(active);
         else if (job) PX.finishJob(await PX.api.call('job', { job_id: job.id }));
+        if (win.idle_ticket && !active && !result.exit_request && PX.currentPage()) {
+          await PX.api.call('window_idle', { ticket: win.idle_ticket, page: PX.currentPage(),
+            disposable: PX.disposableWindow() });
+        }
       } catch (e) { /* retain the last status through a transient bridge failure */ }
       finally { polling = false; }
     }

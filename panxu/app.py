@@ -134,16 +134,16 @@ def create_app_window(backend, title):
     backend.window_controls.bind(window)
     window.events.shown += backend.meter.attach
     window.events.closed += backend.meter.close
-    window.events.closing += backend.window_exit.closing
+    window.events.closing += backend.window_controls.closing
     return window
 
 
-def _light_launcher(sandbox):
+def _resident_launcher(sandbox, ticket):
     """Restart only our own desktop executable. Never pass a target, PID or an arbitrary profile."""
     if paths.is_foreign_user() or (winapi.simulation() is not None and sandbox is None):
         raise OSError('Different user environment')
     exe, prefix = _self_command()
-    args = [*prefix, '--monitor', '--after-window']
+    args = [*prefix, '--monitor', '--after-window', ticket]
     if sandbox is not None:
         args.extend(['--sandbox', sandbox.root])
     if sandbox is None and winapi.is_admin():
@@ -155,16 +155,18 @@ def _light_launcher(sandbox):
 
 
 def _light_mode(settings, sandbox, trend):
-    """No AI, update service, WebView, startup entries or app sampling in this mode."""
+    """Only native Windows UI. No AI, WebView, startup entries or desktop app sampling."""
     from .resource_monitor import ResourceMonitor, WindowsSource
     from .resource_meter import NativeMeter
     factory = sandbox.resources if sandbox is not None else lambda: WindowsSource(paths.environment())
     resources = ResourceMonitor(settings, factory)
+    resources.restore_trend(trend)
+    trend.clear()
     meter = NativeMeter(resources, demo=sandbox is not None)
     try:
         opened = meter.run()
         trend.extend(meter.trend)
-        return opened
+        return meter.target if opened else None
     finally:
         resources.stop()
 
@@ -173,8 +175,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='盘序：Windows 磁盘清理助手')
     parser.add_argument('--data-dir')
     parser.add_argument('--debug', action='store_true', help='enable WebView developer tools')
-    parser.add_argument('--monitor', action='store_true', help='只打开轻量性能悬浮窗')
-    parser.add_argument('--after-window', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--monitor', action='store_true', help='在系统托盘启动，沿用悬浮窗设置')
+    parser.add_argument('--after-window', nargs='?', const='', help=argparse.SUPPRESS)
     parser.add_argument('--elevated', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--apply-update', help=argparse.SUPPRESS)
     parser.add_argument('--finish-update', action='store_true', help=argparse.SUPPRESS)
@@ -184,11 +186,18 @@ def main(argv=None):
                         help=r'演练环境: run against a simulated PC (default %%LOCALAPPDATA%%\PanXu\sandbox)')
     args = parser.parse_args(argv)
 
-    if args.after_window and not args.monitor:
+    if args.after_window is not None and (not args.monitor or not args.after_window or not winapi.IS_WINDOWS):
         return 1
     if args.monitor and (args.elevated or args.apply_update is not None or args.finish_update
                          or args.user_env or args.resume or args.debug or args.data_dir):
         return 1
+
+    args.resident = None
+    if args.after_window:
+        from . import resident
+        args.resident = resident.receive(args.after_window)
+        if args.resident is None:
+            return 1
 
     if args.apply_update is not None:
         if (args.finish_update or args.sandbox is not None or args.data_dir or args.debug
@@ -252,24 +261,46 @@ def _run_window(args, data_dir, title):
 
     from .settings import Settings
     from_light = False
-    trend = []
+    page, trend = getattr(args, 'resident', None) or ('home', [])
     normal_launch = not (args.apply_update or args.finish_update or args.elevated or args.user_env or args.resume
                          or args.debug or args.data_dir)
+    continuing = bool(getattr(args, 'resident', None))
+    service = store = None
+
+    def find_store():
+        from .installation import Installation
+        from .refresh import RefreshStore
+        if sb is None:
+            installation = Installation.detect(data_dir, debug=args.debug)
+            if installation:
+                return RefreshStore(data_dir, installation, __version__)
+        return None
+
     if normal_launch and winapi.IS_WINDOWS:
         settings = Settings(data_dir, session_secrets=sb is not None)
         if args.monitor or settings.get()['monitor']['start_light']:
-            if not _light_mode(settings, sb, trend):
+            if continuing and sb is None:
+                # Continue the existing schedule, don't turn every tray restore
+                # into a fresh startup check or abandon a verified download.
+                from .auto_update import AutoUpdate
+                from .updater import UpdateChecker
+                store = find_store()
+                service = AutoUpdate(UpdateChecker(settings, __version__, continuing=True),
+                                     store=store, admin=winapi.is_admin())
+                service.start()
+            target = _light_mode(settings, sb, trend)
+            if not target:
+                if service and service.stop() and store:
+                    from .auto_update import apply_ready
+                    apply_ready(settings, store, reopen=False, confirm=lambda _: service.checker.signed_release())
                 return 0
+            if target in ('resources', 'options', 'advice'):
+                page = target
             from_light = True
 
     from .auto_update import apply_ready
-    from .installation import Installation
-    from .refresh import RefreshStore
-    store = None
-    if sb is None:
-        installation = Installation.detect(data_dir, debug=args.debug)
-        if installation:
-            store = RefreshStore(data_dir, installation, __version__)
+    if not service:
+        store = find_store()
     if args.finish_update:
         return 0 if store and store.finish() else 1
     if store and not from_light and not args.elevated and not args.resume and not args.user_env and not winapi.is_admin():
@@ -317,11 +348,14 @@ def _run_window(args, data_dir, title):
         return True
 
     from .api import Backend
-    launcher = None if paths.is_foreign_user() or args.data_dir and sb is None and not args.elevated else (
-        lambda: _light_launcher(sb))
+    launcher = None if (paths.is_foreign_user() or args.debug or
+                        (args.data_dir and sb is None and os.path.normcase(os.path.abspath(data_dir))
+                         != os.path.normcase(os.path.abspath(default_data_dir())))) else (
+        lambda ticket: _resident_launcher(sb, ticket))
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
-                      refresh_store=store, light_launcher=launcher)
-    backend.from_light = from_light
+                      refresh_store=store, resident_launcher=launcher, resident_service=service)
+    backend.open_page = page
+    backend.from_resident = from_light
     if trend:
         backend.resources.restore_trend(trend)
         trend.clear()
@@ -349,7 +383,8 @@ def _run_window(args, data_dir, title):
     finally:
         backend.meter.close()
         stopped = backend.update_service.stop()
-    if backend.going_light:
+    if backend.transfer:
+        backend.transfer.finish(True)
         return 0
     if backend.update_service.finish_restart(commit=stopped and not backend.jobs.running()):
         return 0

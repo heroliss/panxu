@@ -114,6 +114,7 @@ class AutoUpdate:
         self._lock = threading.RLock()
         self._gate = threading.Lock()
         self._handoff = None
+        self._parking = False
         self._once = ''
         self._job = None
         self._requested = ''
@@ -345,10 +346,30 @@ class AutoUpdate:
         row = prefs.get(_key(self.store), {})
         return row.get('version') == version and row.get('blocked') is True
 
+    def reserve_resident(self):
+        """Never interrupt work, a ready update or one-off permission to download."""
+        if not self._gate.acquire(blocking=False):
+            return False
+        try:
+            with self._lock:
+                if (self._handoff or self._parking or self._job or self._once or self._requested
+                        or self._state.get('phase') in ('ready', 'preparing')
+                        or self.checker.status().get('state') == 'checking'):
+                    return False
+                self._parking = True
+                return True
+        finally:
+            self._gate.release()
+
+    def cancel_resident(self):
+        with self._lock:
+            self._parking = False
+        self._wake.set()
+
     def tick(self):
         """One iteration. All downloads and file cleanup run serially on this worker."""
         with self._gate:
-            if self._handoff:
+            if self._handoff or self._parking:
                 return 300
             return self._tick()
 

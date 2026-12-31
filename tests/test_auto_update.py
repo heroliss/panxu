@@ -98,9 +98,9 @@ class RefreshTest(unittest.TestCase):
     def assert_clean(self):
         self.assertFalse(os.path.lexists(self.profile / 'refresh'))
 
-    def restart_service(self, installation=None, **options):
+    def restart_service(self, installation=None, *, continuing=False, **options):
         self.settings = Settings(str(self.profile))
-        self.checker = UpdateChecker(self.settings, CURRENT, self.probe, lambda: self.now)
+        self.checker = UpdateChecker(self.settings, CURRENT, self.probe, lambda: self.now, continuing=continuing)
         self.store = RefreshStore(self.profile, installation or self.setup, CURRENT, clock=lambda: self.now,
                                   transfer=self.transfer, launch=self.launch, hold=lambda _: contextlib.nullcontext(),
                                   elevated=lambda: False, space=lambda _: SimpleNamespace(free=2 << 30))
@@ -792,6 +792,27 @@ class RefreshTest(unittest.TestCase):
         self.checker.wait()
         self.assertEqual(self.probe.call_count, 2)
         self.assertEqual(self.checker.next_check(), self.now + 43200)
+
+    def test_switching_between_native_monitor_and_window_keeps_the_periodic_deadline(self):
+        self.settings.update({'update_mode': 'notify'})
+        self.check()
+        checked = self.now
+        for elapsed in (10, 300, 1800, 43194):
+            self.now = checked + elapsed
+            self.restart_service(continuing=True)
+            self.service.tick()
+            self.assertEqual(self.service.status()['automatic']['next_check'], checked + 43200)
+            self.probe.assert_called_once()
+        self.now = checked + 43200
+        self.service.tick()
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.checker.next_check(), self.now + 43200)
+        self.now += 60
+        self.restart_service(continuing=True)
+        self.service.check(force=True)
+        self.checker.wait()
+        self.assertEqual(self.probe.call_count, 3)
 
     def test_startup_never_adds_periodic_jitter_and_keeps_the_manual_interval(self):
         self.settings.update({'update_mode': 'notify'})

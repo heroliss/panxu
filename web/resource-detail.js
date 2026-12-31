@@ -111,7 +111,7 @@
       const control = item.action && h('button.btn.small' + (item.action === 'force' ? '.task-force' : ''),
         { type: 'button', onclick: () => execute(item) }, action);
       const stamp = new Date(Date.now() - item.age * 1000).toLocaleTimeString('zh-CN');
-      PX.clear(content).append(h('div.task-identity', PX.icon('apps'), h('div.grow', identity(item),
+      PX.clear(content).append(h('div.task-identity', PX.processBadge?.(row) || PX.icon('apps'), h('div.grow', identity(item),
         h('p.muted', item.description)), h('span', item.role)),
       h('div.task-caption', '按名称推测用途，仅作参考。', '读数采于 ', stamp, '，可手动刷新。'),
       evidence(item),
@@ -174,7 +174,8 @@
             h('p.muted', '不附程序名、路径、PID、窗口标题和子进程信息。快照保留 10 分钟。AI 不能关闭应用或修改权限。')) });
         if (allowed && valid() && data === item) {
           panel.close();
-          PX.ask({ type: 'process', token: snap.token }, '进程快照 · ' + data.role);
+          PX.ask({ type: 'process', token: snap.token }, '进程快照 · ' + item.role, null,
+            { about: snap.about, questions: PX.resourceInsights.process(item) });
         }
       } catch (err) { if (open) status(err.message || '请刷新后再试。', true); }
       finally { if (open) lock(false); }

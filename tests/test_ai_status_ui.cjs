@@ -25,6 +25,12 @@ function fixture({ auto = true, page = 'home', modal = false, status = 'unconfig
   return { PX, calls, prompts, toasts, state, view, banner, inputs, failures };
 }
 module.exports = (async () => {
+  const resumed = fixture({ auto: true, status: 'untested' });
+  resumed.PX.state.init.from_resident = true;
+  await resumed.PX.aiStatus.start();
+  assert.equal(resumed.calls[0][0], 'ai_health', 'do not automatically probe again on a tray restore');
+  await resumed.PX.aiStatus.check();
+  assert.equal(resumed.calls.at(-1)[0], 'ai_health_check');
   const f = fixture({ modal: true });
   await f.PX.aiStatus.start();
   assert.strictEqual(f.calls[0][0], 'ai_health_check');

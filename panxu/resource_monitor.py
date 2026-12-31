@@ -9,6 +9,7 @@ import threading
 import time
 
 from .jobs import UserError
+from .meter_styles import reading
 from .resource_policy import AppPolicy, CLOSE_EXPIRY, CLOSE_WAIT, LIMIT, MAX_GAP, MIB, OBSERVE, REASONS, memory_advice
 from .settings import monitor_setting
 
@@ -29,6 +30,19 @@ class WindowsSource:
             from .resource_apps import DesktopApps
             self.desktop = DesktopApps(self.metrics, self.windows)
         return self.desktop.read(restrict)
+
+    @staticmethod
+    def icon_path(app):
+        # The browser supplies opaque row tokens, never paths. Check the drive
+        # before any filesystem operation to avoid accessing a network share.
+        import re
+        from . import fsops, winapi
+        path = app.image
+        if (app.protected == 'identity' or not isinstance(path, str)
+                or not re.fullmatch(r'[A-Za-z]:\\[^:/\0]+\.exe', path, re.I)
+                or winapi.drive_type(path[:3]) != winapi.DRIVE_FIXED or fsops.path_issue(path)):
+            return None
+        return path
 
     def close(self):
         self.metrics.close()
@@ -60,7 +74,7 @@ class ResourceMonitor:
 
     def preferences(self):
         with self._lock:
-            return dict(self.prefs)
+            return dict(self.prefs, metrics=list(self.prefs['metrics']))
 
     def trend(self):
         """In-process hand-off when opening the full window. No app information or authority."""
@@ -86,7 +100,7 @@ class ResourceMonitor:
                 self._policy.forget_observations()
             self._revision += 1
             self._wake.set()
-            return dict(self.prefs)
+            return self.preferences()
 
     def _start(self):
         if not self._closed and self.factory and self._thread is None:
@@ -104,6 +118,35 @@ class ResourceMonitor:
         # UI thread. No PDH calls or waits for process handles on this path.
         view = self._widget_view
         return view if view and 0 <= self.clock() - view['at'] <= 12 else None
+
+    def can_release(self):
+        with self._lock:
+            return not (self._outcome or self._watch or self._policy.permitted()
+                        or any(r.last_trim is not None or r.close_at is not None for r in self._policy.entries.values()))
+
+    def icons(self, tokens, read):
+        if not isinstance(tokens, list) or len(tokens) > 16 or any(type(t) is not str for t in tokens):
+            raise UserError('请从当前应用列表选择至多 16 个图标')
+        with self._lock:
+            source = self._source
+            if not hasattr(source, 'icon_path'):
+                return {}
+            apps = {}
+            for token in set(tokens):
+                try:
+                    apps[token] = self._active_row(token).app
+                except UserError:
+                    pass
+        # Icon resources can be slow. Never hold up the performance sampler.
+        result = {}
+        for token, app in apps.items():
+            try:
+                path = source.icon_path(app)
+                if path and (url := read(path)):
+                    result[token] = url
+            except (OSError, ValueError):
+                pass
+        return result
 
     def leave(self):
         with self._lock:
@@ -158,7 +201,17 @@ class ResourceMonitor:
         self._latest, self._read_at, self._error = sample, now, False
         self._seq += 1
         self._advice = memory_advice([self._history[-n][1] for n in range(min(len(self._history), 3), 0, -1)])
-        self._widget_view = dict(sample, at=now, seq=self._seq, level=self._advice[0])
+        load = self._advice[1].split('近期', 1)[0] + '繁忙' if '近期' in self._advice[1] else ''
+        first = self.prefs['metrics'][0]
+        trend = []
+        if self.prefs['style'] == 'board':
+            for at, point in reversed(self._history):
+                value = reading(point, first)
+                if value is None or now - at > 60:
+                    break
+                trend.append(value)
+        self._widget_view = dict(sample, at=now, seq=self._seq, level=self._advice[0],
+                                 load=load, history=trend[::-1], history_key=first)
 
     def _tick(self, now, details):
         """Worker only. Never hold the public state lock during counter collection."""
@@ -171,11 +224,17 @@ class ResourceMonitor:
                         self._source.seed(self, now)
             source = self._source
             with self._lock:
-                compact = not details and self.prefs['compact'] and not self._policy.permitted()
-            if compact and hasattr(source.metrics, 'ram_only'):
+                keys = set(self.prefs['metrics'])
+                full = details or bool(self._policy.permitted())
+            if not full and not keys.intersection(('cpu', 'gpu', 'dedicated', 'disk', 'network', 'read', 'write',
+                                                    'send', 'receive')) and hasattr(source.metrics, 'ram_only'):
                 sample = source.metrics.ram_only()
+            elif not full and hasattr(source.metrics, 'selected'):
+                sample = source.metrics.selected(keys)
             else:
                 sample = source.metrics.sample()
+            if hasattr(source.metrics, 'extras'):
+                sample.update(source.metrics.extras(keys))
             now = self.clock()
             with self._lock:
                 self._reading(now, sample)
@@ -475,14 +534,17 @@ class ResourceMonitor:
             self._facts.popitem(last=False)
         return {'token': token, 'about': dict(about)}
 
-    def preview(self):
-        """Freeze a numeric allowlist. Never include process names, window data, paths or user choices."""
+    def preview(self, metric='ram', seconds=60):
+        """Freeze the selected chart and a small, fixed set of related system counters."""
+        names = {'ram': '内存', 'cpu': 'CPU', 'gpu': 'GPU', 'disk': '磁盘读写', 'net': '网络收发'}
+        if type(metric) is not str or metric not in names or type(seconds) is not int or seconds not in (60, 300):
+            raise UserError('请从性能图表选择指标和时间范围')
         with self._lock:
             now = self.clock()
             if not self._latest or self._error or self._read_at is None or not 0 <= now - self._read_at <= 12:
                 raise UserError('请先等待新的性能读数')
             row = self._latest
-            about = {}
+            about = {'本次关注': names[metric], '图表范围': f'近 {seconds // 60} 分钟'}
             for key, label in [('ram', '内存使用率'), ('cpu', 'CPU 使用率'), ('gpu', '最忙 GPU 引擎')]:
                 if row.get(key) is not None:
                     about[label] = f'{row[key]:.1f}%'
@@ -493,14 +555,30 @@ class ResourceMonitor:
             for one, two, label in [('read', 'write', '磁盘读写合计'), ('send', 'receive', '网络传输合计')]:
                 if row.get(one) is not None and row.get(two) is not None:
                     about[label] = f'{(row[one] + row[two]) / MIB:.2f} MiB/s'
-            last = [(at, point) for at, point in self._history if 0 <= now - at <= 60]
+            temp = metric + '_temp'
+            if metric in ('cpu', 'gpu') and temp in self.prefs['metrics'] and row.get(temp) is not None:
+                label = 'CPU 封装温度' if metric == 'cpu' else '可读 GPU 最高主温度'
+                about[label] = f'{row[temp]:.1f} °C'
+            last = [(at, point) for at, point in self._history if 0 <= self._read_at - at <= seconds]
+            values = [(at, reading(point, 'network' if metric == 'net' else metric)) for at, point in last]
+            valid = [(at, value) for at, value in values if value is not None]
+            about['该项有效采样'] = f'{len(valid)} / {len(last)} 次'
+            if len(valid) >= 2:
+                about['最近观测时长'] = f'{valid[-1][0] - valid[0][0]:.0f} 秒'
+            if len(valid) >= 3:
+                def fmt(n):
+                    if metric in ('disk', 'net'):
+                        return f'{n / MIB:.2f} MiB/s'
+                    return f'{n:.1f}%'
+                series = [value for _, value in valid]
+                about[names[metric] + ' 样本均值'] = fmt(sum(series) / len(series))
+                about[names[metric] + ' 观测峰值'] = fmt(max(series))
+                if metric in ('cpu', 'gpu'):
+                    tail = [value for _, value in values[-3:]]
+                    if None not in tail:
+                        about['该项最近 3 次'] = ' → '.join(map(fmt, tail))
             if len(last) >= 3:
-                about['最近观测时长'] = f'{last[-1][0] - last[0][0]:.0f} 秒'
                 about['期间最低可用内存'] = f"{min(point['available'] for _, point in last) / MIB:.0f} MiB"
-                for key, label in [('cpu', '期间 CPU 峰值'), ('gpu', '期间 GPU 峰值')]:
-                    values = [point[key] for _, point in last if point.get(key) is not None]
-                    if len(values) >= 3:
-                        about[label] = f'{max(values):.1f}%'
             return self._freeze('性能快照', about)
 
     def facts(self, token, kind='性能快照'):

@@ -166,6 +166,8 @@ if IS_WINDOWS:
     _user32.SetForegroundWindow.restype = wintypes.BOOL
     _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
     _user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
     _user32.MessageBoxW.restype = ctypes.c_int
 
@@ -682,7 +684,14 @@ def focus_window(title: str) -> bool:
     if not hwnd:
         return False
     _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    return bool(_user32.SetForegroundWindow(hwnd))
+    if _user32.SetForegroundWindow(hwnd):
+        return True
+    # Windows can decline a foreground switch even though SW_RESTORE worked.
+    # Don't leave a second “already running” dialog over a restored session.
+    if _user32.IsWindowVisible(hwnd):
+        flash_window((title,))
+        return True
+    return False
 
 
 def flash_window(titles: tuple[str, ...]) -> bool:

@@ -367,7 +367,7 @@ def _limited_until(at):
 class UpdateChecker:
     """Thread-safe, cached, non-blocking release checker."""
 
-    def __init__(self, settings, current_version: str, probe=fetch_stable, clock=time.time):
+    def __init__(self, settings, current_version: str, probe=fetch_stable, clock=time.time, *, continuing=False):
         self.settings = settings
         self.current_version = current_version
         self.probe = probe
@@ -375,6 +375,7 @@ class UpdateChecker:
         self._lock = threading.RLock()
         self._running = False
         self._attempts = 0
+        self._continuing = continuing
         self._save_retry = 0
         self._error = ''
         self._verified = None
@@ -457,7 +458,7 @@ class UpdateChecker:
         last = _timestamp(stored.get('checked_at'))
         failed = _timestamp(stored.get('failed_at'))
         retry = _timestamp(stored.get('retry_at'))
-        interval = AUTO_CHECK_INTERVAL if self._attempts else STARTUP_INTERVAL
+        interval = AUTO_CHECK_INTERVAL if self._attempts or self._continuing else STARTUP_INTERVAL
         if force:
             interval = MANUAL_INTERVAL
         due = max(now, self._cooldown(stored, now))
