@@ -214,6 +214,7 @@
         h('option', { value: id, selected: state.order === id }, label)));
     const search = PX.makeSearch('搜索应用名或 PID', () => drawApps(true));
     search.input.type = 'search';
+    search.input.spellcheck = false;
     const query = h('div.search-box', PX.icon('search', 'search-ic'), search.input);
     const body = h('div.res-list'), placeholder = h('div.res-empty', '正在核对桌面应用…');
     const records = new Map();

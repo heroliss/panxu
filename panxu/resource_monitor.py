@@ -9,7 +9,7 @@ import threading
 import time
 
 from .jobs import UserError
-from .resource_policy import AppPolicy, LIMIT, MAX_GAP, MIB, OBSERVE, REASONS, memory_advice
+from .resource_policy import AppPolicy, CLOSE_EXPIRY, CLOSE_WAIT, LIMIT, MAX_GAP, MIB, OBSERVE, REASONS, memory_advice
 from .settings import monitor_setting
 
 log = logging.getLogger(__name__)
@@ -50,6 +50,7 @@ class ResourceMonitor:
         self._history = deque(maxlen=301)
         self._facts = OrderedDict()
         self._detail = None
+        self._watch = None
         self._policy = AppPolicy()
         self._cores = 1
         self._latest = {}
@@ -112,10 +113,16 @@ class ResourceMonitor:
 
     def _drop_actions(self):
         self._detail = None
+        self._drop_watch()
         for entry in self._policy.entries.values():
             if entry.close_at is not None:
                 entry.forget_window()
                 self._revision += 1
+
+    def _drop_watch(self):
+        if self._watch:
+            self._watch[2].close()
+            self._watch = None
 
     def own_memory(self):
         """Exclude this slower, one-shot check from the resident sampling loop."""
@@ -132,7 +139,7 @@ class ResourceMonitor:
     def stop(self):
         with self._lock:
             self._closed = True
-            self._detail = None
+            self._drop_actions()
             thread = self._thread
             self._wake.set()
         if thread and thread is not threading.current_thread():
@@ -172,6 +179,8 @@ class ResourceMonitor:
             now = self.clock()
             with self._lock:
                 self._reading(now, sample)
+                if self._watch and (not details or not 0 <= now - self._watch[1] < CLOSE_EXPIRY):
+                    self._drop_watch()
                 if self._apps_at is not None and 0 <= now - self._apps_at < OBSERVE - 0.1:
                     return
                 allowed = {row.app.pid for row in self._policy.permitted()}
@@ -236,7 +245,7 @@ class ResourceMonitor:
                 self._thread = None
                 self._read_at = self._apps_at = self._widget_view = None
                 self._history.clear()
-                self._detail = None
+                self._drop_actions()
                 self._latest = {}
                 self._advice = memory_advice([])
                 self._policy.entries = {key: row for key, row in self._policy.entries.items()
@@ -361,20 +370,49 @@ class ResourceMonitor:
             raise UserError('无法再核实原窗口。它可能已退出、转到后台或读数已过期，请回到列表复查。')
         return row
 
+    def _completion(self, token, *, no_window=False):
+        """A missing window alone cannot tell us whether the process has actually exited."""
+        if not self._watch or self._watch[0] != token:
+            return None
+        now = self.clock()
+        _, sent, handle, operation = self._watch
+        if (self._closed or self._page_until is None or now > self._page_until
+                or not 0 <= now - sent < CLOSE_EXPIRY):
+            self._drop_watch()
+            return None
+        exited = handle.poll()
+        if exited is True:
+            self._policy.entries.pop(token, None)
+            self._drop_watch()
+            self._revision += 1
+            return dict(outcome='exited')
+        if no_window or token not in self._policy.entries or operation == 'force':
+            if token in self._policy.entries:
+                self._policy.entries[token].forget_window()
+            state = 'unknown' if exited is None else 'running' if operation == 'force' else 'background'
+            return dict(outcome=state, wait=max(0, CLOSE_WAIT - int(now - sent)))
+        return None
+
     def detail(self, token):
         from .resource_tasks import describe
         with self._read_lock:
             with self._lock:
-                row = self._active_row(token)
                 self._detail = None
+                if result := self._completion(token):
+                    return result
+                row = self._active_row(token)
                 app, source = row.app, self._source
             try:
                 info = source.desktop.inspect_desktop(app)
             except OSError:
                 with self._lock:
                     row.forget_window()
+                    if result := self._completion(token, no_window=True):
+                        return result
                 raise UserError('应用已变化或 Windows 拒绝读取详情，请返回列表重新核对。') from None
             with self._lock:
+                if result := self._completion(token, no_window=info.get('windows') == 0):
+                    return result
                 row = self._active_row(token)
                 if app.identity != row.app.identity:
                     raise UserError('应用已变化，请重新选择。')
@@ -418,7 +456,11 @@ class ResourceMonitor:
                 self._revision += 1
                 raise UserError('窗口、权限或前台状态已变化，或 Windows 已拒绝请求。请切回应用检查保存提示。') from None
             exited = bool(result['exited'])
-            row.close_sent(self.clock(), window if not exited and operation == 'close' else None)
+            now = self.clock()
+            self._drop_watch()
+            if result.get('watch') is not None:
+                self._watch = (token, now, result['watch'], operation)
+            row.close_sent(now, window if not exited and operation == 'close' else None)
             if exited:
                 self._policy.entries.pop(token, None)
             self._apps_at = None

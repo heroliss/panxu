@@ -165,6 +165,7 @@ label.res-option { cursor: pointer; }
 .task-action .btn { flex: none; }
 .task-action p { color: var(--ink-2); }
 .task-message { margin: 0 0 12px; }
+.task-message[data-done=true] { color: var(--verdigris); background: var(--verdigris-tint); }
 .task-message[data-warn=true] { background: var(--amber-tint); color: var(--amber); }
 .task-action .task-force { color: var(--danger); border-color: var(--danger); }
 .task-action .task-force:hover { background: var(--danger-tint); }

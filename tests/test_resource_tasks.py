@@ -131,6 +131,51 @@ class TaskTests(TempDirTest):
         with self.assertRaises(UserError):
             self.monitor.detail(row.token)
 
+    def watch_close(self, outcome):
+        handle = Mock()
+        handle.poll.return_value = outcome
+        page = self.view()
+        with patch.object(self.source, 'inspect_desktop', return_value=dict(exited=False, watch=handle)):
+            self.monitor.control(self.token, page['ticket'], 'close', True)
+        return handle
+
+    def test_slow_exit_is_confirmed_after_window_disappears_without_any_new_action(self):
+        handle = self.watch_close(False)
+        self.source.exited.add(2096)
+        self.tick()
+        self.assertEqual(self.view(), {'outcome': 'background', 'wait': 4})
+        self.assertIn('ticket', self.monitor.detail(self.by_pid[4008].token))
+        handle.poll.return_value = True
+        self.assertEqual(self.view(), {'outcome': 'exited'})
+        handle.close.assert_called_once_with()
+        with self.assertRaises(UserError):
+            self.monitor.control(self.token, '', 'force', True, True)
+
+    def test_unavailable_receipt_never_claims_success_or_allows_escalation(self):
+        handle = self.watch_close(None)
+        self.tick(9)
+        with patch.object(self.source, 'inspect_desktop', side_effect=OSError('vanished')):
+            self.assertEqual(self.view(), {'outcome': 'unknown', 'wait': 0})
+        self.assertEqual(self.view()['action'], 'close')
+        self.monitor.leave()
+        handle.close.assert_called_once_with()
+        self.monitor.stop()
+        handle.close.assert_called_once_with()
+
+    def test_wait_only_handle_does_not_survive_renewed_request_or_expiration(self):
+        handle = self.watch_close(False)
+        self.tick(9)
+        page = self.view()
+        other = Mock()
+        other.poll.return_value = False
+        with patch.object(self.source, 'inspect_desktop', return_value=dict(exited=False, watch=other)):
+            self.monitor.control(self.token, page['ticket'], 'force', True, True)
+        handle.close.assert_called_once_with()
+        self.assertEqual(self.view()['outcome'], 'running')
+        for _ in range(30):
+            self.tick()
+        other.close.assert_called_once_with()
+
     def test_changed_window_or_save_dialog_invalidates_the_old_close(self):
         for window, block in [((2096, 2), ''), (None, '有保存提示'), ((2096, 1), '暂时无法访问')]:
             self.close()
@@ -236,6 +281,28 @@ class WindowGuardTests(unittest.TestCase):
         api.end_one.assert_called_once_with(888, 1)
         self.assertEqual(api.close.call_count, 3)
 
+    def test_delayed_exit_watch_cannot_query_or_modify_a_process(self):
+        api = self.api
+        api.wait.side_effect = None
+        api.wait.return_value = 258
+
+        def duplicate(source, handle, target, ref, rights, inherit, flags):
+            self.assertEqual(handle, 888)
+            self.assertEqual((rights, inherit, flags), (0x100000, False, 0))
+            ref._obj.value = 999
+            return True
+
+        api.duplicate = duplicate
+        watch = api.inspect_desktop(PICTURE, 'force', WINDOW)['watch']
+        api.close.assert_called_once_with(888)
+        for code, expected in [(258, False), (0, True), (0xffffffff, None)]:
+            api.wait.return_value = code
+            self.assertIs(watch.poll(), expected)
+            self.assertEqual(api.wait.call_args.args[0].value, 999)
+        watch.close()
+        self.assertIsNone(watch.poll())
+        self.assertEqual(api.close.call_count, 2)
+
     def test_reject_changed_instance_foreground_protection_thread_or_window(self):
         api = self.api
         for change in (dict(born=500), dict(image=r'C:\Test\Picture.exe'), dict(foreground=True),
@@ -268,6 +335,8 @@ class WindowGuardTests(unittest.TestCase):
                 self.assertFalse(api._main_window(PICTURE.pid)[0])
         windows.append(24)
         self.assertEqual(api._main_window(PICTURE.pid)[1], 2)
+        with patch.object(api, 'enabled', side_effect=lambda w: w != 141):
+            self.assertIn('保存提示', api._main_window(PICTURE.pid)[2])
         windows.clear()
         self.assertEqual(api._main_window(PICTURE.pid)[1], 0)
 

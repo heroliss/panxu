@@ -53,6 +53,7 @@ const base = { name: 'demo.exe', token: 'one', pid: 50, working: 250 * MB, priva
 const apps = [base, { ...base, name: 'PanXu.exe', protected: true, pid: 55, token: 'host', reason: 'panxu' },
   { ...base, name: '<busy>.exe', reason: 'busy', token: 'two', pid: 80 }];
 let outcome = null, taskAction = 'close', taskIndex = 0;
+let receiptOnly = null, slowExit = false;
 const status = () => ({ revision: String(++counter), apps: apps.map(r => ({ ...r })), apps_seq: counter, prefs,
   sample: { total: 1024 * MB, available: 256 * MB, ram: 75, cpu: 4 },
   history: [[180, 60, 93], [5, 65, 23], [0, 75, 4]],
@@ -72,13 +73,14 @@ PX.api = { async call(name, params) {
   }
   if (name === 'resource_preview') return { token: 'numbers', about: { '内存使用率': '77%' } };
   if (name === 'resource_detail') {
+    if (receiptOnly) return receiptOnly;
     const app = apps.find(r => r.token === params.token);
     return { ...app, action: app.protected ? '' : taskAction, ticket: 'once' + (++taskIndex), role: '示例',
       age: 2, note: app.protected ? '保留进程' : '先保存', effect: '查看任务', description: '模拟应用',
       signals: ['参考读数'], path: 'X:/本地路径', children: [{ name: '子进程', pid: 94, working: MB }] };
   }
   if (name === 'resource_detail_preview') return { token: 'task', about: { '主进程 CPU': '0.0%' } };
-  if (name === 'resource_control') return { exited: true };
+  if (name === 'resource_control') return { exited: !slowExit };
   if (name === 'resource_own_memory') return { host: 71 * MB, views: 125 * MB, count: 5, partial: true };
   if (name === 'resource_revoke') { apps.forEach(r => { r.allowed = false; r.grant = ''; }); return true; }
   if (name === 'resource_leave') return true;
@@ -233,6 +235,8 @@ module.exports = (async () => {
   assert.deepEqual(JSON.parse(JSON.stringify(controls[0][1])), { token: 'one', ticket: 'once4', operation: 'force',
     confirm: true, accept_loss: true });
   assert.match(content(forceView.body), /已确认这个主进程退出/);
+  assert.equal(forceView.actions.find(a => a.label === '刷新读数').button.hidden, true);
+  assert.equal(forceView.actions.find(a => a.label === 'AI 解读').button.hidden, true);
   forceView.onClose();
   find(row('demo.exe'), 'res-process').click(); await tick();
   const stale = modal;
@@ -251,6 +255,21 @@ module.exports = (async () => {
   assert.ok(!find(stale.body, 'task-force'));
   assert.equal(calls.filter(([name]) => name === 'resource_control').length, 1);
   stale.onClose();
+  slowExit = true; taskAction = 'close';
+  find(row('demo.exe'), 'res-process').click(); await tick();
+  const delayed = modal;
+  button(delayed.body, '请求关闭…').click(); await tick();
+  assert.match(content(delayed.body), /已请求正常关闭/);
+  receiptOnly = { outcome: 'background', wait: 6 };
+  await delayed.actions.find(a => a.label === '刷新读数').onClick();
+  assert.match(content(delayed.body), /仍在运行.*托盘/);
+  assert.ok(!find(delayed.body, 'task-force'));
+  receiptOnly = { outcome: 'exited' };
+  await delayed.actions.find(a => a.label === '刷新读数').onClick();
+  assert.match(content(delayed.body), /已确认这个主进程退出/);
+  assert.equal(delayed.actions.find(a => a.label === '刷新读数').button.hidden, true);
+  assert.equal(calls.filter(([name]) => name === 'resource_control').length, 2);
+  delayed.onClose();
   assert.equal(calls.at(-1)[0], 'resource_status');
   assert.equal(timers.size, 1);
   document.hidden = true;

@@ -62,7 +62,7 @@
     const token = row.token;
     const content = h('section.task-detail'), message = h('div.task-message', { role: 'status', hidden: true });
     const body = h('div', message, content);
-    let open = true, pending = false, data, timer, refresh, ask, generation = 0;
+    let open = true, pending = false, data, timer, refresh, ask, generation = 0, finished = false;
     const valid = () => open && current();
     const panel = PX.modal({ title: '进程详情', body, wide: true,
       canClose: () => !pending || !data,
@@ -76,11 +76,28 @@
       message.dataset.warn = String(warn);
     }
     function lock(value) {
-      pending = value; refresh.disabled = value;
+      pending = value; refresh.disabled = value || finished;
       ask.disabled = value || !data;
     }
+    function receipt(outcome, wait) {
+      const notes = {
+        exited: '已确认这个主进程退出。',
+        background: '原进程仍在运行，当前无法核实主窗口。应用可能在保存或已收起到托盘，请先到应用中查看。',
+        running: 'Windows 仍在处理结束请求。未确认退出前，请先等待。',
+        unknown: '已发出请求，Windows 暂时无法核实退出状态。请返回应用检查。',
+      };
+      data = null;
+      finished = outcome === 'exited';
+      PX.clear(content).append(identity(row));
+      status(notes[outcome] || notes.unknown, outcome === 'unknown');
+      message.dataset.done = String(finished);
+      if (finished) {
+        refresh.hidden = ask.hidden = true;
+        changed();
+      } else if (wait) timer = setTimeout(load, wait * 1000 + 150);
+    }
     function invalidate() {
-      if (!open) return;
+      if (!open || finished) return;
       ++generation;
       clearTimeout(timer);
       data = null;
@@ -102,7 +119,7 @@
         h('p', item.note)), control || null));
     }
     async function load() {
-      if (!valid()) return;
+      if (!valid() || finished) return;
       if (pending) { timer = setTimeout(load, 500); return; }
       const reading = ++generation;
       clearTimeout(timer); data = null; lock(true);
@@ -111,6 +128,7 @@
       try {
         const item = await call('detail', { token });
         if (!open || reading !== generation) return;
+        if (item.outcome && valid()) { receipt(item.outcome, item.wait); return; }
         if (!valid() || item.pid !== row.pid || item.name !== row.name) throw new Error('应用状态已变化，请返回列表重新查看。');
         data = item; status(''); draw();
         if (data.wait) timer = setTimeout(load, data.wait * 1000 + 150);
@@ -126,18 +144,17 @@
         if (!await confirmAction(item) || !valid() || item !== data) return;
         const result = await call('control', { token, ticket: item.ticket, operation: item.action,
           confirm: true, accept_loss: item.action === 'force' });
-        changed();
         if (!open) return;
+        if (result.exited) { receipt('exited'); return; }
+        changed();
         data = null;
         PX.clear(content).append(identity(item));
-        if (result.exited) {
-          status('已确认这个主进程退出。');
-        } else if (item.action === 'force') {
-          status('已请求 Windows 结束主进程，尚未确认退出。请检查应用列表。', true);
+        if (item.action === 'force') {
+          status('已请求 Windows 结束主进程，正在确认退出状态。');
         } else {
-          status('已请求正常关闭。请先回到应用处理保存提示。8 秒后只会复查，不会自动强制结束。');
-          timer = setTimeout(load, 8200);
+          status('已请求正常关闭。请先回到应用处理保存提示。正在复查，不会自动强制结束。');
         }
+        timer = setTimeout(load, 900);
       } catch (err) {
         data = null;
         PX.clear(content);

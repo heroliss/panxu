@@ -64,6 +64,24 @@ class _ProcessEntry(ct.Structure):  # PROCESSENTRY32W
                 ('flags', wt.DWORD), ('name', wt.WCHAR * 260)]
 
 
+class _ExitWatch:
+    """One wait-only handle, so a delayed shutdown cannot be confused with a reused PID."""
+    def __init__(self, api, handle):
+        self.api = api
+        self.handle = wt.HANDLE()
+        if not api.duplicate(wt.HANDLE(-1), handle, wt.HANDLE(-1), ct.byref(self.handle), 0x100000, False, 0):
+            self.handle = wt.HANDLE()
+
+    def poll(self):
+        if self.handle:
+            return {0: True, 258: False}.get(self.api.wait(self.handle, 0))
+
+    def close(self):
+        if self.handle:
+            self.api.close(self.handle)
+            self.handle = wt.HANDLE()
+
+
 class DesktopApps:
     def __init__(self, metrics, windows):
         if not winapi.IS_WINDOWS or winapi.simulation() is not None:
@@ -77,6 +95,7 @@ class DesktopApps:
         uint, ptr, handle, flag = wt.DWORD, ct.c_void_p, wt.HANDLE, wt.BOOL
         self.open = _function(kernel, 'OpenProcess', handle, uint, flag, uint)
         self.close = _function(kernel, 'CloseHandle', flag, handle)
+        self.duplicate = _function(kernel, 'DuplicateHandle', flag, handle, handle, handle, ptr, uint, flag, uint)
         self.times = _function(kernel, 'GetProcessTimes', flag, handle, ptr, ptr, ptr, ptr)
         self.io = _function(kernel, 'GetProcessIoCounters', flag, handle, ptr)
         self.image = _function(kernel, 'QueryFullProcessImageNameW', flag, handle, uint, wt.LPWSTR, ptr)
@@ -226,12 +245,13 @@ class DesktopApps:
             return None, None, 'Windows 未能核对窗口'
         roots = [w for w in found if not self.style(w, -20) & 0x80]  # exclude tool windows
         n = len(roots)
+        if any(not self.enabled(w) or self.parent(w, 4) for w in roots):  # GW_OWNER
+            return None, n, '可能有保存提示或对话框，请切回应用处理。'
         if n != 1:
             return None, n, '有多个窗口，请在应用中逐个处理。' if n else '原窗口已离开桌面，可能仍在后台。'
         hwnd = roots[0]
         popup = self.popup(hwnd)
-        if (not self.enabled(hwnd) or self.parent(hwnd, 4)  # GW_OWNER
-                or not popup or popup != hwnd and self.visible(popup)
+        if (not popup or popup != hwnd and self.visible(popup)
                 or any(self.parent(other, 4) == hwnd for other in found if other != hwnd)):
             return None, n, '可能有保存提示或对话框，请切回应用处理。'
         thread = self.pid(hwnd, None)
@@ -348,7 +368,8 @@ class DesktopApps:
                 accepted = self.end_one(handle, 1)
             if not accepted:
                 raise OSError('Operation not accepted')
-            return dict(exited=self.wait(handle, 250) == 0)
+            exited = self.wait(handle, 250) == 0
+            return dict(exited=exited, watch=None if exited else _ExitWatch(self, handle))
         finally:
             self.close(handle)
 
