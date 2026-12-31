@@ -2569,8 +2569,7 @@ class Backend:
         def run(job):
             try:
                 about = context.get('about', {})
-                res = self.analyst.ask(client, context, messages,
-                                       use_cache='excerpt' not in about and about.get('type') != '性能快照')
+                res = self.analyst.ask(client, context, messages, use_cache='excerpt' not in about)
                 return {**res, 'model': res.get('model') or client.model}
             except (ai_client.AIError, ValueError) as exc:
                 raise UserError(str(exc)) from None

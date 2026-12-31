@@ -134,8 +134,12 @@ module.exports = (async () => {
   await tick();
   assert.equal(runs.length, 0);
   assert.equal(tidy.disabled, false);
+  assert.equal(row('demo.exe').dataset.ready, 'true');
   button(root, '暂停').click();
   assert.equal(tidy.disabled, true);
+  assert.equal(row('demo.exe').dataset.ready, 'false');
+  assert.match(content(row('demo.exe')), /已暂停.*可撤回/);
+  assert.doesNotMatch(content(row('demo.exe')), /可整理/);
   button(row('demo.exe'), '撤回').click();
   await tick();
   assert.equal(timers.size, 0);

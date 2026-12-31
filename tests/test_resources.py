@@ -352,6 +352,23 @@ class MonitorTests(TempDirTest):
 
 
 class ResourceBridgeTests(TempDirTest):
+    def test_numeric_advisor_uses_performance_prompt_and_never_caches(self):
+        backend = Backend(self.tmp, env={'USERPROFILE': self.tmp})
+        self.addCleanup(backend.meter.close)
+        client = Mock(model='demo', cache_scope='test')
+        client.chat.return_value = '先看可用内存。'
+        client.usage.as_dict.return_value = {'requests': 1}
+        context = {'about': {'type': '性能快照', '可用内存': '111 MiB'}}
+        with patch.object(backend.cache, 'get', side_effect=AssertionError('cache read')), \
+                patch.object(backend.cache, 'put', side_effect=AssertionError('cache write')):
+            reply = backend.analyst.ask(client, context, [{'role': 'user', 'content': '需要整理吗？'}])
+        self.assertFalse(reply['cached'])
+        system, turns = client.chat.call_args.args
+        self.assertIn('Windows 性能顾问', system)
+        self.assertIn('111 MiB', system)
+        self.assertNotIn('可以删除', system)
+        self.assertEqual(turns, [{'role': 'user', 'content': '需要整理吗？'}])
+
     def test_real_bridge_simulated_host_and_ai_never_query_machine_or_other_data(self):
         with patch('panxu.api.WindowsSource', side_effect=AssertionError('host access')):
             self.addCleanup(sandbox.deactivate)

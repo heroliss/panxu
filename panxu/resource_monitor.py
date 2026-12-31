@@ -352,9 +352,17 @@ class ResourceMonitor:
                                ('limit', '提交上限'), ('dedicated', '专用显存占用')]:
                 if row.get(key) is not None:
                     about[label] = f'{row[key] / MIB:.0f} MiB'
-            last = [point['available'] for at, point in self._history if now - at <= 60]
+            for one, two, label in [('read', 'write', '磁盘读写合计'), ('send', 'receive', '网络传输合计')]:
+                if row.get(one) is not None and row.get(two) is not None:
+                    about[label] = f'{(row[one] + row[two]) / MIB:.2f} MiB/s'
+            last = [(at, point) for at, point in self._history if 0 <= now - at <= 60]
             if len(last) >= 3:
-                about['近一分钟内已观测的最低可用内存'] = f'{min(last) / MIB:.0f} MiB'
+                about['最近观测时长'] = f'{last[-1][0] - last[0][0]:.0f} 秒'
+                about['期间最低可用内存'] = f"{min(point['available'] for _, point in last) / MIB:.0f} MiB"
+                for key, label in [('cpu', '期间 CPU 峰值'), ('gpu', '期间 GPU 峰值')]:
+                    values = [point[key] for _, point in last if point.get(key) is not None]
+                    if len(values) >= 3:
+                        about[label] = f'{max(values):.1f}%'
             token = secrets.token_hex(12)
             self._facts[token] = (now, dict(about))
             while len(self._facts) > 6:

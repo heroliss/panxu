@@ -129,6 +129,11 @@
 .res-option input, .res-option .btn, .res-option select { flex-shrink: 0; }
 label.res-option { cursor: pointer; }
 .res-facts { background: var(--tint); border-radius: var(--r-m); margin-bottom: 12px; padding: 6px 14px; }
+.modal:has(.res-snapshot) { width: min(750px, 100%); }
+@media (min-width: 750px) {
+  .res-snapshot { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; }
+  .res-snapshot > div:nth-child(2) { border-top: 0; }
+}
 
 @container (max-width: 910px) {
   .res-card { padding: 10px 12px; }

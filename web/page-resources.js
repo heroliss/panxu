@@ -108,9 +108,9 @@
       const snapshot = await call('preview');
       const captured = new Date().toLocaleTimeString('zh-CN');
       const where = PX.state.init.sandbox ? '演练环境只使用模拟回答。' : '点「发送」才会把你的问题和以下整机数字交给所选模型。';
-      if (!await PX.confirm({ title: '向 AI 咨询这次读数', ok: '去提问',
+      if (!await PX.confirm({ title: '向 AI 咨询这次读数', ok: '去提问', wide: true,
         body: h('div.res-help', h('p', where, '快照保留 10 分钟。'),
-          h('div.res-facts', Object.entries(snapshot.about).map(([k, v]) => h('div', h('span', k), h('b', v)))),
+          h('div.res-facts.res-snapshot', Object.entries(snapshot.about).map(([k, v]) => h('div', h('span', k), h('b', v)))),
           h('p.muted', '不附应用名称、文件路径或使用记录。AI 只能解释读数，无法更改允许列表或执行整理。')) })) return;
       PX.ask({ type: 'performance', token: snapshot.token }, '性能快照 · ' + captured);
     } catch (error) { PX.fail(error); }
@@ -126,7 +126,7 @@
     if (row.reason === 'visible') return '窗口未最小化';
     if (row.reason === 'foreground') return '正在使用';
     if (row.reason === 'small') return '占用较小';
-    if (!row.reason) return row.allowed ? '可整理' : '已空闲';
+    if (!row.reason) return row.allowed ? (row.grant ? '可整理' : '等待复查') : '已空闲';
     return row.status;
   }
 
@@ -161,7 +161,7 @@
   }
 
   function render(root, opts = {}) {
-    let snapshot = null, previous = '', paused = false, busy = false, loading = false, refreshAgain = false;
+    let snapshot = null, previous = '', paused = false, busy = false, loading = false, refreshAgain = false, epoch = 0;
     let timer = 0, observer = null, saving = false, measuring = false, failed = false, lastReceipt = '', lastTable = '';
     const session = current = { controls, refresh, leave, revoked, visibility };
     const valid = () => current === session;
@@ -305,9 +305,10 @@
       return record;
     }
     function drawApps(force = false) {
-      const rows = snapshot?.apps || [], list = rows.filter(row => row.allowed), ready = candidates(rows);
+      const rows = snapshot?.apps || [], list = rows.filter(row => row.allowed);
       const blocked = failed || snapshot?.error || snapshot?.app_error;
       const locked = paused || busy || blocked;
+      const ready = paused || blocked ? [] : candidates(rows);
       const prefs = PX.state.init.settings.monitor;
       ai.disabled = paused || failed || snapshot?.error || !snapshot?.sample?.total;
       self.disabled = measuring || paused || failed || !snapshot?.sample?.total;
@@ -356,9 +357,11 @@
         r.value.title = '驻留内存 ' + size(row.working) + ' · 专用提交 ' + size(row.private);
         r.bar.style.width = (row.working / max * 100) + '%';
         r.cpu.textContent = Number.isFinite(row.cpu) ? row.cpu.toFixed(1) + '%' : '—';
-        r.state.textContent = reason(row, prefs);
-        r.state.title = row.status;
-        r.node.dataset.ready = String(!row.reason && row.allowed);
+        const pending = row.allowed && (paused ? '已暂停 · 可撤回' : blocked ? '等待读数恢复'
+          : busy && ready.includes(row) ? '正在复查…' : '');
+        r.state.textContent = pending || reason(row, prefs);
+        r.state.title = pending || (row.allowed && !row.reason && !row.grant ? '等待复查' : row.status);
+        r.node.dataset.ready = String(!locked && ready.includes(row));
         r.action.hidden = row.protected;
         r.lock.hidden = !row.protected;
         r.action.disabled = !!locked && !row.allowed;
@@ -395,10 +398,11 @@
     async function refresh(force = false) {
       if (!valid() || paused || hidden()) return;
       if (loading) { refreshAgain = true; return; }
+      const started = epoch;
       loading = true; clearTimeout(timer);
       try {
         const data = await call('status', { previous: force || failed ? '' : previous });
-        if (!valid() || paused || hidden() || data.same) return;
+        if (!valid() || started !== epoch || paused || hidden() || data.same) return;
         if (data.background) {
           meter = { ...meter, background: true };
           stopPolling();
@@ -416,7 +420,7 @@
         }
         drawGraphs(); drawApps(force); report();
       } catch (error) {
-        if (!valid()) return;
+        if (!valid() || started !== epoch) return;
         if (!failed) console.warn('Performance view unavailable', error);
         failed = true; controls(PX.state.init.settings.monitor); report(); drawApps(true);
       } finally {
@@ -428,6 +432,7 @@
       }
     }
     function stopPolling() {
+      epoch++;
       clearTimeout(timer);
       call('leave').catch(() => {});
       for (const row of snapshot?.apps || []) row.grant = '';

@@ -654,8 +654,18 @@
       return job(2, trimResult);
     },
     resource_preview: () => {
-      const { ram, cpu } = resources({}).sample;
-      return { token: 'demo', about: { '内存使用率': ram.toFixed(1) + '%', 'CPU 使用率': cpu.toFixed(1) + '%', '物理内存': '16384 MiB' } };
+      const { sample: s, history } = resources({});
+      const minute = history.filter(row => row[0] <= 60);
+      const size = n => Math.round(n / MB) + ' MiB', percent = n => n.toFixed(1) + '%';
+      const peak = key => Math.max(...minute.map(row => row[key]));
+      const about = { '内存使用率': percent(s.ram), 'CPU 使用率': percent(s.cpu), '物理内存': size(s.total),
+        '可用内存': size(s.available), '已提交': size(s.commit), '提交上限': size(s.limit),
+        '磁盘读写合计': ((s.read + s.write) / MB).toFixed(2) + ' MiB/s',
+        '网络传输合计': ((s.send + s.receive) / MB).toFixed(2) + ' MiB/s', '最近观测时长': '60 秒',
+        '期间最低可用内存': size(s.total * (1 - peak(1) / 100)), '期间 CPU 峰值': percent(peak(2)) };
+      if (s.gpu != null) Object.assign(about, { '最忙 GPU 引擎': percent(s.gpu),
+        '专用显存占用': size(s.dedicated), '期间 GPU 峰值': percent(peak(3)) });
+      return { token: 'demo', about };
     },
     update_status: demoUpdate,
     update_files: () => [],
