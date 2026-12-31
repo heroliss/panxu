@@ -54,6 +54,40 @@ class ReleaseInventoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.stage(self.source, self.package)
 
+    def test_automatic_update_requires_coverage_without_adopting_previous_files(self):
+        previous = self.source.parent / 'previous'
+        release.stage(self.source, previous)
+        marker = Path('_internal/example.dist-info/REQUESTED')
+        (previous / marker).parent.mkdir()
+        (previous / marker).touch()
+        release.manifest(previous, '2.14.1')
+        release.stage(self.source, self.package)
+        (self.package / 'feature.js').write_text('new')
+        release.manifest(self.package, '2.15.0')
+        with self.assertRaisesRegex(ValueError, 'Automatic update would reject.*REQUESTED'):
+            release.inventory(self.package, self.out, previous)
+        self.assertFalse(self.out.exists())
+        self.assertFalse((self.package / marker).exists())
+        (self.package / marker).parent.mkdir()
+        (self.package / marker).touch()
+        (self.package / 'PanXu.files.json').unlink()
+        release.manifest(self.package, '2.15.0')
+        release.inventory(self.package, self.out, previous)
+        self.assertIn('feature.js', self.out.read_text('utf-8-sig'))
+        self.assertEqual(self.out.read_text('utf-8-sig').count('  Delete "'), len(list(release.files(self.package))))
+
+    def test_preflight_rejects_missing_or_modified_reference_inventory(self):
+        previous = self.source.parent / 'previous'
+        release.stage(self.source, previous)
+        release.stage(self.source, self.package)
+        with self.assertRaisesRegex(ValueError, 'previous official ZIP'):
+            release.inventory(self.package, self.out, previous)
+        release.manifest(previous, '2.14.1')
+        (previous / 'extra.txt').write_text('user data')
+        with self.assertRaisesRegex(ValueError, 'complete indexed portable'):
+            release.inventory(self.package, self.out, previous)
+        self.assertFalse(self.out.exists())
+
     def test_future_payloads_must_fit_the_rollback_path_budget(self):
         release.stage(self.source, self.package)
         for relative in ['x' * 86, ('x' * 74) + '/x']:

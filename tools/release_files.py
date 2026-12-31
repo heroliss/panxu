@@ -104,12 +104,38 @@ def manifest(root: Path, version: str):
         json.dump(doc, dest, sort_keys=True, separators=(',', ':'))
 
 
-def inventory(root: Path, out: Path):
+def check_upgrade_layout(previous: Path, paths):
+    """Reject a payload that would leave old files outside NSIS's compiled allowlist.
+
+    Compare a separately verified official ZIP extraction. Never add names from
+    this input to an installer, a deletion list or the current manifest.
+    """
+    old = {p.as_posix() for p in files(previous)}
+    index = 'PanXu.files.json'
+    if index not in old or (previous / index).stat().st_size > 256 * 1024:
+        raise ValueError('Use the PanXu folder extracted from the previous official ZIP.')
+    doc = json.loads((previous / index).read_text(encoding='utf-8'))
+    if (not isinstance(doc, dict) or doc.get('product') != 'heroliss.panxu.1'
+            or doc.get('schema') != 1 or not isinstance(doc.get('files'), dict)
+            or old != set(doc['files']) | {index} or 'PanXu.exe' not in old):
+        raise ValueError('Previous payload is not a complete indexed portable release.')
+    removed = sorted(old.difference(p.as_posix() for p in paths))
+    if removed:
+        raise ValueError(f'Automatic update would reject {len(removed)} previous file(s) outside the new '
+                         f'installer inventory: {", ".join(removed[:10])}. Review the packaging change.')
+    print(f'Upgrade layout covers all {len(old)} previous files.')
+
+
+def inventory(root: Path, out: Path, previous: Path | None = None):
     paths = list(files(root))
     required = {Path(n) for n in ('PanXu.exe', 'PanXu.exe.config', 'QuickStart.html',
                                  'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md')}
     if not required <= set(paths) or any(omit(p) for p in paths):
         raise ValueError('Incomplete application or unexpected system runtime files.')
+    if previous is not None:
+        if root.resolve() == previous.resolve():
+            raise ValueError('Use separate previous and current package folders.')
+        check_upgrade_layout(previous, paths)
     dirs = sorted({d for p in paths for d in p.parents if d.parts}, key=lambda d: (len(d.parts), d.as_posix()))
     kb = (sum((root / p).stat().st_size for p in paths) + 1023) // 1024
     # All payload names have already been checked for ASCII. Include the separator.
@@ -161,11 +187,16 @@ def main():
     parser.add_argument('action', choices=('stage', 'inventory', 'manifest'))
     parser.add_argument('source', type=Path)
     parser.add_argument('target', type=Path)
+    parser.add_argument('--upgrade-from', type=Path, help='Previous verified ZIP extraction, for inventory only')
     args = parser.parse_args()
+    if args.upgrade_from is not None and args.action != 'inventory':
+        parser.error('--upgrade-from applies to inventory only')
     if args.action == 'manifest':
         manifest(args.source, str(args.target))
+    elif args.action == 'inventory':
+        inventory(args.source, args.target, args.upgrade_from)
     else:
-        (stage if args.action == 'stage' else inventory)(args.source, args.target)
+        stage(args.source, args.target)
 
 
 if __name__ == '__main__':
