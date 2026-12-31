@@ -7,6 +7,7 @@
   const GLOBAL_HINTS = ['我的 C 盘为什么快满了？', '哪些东西最值得清理？', '「建议你看看」里的项目该怎么选？'];
   const TARGET_PROMPTS = {
     performance: ['这组读数说明有内存压力吗？', '电脑有点卡，应该先检查什么？', '整理内存会影响什么？'],
+    process: ['这个类型的应用通常在做什么？', '这些读数值得担心吗？', '关闭前应该确认什么？'],
     startup: ['这是什么？可以禁用吗？', '禁用后会影响哪些软件？'],
     service: ['这是什么服务？可以改为手动或禁用吗？', '停用后会影响哪些功能？'],
     app: ['这是什么软件？可以卸载吗？', '其他程序会依赖它吗？'],
@@ -157,7 +158,9 @@
     }
     if (t.busy) body.appendChild(h('div.msg.assistant.wait', PX.progressBar(null)));
     if (prompts) {
-      if (!t.messages.length) prompts.appendChild(h('div.small.muted.ask-privacy', t.target.type === 'performance'
+      if (!t.messages.length) prompts.appendChild(h('div.small.muted.ask-privacy', t.target.type === 'process'
+        ? '发送时只附上已预览的类别和读数。没有程序名、PID 或路径，快照不会自动刷新。'
+        : t.target.type === 'performance'
         ? '发送时只附上刚才核对的整机数字。没有进程名或路径，快照不会自动刷新。'
         : '发送时会附上' +
         (t.target.type === 'global' ? '本机摘要。' : '当前对象的摘要。') +
@@ -176,8 +179,8 @@
         onchange: (e) => { t.content = e.target.checked; } }), '仅这次附上文档开头，最多 800 字'));
     }
     foot.appendChild(line);
-    foot.appendChild(h('div.faint.small', t.target.type === 'performance'
-      ? 'AI 只提供解释，不会授权应用或执行内存整理。'
+    foot.appendChild(h('div.faint.small', ['performance', 'process'].includes(t.target.type)
+      ? 'AI 只提供解释，不能授权、整理内存或结束进程。'
       : 'AI 的判断仅供参考。删除前请确认，个人文件只会移到回收站。'));
     body.scrollTop = body.scrollHeight;
     if (!t.busy) input.focus();

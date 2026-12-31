@@ -163,6 +163,7 @@
   function render(root, opts = {}) {
     let snapshot = null, previous = '', paused = false, busy = false, loading = false, refreshAgain = false, epoch = 0;
     let timer = 0, observer = null, saving = false, measuring = false, failed = false, lastReceipt = '', lastTable = '';
+    let invalidateDetail;
     const session = current = { controls, refresh, leave, revoked, visibility };
     const valid = () => current === session;
     const hidden = () => document.hidden || meter.background;
@@ -211,6 +212,9 @@
     const sort = h('select', { 'aria-label': '应用排序', onchange: e => { state.order = e.target.value; drawApps(true); } },
       [['working', '按内存'], ['cpu', '按 CPU'], ['name', '按名称']].map(([id, label]) =>
         h('option', { value: id, selected: state.order === id }, label)));
+    const search = PX.makeSearch('搜索应用名或 PID', () => drawApps(true));
+    search.input.type = 'search';
+    const query = h('div.search-box', PX.icon('search', 'search-ic'), search.input);
     const body = h('div.res-list'), placeholder = h('div.res-empty', '正在核对桌面应用…');
     const records = new Map();
     const self = button('盘序占用', measureSelf, 'meter', '.quiet.small');
@@ -239,11 +243,11 @@
       h('p', '已允许的应用在悬浮窗运行时也会复查。等待时间不包含监控中断。整理后的 5 分钟内会跳过，快速恢复占用时会按偏好保护。'),
       h('p.muted', 'CPU 按整机能力折算。列表按工作集排序，共享内存可能在多个进程中出现，不能直接相加。')),
     actions: [{ label: '知道了' }] }), 'shield', '.quiet.small');
-    root.appendChild(h('section.res-panel.res-apps', h('div.res-app-head', h('div.grow', h('div.inline', h('h2', '内存整理'), appHelp, self), scope),
-      h('div.actions', clear, tidy)), receipt, h('div.res-filter-row', filters, sort),
-    h('div.res-columns.res-labels', h('span', '桌面应用 · 主进程'), h('span', '工作集'), h('span', 'CPU'),
+    root.appendChild(h('section.res-panel.res-apps', h('div.res-app-head', h('div.grow', h('div.inline', h('h2', '桌面应用与内存整理'), appHelp, self), scope),
+      h('div.actions', clear, tidy)), receipt, h('div.res-filter-row', filters, h('div.actions', query, sort)),
+    h('div.res-columns.res-labels', h('span', '主进程 · 点击查看详情'), h('span', '工作集'), h('span', 'CPU'),
       h('span', '当前状态'), h('span', '整理权限')), body, placeholder,
-    h('p.res-foot', '只观察能核实的窗口主进程，约每 4 至 5 秒更新。只在本机处理，不会自动整理。')));
+    h('p.res-foot', '只列出能核实的桌面窗口主进程，约每 4 至 5 秒更新。关闭应用需在详情中另行确认。')));
     function controls(prefs) {
       if (!prefs || !valid()) return;
       const active = prefs.widget && !meter.error;
@@ -298,10 +302,14 @@
       const name = h('b'), pid = h('span'), value = h('b'), bar = h('i'), cpu = h('span.num');
       const state = h('span.res-reason'), lock = h('span.res-lock', PX.icon('shield'), '保护中');
       const action = button('', () => permission(record.row), null, '.small');
+      const inspect = h('button.res-process', { type: 'button', onclick: () => {
+        invalidateDetail = PX.resourceDetail(record.row, () => valid() && !paused && !hidden(), () => refresh(true));
+      } },
+      PX.icon('apps'), h('div', name, h('span', pid, h('em', '查看详情'))));
       const node = h('div.res-columns.res-row',
-        h('div.res-process', PX.icon('apps'), h('div', name, pid)),
+        inspect,
         h('div.res-amount', value, h('div', bar)), cpu, state, h('div.res-permission', lock, action));
-      const record = { node, name, pid, value, bar, cpu, state, lock, action };
+      const record = { node, name, pid, value, bar, cpu, state, lock, action, inspect };
       return record;
     }
     function drawApps(force = false) {
@@ -332,7 +340,9 @@
         snapshot?.sample?.total, blocked].join('-');
       if (!force && id === lastTable) return;
       lastTable = id;
-      const filtered = [...groups[state.filter][1]];
+      const needle = search.query.trim().toLowerCase();
+      const filtered = groups[state.filter][1].filter(row => !needle || row.name.toLowerCase().includes(needle)
+        || String(row.pid).includes(needle) || ('pid ' + row.pid).includes(needle));
       filtered.sort((a, b) => (state.order === 'name' ? a.name.localeCompare(b.name, 'zh-CN')
         : (b[state.order] ?? -1) - (a[state.order] ?? -1)) || a.pid - b.pid);
       const max = Math.max(1, ...rows.map(row => row.working));
@@ -341,7 +351,8 @@
         if (!visible.has(key)) { record.node.remove(); records.delete(key); }
       }
       placeholder.hidden = !!filtered.length;
-      if (!filtered.length) placeholder.textContent = state.filter === 'allowed' ? '在「全部」中选择要允许的应用。'
+      if (!filtered.length) placeholder.textContent = needle ? '当前筛选范围没有匹配的桌面应用。'
+        : state.filter === 'allowed' ? '在「全部」中选择要允许的应用。'
         : state.filter === 'ready' ? '暂时没有允许且持续空闲的应用。'
           : blocked ? '等待读数恢复…' : !snapshot?.apps_seq ? '正在核对桌面应用…' : '没有可核实的桌面应用。';
       // Keep rows in place under the pointer or keyboard focus during a live refresh.
@@ -353,6 +364,8 @@
         if (!hold && body.children[i] !== r.node) body.insertBefore(r.node, body.children[i]);
         r.name.textContent = r.name.title = row.name;
         r.pid.textContent = 'PID ' + row.pid;
+        r.inspect.disabled = !!locked;
+        r.inspect.setAttribute('aria-label', '查看 ' + row.name + ' · PID ' + row.pid + ' 的进程详情');
         r.value.textContent = size(row.working);
         r.value.title = '驻留内存 ' + size(row.working) + ' · 专用提交 ' + size(row.private);
         r.bar.style.width = (row.working / max * 100) + '%';
@@ -433,6 +446,7 @@
     }
     function stopPolling() {
       epoch++;
+      invalidateDetail?.();
       clearTimeout(timer);
       call('leave').catch(() => {});
       for (const row of snapshot?.apps || []) row.grant = '';

@@ -602,7 +602,40 @@
     .map(([pid, name, mb, cpu, reason]) => ({ token: 'demo' + pid, name, pid, working: mb * MB, private: (mb + 312) * MB,
       cpu, protected: ['panxu', 'system'].includes(reason), allowed: false, grant: '', reason, idle: 220, status: '' }));
   let trimResult = null, resourceRevision = 0;
+  let inspecting = null, ticketSeq = 0;
+  const closing = new Map();
+  function taskDetail({ token }) {
+    const row = desktop.find(r => r.token === token);
+    if (!row) throw Error('演练应用已退出');
+    const browser = row.pid === 2096;
+    const protectedApp = ['system', 'panxu', 'foreground'].includes(row.reason);
+    const elapsed = closing.has(token) ? Date.now() - closing.get(token) : -1;
+    const wait = elapsed < 0 ? 0 : Math.max(0, Math.ceil((8000 - elapsed) / 1000));
+    const action = protectedApp || wait ? '' : elapsed < 0 || elapsed >= 120000 ? 'close' : 'force';
+    const role = protectedApp ? '受保护的应用' : browser ? '浏览器' : row.pid === 3312 ? '创作与渲染' : '媒体与查看器';
+    const detail = { ...row, ticket: String(++ticketSeq), action, wait, role, age: 1, path: 'C:\\Demo\\' + row.name,
+      description: browser ? '显示网页。多个标签页、扩展和视频常由独立进程处理。' : '这是演练中的虚构示例，所有操作仅在预览中模拟。',
+      effect: protectedApp ? '请先在应用中确认工作状态。' : browser ? '先保存表单和下载，关闭不用的标签页。关闭主窗口可能同时关掉多个页面。' : '先检查是否正在导出、播放或保存文件。',
+      note: protectedApp ? '演练中的前台或受保护应用，请保留。' : wait ? '已请求正常关闭。请先检查应用内的提示。'
+        : action === 'force' ? '原窗口仍在，不能据此认定它卡死了。' : '先保存工作。演练不会关闭真实应用。',
+      signals: [row.reason === 'busy' ? '仍有后台活动，请先检查任务队列。' : '不要仅凭内存读数决定是否关闭。'],
+      started: now - 3900, windows: 1, threads: 17, handles: 222, company: 'Liss · 虚构示例', product: '盘序演练应用',
+      minimized: !protectedApp, status: protectedApp ? '请保留' : elapsed >= 0 ? '已请求关闭，暂停整理'
+        : row.status || (row.reason === 'busy' ? '仍有后台活动' : '符合空闲条件'),
+      span: 60, delta: MB * 3, io_rate: row.reason === 'busy' ? 520 * KB : 0,
+      children: browser ? [{ name: '网页渲染.exe', pid: 9712, working: 251 * MB }] : [], omitted: 0,
+      about: { '本地推测类别': role, '主进程 CPU': row.cpu + '%', '工作集': Math.round(row.working / MB) + ' MiB' } };
+    inspecting = detail;
+    return detail;
+  }
+  function checkTask({ token, ticket }) {
+    if (!inspecting || inspecting.token !== token || inspecting.ticket !== ticket) throw Error('请刷新演练读数');
+    return inspecting;
+  }
   function resources({ previous }) {
+    for (const [token, at] of closing) {
+      if (Date.now() - at >= 120000) { closing.delete(token); resourceRevision++; }
+    }
     const interval = settings.monitor.interval;
     const t = Math.floor((Date.now() / 1000 - now) / interval) * interval;
     const revision = resourceRevision + '-' + t;
@@ -615,7 +648,8 @@
         (3 + wave(1.5) * 16) * MB, wave(2) * 4 * MB, wave(2.6) * 6 * MB, wave(3) * 240 * KB];
     });
     const [, ram, cpu, gpu, read, write, receive, send] = history.at(-1);
-    return { revision, prefs: settings.monitor, history, apps: desktop.map(r => ({ ...r })), apps_seq: resourceRevision + 1,
+    return { revision, prefs: settings.monitor, history, apps: desktop.map(r => closing.has(r.token)
+      ? { ...r, protected: true, reason: 'closing', status: '已请求关闭，暂停整理' } : { ...r }), apps_seq: resourceRevision + 1,
       sample: { ram, cpu, gpu, read, write, receive, send, available: 16 * GB * (1 - ram / 100), total: 16 * GB,
         cache: 3 * GB, commit: 19 * GB, limit: 32 * GB, processes: 217, threads: 3280,
         dedicated: noGpu ? null : 2640 * MB, shared: noGpu ? null : 248 * MB },
@@ -629,11 +663,26 @@
       meter: { available: false, prefs: settings.monitor }, ai_health: handlers.ai_health(), update: demoUpdate() }),
     resource_status: resources,
     resource_own_memory: () => ({ host: 70 * MB, views: 125 * MB, count: 6, partial: false }),
-    resource_leave: () => true,
+    resource_leave: () => { inspecting = null; closing.clear(); return true; },
+    resource_detail: taskDetail,
+    resource_detail_preview: params => ({ token: 'demo-task', about: checkTask(params).about }),
+    resource_control: params => {
+      const { token, action } = checkTask(params);
+      const row = desktop.find(r => r.token === token);
+      if (!row || !action || params.confirm !== true || action !== params.operation ||
+        params.accept_loss !== (action === 'force')) throw Error('请另行确认演练操作');
+      inspecting = null;
+      row.allowed = false; row.grant = '';
+      const exited = row.pid !== 2096 || action === 'force';
+      if (exited) desktop.splice(desktop.indexOf(row), 1);
+      else closing.set(token, Date.now());
+      resourceRevision++;
+      return { exited, operation: action };
+    },
     resource_settings: ({ changes }) => { resourceRevision++; return Object.assign(settings.monitor, changes); },
     resource_allow: ({ token, allowed }) => {
       const row = desktop.find(r => r.token === token);
-      if (!row || row.protected) throw Error('该项目受保护');
+      if (!row || row.protected || (allowed && closing.has(token))) throw Error('该项目受保护');
       row.allowed = allowed;
       row.grant = allowed && !row.reason ? token + 'grant' : '';
       resourceRevision++;
@@ -924,6 +973,7 @@
       ];
     }),
     ai_ask: ({ target, messages }) => {
+      if (target?.type === 'process') return job(2, { answer: '（预览模拟回答）资源占用不代表异常。请先检查编辑、下载和保存状态，再决定是否正常退出。', cached: false });
       if (target?.type === 'performance') return job(2, { answer: '（预览模拟回答）请先结合可用内存和提交量判断压力。暂时不用的应用可以保留缓存，切回时会更快。', cached: false });
       const rule = target?.type === 'rule' && catalogue.find(r => r.id === target.id);
       const answer = rule ? [rule.name, rule.description, rule.note].filter(Boolean).join('\n')

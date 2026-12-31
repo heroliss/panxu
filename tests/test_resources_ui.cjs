@@ -31,7 +31,17 @@ PX.icon = () => new Node('svg');
 let modal = null, confirmed = false, counter = 0, waiting = false, resolveWait;
 const calls = [], runs = [], nav = [], asks = [], errors = [];
 PX.confirm = async o => { modal = o; return confirmed; };
-PX.modal = o => { modal = o; };
+PX.modal = o => {
+  modal = o;
+  for (const a of o.actions || []) {
+    if (a.ref) {
+      a.button = new Node('button');
+      a.button.disabled = !!a.disabled;
+      a.ref(a.button);
+    }
+  }
+  return { close: () => o.onClose?.(false) };
+};
 PX.fail = error => errors.push(error);
 PX.toast = () => {};
 PX.go = name => nav.push(name);
@@ -42,7 +52,7 @@ const base = { name: 'demo.exe', token: 'one', pid: 50, working: 250 * MB, priva
   idle: 80, reason: '', status: '空闲', protected: false, grant: '', allowed: false };
 const apps = [base, { ...base, name: 'PanXu.exe', protected: true, pid: 55, token: 'host', reason: 'panxu' },
   { ...base, name: '<busy>.exe', reason: 'busy', token: 'two', pid: 80 }];
-let outcome = null;
+let outcome = null, taskAction = 'close', taskIndex = 0;
 const status = () => ({ revision: String(++counter), apps: apps.map(r => ({ ...r })), apps_seq: counter, prefs,
   sample: { total: 1024 * MB, available: 256 * MB, ram: 75, cpu: 4 },
   history: [[180, 60, 93], [5, 65, 23], [0, 75, 4]],
@@ -61,6 +71,14 @@ PX.api = { async call(name, params) {
     return true;
   }
   if (name === 'resource_preview') return { token: 'numbers', about: { '内存使用率': '77%' } };
+  if (name === 'resource_detail') {
+    const app = apps.find(r => r.token === params.token);
+    return { ...app, action: app.protected ? '' : taskAction, ticket: 'once' + (++taskIndex), role: '示例',
+      age: 2, note: app.protected ? '保留进程' : '先保存', effect: '查看任务', description: '模拟应用',
+      signals: ['参考读数'], path: 'X:/本地路径', children: [{ name: '子进程', pid: 94, working: MB }] };
+  }
+  if (name === 'resource_detail_preview') return { token: 'task', about: { '主进程 CPU': '0.0%' } };
+  if (name === 'resource_control') return { exited: true };
   if (name === 'resource_own_memory') return { host: 71 * MB, views: 125 * MB, count: 5, partial: true };
   if (name === 'resource_revoke') { apps.forEach(r => { r.allowed = false; r.grant = ''; }); return true; }
   if (name === 'resource_leave') return true;
@@ -72,6 +90,7 @@ PX.api = { async call(name, params) {
     items: [{ name: base.name, before: base.working, after: 32 * MB, reason: 'ok' }] });
 } };
 load('resource-chart.js');
+load('resource-detail.js');
 load('page-resources.js');
 const content = node => node.flat().map(n => n.textContent).join('');
 const find = (root, klass) => root.flat().find(n => n.classList.contains(klass));
@@ -124,7 +143,27 @@ module.exports = (async () => {
   assert.match(content(readings), /近 5 分钟峰值93%/);
   metric('ram').click();
   assert.ok(content(row('PanXu.exe')).includes('盘序自身受保护'));
-  assert.ok(row('PanXu.exe').flat().find(n => n.tag === 'button').hidden);
+  assert.ok(row('PanXu.exe').flat().find(n => n.tag === 'button' && content(n) === '允许').hidden);
+  const search = root.flat().find(n => n.tag === 'input' && n.getAttribute('aria-label') === '搜索应用名或 PID');
+  search.value = 'PID 55'; search.listeners.input();
+  assert.ok(!row('demo.exe'));
+  find(row('PanXu.exe'), 'res-process').click(); await tick();
+  assert.match(content(modal.body), /PanXu.exe.*保留进程/);
+  assert.doesNotMatch(content(modal.body), /请求关闭|强制结束/);
+  modal.onClose();
+  search.value = 'DEM'; search.listeners.input();
+  assert.ok(!row('PanXu.exe'));
+  find(row('demo.exe'), 'res-process').click(); await tick();
+  const view = modal;
+  assert.match(content(view.body), /PID 50.*参考读数.*本地路径.*子进程.*PID 94/);
+  button(view.body, '请求关闭…').click(); await tick();
+  assert.equal(modal.ok, '请求正常关闭');
+  assert.ok(!calls.some(([name]) => name === 'resource_control'));
+  await view.actions.find(a => a.label === 'AI 解读').onClick();
+  assert.match(content(modal.body), /主进程 CPU/);
+  assert.doesNotMatch(content(modal.body), /本地路径|demo.exe|PID 94/);
+  view.onClose();
+  search.value = ''; search.listeners.input();
   assert.ok(content(row('<busy>.exe')).includes('仍有后台活动'));
   const tidy = button(root, '一键整理');
   assert.equal(tidy.disabled, true);
@@ -171,6 +210,35 @@ module.exports = (async () => {
   assert.match(content(modal.body), /77%/);
   assert.doesNotMatch(content(modal.body), /demo.exe/);
   assert.deepEqual(JSON.parse(JSON.stringify(asks[0][0])), { type: 'performance', token: 'numbers' });
+  find(row('demo.exe'), 'res-process').click(); await tick();
+  const askView = modal;
+  await askView.actions.find(a => a.label === 'AI 解读').onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(asks[1][0])), { type: 'process', token: 'task' });
+  taskAction = 'force';
+  find(row('demo.exe'), 'res-process').click(); await tick();
+  const forceView = modal;
+  button(forceView.body, '强制结束…').click(); await tick();
+  assert.equal(modal.actions[0].value, false);
+  assert.match(content(modal.body), /未保存.*丢失.*无法撤销/);
+  assert.ok(modal.actions[1].button.disabled);
+  modal.onClose(true); await tick(); // even a positive result must not bypass the checkbox
+  assert.ok(!calls.some(([name]) => name === 'resource_control'));
+  button(forceView.body, '强制结束…').click(); await tick();
+  const risk = modal.body.flat().find(n => n.tag === 'input');
+  risk.checked = true; risk.listeners.change();
+  assert.equal(modal.actions[1].button.disabled, false);
+  modal.onClose(true); await tick();
+  const controls = calls.filter(([name]) => name === 'resource_control');
+  assert.equal(controls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(controls[0][1])), { token: 'one', ticket: 'once4', operation: 'force',
+    confirm: true, accept_loss: true });
+  assert.match(content(forceView.body), /已确认这个主进程退出/);
+  forceView.onClose();
+  find(row('demo.exe'), 'res-process').click(); await tick();
+  const stale = modal;
+  button(stale.body, '强制结束…').click(); await tick();
+  const late = modal.body.flat().find(n => n.tag === 'input');
+  late.checked = true; late.listeners.change();
   assert.equal(errors.length, 0);
   // A hidden WinForms host need not trigger document.visibilitychange.
   PX.resources.onMeter({ background: true, prefs });
@@ -178,6 +246,11 @@ module.exports = (async () => {
   assert.equal(calls.at(-1)[0], 'resource_leave');
   PX.resources.onMeter({ background: false, prefs });
   await tick();
+  modal.onClose(true); await tick();
+  assert.match(content(stale.body), /请刷新读数/);
+  assert.ok(!find(stale.body, 'task-force'));
+  assert.equal(calls.filter(([name]) => name === 'resource_control').length, 1);
+  stale.onClose();
   assert.equal(calls.at(-1)[0], 'resource_status');
   assert.equal(timers.size, 1);
   document.hidden = true;
