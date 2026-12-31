@@ -17,6 +17,7 @@ class WindowControls:
         self.minimize_to_tray = minimize_to_tray or (lambda: False)
         self.tray_factory = tray_factory
         self.tray = None
+        self.on_performance = None
         self.maximized = False
         self.custom = True
         self._frame_ready = False
@@ -49,6 +50,21 @@ class WindowControls:
 
     def _maximized(self, value):
         self.maximized = value
+
+    def show(self):
+        """Restore on the WinForms UI thread, including a hidden or maximized main window."""
+        from System import Action
+        from System.Windows.Forms import FormWindowState
+        form = self.provider().native
+        def restore():
+            if self.tray:
+                self.tray.restore()
+            else:
+                form.Show()
+                if str(form.WindowState) == 'Minimized':
+                    form.WindowState = FormWindowState.Normal
+                form.Activate()
+        form.BeginInvoke(Action(restore))
 
     def state(self):
         return {'available': self.provider() is not None, 'maximized': self.maximized, 'custom': self.custom,
@@ -93,6 +109,8 @@ class WindowControls:
                     try:
                         from .tray import TrayIcon
                         self.tray = (self.tray_factory or TrayIcon)(native, self.running)
+                        if self.on_performance and hasattr(self.tray, 'monitor_link'):
+                            self.tray.monitor_link(self.on_performance)
                     except Exception:
                         log.exception('system tray unavailable, keeping taskbar controls')
                 update_max_bounds()
