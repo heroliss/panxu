@@ -125,6 +125,38 @@ def rates(prev, current):
     return diff
 
 
+def own_memory(ps):
+    """One explicit, read-only USS snapshot of this app and its own renderer children."""
+    host = ps.Process()
+    missing = 0
+    errors = (ps.Error, OSError, AttributeError, NotImplementedError)
+
+    def unique(process):
+        # psutil 6 and 7 call this memory_full_info. Never mix USS with RSS or commit.
+        footprint = getattr(process, 'memory_footprint', None) or process.memory_full_info
+        return footprint().uss
+
+    try:
+        app = unique(host)
+        children = host.children(recursive=True)
+    except errors:
+        raise OSError('Private memory unavailable') from None
+    views = count = 0
+    for child in children:
+        try:
+            if child.name().casefold() != 'msedgewebview2.exe':
+                continue
+            amount = unique(child)
+            if not child.is_running():
+                missing += 1
+                continue
+            views += amount
+            count += 1
+        except errors:
+            missing += 1
+    return dict(host=app, views=views, count=count, partial=bool(missing or not count))
+
+
 class WindowsMetrics:
     def __init__(self):
         if not winapi.IS_WINDOWS or winapi.simulation() is not None:
@@ -139,6 +171,9 @@ class WindowsMetrics:
         self.gpu_at = 0
         self.graphics = (None, None, None)
         self._next_gpu = 0
+
+    def own_memory(self):
+        return own_memory(self.ps)
 
     def memory(self):
         s = _Performance()
@@ -163,6 +198,15 @@ class WindowsMetrics:
             self.close()
             self._next_gpu = now + 60
             self.graphics, self.by_pid = (None, None, None), {}
+
+    def ram_only(self):
+        """An idle, compact widget needs neither PDH nor network/disk enumeration."""
+        if self.before is not None or self.gpu is not None:
+            self.close()
+            self.before = None
+            self.graphics, self.by_pid = (None, None, None), {}
+            self.gpu_at = self._next_gpu = 0
+        return self.memory()
 
     def sample(self):
         def optional(get):

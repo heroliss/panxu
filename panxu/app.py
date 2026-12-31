@@ -154,7 +154,7 @@ def _light_launcher(sandbox):
         raise OSError('Could not start the performance meter')
 
 
-def _light_mode(settings, sandbox):
+def _light_mode(settings, sandbox, trend):
     """No AI, update service, WebView, startup entries or app sampling in this mode."""
     from .resource_monitor import ResourceMonitor, WindowsSource
     from .resource_meter import NativeMeter
@@ -162,7 +162,9 @@ def _light_mode(settings, sandbox):
     resources = ResourceMonitor(settings, factory)
     meter = NativeMeter(resources, demo=sandbox is not None)
     try:
-        return meter.run()
+        opened = meter.run()
+        trend.extend(meter.trend)
+        return opened
     finally:
         resources.stop()
 
@@ -250,12 +252,13 @@ def _run_window(args, data_dir, title):
 
     from .settings import Settings
     from_light = False
+    trend = []
     normal_launch = not (args.apply_update or args.finish_update or args.elevated or args.user_env or args.resume
                          or args.debug or args.data_dir)
     if normal_launch and winapi.IS_WINDOWS:
         settings = Settings(data_dir, session_secrets=sb is not None)
         if args.monitor or settings.get()['monitor']['start_light']:
-            if not _light_mode(settings, sb):
+            if not _light_mode(settings, sb, trend):
                 return 0
             from_light = True
 
@@ -319,6 +322,9 @@ def _run_window(args, data_dir, title):
     backend = Backend(data_dir, window_provider=lambda: window_ref.get('w'), relaunch=relaunch, sandbox=sb,
                       refresh_store=store, light_launcher=launcher)
     backend.from_light = from_light
+    if trend:
+        backend.resources.restore_trend(trend)
+        trend.clear()
     if sb is None:
         from . import handoff
         handoff.sweep_stale(data_dir)

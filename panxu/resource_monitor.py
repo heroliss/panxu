@@ -60,6 +60,19 @@ class ResourceMonitor:
         with self._lock:
             return dict(self.prefs)
 
+    def trend(self):
+        """In-process hand-off when opening the full window. No app information or authority."""
+        with self._lock:
+            return list(self._history)
+
+    def restore_trend(self, samples):
+        # Seed the graph only, never a reading that would permit an action.
+        with self._lock:
+            if self._thread or self._latest:
+                return
+            now = self.clock()
+            self._history.extend((at, row) for at, row in samples if 0 <= now - at <= 300)
+
     def configure(self, changes):
         if (not isinstance(changes, dict) or not changes
                 or not all(monitor_setting(k, v) for k, v in changes.items())):
@@ -95,6 +108,18 @@ class ResourceMonitor:
             self._page_until = None
             self._wake.set()
 
+    def own_memory(self):
+        """Exclude this slower, one-shot check from the resident sampling loop."""
+        with self._lock:
+            if (not self._source or self._closed or self._page_until is None
+                    or self.clock() > self._page_until):
+                raise UserError('请先开启性能监控并等待第一份读数')
+            metrics = self._source.metrics
+        try:
+            return metrics.own_memory()
+        except (AttributeError, OSError, RuntimeError):
+            raise UserError('Windows 暂时无法提供盘序的专用驻留内存') from None
+
     def stop(self):
         with self._lock:
             self._closed = True
@@ -124,11 +149,16 @@ class ResourceMonitor:
             if self._source is None:
                 self._source = self.factory()
                 self._cores = max(self._source.cores, 1)
-                if hasattr(self._source, 'seed') and not self._history:
+                if hasattr(self._source, 'seed'):
                     with self._lock:
                         self._source.seed(self, now)
             source = self._source
-            sample = source.metrics.sample()
+            with self._lock:
+                compact = not details and self.prefs['compact'] and not self._policy.permitted()
+            if compact and hasattr(source.metrics, 'ram_only'):
+                sample = source.metrics.ram_only()
+            else:
+                sample = source.metrics.sample()
             now = self.clock()
             with self._lock:
                 self._reading(now, sample)
@@ -196,6 +226,8 @@ class ResourceMonitor:
                 self._history.clear()
                 self._latest = {}
                 self._advice = memory_advice([])
+                self._policy.entries = {key: row for key, row in self._policy.entries.items()
+                                        if row.allowed or row.last_trim is not None}
                 for entry in self._policy.entries.values():
                     entry.since = None
                     entry.state = 'stale'

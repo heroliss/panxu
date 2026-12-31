@@ -15,7 +15,7 @@ from panxu.api import Backend, Bridge
 from panxu.jobs import Job, UserError
 from panxu.resource_apps import DesktopApps, protected_image
 from panxu.resource_meter import layout, position
-from panxu.resource_metrics import gpu_load, rates
+from panxu.resource_metrics import WindowsMetrics, gpu_load, own_memory, rates
 from panxu.resource_monitor import ResourceMonitor
 from panxu.resource_policy import App, AppPolicy, MIB, activity, memory_advice
 from panxu.settings import MONITOR_DEFAULTS, Settings
@@ -24,6 +24,39 @@ SAMPLE = App(321, 123, r'C:\Program Files\Sample\Picture.exe', 160 * MIB, 200 * 
 
 
 class MetricTests(unittest.TestCase):
+    def test_own_memory_counts_only_resident_private_pages_in_our_renderer_tree(self):
+        ps = Mock(Error=OSError)
+        host, web, other, exited, failed = (Mock() for _ in range(5))
+        ps.Process.return_value = host
+        host.children.return_value = [web, other, exited, failed]
+        host.memory_footprint = None
+        host.memory_full_info.return_value.uss = 123
+        for child in (web, exited, failed):
+            child.name.return_value = 'msedgewebview2.exe'
+            child.memory_footprint.return_value.uss = 42
+        other.name.return_value = 'different.exe'
+        failed.name.side_effect = OSError('gone')
+        exited.is_running.return_value = False
+        self.assertEqual(own_memory(ps), dict(host=123, views=42, count=1, partial=True))
+        ps.Process.assert_called_once_with()
+        host.children.assert_called_once_with(recursive=True)
+        other.memory_footprint.assert_not_called()
+        host.children.return_value = [web]
+        self.assertFalse(own_memory(ps)['partial'])
+
+    def test_memory_only_closes_gpu_and_resets_rates_before_resuming(self):
+        metrics = WindowsMetrics.__new__(WindowsMetrics)
+        query = metrics.gpu = Mock()
+        metrics.before = {'cpu': (0, 1)}
+        metrics.by_pid = {999: 3}
+        metrics.memory = Mock(return_value={'available': 45})
+        self.assertEqual(metrics.ram_only(), {'available': 45})
+        metrics.ram_only()
+        query.close.assert_called_once()
+        self.assertIsNone(metrics.before)
+        self.assertEqual(metrics.by_pid, {})
+        self.assertEqual(metrics.graphics, (None, None, None))
+
     def test_busiest_engine_is_a_sum_per_physical_engine_across_apps(self):
         def item(pid, adapter, engine, value):
             return f'pid_{pid}_luid_0x00000000_0x1111_phys_{adapter}_eng_{engine}_engtype_3D', value
@@ -250,6 +283,46 @@ class MonitorTests(TempDirTest):
         self.monitor._tick(self.clock, False)
         self.source.apps.assert_called_with({2096})
 
+    def test_compact_saves_counters_but_never_bypasses_activity_checks(self):
+        self.monitor.configure({'compact': True})
+        self.source.ram_only = Mock(wraps=self.source.memory)
+        self.monitor.leave()
+        self.clock += 5
+        self.monitor._tick(self.clock, False)
+        self.assertNotIn('gpu', self.monitor._latest)
+        self.monitor.status()
+        self.monitor._tick(self.clock, True)
+        self.assertIn('gpu', self.monitor._latest)
+        self.choose()
+        self.clock += 5
+        self.monitor._tick(self.clock, False)
+        self.assertIn('gpu', self.monitor._latest)
+        self.source.ram_only.assert_called_once()
+
+    def test_light_handoff_moves_readings_only_and_disallows_stale_actions(self):
+        row = self.choose()
+        history = self.monitor.trend()
+        self.assertNotIn(row['token'], json.dumps(history))
+        copy = ResourceMonitor(self.settings, lambda: self.source, lambda: self.clock)
+        copy._start = lambda: None
+        self.addCleanup(copy.stop)
+        copy.restore_trend([(self.clock - 301, self.source.sample())] + history)
+        first = copy.status()
+        self.assertEqual(len(first['history']), len(history))
+        self.assertFalse(first['sample'] or first['apps'])
+        for invoke in (copy.preview, copy.own_memory, lambda: copy.order([row['grant']])):
+            with self.assertRaises(UserError):
+                invoke()
+        self.clock += 3
+        copy._tick(self.clock, True)
+        live = copy.status()
+        self.assertGreater(len(live['history']), len(history))
+        self.assertFalse(any(r['allowed'] for r in live['apps']))
+        self.assertEqual(copy.own_memory(), self.source.own_memory())
+        copy.leave()
+        with self.assertRaises(UserError):
+            copy.own_memory()
+
     def test_adviser_receives_only_previewed_system_numbers_and_expired_is_refused(self):
         self.choose()
         snap = self.monitor.preview()
@@ -307,6 +380,9 @@ class ResourceBridgeTests(TempDirTest):
                     break
                 time.sleep(.01)
             by_pid = {row['pid']: row for row in status['apps']}
+            self.assertEqual(call('resource_own_memory')['count'], 6)
+            with self.assertRaises(TypeError):
+                backend.m_resource_own_memory(pid=2096)
             self.assertFalse(bridge.call('resource_allow', {'token': by_pid[5712]['token'], 'allowed': True})['ok'])
             call('resource_allow', token=by_pid[2096]['token'], allowed=True)
             row = next(r for r in call('resource_status')['apps'] if r['allowed'])

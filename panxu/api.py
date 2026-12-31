@@ -666,6 +666,9 @@ class Backend:
     def m_resource_status(self, previous=None):
         return self.resources.status(previous)
 
+    def m_resource_own_memory(self):
+        return self.resources.own_memory()
+
     def m_resource_leave(self):
         self.resources.leave()
         return True

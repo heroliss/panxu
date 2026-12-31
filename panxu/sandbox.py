@@ -617,6 +617,9 @@ class DemoResources:
         self.working = {1104: 2360, 2096: 1480, 3312: 910, 4008: 442, 5712: 196, 6232: 138}
         self.trimmed = 0
 
+    def own_memory(self):
+        return dict(host=70 * MB, views=125 * MB, count=6, partial=False)
+
     def memory(self):
         return dict(total=16 * GB, available=(3680 + self.trimmed) * MB,
                     commit=19 * GB, limit=32 * GB, cache=3 * GB, nonpaged=530 * MB,
@@ -646,10 +649,12 @@ class DemoResources:
                 for pid, name, mini, state in apps if restrict is None or pid in restrict]
 
     def seed(self, monitor, now):
-        for dt in range(120, 0, -2):
-            monitor._reading(now - dt, self.sample(now - dt))
-        for dt in range(200, 0, -4):
-            monitor._policy.observe(self.apps(at=now - dt), now - dt, True)
+        if not monitor._history:
+            for dt in range(120, 0, -2):
+                monitor._reading(now - dt, self.sample(now - dt))
+        if not monitor._policy.entries:
+            for dt in range(200, 0, -4):
+                monitor._policy.observe(self.apps(at=now - dt), now - dt, True)
 
     def trim(self, app, sampled):
         if app.pid not in (2096, 4008):

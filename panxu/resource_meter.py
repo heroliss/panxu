@@ -73,6 +73,7 @@ class NativeMeter:
         self._ready = threading.Event()
         self._thread = self.hwnd = None
         self.error = self.open_detail = self.showing = False
+        self.trend = []
         self.drag = self.last_layout = self.last_seq = None
         self.dragged = False
         self.displays = []
@@ -221,6 +222,7 @@ class NativeMeter:
     def _open(self):
         if self.light:
             self.open_detail = True
+            self.trend = self.monitor.trend()
             self.destroy(self.hwnd)
         else:
             self.on_open()
