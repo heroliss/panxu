@@ -105,6 +105,7 @@
   <a href="#history"><span>05</span>托盘与还原</a>
   <a href="#updates"><span>06</span>更新与卸载</a>
   <a href="#repair"><span>07</span>启动故障</a>
+  <a href="#performance"><span>08</span>性能监控</a>
 </nav>
 <main>
 <h1>第一次清理，先看看能省多少</h1>
@@ -187,6 +188,17 @@
   <h2>07　窗口无法打开时</h2>
   <p>先检查系统托盘。确认使用 Windows 10 或 11 x64，已安装 .NET Framework 4.7.2 或更高版本，以及 <a href="https://developer.microsoft.com/en-us/microsoft-edge/webview2/">微软 WebView2 运行时</a>。请完整解压或重新运行安装程序，并保持系统防护开启。</p>
   <p>仍有问题时，请查看 <code>%LOCALAPPDATA%\PanXu\panxu.log</code>。在 <a href="https://github.com/heroliss/panxu/issues">项目反馈页</a> 报告问题前，先去掉用户名、文件路径、登录链接和密钥等隐私信息，避免公开整份日志。</p>
+</section>
+<section id="performance">
+  <h2>08　电脑变慢时先看趋势</h2>
+  <p>打开「性能监控」，在内存、CPU、GPU、磁盘和网络间切换。先看可用内存和已提交量。短时波动可以继续观察。待机缓存已经包含在可用内存里。提交量接近上限时，先保存工作，检查持续增长的应用。</p>
+  <dl>
+    <dt>看桌面数字</dt><dd>点「开启悬浮窗」。单击看详情，按住拖动，右击可只显示内存。「监控选项」可以设置刷新间隔、全屏隐藏或让窗口回到主屏右下角。</dd>
+    <dt>想少占内存</dt><dd>在「盘序占用」核对主进程和 WebView2 的独占内存。只需常驻数字时，可切到「轻量模式」或退出后运行 <code>PanXu.exe --monitor</code>。这会结束本次工作台和整理授权。单击小窗或再次打开盘序回到详情，右击可以退出。想保留扫描结果和勾选时请收起到托盘。</dd>
+    <dt>手动整理</dt><dd>只有你点「允许」的当前应用主进程，所有窗口最小化且持续空闲后才可参与。可随时撤回。盘序、系统和高权限进程受保护。正在处理重要任务的应用请勿允许。</dd>
+    <dt>查看结果</dt><dd>点「一键整理」请求 Windows 缩减工作集。不会结束进程或修改虚拟内存。切回应用时可能稍慢，工作集下降和整机可用内存增加的数量可能不同。展开「上次整理」查看两组读数。</dd>
+    <dt>使用 AI</dt><dd>「AI 解读」先列出要发送的整机数字，点「发送」才会提交。不会附上应用名、路径或使用记录。AI 只能解释，无法替你允许应用或执行整理。</dd>
+  </dl>
 </section>
 <footer><span>本页可以离线阅读。外部链接需要联网。</span><a href="#top">回到顶部 ↑</a></footer>
 </main>
