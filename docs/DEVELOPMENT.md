@@ -65,6 +65,7 @@ panxu/
   resource_metrics.py  Windows 内存、CPU、GPU、磁盘、网络和本程序的独占内存
   resource_apps.py     桌面进程身份、窗口、活动和同一句柄上的执行前复查
   resource_policy.py   实例授权、空闲观察、冷却与建议
+  resource_tasks.py    进程用途、读数解释与分步关闭条件
   resource_meter.py    Win32 小窗、菜单、显示器和轻量启动
   meter_drawing.py     悬浮窗的双缓冲绘制
   view_cache.py   隔离的 WebView2 临时目录
@@ -138,10 +139,11 @@ Windows 专有的行为（回收站、UAC、注册表、WebView2）只能在 Win
 
 ### 性能监控回归要点
 
-- `python -B -W error::ResourceWarning -m unittest discover -s tests -p test_resources.py -q` 覆盖测量差值、计数器缺失、进程身份、撤回、休眠、整理、轻量交接和 AI 摘要。`node tests/test_ui.cjs` 同时验证曲线、授权、重复点击和页面离开。
+- `python -B -W error::ResourceWarning -m unittest discover -s tests -p "test_resource*.py" -q` 覆盖测量差值、计数器缺失、进程身份、撤回、休眠、整理、轻量交接、关闭复查和 AI 摘要。`node tests/test_ui.cjs` 同时验证曲线、搜索、授权、两次确认、重复点击和页面离开。
 - `python tools/build_preview.py preview.html --page resources --theme dark` 生成离线样例。地址末尾加 `#ramlow-nogpu` 模拟内存紧张和显卡缺少读数。浏览器演示不启用 Windows 悬浮窗。用 `python run.py --sandbox` 验证实际窗口和原生菜单。
 - 实机基准记录处理器数、刷新间隔、窗口状态、是否为演练数据和测量时段。主进程和它启动的 WebView2 子进程按 USS 分开测量，不相加共享工作集，不把虚拟提交量当常驻内存。核对轻量模式无界面子进程，再打开主窗口，应保留最近整机趋势并重新观察应用。
 - 自动测试只使用假进程。Windows 整理验证另建专用的可丢弃窗口程序，限制为该次创建的实例，检查工作集、进程存活和已知内容完整性。禁止拿使用中的真实应用试整理。核对记录只保留测试数字，无须提交进程表或截图。
+- 演练中「素材查看器」接受正常关闭，「示例浏览器」保留主窗口以便验证二次确认。实机只用专门创建、会自行退出且无用户数据的窗口测试关闭。核对正常退出、保存对话框拦截、取消确认和原窗口仍在时的独立强制结束。
 
 ### 体检界面回归要点
 
