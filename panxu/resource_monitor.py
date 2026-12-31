@@ -9,7 +9,7 @@ import threading
 import time
 
 from .jobs import UserError
-from .resource_policy import AppPolicy, LIMIT, MIB, OBSERVE, REASONS, memory_advice
+from .resource_policy import AppPolicy, LIMIT, MAX_GAP, MIB, OBSERVE, REASONS, memory_advice
 from .settings import monitor_setting
 
 log = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ class ResourceMonitor:
         self._error = self._app_error = False
         self._history = deque(maxlen=301)
         self._facts = OrderedDict()
+        self._detail = None
         self._policy = AppPolicy()
         self._cores = 1
         self._latest = {}
@@ -105,8 +106,16 @@ class ResourceMonitor:
 
     def leave(self):
         with self._lock:
+            self._drop_actions()
             self._page_until = None
             self._wake.set()
+
+    def _drop_actions(self):
+        self._detail = None
+        for entry in self._policy.entries.values():
+            if entry.close_at is not None:
+                entry.forget_window()
+                self._revision += 1
 
     def own_memory(self):
         """Exclude this slower, one-shot check from the resident sampling loop."""
@@ -123,6 +132,7 @@ class ResourceMonitor:
     def stop(self):
         with self._lock:
             self._closed = True
+            self._detail = None
             thread = self._thread
             self._wake.set()
         if thread and thread is not threading.current_thread():
@@ -173,6 +183,7 @@ class ResourceMonitor:
                 apps = source.apps(None if details else allowed)
             except Exception:
                 with self._lock:
+                    self._drop_actions()
                     self._app_error, self._apps_at = True, now
                     self._apps_seq += 1
                     for entry in self._policy.entries.values():
@@ -202,6 +213,7 @@ class ResourceMonitor:
                         self._tick(now, details)
                     except Exception:
                         with self._lock:
+                            self._drop_actions()
                             if not self._error:
                                 log.warning('Performance counters temporarily unavailable')
                             self._error = True
@@ -224,6 +236,7 @@ class ResourceMonitor:
                 self._thread = None
                 self._read_at = self._apps_at = self._widget_view = None
                 self._history.clear()
+                self._detail = None
                 self._latest = {}
                 self._advice = memory_advice([])
                 self._policy.entries = {key: row for key, row in self._policy.entries.items()
@@ -231,6 +244,8 @@ class ResourceMonitor:
                 for entry in self._policy.entries.values():
                     entry.since = None
                     entry.state = 'stale'
+                    entry.recent.clear()
+                    entry.forget_window()
                 # A new subscriber may have appeared during PDH shutdown.
                 if self._widget or self._page_until is not None and self.clock() <= self._page_until:
                     self._start()
@@ -245,6 +260,7 @@ class ResourceMonitor:
                 raise UserError('当前环境无法读取 Windows 性能指标')
             now = self.clock()
             if self._page_until is None or now > self._page_until:
+                self._drop_actions()
                 self._apps_at = None
                 self._wake.set()
             self._page_until = now + 12
@@ -337,6 +353,86 @@ class ResourceMonitor:
             self._wake.set()
             return self._outcome
 
+    def _active_row(self, token):
+        now = self.clock()
+        row = self._policy.entries.get(token) if type(token) is str else None
+        if (not row or self._closed or self._page_until is None or now > self._page_until
+                or self._blocked(now) or not 0 <= now - row.sampled <= MAX_GAP):
+            raise UserError('无法再核实原窗口。它可能已退出、转到后台或读数已过期，请回到列表复查。')
+        return row
+
+    def detail(self, token):
+        from .resource_tasks import describe
+        with self._read_lock:
+            with self._lock:
+                row = self._active_row(token)
+                self._detail = None
+                app, source = row.app, self._source
+            try:
+                info = source.desktop.inspect_desktop(app)
+            except OSError:
+                with self._lock:
+                    row.forget_window()
+                raise UserError('应用已变化或 Windows 拒绝读取详情，请返回列表重新核对。') from None
+            with self._lock:
+                row = self._active_row(token)
+                if app.identity != row.app.identity:
+                    raise UserError('应用已变化，请重新选择。')
+                now = self.clock()
+                data = describe(row, now, self.prefs, self._cores, self._latest, info)
+                if row.closing(now) and (info.get('block') or row.close_window != info.get('window')):
+                    # A save prompt, changed window or ambiguous state invalidates
+                    # escalation, even if the same window is restored later.
+                    row.forget_window()
+                    self._revision += 1
+                ticket = secrets.token_hex(16)
+                self._detail = (token, ticket, now, data['action'], info.get('window'), dict(data['about']))
+                return dict(data, ticket=ticket)
+
+    def _checked_detail(self, token, ticket):
+        if (not self._detail or type(token) is not str or type(ticket) is not str
+                or self._detail[:2] != (token, ticket) or not 0 <= self.clock() - self._detail[2] <= 60):
+            raise UserError('详情已变化或超过 1 分钟，请刷新后再操作。')
+        return self._active_row(token)
+
+    def detail_preview(self, token, ticket):
+        with self._lock:
+            self._checked_detail(token, ticket)
+            return self._freeze('进程快照', self._detail[5])
+
+    def control(self, token, ticket, operation, confirm=False, accept_loss=False):
+        """Only the exact action shown for this one instance. No PID, path, batch or automatic escalation."""
+        from .resource_tasks import decision
+        with self._read_lock, self._lock:
+            row = self._checked_detail(token, ticket)
+            _, _, _, action, window, _ = self._detail
+            self._detail = None
+            if (confirm is not True or operation not in ('close', 'force') or not window
+                    or operation != action or accept_loss is not (operation == 'force')
+                    or decision(row, self.clock(), window, '')[0] != operation):
+                raise UserError('需要先核对当前窗口并单独确认对应操作。')
+            try:
+                result = self._source.desktop.inspect_desktop(row.app, operation, window)
+            except OSError:
+                row.forget_window()
+                self._revision += 1
+                raise UserError('窗口、权限或前台状态已变化，或 Windows 已拒绝请求。请切回应用检查保存提示。') from None
+            exited = bool(result['exited'])
+            row.close_sent(self.clock(), window if not exited and operation == 'close' else None)
+            if exited:
+                self._policy.entries.pop(token, None)
+            self._apps_at = None
+            self._revision += 1
+            self._wake.set()
+            return {'exited': exited, 'operation': operation}
+
+    def _freeze(self, kind, about):
+        token = secrets.token_hex(12)
+        self._facts[token] = (self.clock(), dict(about), kind)
+        while len(self._facts) > 6:
+            self._facts.popitem(last=False)
+        return {'token': token, 'about': dict(about)}
+
     def preview(self):
         """Freeze a numeric allowlist. Never include process names, window data, paths or user choices."""
         with self._lock:
@@ -363,15 +459,11 @@ class ResourceMonitor:
                     values = [point[key] for _, point in last if point.get(key) is not None]
                     if len(values) >= 3:
                         about[label] = f'{max(values):.1f}%'
-            token = secrets.token_hex(12)
-            self._facts[token] = (now, dict(about))
-            while len(self._facts) > 6:
-                self._facts.popitem(last=False)
-            return {'token': token, 'about': about}
+            return self._freeze('性能快照', about)
 
-    def facts(self, token):
+    def facts(self, token, kind='性能快照'):
         with self._lock:
             value = self._facts.get(token) if type(token) is str else None
-            if not value or not 0 <= self.clock() - value[0] <= 600:
+            if not value or value[2] != kind or not 0 <= self.clock() - value[0] <= 600:
                 raise UserError('性能快照已过期，请回到「性能监控」重新查看摘要')
-            return {'type': '性能快照', **value[1]}
+            return {'type': kind, **value[1]}

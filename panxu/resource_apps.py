@@ -1,7 +1,7 @@
-"""Windows desktop applications. Read counters only, never process contents or window titles.
+"""Visible desktop applications. Never read process contents, arguments or window titles.
 
-No arbitrary PID endpoint. A working-set request is made against the *same handle* used
-for the last identity, ownership, window and activity checks. Never terminate or suspend.
+Working-set reduction cannot close anything. Separate, user-confirmed window actions
+are bound to one previously inspected main window and one verified process instance.
 """
 from __future__ import annotations
 
@@ -21,7 +21,12 @@ _WINDOWED_SYSTEM = frozenset('''
     runtimebroker.exe widgets.exe dllhost.exe sihost.exe audiodg.exe
     cmd.exe conhost.exe powershell.exe pwsh.exe windowsterminal.exe
     credentialuibroker.exe consent.exe securityhealthsystray.exe smartscreen.exe
-    msmpeng.exe msiexec.exe setup.exe uninstall.exe
+    msmpeng.exe msiexec.exe setup.exe uninstall.exe unins000.exe install.exe
+    taskhost.exe svchost.exe winlogon.exe wininit.exe lsass.exe dwm.exe csrss.exe
+    services.exe fontdrvhost.exe rundll32.exe mmc.exe regedit.exe systemsettings.exe
+    logonui.exe lockapp.exe screenclippinghost.exe searchapp.exe
+    securityhealthhost.exe sechealthui.exe senseir.exe mssense.exe msmpengcp.exe
+    autoruns.exe procexp.exe procexp64.exe procmon.exe procmon64.exe
     vmware-vmx.exe vmwp.exe vmmem.exe vmmemwsl.exe vmcompute.exe
 '''.split())
 
@@ -34,7 +39,11 @@ def protected_image(pid, image, host, family, windows):
             or any(ord(c) < 32 or '\u202a' <= c <= '\u202e' or '\u2066' <= c <= '\u2069' for c in name)):
         return 'identity'
     if (pid <= 4 or paths.is_within(image, windows) or name in _WINDOWED_SYSTEM
-            or any(word in name for word in ('antivirus', 'defender', 'security', 'antimalware'))):
+            or any(word in image.casefold() for word in ('antivirus', 'defender', 'security', 'antimalware',
+                    'endpoint protection', '安全中心', '杀毒', '安全卫士', 'internet security', 'firewall',
+                    'huorong', 'kaspersky', 'avast', 'bitdefender', 'eset\\', '360safe', '360tray', '360sd',
+                    'safedog', 'qqpcmgr', 'malwarebytes', 'sophos', 'symantec', 'norton', 'mcafee',
+                    'crowdstrike', 'sentinelone', 'trend micro', 'windowsapps\\microsoft.windows.'))):
         return 'system'
     return ''
 
@@ -47,6 +56,12 @@ class _Counters(ct.Structure):
 
 class _Io(ct.Structure):
     _fields_ = [(n, ct.c_uint64) for n in ('reads', 'writes', 'other_ops', 'read', 'write', 'other')]
+
+
+class _ProcessEntry(ct.Structure):  # PROCESSENTRY32W
+    _fields_ = [('size', wt.DWORD), ('usage', wt.DWORD), ('process', wt.DWORD), ('heap', ct.c_size_t),
+                ('module', wt.DWORD), ('threads', wt.DWORD), ('parent', wt.DWORD), ('priority', wt.LONG),
+                ('flags', wt.DWORD), ('name', wt.WCHAR * 260)]
 
 
 class DesktopApps:
@@ -66,6 +81,14 @@ class DesktopApps:
         self.io = _function(kernel, 'GetProcessIoCounters', flag, handle, ptr)
         self.image = _function(kernel, 'QueryFullProcessImageNameW', flag, handle, uint, wt.LPWSTR, ptr)
         self.critical = _function(kernel, 'IsProcessCritical', flag, handle, ptr)
+        self.information = _function(kernel, 'GetProcessInformation', flag, handle, ct.c_int, ptr, uint)
+        self.handles = _function(kernel, 'GetProcessHandleCount', flag, handle, ptr)
+        self.snapshot = _function(kernel, 'CreateToolhelp32Snapshot', handle, uint, uint)
+        self.first = _function(kernel, 'Process32FirstW', flag, handle, ptr)
+        self.next = _function(kernel, 'Process32NextW', flag, handle, ptr)
+        self.drive_type = _function(kernel, 'GetDriveTypeW', uint, wt.LPCWSTR)
+        self.wait = _function(kernel, 'WaitForSingleObject', uint, handle, uint)
+        self.end_one = _function(kernel, 'TerminateProcess', flag, handle, uint)
         self.memory = _function(kernel, 'K32GetProcessMemoryInfo', flag, handle, ptr, uint)
         self._trim = _function(kernel, 'K32EmptyWorkingSet', flag, handle)
         self.open_token = _function(adv, 'OpenProcessToken', flag, handle, uint, ptr)
@@ -78,6 +101,10 @@ class DesktopApps:
         self.style = _function(user, 'GetWindowLongPtrW', ct.c_ssize_t, wt.HWND, ct.c_int)
         self.pid = _function(user, 'GetWindowThreadProcessId', uint, wt.HWND, ptr)
         self.foreground = _function(user, 'GetForegroundWindow', wt.HWND)
+        self.enabled = _function(user, 'IsWindowEnabled', flag, wt.HWND)
+        self.popup = _function(user, 'GetLastActivePopup', wt.HWND, wt.HWND)
+        self.parent = _function(user, 'GetWindow', wt.HWND, wt.HWND, uint)
+        self.send_close = _function(user, 'PostMessageW', flag, wt.HWND, uint, wt.WPARAM, wt.LPARAM)
         self.owner, self.session, _ = self._owner(handle(-1))
 
     def _owner(self, handle):
@@ -122,11 +149,7 @@ class DesktopApps:
         return {pid: minimized[pid] for pid in apps}
 
     def _family(self):
-        ps = self.metrics.ps
-        try:
-            return {p.pid for p in ps.Process(self.host).children(recursive=True)}
-        except ps.Error:
-            raise OSError('Cannot identify app processes') from None
+        return self._related(self.host)[0]
 
     def _memory(self, handle):
         result = _Counters()
@@ -145,6 +168,11 @@ class DesktopApps:
             raise OSError('Cannot verify application')
         image = name.value
         reason = protected_image(pid, image, self.host, family, self.windows)
+        # ProcessProtectionLevelInfo, PROTECTION_LEVEL_NONE. Fail closed on unavailable information.
+        level = wt.DWORD()
+        if not reason and (not self.information(handle, 7, ct.byref(level), ct.sizeof(level))
+                           or level.value != 0xfffffffe):
+            reason = 'system'
         if not reason and (paths.is_foreign_user() or elevated or critical.value or not foreground):
             reason = 'identity' if not foreground or paths.is_foreign_user() else 'system'
         created, exited, kernel, user = (ct.c_uint64() for _ in range(4))
@@ -154,7 +182,7 @@ class DesktopApps:
         if not self.io(handle, ct.byref(io)):
             reason = reason or 'identity'
         memory = self._memory(handle)
-        gpu = self.metrics.by_pid.get(pid, 0.0) if time.monotonic() - self.metrics.gpu_at < 8 else None
+        gpu = self.metrics.by_pid.get(pid, 0.0) if self.metrics.gpu_at and time.monotonic() - self.metrics.gpu_at < 8 else None
         return App(pid, created.value, image, memory.working, memory.private, (kernel.value + user.value) / 1e7,
                    io.read + io.write, minimized, foreground == pid, reason, gpu)
 
@@ -183,6 +211,146 @@ class DesktopApps:
             finally:
                 self.close(handle)
         return result
+
+    def _main_window(self, pid):
+        """One top-level, enabled, closable window. Never dismiss dialogs on the user's behalf."""
+        found = []
+
+        @self.visit
+        def visit(hwnd, _):
+            if self.visible(hwnd) and self._pid(hwnd) == pid:
+                found.append(hwnd)
+            return True
+
+        if not self.enum(visit, 0):
+            return None, None, 'Windows 未能核对窗口'
+        roots = [w for w in found if not self.style(w, -20) & 0x80]  # exclude tool windows
+        n = len(roots)
+        if n != 1:
+            return None, n, '有多个窗口，请在应用中逐个处理。' if n else '原窗口已离开桌面，可能仍在后台。'
+        hwnd = roots[0]
+        popup = self.popup(hwnd)
+        if (not self.enabled(hwnd) or self.parent(hwnd, 4)  # GW_OWNER
+                or not popup or popup != hwnd and self.visible(popup)
+                or any(self.parent(other, 4) == hwnd for other in found if other != hwnd)):
+            return None, n, '可能有保存提示或对话框，请切回应用处理。'
+        thread = self.pid(hwnd, None)
+        if not thread or not self.style(hwnd, -16) & 0x80000 or self.style(hwnd, -20) & 0x08000000:
+            return None, n, '无法确定这是可关闭的主窗口，请在应用内操作。'
+        return (hwnd, thread), n, ''
+
+    def _related(self, pid):
+        """One process-table copy per expanded detail, independent of the number of children."""
+        cutoff = time.time_ns() // 100 + 116444736000000000  # Windows FILETIME
+        table = self.snapshot(2, 0)  # TH32CS_SNAPPROCESS
+        if not table or table == wt.HANDLE(-1).value:
+            raise OSError('Process table unavailable')
+        try:
+            entry = _ProcessEntry(size=ct.sizeof(_ProcessEntry))
+            threads, by_parent = None, {}
+            ok = self.first(table, ct.byref(entry))
+            while ok:
+                if entry.process == pid:
+                    threads = entry.threads
+                if entry.process > 4:
+                    by_parent.setdefault(entry.parent, []).append(entry.process)
+                ok = self.next(table, ct.byref(entry))
+            if threads is None or ct.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                raise OSError('Incomplete process table')
+            # Use the same table to protect all descendants of the PanXu host.
+            # A recycled parent PID may over-protect, but can never grant access.
+            family, pending = set(), [self.host]
+            while pending:
+                for child in by_parent.get(pending.pop(), ()):
+                    if child not in family and child != self.host:
+                        family.add(child)
+                        pending.append(child)
+            return family, threads, by_parent.get(pid, []), cutoff
+        finally:
+            self.close(table)
+
+    def _details(self, handle, app, threads, children, cutoff):
+        # The process object is held throughout. Child rows are read-only, not action targets.
+        count = wt.DWORD()
+        result = dict(handles=count.value if self.handles(handle, ct.byref(count)) else None,
+                      started=max(0, app.born // 10_000_000 - 11644473600), children=[], omitted=0,
+                      threads=threads, company='', description_file='', product='')
+        if app.protected != 'identity' and self.drive_type(app.image[:3]) == 3:  # DRIVE_FIXED
+            info = winapi.file_version_info(app.image)
+            for key, field in [('company', 'CompanyName'), ('description_file', 'FileDescription'), ('product', 'ProductName')]:
+                value = info.get(field, '')
+                result[key] = ''.join(c for c in value[:120] if c.isprintable()).strip()
+        # Bound the one-off work even for browsers with hundreds of subprocesses.
+        seen = []
+        for child in children[:64]:
+            other = self.open(0x1000, False, child)
+            if not other:
+                continue
+            try:
+                owner, session, _ = self._owner(other)
+                if session != self.session or not self.equal(ct.c_void_p.from_buffer(owner), ct.c_void_p.from_buffer(self.owner)):
+                    continue
+                # A former parent or a recycled child PID must not contribute a row.
+                born, exited, kernel, user = (ct.c_uint64() for _ in range(4))
+                if (not self.times(other, ct.byref(born), ct.byref(exited), ct.byref(kernel), ct.byref(user))
+                        or exited.value or not app.born <= born.value <= cutoff):
+                    continue
+                path = ct.create_unicode_buffer(4096)
+                if not self.image(other, 0, path, ct.byref(wt.DWORD(len(path)))):
+                    continue
+                name = ntpath.basename(path.value)
+                if name and name.isprintable():
+                    seen.append(dict(name=name[:128], pid=child, working=self._memory(other).working))
+            except OSError:
+                pass
+            finally:
+                self.close(other)
+        seen.sort(key=lambda item: -item['working'])
+        result.update(children=seen[:8], omitted=len(children) - min(8, len(seen)))
+        return result
+
+    def inspect_desktop(self, app, operation='', expected=None):
+        """For actions, only the caller with the validated single-use ticket reaches this method."""
+        if winapi.simulation() is not None or paths.is_foreign_user() or operation not in ('', 'close', 'force'):
+            raise OSError('Invalid desktop request')
+        if operation and (app.protected or not expected or
+                          protected_image(app.pid, app.image, self.host, (), self.windows)):
+            raise OSError('Protected process')
+        # PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE for exit checks. Terminate access
+        # is exclusive to the independently confirmed second step, never a detail or a trim.
+        rights = 0x1000 | (0x100000 if operation else 0) | (1 if operation == 'force' else 0)
+        handle = self.open(rights, False, app.pid)
+        if not handle:
+            raise OSError('Unavailable instance')
+        try:
+            family, threads, children, cutoff = self._related(app.pid)
+            current = self._inspect(handle, app.pid, app.minimized, family, self._pid(self.foreground()))
+            if app.identity != current.identity:
+                raise OSError('Changed instance')
+            if not operation:
+                details = self._details(handle, current, threads, children, cutoff)
+                window, count, reason = self._main_window(app.pid)
+                if current.protected:
+                    reason = '当前权限或保护状态不允许操作。'
+                return dict(details, window=window, windows=count, block=reason)
+            if current.protected or current.foreground or app.pid == self.host or app.pid in family:
+                raise OSError('Process protected')
+            window, _, block = self._main_window(app.pid)
+            if not window or window != expected or block or not window[1]:
+                raise OSError('Changed window')
+            if (self._pid(self.foreground()) != self.host or self.wait(handle, 0) != 258
+                    or self._pid(window[0]) != app.pid or self.pid(window[0], None) != window[1]
+                    or not self.visible(window[0]) or not self.enabled(window[0])):
+                raise OSError('Changed focus or instance')
+            if operation == 'close':
+                accepted = self.send_close(window[0], 0x0010, 0, 0)  # WM_CLOSE, nonblocking
+            else:
+                accepted = self.end_one(handle, 1)
+            if not accepted:
+                raise OSError('Operation not accepted')
+            return dict(exited=self.wait(handle, 250) == 0)
+        finally:
+            self.close(handle)
 
     def trim(self, app, sampled):
         """Use a verified instance only. Return actual counter readings, never a freed-bytes claim."""

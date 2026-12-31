@@ -4,7 +4,8 @@ from __future__ import annotations
 import math
 import ntpath
 import secrets
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 
 from .jobs import UserError
 
@@ -14,6 +15,8 @@ MAX_GAP = 12               # a sleeping PC or hidden monitor does not count as o
 LIMIT = 8
 MIN_WORKING = 64 * MIB
 COOLDOWN = 300
+CLOSE_WAIT = 8
+CLOSE_EXPIRY = 120
 REASONS = {
     'panxu': '盘序及其界面始终受保护',
     'system': '系统、服务或受保护的应用',
@@ -29,6 +32,7 @@ REASONS = {
     'changed': '应用已退出、重新打开或状态已变化',
     'denied': 'Windows 未允许整理，已跳过',
     'stale': '需要重新观察空闲状态',
+    'closing': '已请求关闭，暂停整理',
     'cancelled': '已停止或撤回允许',
     'ok': '已请求 Windows 缩减工作集',
 }
@@ -106,12 +110,37 @@ class Observation:
     rebound: bool = False
     state: str = ''
     grant: str = ''
+    # Only live measurements for this instance. Never a timeline of windows, titles or paths.
+    recent: deque = field(default_factory=lambda: deque(maxlen=16))
+    io_rate: float | None = None
+    close_at: float | None = None
+    close_window: tuple | None = None
+
+    def closing(self, now):
+        return self.close_at is not None and 0 <= now - self.close_at < CLOSE_EXPIRY
+
+    def close_sent(self, now, window):
+        self.revoke()
+        self.close_at, self.close_window = now, window
+        self.since = None
+
+    def forget_window(self):
+        """A later view must start with a fresh close request, never reuse an earlier one."""
+        self.close_at = self.close_window = None
 
     def observe(self, app, now, adapt):
         gap = now - self.sampled
         self.state = activity(self.app, app, gap)
         self.cpu = (round((app.cpu_time - self.app.cpu_time) * 100 / gap, 1)
                     if 0 < gap <= MAX_GAP and app.cpu_time >= self.app.cpu_time else None)
+        self.io_rate = (round((app.io - self.app.io) / gap)
+                        if 0 < gap <= MAX_GAP and app.io >= self.app.io and app.protected != 'identity' else None)
+        if not 0 < gap <= MAX_GAP:
+            self.recent.clear()
+            self.forget_window()
+        self.recent.append((now, app.working, self.cpu, self.io_rate))
+        while now - self.recent[0][0] > 60:
+            self.recent.popleft()
         if self.state:
             self.since = None
         elif self.since is None:
@@ -120,6 +149,7 @@ class Observation:
             self.foreground_at = now
         if app.protected:
             self.revoke()
+            self.forget_window()
         # Observe a quick return only for an allowed app, without retaining a
         # timeline or any window titles. The signal can only remove eligibility.
         if adapt and self.allowed and self.last_trim is not None and 0 < now - self.last_trim <= 60:
@@ -129,6 +159,8 @@ class Observation:
         self.app, self.sampled = app, now
 
     def reason(self, now, idle_seconds, adapt):
+        if self.closing(now):
+            return 'closing'
         if reason := instantaneous(self.app):
             return reason
         if not 0 <= now - self.sampled <= MAX_GAP:
@@ -160,7 +192,7 @@ class Observation:
         reason = self.reason(now, prefs['idle'], prefs['adapt'])
         return dict(token=self.token, pid=self.app.pid, name=self.app.name, working=self.app.working,
                     private=self.app.private, cpu=round(self.cpu / cores, 1) if self.cpu is not None else None,
-                    protected=bool(self.app.protected), allowed=self.allowed, reason=reason,
+                    protected=bool(self.app.protected or self.closing(now)), allowed=self.allowed, reason=reason,
                     status=REASONS.get(reason, '符合空闲条件'),
                     idle=max(0, int(self.sampled - self.since)) if self.since is not None else 0,
                     grant=self.grant if self.allowed and not reason else '')
@@ -196,7 +228,7 @@ class AppPolicy:
         if not allowed:
             row.revoke()
             return
-        if row.app.protected or not 0 <= now - row.sampled <= MAX_GAP:
+        if row.app.protected or row.closing(now) or not 0 <= now - row.sampled <= MAX_GAP:
             raise UserError('这个应用受保护或需要重新观察')
         if not row.allowed:
             if len(self.permitted()) >= LIMIT:

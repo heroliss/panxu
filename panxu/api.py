@@ -63,7 +63,7 @@ SERIAL_METHODS = frozenset('''checkup junk_scan space_scan space_history_clear s
     ai_analyze large_ai_review ai_review_files dup_ai_review ai_explain apps_measure_all app_measure app_leftovers
     junk_clean review_folders delete_paths dup_delete insights_delete plan_execute plan_dup_choose app_uninstall startup_set
     service_set hibernate_set revert sandbox_reset sandbox_restore ai_clear_cache admin_refresh
-    chatgpt_login chatgpt_logout ai_sample_review update_download update_discard resource_tidy'''.split())
+    chatgpt_login chatgpt_logout ai_sample_review update_download update_discard resource_tidy resource_control'''.split())
 
 SETTINGS_URIS = {
     'storage': 'ms-settings:storagesense',
@@ -696,6 +696,17 @@ class Backend:
 
     def m_resource_preview(self):
         return self.resources.preview()
+
+    def m_resource_detail(self, token):
+        return self.resources.detail(token)
+
+    def m_resource_detail_preview(self, token, ticket):
+        return self.resources.detail_preview(token, ticket)
+
+    def m_resource_control(self, token, ticket, operation, confirm=False, accept_loss=False):
+        if not self.meter.enabled or self.window_controls.background():
+            raise UserError('只能在盘序桌面窗口中核对并操作应用。')
+        return self.resources.control(token, ticket, operation, confirm, accept_loss)
 
     def m_resource_light(self, confirm=False):
         window = self._window() if self._window else None
@@ -2628,6 +2639,8 @@ class Backend:
         kind = target.get('type')
         if kind == 'performance':
             return {'about': self.resources.facts(target.get('token'))}
+        if kind == 'process':
+            return {'about': self.resources.facts(target.get('token'), '进程快照')}
         ctx: dict = {'current_page': page} if page else {}
         if kind == 'path' and isinstance(target.get('path'), str):
             ctx['about'] = self._path_context(target['path'])

@@ -587,6 +587,9 @@ class DemoModel:
                 about = json.loads(raw).get('about', {})
             except (ValueError, AttributeError):
                 about = {}
+            if isinstance(about, dict) and about.get('type') == '进程快照':
+                return ('（演练模拟回答）本地推测它属于「' + about.get('本地推测类别', '待核实的桌面应用') +
+                        '」。占用较高不一定是异常。先检查正在编辑的内容和传输任务，保存后再按需正常退出。')
             if isinstance(about, dict) and about.get('type') == '性能快照':
                 return ('（演练模拟回答）当前可用内存为 ' + about.get('可用内存', '未知') +
                         '。Windows 会按需复用待机缓存。观察内存趋势，只有持续紧张时才需要考虑整理已允许的空闲应用。'
@@ -616,6 +619,7 @@ class DemoResources:
         self.started = clock()
         self.working = {1104: 2360, 2096: 1480, 3312: 910, 4008: 442, 5712: 196, 6232: 138}
         self.trimmed = 0
+        self.exited = set()
 
     def own_memory(self):
         return dict(host=70 * MB, views=125 * MB, count=6, partial=False)
@@ -646,7 +650,24 @@ class DemoResources:
         return [App(pid, pid * 100, 'C:\\Demo\\' + name, self.working[pid] * MB, (self.working[pid] + 315) * MB,
                     t * {'busy': 1.2, 'foreground': 0.8}.get(state, 0.001), 10 * KB, mini,
                     state == 'foreground', state if state in ('panxu', 'system') else '')
-                for pid, name, mini, state in apps if restrict is None or pid in restrict]
+                for pid, name, mini, state in apps if pid not in self.exited and (restrict is None or pid in restrict)]
+
+    def inspect_desktop(self, app, operation='', expected=None):
+        # No native APIs even for a deliberately unresponsive test app.
+        current = next((a for a in self.apps() if a.identity == app.identity), None)
+        if not current:
+            raise OSError('Demo window changed')
+        window = (app.pid, 1)
+        if not operation:
+            children = ([dict(name='网页渲染.exe', pid=9712, working=251 * MB)] if app.pid == 2096 else [])
+            return dict(window=window, windows=1, block='演练中的前台应用，请先保存工作。' if current.foreground else '',
+                        children=children, omitted=0, handles=222, threads=17, started=int(time.time() - 3900),
+                        product='盘序演练应用', company='Liss · 虚构示例', description_file='仅供演练，不操作真实进程')
+        if current.protected or current.foreground or expected != window or operation not in ('close', 'force'):
+            raise OSError('Demo window unavailable')
+        if app.pid != 2096 or operation == 'force':
+            self.exited.add(app.pid)
+        return dict(exited=app.pid in self.exited)
 
     def seed(self, monitor, now):
         if not monitor._history:
