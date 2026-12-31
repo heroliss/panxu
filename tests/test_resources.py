@@ -83,6 +83,16 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(memory_advice([low] * 3)[0], 'low')
         self.assertEqual(memory_advice([dict(s, limit=100, commit=91)])[0], 'commit')
 
+    def test_advice_distinguishes_sustained_cpu_gpu_and_transient_load(self):
+        point = dict(total=32 * 1024 * MIB, available=6 * 1024 * MIB, cpu=96, gpu=97)
+        self.assertEqual(memory_advice([point] * 2)[0], 'normal')
+        self.assertIn('CPU 和 GPU', memory_advice([point] * 3)[1])
+        self.assertIn('按 CPU 排序', memory_advice([point, dict(point, gpu=None), point])[2])
+        self.assertIn('GPU', memory_advice([dict(point, cpu=65)] * 3)[1])
+        self.assertEqual(memory_advice([dict(point, cpu=40, gpu=None)] * 3)[0], 'normal')
+        self.assertEqual(memory_advice([dict(point, available=1024 * MIB)] * 3)[0], 'low')
+        self.assertEqual(memory_advice([dict(point, limit=100, commit=90)] * 3)[0], 'commit')
+
     def test_widget_clamps_to_work_area_and_restores_position_across_dpi_changes(self):
         for area in [(0, 0, 1920, 1032), (-2560, -42, 0, 1360), (0, 0, 136, 40)]:
             for dpi in [96, 120, 144, 192, 240]:

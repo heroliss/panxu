@@ -244,7 +244,7 @@ class AppPolicy:
 
 
 def memory_advice(samples):
-    """Thresholds are advisory and do not trigger a cleanup. Check commit independently."""
+    """Check memory first, then point out other sustained loads. Never start an action."""
     if not samples:
         return 'waiting', '正在读取内存', '取得系统读数后会在这里显示建议。'
     recent = samples[-3:]
@@ -263,4 +263,15 @@ def memory_advice(samples):
         return 'watch', '可用内存偏低', '先观察趋势。短时波动可能来自应用启动或文件加载。'
     if s['available'] < min(4 * 1024 * MIB, 0.2 * s['total']):
         return 'watch', '内存余量不多', '关注可用内存是否持续下降。待机缓存已计入可用内存，无需单独清空。'
+    def high(key):
+        return len(recent) == 3 and all(point.get(key) is not None and point[key] >= 90 for point in recent)
+    if high('cpu'):
+        if high('gpu'):
+            return ('watch', 'CPU 和 GPU 近期负载较高',
+                    '最近 3 次采样中，CPU 和最忙的 GPU 引擎都达到 90% 以上。请先看渲染、游戏或计算任务。内存仍有余量。')
+        return ('watch', 'CPU 近期负载较高',
+                '最近 3 次 CPU 读数都达到 90% 以上。内存仍有余量，可在下方按 CPU 排序，再到应用里检查后台任务。')
+    if high('gpu'):
+        return ('watch', 'GPU 近期负载较高',
+                '最近 3 次采样中最忙的 GPU 引擎都达到 90% 以上。先检查游戏、视频或渲染任务。内存仍有余量。')
     return 'normal', '内存余量充足', 'Windows 会按需复用待机缓存。现在无需整理，保留缓存能让应用更快恢复。'
