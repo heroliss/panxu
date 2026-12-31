@@ -147,6 +147,7 @@
 
   const settings = { theme: 'system', update_mode: 'default', portable_update_mode: 'default', ai: { preset: 'deepseek', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', protocol: 'openai',
     json_mode: true, thinking: 'low', anonymize_paths: true, send_file_content: false, max_requests: 8, min_dir_mb: 0, timeout: 120 },
+  monitor: { widget: false, start_light: false, compact: false, fullscreen: true, interval: 2, idle: 60, adapt: true, x: 1000, y: 1000, screen: -1 },
   checkup: { space_scan: true, selected_drives: null, duplicates: true, cross_drive_duplicates: true, split_managed_duplicates: true, fast_references: false, apps_services: true, other_accounts: false,
     use_ai: true, ai_scopes: { space: true, files: true, duplicates: true, startup: true, apps: true, services: true }, auto_threshold: 7 },
   insights: { stale_days: 365, large_mb: 100, download_days: 180, other_accounts: false },
@@ -594,10 +595,68 @@
       scopes: current ? [{ ...current, root: tree.path, fixed: true, saved: keepSpace, prior: all.length - 1,
         delta: all.length > 1 ? current.size - all.at(-2).size : null }] : [] };
   }
+  // Browser-only performance fixtures. The real, isolated desktop demo lives in sandbox.py.
+  const desktop = [[1104, '创作工作台.exe', 2360, 10, 'foreground'], [2096, '示例浏览器.exe', 1480, 0, ''],
+    [3312, '渲染助手.exe', 910, 15, 'busy'], [4008, '素材查看器.exe', 442, 0, ''],
+    [5712, 'PanXu.exe', 196, 0.2, 'panxu'], [6232, '系统桌面.exe', 138, 0, 'system']]
+    .map(([pid, name, mb, cpu, reason]) => ({ token: 'demo' + pid, name, pid, working: mb * MB, private: (mb + 312) * MB,
+      cpu, protected: ['panxu', 'system'].includes(reason), allowed: false, grant: '', reason, idle: 220, status: '' }));
+  let trimResult = null, resourceRevision = 0;
+  function resources({ previous }) {
+    const interval = settings.monitor.interval;
+    const t = Math.floor((Date.now() / 1000 - now) / interval) * interval;
+    const revision = resourceRevision + '-' + t;
+    if (previous === revision) return { same: true };
+    const low = location.hash.includes('ramlow'), noGpu = location.hash.includes('nogpu');
+    const history = Array.from({ length: 300 / interval + 1 }, (_, i) => {
+      const age = 300 - i * interval, wave = n => (1 + Math.sin((t - age) / n)) / 2;
+      return [age, (low ? 94 : 66) + (low ? 1 : 10) * wave(7) + (low ? 2 : 6) * wave(2),
+        9 + 28 * wave(4) + 8 * wave(0.65), noGpu ? null : 12 + 20 * wave(8),
+        (3 + wave(1.5) * 16) * MB, wave(2) * 4 * MB, wave(2.6) * 6 * MB, wave(3) * 240 * KB];
+    });
+    const [, ram, cpu, gpu, read, write, receive, send] = history.at(-1);
+    return { revision, prefs: settings.monitor, history, apps: desktop.map(r => ({ ...r })), apps_seq: resourceRevision + 1,
+      sample: { ram, cpu, gpu, read, write, receive, send, available: 16 * GB * (1 - ram / 100), total: 16 * GB,
+        cache: 3 * GB, commit: 19 * GB, limit: 32 * GB, processes: 217, threads: 3280,
+        dedicated: noGpu ? null : 2640 * MB, shared: noGpu ? null : 248 * MB },
+      advice: low ? ['low', '可用内存持续偏低', '先保存工作，关闭确实不用的窗口。也可以整理已允许的空闲应用，重新切回时可能稍慢。']
+        : ['normal', '内存余量充足', 'Windows 会按需复用待机缓存。现在无需整理，保留缓存能让应用更快恢复。'],
+      outcome: trimResult };
+  }
   const handlers = {
     activity: () => ({ jobs: Object.entries(jobs).filter(([, j]) => j.kind !== 'ai_ask' && (!j.snapshot || j.snapshot.status === 'running'))
       .map(([id, j]) => j.snapshot || { id, kind: j.kind, status: 'running', progress: {} }), window: { available: false },
-      ai_health: handlers.ai_health(), update: demoUpdate() }),
+      meter: { available: false, prefs: settings.monitor }, ai_health: handlers.ai_health(), update: demoUpdate() }),
+    resource_status: resources,
+    resource_own_memory: () => ({ host: 70 * MB, views: 125 * MB, count: 6, partial: false }),
+    resource_leave: () => true,
+    resource_settings: ({ changes }) => { resourceRevision++; return Object.assign(settings.monitor, changes); },
+    resource_allow: ({ token, allowed }) => {
+      const row = desktop.find(r => r.token === token);
+      if (!row || row.protected) throw Error('该项目受保护');
+      row.allowed = allowed;
+      row.grant = allowed && !row.reason ? token + 'grant' : '';
+      resourceRevision++;
+      return true;
+    },
+    resource_revoke: () => {
+      desktop.filter(r => r.allowed).forEach(r => handlers.resource_allow({ token: r.token, allowed: false }));
+      return true;
+    },
+    resource_tidy: ({ grants }) => {
+      const items = desktop.filter(r => r.allowed && r.grant && grants.includes(r.grant)).map(r => {
+        const before = r.working;
+        r.working = 128 * MB; r.grant = ''; r.reason = 'cooldown'; r.status = '刚整理过，5 分钟内不会重复整理';
+        return { name: r.name, before, after: r.working, reason: 'ok' };
+      });
+      resourceRevision++;
+      trimResult = { time: Math.floor(Date.now() / 1000), done: items.length, items, before: 3680 * MB, after: 3920 * MB };
+      return job(2, trimResult);
+    },
+    resource_preview: () => {
+      const { ram, cpu } = resources({}).sample;
+      return { token: 'demo', about: { '内存使用率': ram.toFixed(1) + '%', 'CPU 使用率': cpu.toFixed(1) + '%', '物理内存': '16384 MiB' } };
+    },
     update_status: demoUpdate,
     update_files: () => [],
     update_download: ({ kind }) => {
@@ -855,6 +914,7 @@
       ];
     }),
     ai_ask: ({ target, messages }) => {
+      if (target?.type === 'performance') return job(2, { answer: '（预览模拟回答）请先结合可用内存和提交量判断压力。暂时不用的应用可以保留缓存，切回时会更快。', cached: false });
       const rule = target?.type === 'rule' && catalogue.find(r => r.id === target.id);
       const answer = rule ? [rule.name, rule.description, rule.note].filter(Boolean).join('\n')
         : messages.length > 1 ? '可根据前面的说明继续核对用途和影响，拿不准时先保留。' : '请先确认用途，重要文件应保留备份。';

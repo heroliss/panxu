@@ -6,6 +6,7 @@
   const FIRST = '这是什么？可以清理吗？';
   const GLOBAL_HINTS = ['我的 C 盘为什么快满了？', '哪些东西最值得清理？', '「建议你看看」里的项目该怎么选？'];
   const TARGET_PROMPTS = {
+    performance: ['这组读数说明有内存压力吗？', '电脑有点卡，应该先检查什么？', '整理内存会影响什么？'],
     startup: ['这是什么？可以禁用吗？', '禁用后会影响哪些软件？'],
     service: ['这是什么服务？可以改为手动或禁用吗？', '停用后会影响哪些功能？'],
     app: ['这是什么软件？可以卸载吗？', '其他程序会依赖它吗？'],
@@ -156,7 +157,9 @@
     }
     if (t.busy) body.appendChild(h('div.msg.assistant.wait', PX.progressBar(null)));
     if (prompts) {
-      if (!t.messages.length) prompts.appendChild(h('div.small.muted.ask-privacy', '发送时会附上' +
+      if (!t.messages.length) prompts.appendChild(h('div.small.muted.ask-privacy', t.target.type === 'performance'
+        ? '发送时只附上刚才核对的整机数字。没有进程名或路径，快照不会自动刷新。'
+        : '发送时会附上' +
         (t.target.type === 'global' ? '本机摘要。' : '当前对象的摘要。') +
         (ai.anonymize_paths === false ? '路径可能包含用户名。' : '个人目录前缀会替换，文件名仍可能可见。')));
       body.appendChild(prompts);
@@ -173,7 +176,9 @@
         onchange: (e) => { t.content = e.target.checked; } }), '仅这次附上文档开头，最多 800 字'));
     }
     foot.appendChild(line);
-    foot.appendChild(h('div.faint.small', 'AI 的判断仅供参考。删除前请确认，个人文件只会移到回收站。'));
+    foot.appendChild(h('div.faint.small', t.target.type === 'performance'
+      ? 'AI 只提供解释，不会授权应用或执行内存整理。'
+      : 'AI 的判断仅供参考。删除前请确认，个人文件只会移到回收站。'));
     body.scrollTop = body.scrollHeight;
     if (!t.busy) input.focus();
   }

@@ -7,7 +7,7 @@
     [null, [['home', '首页', 'home']]],
     ['空间与文件', [['junk', '垃圾清理', 'broom'], ['space', '空间分析', 'map'], ['mine', '我的文件', 'file'],
       ['large', '大文件', 'big'], ['dups', '重复文件', 'copy']]],
-    ['系统管理', [['apps', '应用', 'apps'], ['startup', '开机与服务', 'power']]],
+    ['系统管理', [['resources', '性能监控', 'pulse'], ['apps', '应用', 'apps'], ['startup', '开机与服务', 'power']]],
     ['记录与设置', [['history', '操作记录', 'history'], ['settings', '设置', 'gear']]],
   ];
   let current = null;
@@ -363,7 +363,7 @@
       else await PX.junk.reload();
     }
     await PX.startActivity();
-    PX.go(resume?.restored && PX.pages[resume.page] ? resume.page : 'home');
+    PX.go(resume?.restored && PX.pages[resume.page] ? resume.page : PX.state.init.from_light ? 'resources' : 'home');
     document.getElementById('launch')?.remove();
     PX.aiStatus?.start();
     PX.updater?.start();
