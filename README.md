@@ -12,7 +12,7 @@
 
 「分析选项」可以分别设置空间与大文件、应用与服务、查找重复文件和 AI 复核。在「查重选项」里可以设置跨磁盘比较、大批候选分步比对和工程引用检查速度。AI 复核可以按类别选择发送哪些摘要。已完成的结果保留本次范围，调整选项只影响下次体检。单项工具和主动「问 AI」有独立入口。
 
-> 当前版本 **2.15.0**（开发分支，尚未正式发布）。[下载正式版](https://heroliss.github.io/liss-works/projects/panxu/) · [更新记录](CHANGELOG.md) · [Windows 验收清单](docs/ACCEPTANCE.md)
+> 当前版本 **2.15.0**。[下载正式版](https://heroliss.github.io/liss-works/projects/panxu/) · [更新记录](CHANGELOG.md) · [Windows 验收清单](docs/ACCEPTANCE.md)
 
 ### 清理之后看哪里
 
