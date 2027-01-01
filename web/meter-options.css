@@ -1,0 +1,130 @@
+/* Desktop monitor configurator. No live system requests are needed for the gallery. */
+.tray-choices, .meter-tabs, .meter-caption > div:first-child, .meter-line, .meter-side, .meter-geometry,
+.meter-footnote, .meter-presets, .meter-chosen, .meter-segment, .meter-config button, .meter-color > i {
+  display: flex; align-items: center;
+}
+.tray-choices { flex-wrap: wrap; gap: 8px 16px; }
+.tray-choices button { margin-left: auto; }
+.tray-choices .check { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.modal.wide:has(.meter-config) { width: min(868px, 100%); max-height: min(92vh, 860px); border-radius: 17px; }
+.modal:has(.meter-config) > h3 { padding-bottom: 10px; }
+.meter-config { padding-bottom: 4px; }
+.meter-config button { cursor: pointer; font: inherit; color: var(--ink-2); padding: 0; background: transparent;
+  text-align: left; border: 1px solid transparent; border-radius: 9px; gap: 8px;
+  transition: background-color .14s, border-color .14s, color .14s; }
+.meter-config button:focus-visible, .meter-chosen:focus-visible { outline: 2px solid var(--cobalt); outline-offset: -2px; }
+.meter-config button:hover:not(:disabled) { color: var(--cobalt); background: var(--tint); border-color: var(--rule); }
+.meter-config button[aria-pressed=true] { color: var(--cobalt); background: var(--cobalt-tint); border-color: var(--cobalt); }
+.meter-top { display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(242px, 1fr); min-height: 152px;
+  border-radius: 14px; background: var(--tint); border: 1px solid var(--rule-2); overflow: hidden; }
+.meter-stage-wrap { display: grid; place-items: center; padding: 9px 14px;
+  background: radial-gradient(ellipse at 10% 110%, #2BCDA640, transparent 68%),
+    radial-gradient(ellipse at 95% -25%, #527CFD50, transparent 80%), var(--paper); }
+.meter-stage { width: 100%; min-width: 0; height: 136px; display: flex; align-items: center; justify-content: center; }
+.meter-demo { max-height: 100%; max-width: 100%; filter: drop-shadow(0 5px 11px #05143022); flex-shrink: 1; }
+.meter-sketch { display: flex; flex-wrap: wrap; gap: 5px 18px; max-height: 128px; padding: 10px 18px;
+  border-radius: 14px; border: 1px solid; overflow: auto; }
+.meter-sketch[data-style=orb], .meter-sketch[data-style=pill] { border-radius: 32px; }
+.meter-sketch span { display: grid; gap: 2px; }
+.meter-sketch b { font-size: 17px; }
+.meter-caption { display: grid; gap: 8px; align-content: center; padding: 14px 20px; }
+.meter-caption > div:first-child { gap: 8px; flex-wrap: wrap; }
+.meter-config .meter-zoom { margin-left: auto; font-size: 13px; }
+.meter-expanded[data-vertical=true] { display: grid; grid-template-columns: 31% 1fr; gap: 24px; }
+.meter-expanded .meter-stage-wrap { min-height: 134px; padding: 24px; border-radius: 14px; min-width: 0; }
+.meter-expanded .meter-demo { height: auto; max-height: none; }
+.meter-expanded .meter-tray-preview { gap: 22px; flex-wrap: wrap; justify-content: center; }
+.meter-expanded .meter-tray-preview .meter-demo { max-width: none; width: 80px; }
+.meter-legend { padding-left: 25px; margin: 12px 0 0; font-size: 14px; line-height: 1.6; }
+.meter-legend li { padding: 6px 0 6px 4px; border-top: 1px solid var(--rule-2); }
+.meter-legend li::marker { color: var(--cobalt); font-variant-numeric: tabular-nums; }
+.meter-legend b { display: inline-block; min-width: 112px; }
+.meter-legend span { color: var(--ink-2); }
+.meter-caption strong { font-size: 16px; }
+.meter-caption > div > span { font-size: 12px; color: var(--ink-3); }
+.meter-caption .check { display: flex; align-items: center; gap: 8px; justify-self: start; font-weight: 600; cursor: pointer; }
+.meter-stage[data-side=left] { justify-content: flex-start; }
+.meter-stage[data-side=right] { justify-content: flex-end; }
+.meter-stage[data-side=top] { align-items: flex-start; }
+.meter-stage[data-side=bottom] { align-items: flex-end; }
+.meter-tray-preview { display: flex; align-items: center; gap: 18px; }
+.meter-tray-preview > div { display: grid; gap: 6px; justify-items: center; font-size: 12px; color: var(--ink-2); }
+.meter-tray-preview .meter-demo { max-width: 54px; }
+.meter-stage[data-side=left] .meter-sketch, .meter-stage[data-side=right] .meter-sketch { flex-direction: column; flex-wrap: nowrap; }
+.meter-tips, .meter-foot-copy, .meter-note, .meter-footnote { color: var(--ink-2); font-size: 13px; line-height: 1.6; }
+.meter-tips { min-height: 42px; }
+.meter-tabs { gap: 10px; border-bottom: 1px solid var(--rule); margin: 11px 0 14px; }
+.meter-config .meter-tab { padding: 10px 14px; border: none; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0; font-weight: 600; }
+.meter-config .meter-tab[aria-pressed=true] { background: transparent; }
+.meter-tab b { font-size: 12px; padding: 1px 6px; background: var(--cobalt-tint); color: var(--cobalt); border-radius: 10px; }
+.meter-styles { display: grid; gap: 9px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.meter-config .meter-style { padding: 10px 12px; border-color: var(--rule); gap: 10px; }
+.meter-style > span { flex: 1; }
+.meter-style > svg { width: 24px; height: 24px; flex: none; }
+.meter-style small { display: block; color: var(--ink-2); font-size: 12px; margin-top: 3px; }
+.meter-config .meter-selected { width: 14px; height: 14px; opacity: 0; flex: none; stroke-width: 2.6; }
+.meter-config [aria-pressed=true] .meter-selected { opacity: 1; }
+.meter-kicker { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 14px 0 8px; }
+.meter-colors { display: grid; grid-template-columns: repeat(6, 1fr); gap: 7px; }
+.meter-config .meter-color { justify-content: center; font-weight: 500; font-size: 13px; gap: 6px;
+  padding: 7px 4px; border-color: var(--rule); }
+.meter-color > i { width: 32px; height: 22px; border: 1px solid; border-radius: 7px;
+  gap: 3px; justify-content: center; }
+.meter-color > i > i { height: 8px; width: 8px; border-radius: 50%; }
+.meter-geometry { gap: 14px 24px; margin-top: 16px; flex-wrap: wrap; font-size: 13px; }
+.meter-geometry button.btn { padding: 6px 10px; margin-left: auto; border-color: var(--rule); }
+.meter-geometry button.btn svg { width: 15px; height: 15px; }
+.meter-line, .meter-side { gap: 10px; }
+.meter-segment { gap: 3px; padding: 3px; background: var(--tint); border-radius: 9px; }
+.meter-config .meter-pick { font-size: 13px; font-weight: 500; padding: 5px 10px; border-radius: 7px; }
+.meter-segment .meter-pick[aria-pressed=true] { background: var(--raise); border-color: var(--rule); font-weight: 600; }
+.meter-footnote { gap: 12px; margin-top: 13px; padding-top: 10px; border-top: 1px solid var(--rule-2); }
+.meter-config .text-link { color: var(--cobalt); padding: 4px 6px; }
+.meter-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meter-presets { flex-wrap: wrap; gap: 5px; font-size: 13px; }
+.meter-presets > span { margin-right: 6px; }
+.meter-presets .meter-pick { background: var(--tint); }
+.meter-arrange { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(240px, 1fr); gap: 20px; }
+.meter-pool { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.meter-config .meter-field { gap: 6px; font-size: 13px; padding: 6px 8px; border-color: var(--rule); }
+.meter-field svg { width: 15px; height: 15px; padding: 1px; color: transparent; border: 1px solid var(--ink-3); border-radius: 5px; }
+.meter-field[aria-pressed=true] svg { color: var(--cobalt-ink); border-color: var(--cobalt); background: var(--cobalt); stroke-width: 2.6; }
+.meter-sequence { max-height: 236px; overflow: auto; border: 1px solid var(--rule-2); border-radius: 10px; background: var(--sheet); }
+.meter-chosen { padding: 4px 6px 4px 10px; gap: 2px; font-size: 13px; }
+.meter-chosen + .meter-chosen { border-top: 1px solid var(--rule-2); }
+.meter-chosen small { font-size: 12px; color: var(--ink-3); width: 19px; font-variant-numeric: tabular-nums; }
+.meter-chosen span { flex: 1; }
+.meter-config .meter-move { width: 28px; height: 28px; justify-content: center; }
+.meter-move svg { width: 15px; height: 15px; }
+.meter-move[data-dir="1"] svg { transform: rotate(180deg); }
+.meter-config button:disabled { opacity: .42; cursor: default; }
+.meter-foot-copy { margin: 12px 0 0; }
+.meter-behavior { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.meter-behavior .meter-kicker { margin-top: 0; color: var(--cobalt); }
+.meter-behavior .res-option { padding: 10px 0; font-size: 14px; line-height: 1.6; }
+.meter-behavior .res-option select { padding: 3px 8px; }
+.res-process .process-badge, .task-identity .process-badge { flex: none; display: grid; place-items: center;
+  width: 31px; height: 31px; padding: 0; border-radius: 8px; color: var(--cobalt); background: var(--cobalt-tint); }
+.process-badge img { width: 100%; height: 100%; object-fit: contain; }
+.res-process .process-badge svg, .task-identity .process-badge svg { display: block; width: 19px; height: 19px; color: inherit; }
+.task-identity .process-badge { width: 40px; height: 40px; border-radius: 11px; }
+.task-identity .process-badge svg { width: 25px; height: 25px; }
+.process-badge[data-tone=green] { color: var(--verdigris); background: var(--verdigris-tint); }
+.process-badge[data-tone=orange] { color: var(--amber); background: var(--amber-tint); }
+.process-badge[data-tone=purple] { color: var(--cobalt); background: color-mix(in srgb, var(--cobalt-tint) 72%, #a78bfa 28%); }
+.process-badge[data-tone=gray] { color: var(--ink-3); background: var(--tint); }
+:is(.res-process,.task-identity) .process-badge:is([data-tone=native],[data-tone=brand]) { background: transparent; }
+:is(.res-process,.task-identity) .process-badge[data-tone=brand] svg { width: 100%; height: 100%; }
+@media (max-height: 760px) {
+  .meter-top { min-height: 110px; }
+  .meter-stage { height: 108px; }
+  .meter-caption { gap: 4px; padding: 8px 16px; }
+  .meter-config .meter-style { padding: 7px 10px; }
+  .meter-geometry { margin-top: 12px; }
+  .meter-tabs { margin: 8px 0 10px; }
+  .meter-pool { gap: 4px; }
+  .meter-config .meter-field { padding: 4px 8px; }
+  .meter-sequence { max-height: 206px; }
+  .meter-config .meter-foot-copy { margin: 8px 0 0; }
+}
+@media (prefers-reduced-motion: reduce) { .meter-config button { transition: none; } }

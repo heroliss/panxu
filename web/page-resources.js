@@ -1,7 +1,7 @@
 /* System counters are live. A working-set request is confined to a reviewed, per-instance grant. */
 (function () {
   'use strict';
-  const { h, fmt, resourceChart: chart } = PX;
+  const { h, fmt, resourceChart: chart, resourceInsights: insights } = PX;
   const call = (name, params) => PX.api.call('resource_' + name, params);
   const button = (label, on, icon, style = '') => h('button.btn' + style, { type: 'button', onclick: on },
     icon ? PX.icon(icon) : null, label);
@@ -64,56 +64,27 @@
   }
 
   function options() {
-    const prefs = { ...PX.state.init.settings.monitor }, draft = {};
-    const select = (key, label, choices) => {
-      const input = h('select', { 'aria-label': label, onchange: e => { draft[key] = Number(e.target.value); } },
-        choices.map(([n, text]) => h('option', { value: String(n), selected: n === prefs[key] }, text)));
-      return h('label.res-option', h('span', label), input);
-    };
-    const box = (key, label, note) => h('label.res-option', h('span', label, note && h('small', note)),
-      h('input', { type: 'checkbox', checked: prefs[key], onchange: e => { draft[key] = e.target.checked; } }));
-    const reset = button('回到主屏右下角', () => {
-      Object.assign(draft, { x: 1000, y: 1000, screen: -1 });
-      reset.textContent = '保存后复位'; reset.disabled = true;
-    }, 'refresh', '.small');
-    const body = h('div.res-options',
-      h('h3', '监控与悬浮窗'), select('interval', '指标刷新', [[1, '每秒'], [2, '每 2 秒'], [5, '每 5 秒']]),
-      box('compact', '悬浮窗只显示内存'), box('fullscreen', '全屏游戏或播放时隐藏'),
-      h('div.res-option', h('span', '按住悬浮窗可拖动', h('small', '单击打开性能监控，右击切换显示。')), reset),
-      box('start_light', '下次打开盘序先显示轻量悬浮窗',
-        '不添加开机启动项。点开详情才加载主界面，轻量启动不主动提权。'),
-      h('h3', '允许范围与使用习惯'),
-      select('idle', '连续空闲至少', [[30, '30 秒'], [60, '1 分钟'], [180, '3 分钟']]),
-      box('adapt', '保护最近使用和快速回升的应用',
-        '本次观察到的前台应用多保留 5 分钟。整理后很快恢复占用的应用本次不再整理。关闭会清除这些观察记录。'),
-      h('p.muted.small', '只观察本次运行，不记录窗口标题或使用时间表。无论选哪种方式，都需要你先允许应用，再手动整理。'));
-    PX.modal({ title: '监控选项', body, actions: [{ label: '取消' }, { label: '保存', kind: 'primary', onClick: async () => {
-      if (Object.keys(draft).length) await save(draft);
-      PX.toast('已保存监控选项');
-    } }] });
-  }
-
-  async function lightweight() {
-    if (PX.workBlocked?.()) return;
-    if (!await PX.confirm({ title: '只保留轻量悬浮窗？', ok: '切换到轻量模式', body: h('div.res-help',
-      h('p', '关闭主界面，停止磁盘检查、AI 连接和更新检查。悬浮窗只读取整机指标，单击后重新打开性能监控。'),
-      h('p', '本次扫描结果、勾选、内存整理授权和趋势会结束。下次需要重新扫描或允许应用。'),
-      h('p.muted', '想保留本次工作，请取消后点标题栏的「收起到系统托盘」。')) })) return;
-    try { await call('light', { confirm: true }); }
-    catch (error) { PX.fail(error); }
+    PX.meterOptions(PX.state.init.settings.monitor, save);
   }
 
   async function ask() {
+    const source = current, key = state.selected;
+    if (!source || source.preparing) return;
+    source.preparing = true;
     try {
-      const snapshot = await call('preview');
+      const snapshot = await call('preview', { metric: key, seconds: state.range });
+      if (source !== current || source.hidden()) return;
       const captured = new Date().toLocaleTimeString('zh-CN');
       const where = PX.state.init.sandbox ? '演练环境只使用模拟回答。' : '点「发送」才会把你的问题和以下整机数字交给所选模型。';
       if (!await PX.confirm({ title: '向 AI 咨询这次读数', ok: '去提问', wide: true,
         body: h('div.res-help', h('p', where, '快照保留 10 分钟。'),
           h('div.res-facts.res-snapshot', Object.entries(snapshot.about).map(([k, v]) => h('div', h('span', k), h('b', v)))),
           h('p.muted', '不附应用名称、文件路径或使用记录。AI 只能解释读数，无法更改允许列表或执行整理。')) })) return;
-      PX.ask({ type: 'performance', token: snapshot.token }, '性能快照 · ' + captured);
-    } catch (error) { PX.fail(error); }
+      if (source !== current || source.hidden()) return;
+      PX.ask({ type: 'performance', token: snapshot.token }, chart.series[key][0] + ' · ' + captured, null,
+        { about: snapshot.about, questions: insights.questions(key, snapshot.about) });
+    } catch (error) { if (source === current) PX.fail(error); }
+    finally { source.preparing = false; }
   }
 
   const candidates = rows => rows.filter(row => row.allowed && !row.protected && !row.reason && row.grant);
@@ -163,18 +134,17 @@
   function render(root, opts = {}) {
     let snapshot = null, previous = '', paused = false, busy = false, loading = false, refreshAgain = false, epoch = 0;
     let timer = 0, observer = null, saving = false, measuring = false, failed = false, lastReceipt = '', lastTable = '';
-    let invalidateDetail;
-    const session = current = { controls, refresh, leave, revoked, visibility };
+    let invalidateDetail, askAfterReading = opts.section === 'advice';
+    const session = current = { controls, refresh, leave, revoked, visibility, requestAdvice, hidden: () => hidden(),
+      disposable: () => !session.preparing && !paused && !saving && !measuring && !search.input.value && state.filter === 'all' };
     const valid = () => current === session;
     const hidden = () => document.hidden || meter.background;
     const pause = button('暂停', togglePause, 'pause', '.quiet');
     const rate = h('span'), pulse = h('span.res-signal', rate);
-    const widget = button('开启悬浮窗', toggleWidget, 'meter');
-    const light = button('轻量模式', lightweight);
-    light.hidden = !PX.state.init.can_light;
+    const widget = button('显示桌面监控', toggleWidget, 'meter');
     const help = button('监控选项', options, 'sliders');
     const header = h('div.page-head.res-head',
-      h('div.res-title', h('h1', '性能监控'), pulse), h('div.actions', pause, help, widget, light));
+      h('div.res-title', h('h1', '性能监控'), pulse), h('div.actions', pause, help, widget));
     const issue = h('div.res-status', { role: 'status', hidden: true });
     const cards = {}, strip = h('div.res-cards', { role: 'group', 'aria-label': '选择查看的性能指标' });
     for (const [key, [label, icon]] of Object.entries(chart.series)) {
@@ -193,6 +163,8 @@
     root.append(header, issue, strip, h('section.res-panel.res-focus',
       h('div.res-graph-wrap', graph.root, range), h('aside.res-summary', readings, explainLink)));
 
+    const sensorLine = h('summary'), sensorHelp = h('div'), sensors = h('details.res-sensors', { hidden: true }, sensorLine, sensorHelp);
+    root.appendChild(sensors);
     const advice = h('b', '正在读取内存'), tip = h('p'), shield = h('span.res-report-icon', PX.icon('pulse'));
     const ai = button('AI 解读', ask, 'spark', '.small');
     ai.disabled = true;
@@ -232,7 +204,7 @@
           h('div.res-facts', data.map(([label, value]) => h('div', h('span', label), h('b', value)))),
           info.partial && h('p.muted', '部分界面进程未能核实或已退出，合计可能偏低。'),
           h('p', '这里只算各进程独占的物理内存。下方列表的工作集还包括共享页面，所以数字会有差异。'),
-          h('p.muted', '收起到托盘会保留本次工作和主界面。只想常驻监控时，可以切换到轻量模式，关闭盘序的 WebView2 进程。')),
+          h('p.muted', '收起后会自动降低占用。几秒后，若没有任务、结果、草稿或整理授权需要保留，就会释放整个主界面。')),
         actions: [{ label: '知道了' }] });
       } catch (error) { if (valid()) PX.fail(error); }
       finally { measuring = false; if (valid()) drawApps(); }
@@ -252,11 +224,13 @@
     function controls(prefs) {
       if (!prefs || !valid()) return;
       const active = prefs.widget && !meter.error;
-      const text = active ? '关闭悬浮窗' : meter.error ? '重试悬浮窗' : '开启悬浮窗';
+      const noun = prefs.style === 'tray' ? '通知区读数' : '悬浮窗';
+      const text = (active ? '隐藏' : meter.error ? '重试' : '显示') + noun;
       if (text !== widget.textContent) PX.clear(widget).append(PX.icon('meter'), text);
       widget.setAttribute('aria-pressed', String(active));
       widget.disabled = saving || meter.available === false;
-      widget.title = meter.available === false ? '桌面版可使用原生悬浮窗' : '左键查看详情，按住拖动，右键设置';
+      widget.title = meter.available === false ? '桌面版可使用原生监控'
+        : prefs.style === 'tray' ? '悬停查看名称和读数，右键切换样式' : '单击查看详情，按住拖动，右键设置';
       const message = paused ? '已暂停' : failed ? '正在重试' : '每 ' + prefs.interval + ' 秒';
       if (rate.textContent !== message) rate.textContent = message;
       pulse.classList.toggle('off', paused || failed);
@@ -265,7 +239,8 @@
       saving = widget.disabled = true;
       try {
         const prefs = await save({ widget: !!meter.error || !PX.state.init.settings.monitor.widget });
-        PX.toast(prefs.widget ? '已开启。单击看详情，按住可拖动，右击看选项。' : '已关闭悬浮窗');
+        PX.toast(!prefs.widget ? '已隐藏桌面监控' : prefs.style === 'tray'
+          ? '可从任务栏的隐藏图标中找到盘序，拖出后常显。' : '已开启。单击看详情，右键切换样式。');
       } catch (error) { PX.fail(error); }
       finally { saving = false; controls(PX.state.init.settings.monitor); }
     }
@@ -284,12 +259,45 @@
         chart.mini(card.canvas, key, rows);
       }
       graph.update(state.selected, rows, state.range, sample);
+      if (snapshot) {
+        const [level, title, copy] = insights.guide(state.selected, snapshot, state.range);
+        banner.dataset.level = level;
+        if (advice.textContent !== title) advice.textContent = title;
+        if (tip.textContent !== copy) tip.textContent = copy;
+        const extra = insights.readings(snapshot.prefs, sample);
+        sensors.hidden = !extra.length;
+        const key = extra.map(item => item.name).join();
+        if (sensors.dataset.keys !== key) {
+          sensors.dataset.keys = key;
+          PX.clear(sensorLine); PX.clear(sensorHelp);
+          for (const field of extra) {
+            sensorLine.appendChild(h('span', field.name, h('b')));
+            sensorHelp.appendChild(h('p', h('b', field.name + '　'), field.help));
+          }
+          sensorLine.appendChild(h('small', '读数来源'));
+        }
+        extra.forEach((field, i) => {
+          const cell = sensorLine.children[i].lastChild;
+          if (cell.textContent !== field.value) cell.textContent = field.value;
+        });
+      }
       const items = details(state.selected, sample, rows, state.range);
       if (!readings.children.length) for (const _ of items) readings.appendChild(h('div', h('span'), h('b')));
       items.forEach(([label, number], index) => {
         const row = readings.children[index];
         row.firstChild.textContent = label; row.lastChild.textContent = number;
       });
+    }
+
+    function requestAdvice() {
+      if (paused || failed) { PX.toast('请先恢复性能读数，再查看当前负载。'); return; }
+      if (!snapshot?.sample?.total) { askAfterReading = true; return; }
+      askAfterReading = false;
+      if (document.querySelector('.backdrop') || hidden()) return;
+      if (ai.disabled) { PX.toast('暂时无法取得有效快照，请稍后再试。'); return; }
+      state.selected = insights.metricFor(snapshot.prefs.metrics?.[0]);
+      drawGraphs();
+      ask();
     }
 
     function revoked(token) {
@@ -299,14 +307,14 @@
       }
       drawApps(true);
     }
-    function makeRow() {
+    function makeRow(row) {
       const name = h('b'), pid = h('span'), value = h('b'), bar = h('i'), cpu = h('span.num');
       const state = h('span.res-reason'), lock = h('span.res-lock', PX.icon('shield'), '保护中');
       const action = button('', () => permission(record.row), null, '.small');
       const inspect = h('button.res-process', { type: 'button', onclick: () => {
         invalidateDetail = PX.resourceDetail(record.row, () => valid() && !paused && !hidden(), () => refresh(true));
       } },
-      PX.icon('apps'), h('div', name, h('span', pid, h('em', '查看详情'))));
+      PX.processBadge?.(row) || PX.icon('apps'), h('div', name, h('span', pid, h('em', '查看详情'))));
       const node = h('div.res-columns.res-row',
         inspect,
         h('div.res-amount', value, h('div', bar)), cpu, state, h('div.res-permission', lock, action));
@@ -326,7 +334,7 @@
       const action = busy ? '正在复查…' : ready.length && !locked ? '一键整理 ' + ready.length + ' 项' : '一键整理';
       tidy.disabled = !!locked || !ready.length;
       if (tidy.textContent !== action) PX.clear(tidy).append(PX.icon('memory'), action);
-      scope.textContent = paused ? (prefs.widget ? '页面已暂停，悬浮窗仍在更新。可随时撤回允许。' : '已暂停。继续监控后重新核实空闲状态。')
+      scope.textContent = paused ? (prefs.widget ? '页面已暂停，桌面监控仍在更新。可随时撤回允许。' : '已暂停。继续监控后重新核实空闲状态。')
         : blocked ? '等待读数恢复后才可整理，仍可撤回允许。'
           : !list.length ? '先允许需要整理的应用。只处理已最小化且持续空闲的主进程。'
             : ready.length ? '已允许 ' + list.length + ' 项，符合条件 ' + ready.length + ' 项。不会关闭应用。'
@@ -349,7 +357,10 @@
       const max = Math.max(1, ...rows.map(row => row.working));
       const visible = new Set(filtered.map(row => row.token));
       for (const [key, record] of records) {
-        if (!visible.has(key)) { record.node.remove(); records.delete(key); }
+        if (!visible.has(key)) {
+          PX.processBadge?.remove?.(record.node);
+          record.node.remove(); records.delete(key);
+        }
       }
       placeholder.hidden = !!filtered.length;
       if (!filtered.length) placeholder.textContent = needle ? '当前筛选范围没有匹配的桌面应用。'
@@ -360,7 +371,7 @@
       const hold = !force && (body.matches(':hover') || body.contains(document.activeElement));
       filtered.forEach((row, i) => {
         let r = records.get(row.token);
-        if (!r) { r = makeRow(); records.set(row.token, r); body.appendChild(r.node); }
+        if (!r) { r = makeRow(row); records.set(row.token, r); body.appendChild(r.node); }
         r.row = row;
         if (!hold && body.children[i] !== r.node) body.insertBefore(r.node, body.children[i]);
         r.name.textContent = r.name.title = row.name;
@@ -405,7 +416,7 @@
       const notes = [];
       if (failed || snapshot?.error) notes.push('读数暂不可用，正在重试。旧读数仅供参考。');
       else if (snapshot?.app_error) notes.push('暂时无法核实应用状态，已暂停整理。');
-      if (meter.error) notes.push('未能显示悬浮窗，请点「重试悬浮窗」。');
+      if (meter.error) notes.push('桌面监控未能显示，请重试或在监控选项中更换样式。');
       issue.hidden = !notes.length;
       if (issue.textContent !== notes.join(' ')) issue.textContent = notes.join(' ');
     }
@@ -426,13 +437,12 @@
         PX.state.init.settings.monitor = data.prefs;
         failed = false;
         controls(data.prefs);
-        banner.dataset.level = data.advice[0];
-        advice.textContent = data.advice[1]; tip.textContent = data.advice[2];
         if (data.outcome && data.outcome.time !== lastReceipt) {
           lastReceipt = data.outcome.time;
           PX.clear(receipt).appendChild(outcome(data.outcome));
         }
         drawGraphs(); drawApps(force); report();
+        if (askAfterReading && data.sample?.total) requestAdvice();
       } catch (error) {
         if (!valid() || started !== epoch) return;
         if (!failed) console.warn('Performance view unavailable', error);
@@ -465,6 +475,7 @@
     function leave() {
       if (!valid()) return;
       current = null; stopPolling();
+      PX.processBadge?.forget?.();
       document.removeEventListener('visibilitychange', visibility);
       cancelAnimationFrame(frame);
       observer?.disconnect(); theme.disconnect();
@@ -479,7 +490,7 @@
   }
 
   PX.pages.resources = { render, leave: () => current?.leave() };
-  PX.resources = { candidates, options, onMeter(next) {
+  PX.resources = { candidates, options, disposable: () => !!current?.disposable(), onMeter(next) {
     if (!next) return;
     const changed = !!meter.background !== !!next.background;
     meter = next;
@@ -493,7 +504,10 @@
     if (next.open && next.open !== seen && PX.currentPage() && !document.querySelector('.backdrop')) {
       seen = next.open;
       PX.advisor?.close();
-      if (PX.currentPage() === 'resources') document.getElementById('main')?.scrollTo({ top: 0 });
+      if (next.target === 'options' || next.target === 'advice') {
+        if (PX.currentPage() === 'resources') (next.target === 'options' ? options : current?.requestAdvice)?.();
+        else PX.go('resources', { top: true, section: next.target });
+      } else if (PX.currentPage() === 'resources') document.getElementById('main')?.scrollTo({ top: 0 });
       else PX.go('resources', { top: true });
     }
   } };

@@ -66,6 +66,12 @@ class JobManager:
         self._submit_lock = threading.RLock()
         self.synchronize = synchronize
         self._exiting = False
+        self.started_work = False
+
+    @property
+    def exiting(self):
+        with self._lock:
+            return self._exiting
 
     def begin_exit(self, confirmed=()) -> bool:
         """Reserve shutdown only for jobs the user actually saw.
@@ -127,6 +133,7 @@ class JobManager:
                             raise UserError('另一项清理操作正在进行，请等它完成后再试。')
                 job = Job(kind, group, synchronized)
                 self._jobs[job.id] = job
+                self.started_work = True
 
         def runner():
             winapi.co_initialize()

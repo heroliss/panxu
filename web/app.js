@@ -363,7 +363,10 @@
       else await PX.junk.reload();
     }
     await PX.startActivity();
-    PX.go(resume?.restored && PX.pages[resume.page] ? resume.page : PX.state.init.from_light ? 'resources' : 'home');
+    const startPage = PX.state.init.open_page;
+    if (resume?.restored && PX.pages[resume.page]) PX.go(resume.page);
+    else if (['options', 'advice'].includes(startPage)) PX.go('resources', { section: startPage });
+    else PX.go(['resources', 'settings'].includes(startPage) ? startPage : 'home');
     document.getElementById('launch')?.remove();
     PX.aiStatus?.start();
     PX.updater?.start();

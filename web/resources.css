@@ -66,6 +66,14 @@
 .res-readings span, .res-facts span { color: var(--ink-2); font-size: 13px; }
 .res-readings b, .res-facts b, .res-amount b { text-align: right; font-family: var(--font-num); font-weight: 600; }
 .res-advice { gap: 14px; margin: 12px 0 18px; padding: 12px 18px; border-radius: var(--r-l); background: var(--tint); }
+.res-sensors { padding: 0 16px; margin-top: 10px; border: 1px solid var(--rule-2); border-radius: var(--r-m);
+  font-size: 13px; background: var(--sheet); color: var(--ink-2); }
+.res-sensors summary { cursor: pointer; padding: 10px 0; font-variant-numeric: tabular-nums; }
+.res-sensors summary span { display: inline-flex; gap: 9px; margin: 0 16px 0 4px; }
+.res-sensors summary b { color: var(--ink); }
+.res-sensors summary small { color: var(--cobalt); font-size: 12px; }
+.res-sensors p { margin: 0 0 10px; line-height: 1.55; }
+.res-advice[data-level=info] { background: var(--cobalt-tint); color: var(--cobalt); }
 .res-advice[data-level=normal] { background: var(--verdigris-tint); color: var(--verdigris); }
 .res-advice:is([data-level=low], [data-level=watch]) { background: var(--amber-tint); color: var(--amber); }
 .res-advice[data-level=commit] { background: var(--danger-tint); color: var(--danger); }
@@ -175,6 +183,16 @@ label.res-option { cursor: pointer; }
   .task-stats { grid-template-columns: 1fr 1fr; }
   .task-identity, .task-action { flex-wrap: wrap; }
 }
+.ask-key-readings { display: grid; grid-template-columns: repeat(auto-fit, minmax(98px, 1fr)); gap: 8px; }
+.ask-key-readings > div { min-width: 0; padding: 9px; border: 1px solid var(--rule-2); border-radius: var(--r-m);
+  display: grid; align-content: space-between; gap: 3px; font-variant-numeric: tabular-nums; }
+.ask-key-readings small { font-size: 12px; line-height: 1.45; color: var(--ink-2); }
+.ask-key-readings b { overflow-wrap: anywhere; font-size: 14px; }
+.ask-snapshot { font-size: 13px; padding: 10px 12px; flex: none; }
+.ask-snapshot summary { font-weight: 600; color: var(--cobalt); cursor: pointer; }
+.ask-snapshot > div > div { display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px; margin-top: 5px; color: var(--ink-2); }
+.ask-snapshot b { text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
 .modal:has(.res-snapshot) { width: min(750px, 100%); }
 @media (min-width: 750px) {
   .res-snapshot { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; }

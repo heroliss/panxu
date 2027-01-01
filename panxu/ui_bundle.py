@@ -39,6 +39,22 @@ def build(directory: str | None = None, extra_scripts: list[str] | None = None, 
     def read(name):
         with open(os.path.join(directory, name), encoding='utf-8') as fh:
             source = fh.read()
+        if name == 'dev/mock.js':
+            # Static UI demos have no bridge. Exercise the same real drawing plans for presets.
+            from .meter_styles import FIELDS, PRESETS, STYLES, example
+            samples = {'tray': {key: example(dict(style='tray', metrics=[key] * 4,
+                                                   tray_count=4))['icons'] for key in FIELDS}}
+            for style in (*STYLES, 'vertical'):
+                if style == 'tray':
+                    continue
+                for fields in PRESETS.values():
+                    prefs = dict(style='edge' if style == 'vertical' else style, metrics=fields,
+                                 side='left' if style == 'vertical' else 'bottom')
+                    samples[style + ':' + ','.join(fields)] = example(prefs)
+            return source.replace('/* build:meter-samples */ {}', json.dumps(samples, separators=(',', ':')))
+        if name == 'meter-options.js':
+            from .meter_styles import gallery
+            return source.replace('/* build:meter-gallery */ {}', json.dumps(gallery(), separators=(',', ':')))
         return preview_script(source) if name == 'dup-preview.js' else source
 
     if '<!-- build:mark -->' in html:

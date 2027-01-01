@@ -190,7 +190,9 @@ class Observation:
 
     def public(self, now, prefs, cores):
         reason = self.reason(now, prefs['idle'], prefs['adapt'])
-        return dict(token=self.token, pid=self.app.pid, name=self.app.name, working=self.app.working,
+        from .resource_tasks import guidance
+        return dict(token=self.token, pid=self.app.pid, name=self.app.name, role=guidance(self.app)[0],
+                    working=self.app.working,
                     private=self.app.private, cpu=round(self.cpu / cores, 1) if self.cpu is not None else None,
                     protected=bool(self.app.protected or self.closing(now)), allowed=self.allowed, reason=reason,
                     status=REASONS.get(reason, '符合空闲条件'),

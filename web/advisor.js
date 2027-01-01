@@ -18,6 +18,15 @@
   const READABLE_EXT = /\.(txt|md|csv|json|yaml|yml|toml|ini|xml|html|htm|log|tex|py|js|ts|java|c|cpp|h|go|rs|sql|sh|ps1|bat|docx|pptx|xlsx)$/i;
   const talks = new Map(); // key -> {target, label, messages: [{role, content}], busy, error, content, draft}
   let current = null;
+  let lastReading = null;
+  const expired = t => t?.reading && Date.now() - t.reading.at >= 600000;
+  function prune() {
+    const recent = [...talks].reverse().filter(([, t]) => t.reading);
+    recent.forEach(([k, t], index) => {
+      // The source can expire while the user is still editing a question.
+      if ((index >= 6 || (expired(t) && !t.draft)) && !t.busy && t !== current) talks.delete(k);
+    });
+  }
   let drawer = null;
 
   const keyOf = (target) => {
@@ -43,8 +52,14 @@
   async function send(t, draft) {
     const text = draft.trim();
     if (!text || t.busy) return;
+    if (expired(t)) {
+      t.error = '快照已过期，请回到性能监控核对新读数。原问题仍可复制。';
+      draw();
+      return;
+    }
     if (talks.get(keyOf(t.target)) !== t) {
       current = talk(t.target, t.label);
+      if (t.reading) current.reading = t.reading;
       draw();
       PX.toast('模型连接已变更，请重新确认问题再发送。');
       return;
@@ -83,7 +98,7 @@
         send(t, input.value);
       } });
     const submit = h('button.btn.primary', { type: 'button', onclick: () => send(t, input.value) }, '发送');
-    const choices = t.busy ? [] : hintsFor(t.target).filter(q =>
+    const choices = t.busy ? [] : (t.reading?.questions || hintsFor(t.target)).filter(q =>
       !t.messages.some(m => m.role === 'user' && m.content === q));
     const status = h('span.small.muted', { role: 'status' });
     let replaced = '';
@@ -120,6 +135,24 @@
     return { input, prompts, line: h('div.ask-line', input, submit) };
   }
 
+  function keyReadings(about) {
+    const selected = about['本次关注'];
+    const keys = ({
+      CPU: ['CPU 使用率', 'CPU 样本均值', 'CPU 封装温度', 'CPU 观测峰值', '可用内存'],
+      GPU: ['最忙 GPU 引擎', '可读 GPU 最高主温度', '专用显存占用', 'GPU 样本均值', 'GPU 观测峰值'],
+      内存: ['内存使用率', '可用内存', '期间最低可用内存', '物理内存'],
+      磁盘读写: ['磁盘读写合计', '磁盘读写 样本均值', '磁盘读写 观测峰值'],
+      网络收发: ['网络传输合计', '网络收发 样本均值', '网络收发 观测峰值'],
+    })[selected] || ['工作集', '主进程 CPU', '专用提交'];
+    const labels = { '可读 GPU 最高主温度': 'GPU 主温度', '期间最低可用内存': '最低可用内存',
+      '最忙 GPU 引擎': '最忙引擎', '专用显存占用': '专用显存' };
+    const present = keys.filter(key => about[key] != null).slice(0, 3);
+    if (!present.length) return null;
+    return h('div.ask-key-readings', { role: 'group', 'aria-label': '快照中的关键读数' },
+      present.map(key => h('div', h('small', { title: key }, labels[key] || key.replace(/^(磁盘读写|网络收发) /, '')),
+        h('b', about[key]))));
+  }
+
   function draw() {
     if (!drawer?.classList.contains('on') || !current) return;
     const t = current;
@@ -133,10 +166,23 @@
     if (t.risk) c.appendChild(h('div.ask-risk.small', PX.icon('shield'),
       h('div', h('b', '盘序本机检查'), h('div', t.risk))));
     const body = c.appendChild(h('div.drawer-body'));
+    // No disk summary or clipboard side effects when inspecting a performance snapshot.
+    const copySnapshot = () => PX.copyText(Object.entries(t.reading.about)
+      .map(([key, value]) => key + '　' + value).join('\n'), '已复制核对过的读数');
+    const manual = () => h('button.btn' + (needsKey() ? '' : '.small.quiet'),
+      { type: 'button', onclick: t.reading ? copySnapshot : PX.connections.manual }, t.reading ? '复制本次读数' : '手动咨询');
+    if (t.reading) {
+      const pairs = Object.entries(t.reading.about);
+      const focus = keyReadings(t.reading.about);
+      if (focus && !t.messages.length) body.appendChild(focus);
+      body.appendChild(h('details.ask-local.ask-snapshot',
+        h('summary', expired(t) ? '快照已过期 · 查看原读数' : '查看本次快照 · ' + pairs.length + ' 项'),
+        h('div', pairs.map(([key, value]) => h('div', h('span', key), h('b', value))))));
+    }
     if (needsKey()) {
       body.appendChild(PX.empty('选择咨询方式', '可连接本机模型、登录 ChatGPT 或使用 API 服务。也可以复制数字摘要，在自己的网页订阅中咨询。',
         [h('button.btn.primary', { type: 'button', onclick: () => { close(); PX.go('settings', { top: true, section: 'ai' }); } }, '设置模型'),
-          h('button.btn', { type: 'button', onclick: PX.connections.manual }, '手动咨询')]));
+          manual()]));
       return;
     }
     const ai = PX.state.init.settings.ai;
@@ -173,7 +219,7 @@
     foot.appendChild(h('div.ask-destination.small', h('span.grow', simulated ? '演练环境 · 模拟回答' : provider?.requires_login
       ? `使用 ChatGPT 订阅 · ${ai.model}` : `${provider?.name || '模型'} · ${ai.model}`),
     provider?.requires_login && !simulated ? PX.connections.usage() : null,
-    h('button.btn.small.quiet', { type: 'button', onclick: PX.connections.manual }, '手动咨询')));
+    manual()));
     if (canReadDoc(t)) {
       foot.appendChild(h('label.small.muted.inline-check', h('input', { type: 'checkbox', checked: t.content,
         onchange: (e) => { t.content = e.target.checked; } }), '仅这次附上文档开头，最多 800 字'));
@@ -182,17 +228,22 @@
     foot.appendChild(h('div.faint.small', ['performance', 'process'].includes(t.target.type)
       ? 'AI 只提供解释，不能授权、整理内存或结束进程。'
       : 'AI 的判断仅供参考。删除前请确认，个人文件只会移到回收站。'));
-    body.scrollTop = body.scrollHeight;
+    body.scrollTop = t.messages.length ? body.scrollHeight : 0;
     if (!t.busy) input.focus();
   }
 
-  function open(target, label, file) {
+  function open(target, label, file, reading) {
     if (!drawer) {
       drawer = document.body.appendChild(h('aside.drawer', { role: 'dialog', 'aria-label': 'AI 顾问' }));
       document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && drawer.classList.contains('on') && !document.querySelector('.backdrop')) close(); });
     }
     if (current) current.content = false;
     current = talk(target, label);
+    if (reading && ['performance', 'process'].includes(target?.type)) {
+      current.reading = { at: Date.now(), about: { ...reading.about }, questions: [...reading.questions] };
+      lastReading = current;
+      prune();
+    }
     current.risk = PX.fileRiskNote(file);
     drawer.classList.add('on');
     document.body.classList.add('drawer-open');
@@ -205,5 +256,10 @@
   }
 
   PX.ask = open;
-  PX.advisor = { open: () => open(null), close };
+  PX.advisor = { open: () => {
+    if (PX.currentPage?.() === 'resources' && lastReading && (lastReading.draft || !expired(lastReading))
+      && talks.get(keyOf(lastReading.target)) === lastReading) open(lastReading.target, lastReading.label);
+    else open(null);
+  }, close, hasWork: () =>
+    [...talks.values()].some(t => t.busy || t.draft || (!expired(t) && (t.messages.length || t.error))) };
 })();

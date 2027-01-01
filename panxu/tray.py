@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 
 log = logging.getLogger(__name__)
 
@@ -30,15 +32,20 @@ class TrayIcon:
         from System.Windows.Forms import ContextMenuStrip, MouseButtons, NotifyIcon, Timer
         self.form = form
         self.running = running
+        self.numeric_tray = lambda: False
+        self.background = lambda: True
         self.visible = False
         self.previous = False
+        self.quitting = False
+        self._suspend = self._hidden_at = None
+        self._ticket = ''
         self.was_maximized = False
         self.title = str(form.Text)[:28]
         self.menu = ContextMenuStrip()
         self.status = self.menu.Items.Add(self.title)
         self.status.Enabled = False
         self.menu.Items.Add('打开盘序').Click += self.restore
-        self.menu.Items.Add('退出盘序').Click += self._quit
+        self.menu.Items.Add('退出盘序').Click += self.quit
         self.icon = NotifyIcon()
         self.icon.Icon = form.Icon
         self.icon.ContextMenuStrip = self.menu
@@ -50,17 +57,48 @@ class TrayIcon:
         form.VisibleChanged += self._shown
         form.FormClosed += self.dispose
 
-    def monitor_link(self, callback):
+    def monitor_link(self, callback, options=None):
         button = self.menu.Items.Add('打开性能监控')
         self.menu.Items.Remove(button)
         self.menu.Items.Insert(2, button)
         button.Click += lambda *_: callback()
+        if options:
+            item = self.menu.Items.Add('自定义桌面监控…')
+            self.menu.Items.Remove(item)
+            self.menu.Items.Insert(3, item)
+            item.Click += lambda *_: options()
+
+    @property
+    def idle_ticket(self):
+        if self._hidden_at is not None and time.monotonic() - self._hidden_at >= 6:
+            return self._ticket
+        return ''
+
+    def owns(self, ticket):
+        return bool(ticket and self.visible and self._ticket == ticket and not self.quitting)
+
+    def rest(self, ticket):
+        # Returning to the icon during a launch cancels this request. Keep the
+        # DOM intact when there is any state we cannot safely reconstruct.
+        from System import Action
+        def suspend():
+            if not self.owns(ticket) or self.running():
+                return
+            self._hidden_at = None
+            try:
+                self._suspend = self.form.webview.CoreWebView2.TrySuspendAsync()
+            except Exception:
+                log.debug('Using low-memory target on this WebView2 runtime')
+        self.form.BeginInvoke(Action(suspend))
 
     def _inactive(self, hidden):
         # An engine hint, never a process trim. Keep task polling and close/restart
         # confirmations alive. Older runtimes can safely ignore this optimization.
         try:
             core = self.form.webview.CoreWebView2
+            if not hidden and self._suspend is not None:
+                self._suspend = None
+                core.Resume()
             level = type(core.MemoryUsageTargetLevel)
             core.MemoryUsageTargetLevel = level.Low if hidden else level.Normal
         except Exception:
@@ -68,11 +106,19 @@ class TrayIcon:
 
     def _update(self, *_):
         try:
+            if self.visible:
+                # A second launch may have called ShowWindow on this HWND.
+                if not self.background():
+                    self.restore()
+                    return
+                if self.icon.Visible == self.numeric_tray():
+                    self.icon.Visible = not self.numeric_tray()
             active = self.running()
             value = caption(self.title, active)
-            self.icon.Text = value
-            self.status.Text = value
-            if self.previous and not active:
+            if self.status.Text != value:
+                self.icon.Text = value
+                self.status.Text = value
+            if self.previous and not active and self.icon.Visible:
                 self.icon.ShowBalloonTip(3500, self.title, '本轮任务已结束，点击图标查看结果。', self.icon.BalloonTipIcon)
             self.previous = bool(active)
         except Exception:
@@ -87,16 +133,20 @@ class TrayIcon:
         self.was_maximized = was_maximized or str(self.form.WindowState) == 'Maximized'
         self.previous = False
         self._update()
-        self.icon.Visible = True
-        if not self.icon.Visible:
+        self.icon.Visible = not self.numeric_tray()
+        if not self.icon.Visible and not self.numeric_tray():
             raise RuntimeError('tray not available')
         self.visible = True
+        self._ticket = uuid.uuid4().hex
+        self._hidden_at = time.monotonic()
         self.timer.Start()
         self.form.Hide()
         self._inactive(True)
 
     def _shown(self, *_):
         if self.form.Visible and self.visible:
+            self._ticket = ''
+            self._hidden_at = None
             self._inactive(False)
             self.visible = False
             self.timer.Stop()
@@ -110,12 +160,19 @@ class TrayIcon:
         self.form.Activate()
         self._shown()
 
-    def _quit(self, *_):
-        from System import Action
-        self.restore()
-        self.form.BeginInvoke(Action(self.form.Close))
+    def quit(self, *_):
+        if self.quitting or self.form.IsDisposed:
+            return
+        self.quitting = True
+        try:
+            self.form.Close()
+        finally:
+            self.quitting = False
 
     def dispose(self, *_):
+        self.visible = False
+        self._ticket = ''
+        self._hidden_at = None
         self.timer.Stop()
         self.timer.Dispose()
         self.icon.Visible = False

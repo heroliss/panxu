@@ -171,6 +171,7 @@ class WindowsMetrics:
         self.gpu_at = 0
         self.graphics = (None, None, None)
         self._next_gpu = 0
+        self._sensors = None
 
     def own_memory(self):
         return own_memory(self.ps)
@@ -208,22 +209,45 @@ class WindowsMetrics:
             self.gpu_at = self._next_gpu = 0
         return self.memory()
 
+    def extras(self, keys):
+        more = {}
+        if keys.intersection(('cpu_temp', 'gpu_temp')):
+            if self._sensors is None:
+                from .resource_thermal import Temperatures
+                self._sensors = Temperatures()
+            more.update(self._sensors.sample(keys))
+        if 'battery' in keys:
+            try:
+                battery = self.ps.sensors_battery()
+                more['battery'] = battery.percent if battery and 0 <= battery.percent <= 100 else None
+            except (OSError, AttributeError, RuntimeError, self.ps.Error, NotImplementedError):
+                more['battery'] = None
+        return more
+
     def sample(self):
+        return self.selected({'cpu', 'gpu', 'network', 'disk'})
+
+    def selected(self, keys):
         def optional(get):
             try:
                 return get()
             except (OSError, RuntimeError, self.ps.Error, NotImplementedError):
                 return None
         now = time.monotonic()
-        cpu = optional(self.ps.cpu_times)
-        disk = optional(lambda: self.ps.disk_io_counters(nowrap=False))
-        net = optional(lambda: self.ps.net_io_counters(nowrap=False))
+        cpu = optional(self.ps.cpu_times) if 'cpu' in keys else None
+        disk = optional(lambda: self.ps.disk_io_counters(nowrap=False)) if keys & {'disk', 'read', 'write'} else None
+        net = optional(lambda: self.ps.net_io_counters(nowrap=False)) if keys & {'network', 'receive', 'send'} else None
         raw = dict(at=now, cpu=(cpu.user + cpu.system, cpu.idle) if cpu else None,
                    read=disk.read_bytes if disk else None, write=disk.write_bytes if disk else None,
                    send=net.bytes_sent if net else None, receive=net.bytes_recv if net else None)
         velocity = rates(self.before, raw)
-        if self.before is not None:
-            self._graphics(now)
+        if keys.intersection(('gpu', 'dedicated')):
+            if self.before is not None:
+                self._graphics(now)
+        else:
+            self.close()
+            self.graphics, self.by_pid = (None, None, None), {}
+            self.gpu_at = self._next_gpu = 0
         self.before = raw
         gpu, dedicated, shared = self.graphics
         return dict(self.memory(), **velocity, gpu=gpu, dedicated=dedicated, shared=shared)

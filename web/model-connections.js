@@ -213,7 +213,7 @@
           : ['ollama', 'lmstudio'].includes(preset.id) ? btn('官方下载页', () => openPage(preset.id), '.small.quiet') : null)));
     }
 
-    const url = h('input', { type: 'text', value: ai.base_url, 'aria-label': '接口地址',
+    const url = h('input', { type: 'text', dataset: { aiField: 'base_url' }, value: ai.base_url, 'aria-label': '接口地址',
       placeholder: local ? 'http://127.0.0.1:端口/v1' : 'https://…', spellcheck: 'false' });
     const keyHint = () => init.sandbox ? '仅供演练，不要输入真实密钥' : init.has_key ? '已加密保存，输入新值可替换'
       : local ? '按需填写本机服务设置的密钥' : '粘贴 API Key';
@@ -328,7 +328,7 @@
       if (ai.model && !options.some(([id]) => id === ai.model)) options.unshift([ai.model, ai.model + '（上次选择）']);
       options.unshift(['', rows.length ? '请选择模型' : '请先读取模型列表']);
       const model = plan ? choose(options, ai.model || '', '模型', selectModel) :
-        h('input', { type: 'text', value: ai.model, list: 'model-list', 'aria-label': '模型', spellcheck: 'false',
+        h('input', { type: 'text', dataset: { aiField: 'model' }, value: ai.model, list: 'model-list', 'aria-label': '模型', spellcheck: 'false',
           placeholder: local ? '读取列表或输入本机模型名' : '填写模型名称', onchange: (e) => selectModel(e.target.value.trim()) });
       const fetch = btn(local ? '读取本机模型' : '获取模型列表', async () => {
         fetch.disabled = true;

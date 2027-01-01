@@ -52,7 +52,7 @@
       draw();
       return true;
     };
-    const input = h('input', { type: 'text', placeholder: '或粘贴文件夹路径（支持 %APPDATA% 等）', 'aria-label': '文件夹路径', spellcheck: 'false' });
+    const input = h('input.pending-path', { type: 'text', placeholder: '或粘贴文件夹路径（支持 %APPDATA% 等）', 'aria-label': '文件夹路径', spellcheck: 'false' });
     const submit = async () => {
       const v = input.value.trim();
       if (!v) { PX.toast('请先输入或粘贴文件夹路径'); input.focus(); return; }
@@ -94,15 +94,23 @@
       PX.tag(init.sandbox ? '当前为演练环境' : init.admin ? '当前为管理员' : '当前为普通权限', 'info')),
       init.sandbox ? '演练环境不会向系统请求管理员权限。' :
         '此开关在下次启动时生效。是否弹窗由 Windows 设置决定。取消授权后仍可普通运行。'));
-    const minimize = h('input', { type: 'checkbox', id: 'minimize-to-tray', checked: s.minimize_to_tray,
-      disabled: !PX.trayAvailable?.(), onchange: async () => {
-        if (!await save({ minimize_to_tray: minimize.checked })) minimize.checked = !minimize.checked;
-      } });
-    launch.appendChild(field('系统托盘', h('label.check', minimize, '最小化时收起到系统托盘'),
-      '桌面版可从标题栏单次收起。任务会继续，点击托盘图标或再次打开盘序即可返回。任务中关闭窗口会先询问。'));
+    function trayChoice(key, id, label) {
+      const input = h('input', { type: 'checkbox', id, checked: !!s[key], disabled: !PX.trayAvailable?.(),
+        onchange: async () => {
+          input.disabled = true;
+          if (!await save({ [key]: input.checked })) input.checked = !input.checked;
+          input.disabled = !PX.trayAvailable?.();
+        } });
+      return h('label.check', input, label);
+    }
+    launch.appendChild(field('系统托盘', h('div.tray-choices',
+      trayChoice('close_to_tray', 'close-to-tray', '点 × 时收起到托盘'),
+      trayChoice('minimize_to_tray', 'minimize-to-tray', '最小化时也收起'),
+      init.windows && PX.quitApp && h('button.btn.small', { type: 'button', onclick: PX.quitApp }, '退出盘序')),
+      '收起后任务继续。空闲时自动释放界面，有本次工作时保留现场。单击托盘图标返回，右键可彻底退出。'));
     launch.appendChild(field('性能监控', h('button.btn.small', { type: 'button',
-      onclick: () => PX.go('resources', { top: true, section: 'options' }) }, PX.icon('meter'), '管理悬浮窗和轻量模式'),
-    '设置更新间隔、全屏隐藏和空闲要求。可选择下次先开原生悬浮窗，点开详情时才加载完整界面。'));
+      onclick: () => PX.go('resources', { top: true, section: 'options' }) }, PX.icon('meter'), '自定义桌面监控'),
+    '选择指标、位置、大小和配色。也可设置下次仅在托盘启动。'));
     async function shortcut(where, alternate = false) {
       const r = await PX.api.call('create_shortcut', { where, alternate });
       if (!r.exists) { PX.toast(`已生成快捷方式：${PX.displayPath(r.path)}`); return; }
@@ -284,7 +292,18 @@
     if (lastStatus) announce(lastStatus, lastStatus.startsWith('未能'));
   }
 
-  PX.pages.settings = { render(container, opts = {}) {
+  function disposable() {
+    // Other tabs are hidden, not destroyed. A key or folder can still be waiting for Save.
+    const status = document.getElementById('settings-status');
+    if (selected !== 'general' || !root?.isConnected || !status || status.textContent === '正在保存…') return false;
+    for (const input of root.querySelectorAll('input.pending-path, input[type=password], input[data-ai-field]')) {
+      const key = input.dataset.aiField;
+      if (key ? input.value.trim() !== (PX.state.init.settings.ai[key] || '') : input.value) return false;
+    }
+    return true;
+  }
+
+  PX.pages.settings = { disposable, render(container, opts = {}) {
     root = container;
     if (groups.some(([id]) => id === opts.section)) selected = opts.section;
     draw();

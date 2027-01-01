@@ -9,9 +9,36 @@ const workEl = { hidden: true, dataset: {}, nodes: [], append(...n) { this.nodes
 const PX = { h: (t, a, ...c) => ({ t, a, c }), clear: (el) => { el.nodes = []; return el; },
   home: { state: {}, adopt: (plan) => adopted.push(plan) },
   currentPage: () => page, refresh: (p) => refreshes.push(p), toast: (...args) => toasts.push(args) };
-vm.runInNewContext(fs.readFileSync(require.resolve('../web/activity.js'), 'utf8'),
-  { PX, document: { getElementById: (id) => (id === 'work-status' ? workEl : null) }, setInterval, setTimeout });
+let overlay = null;
+const document = { getElementById: (id) => (id === 'work-status' ? workEl : null), querySelector: () => overlay };
+vm.runInNewContext(fs.readFileSync(require.resolve('../web/activity.js'), 'utf8'), { PX, document, setInterval, setTimeout });
 assert.strictEqual(PX.workBlocked(), false);
+assert.strictEqual(PX.disposableWindow(), false, 'space view is not reconstructible from trend samples');
+page = 'home';
+assert.strictEqual(PX.disposableWindow(), true);
+overlay = {};
+assert.strictEqual(PX.disposableWindow(), false);
+overlay = null;
+PX.advisor = { hasWork: () => true };
+assert.strictEqual(PX.disposableWindow(), false);
+delete PX.advisor;
+PX.sel = { paths: new Set(['one']) };
+assert.strictEqual(PX.disposableWindow(), false);
+PX.sel.paths.clear();
+PX.home.state.plan = { id: 'sample' };
+assert.strictEqual(PX.disposableWindow(), false);
+delete PX.home.state.plan;
+page = 'settings';
+PX.pages = { settings: { disposable: () => false } };
+assert.strictEqual(PX.disposableWindow(), false);
+PX.pages.settings.disposable = () => true;
+assert.strictEqual(PX.disposableWindow(), true);
+page = 'resources';
+PX.resources = { disposable: () => false };
+assert.strictEqual(PX.disposableWindow(), false);
+PX.resources.disposable = () => true;
+assert.strictEqual(PX.disposableWindow(), true);
+page = 'space';
 PX.trackJob({ id: 'a', kind: 'checkup', progress: { completed: ['junk'] } });
 assert.strictEqual(PX.workBlocked(), true);
 assert.match(toasts[0][0], /复用/);

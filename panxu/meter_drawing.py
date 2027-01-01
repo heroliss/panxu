@@ -2,14 +2,11 @@
 from __future__ import annotations
 
 import ctypes as ct
-import math
 from ctypes import wintypes as wt
 
+from .meter_styles import PALETTES, dimensions, scene
+from .native_tray import brand_icon
 from .resource_metrics import _function
-
-HEIGHT = 56
-FULL = 216
-SMALL = 104
 
 
 def rgb(value):
@@ -33,6 +30,7 @@ class MeterDrawing:
         self.end_buffer = _function(g, 'DeleteDC', i, h)
         self.select = _function(g, 'SelectObject', h, h, h)
         self.fill = _function(user, 'FillRect', i, h, p, h)
+        self.fill_region = _function(g, 'FillRgn', i, h, h, h)
         self.brush = _function(g, 'CreateSolidBrush', h, u)
         self.pen = _function(g, 'CreatePen', h, i, i, u)
         self.line = _function(g, 'Polyline', i, h, p, i)
@@ -46,13 +44,58 @@ class MeterDrawing:
         self.rounded = _function(g, 'CreateRoundRectRgn', h, i, i, i, i, i, i)
         self.region = _function(user, 'SetWindowRgn', i, h, h, i)
 
-    def shape(self, hwnd, width, height):
-        r = round(height * 0.58)
+        self.draw_icon = _function(user, 'DrawIconEx', i, h, i, i, h, i, i, u, h, u)
+        self.release = _function(user, 'DestroyIcon', i, h)
+        self.brand = brand_icon(user, 64)
+        self.screen = _function(user, 'GetDC', h, h)
+        self.release_screen = _function(user, 'ReleaseDC', i, h, h)
+        self.create_mask = _function(g, 'CreateBitmap', h, i, i, u, u, p)
+        self.create_icon = _function(user, 'CreateIconIndirect', h, p)
+
+    def close(self):
+        if self.brand:
+            self.release(self.brand)
+            self.brand = None
+
+    def number_icon(self, prefs, data):
+        """A real HICON for the notification area. The caller owns the returned handle."""
+        class Info(ct.Structure):
+            _fields_ = [('icon', wt.BOOL), ('x', wt.DWORD), ('y', wt.DWORD),
+                        ('mask', wt.HBITMAP), ('color', wt.HBITMAP)]
+        screen = self.screen(None)
+        if not screen:
+            return None
+        dc = mask = color = old = None
+        try:
+            dc = self.buffer(screen)
+            mask = self.create_mask(32, 32, 1, 1, ct.create_string_buffer(128))
+            color = self.bitmap(screen, 32, 32)
+            if not dc or not mask or not color:
+                return None
+            old = self.select(dc, color)
+            self._draw(dc, 32, 32, prefs, data or {}, False)
+            self.select(dc, old)
+            old = None
+            return self.create_icon(ct.byref(Info(True, 0, 0, mask, color)))
+        finally:
+            if old:
+                self.select(dc, old)
+            if color:
+                self.free(color)
+            if mask:
+                self.free(mask)
+            if dc:
+                self.end_buffer(dc)
+            self.release_screen(None, screen)
+
+    def shape(self, hwnd, width, height, prefs):
+        _, base, radius = dimensions(prefs)
+        r = round(2 * radius * height / base)
         region = self.rounded(0, 0, width + 1, height + 1, r, r)
         if region and not self.region(hwnd, region, True):
             self.free(region)  # Windows owns it on success
 
-    def paint(self, hwnd, width, height, compact, data, demo):
+    def paint(self, hwnd, width, height, prefs, data, demo):
         paint = _Paint()
         dc = self.begin(hwnd, ct.byref(paint))
         if not dc:
@@ -64,7 +107,7 @@ class MeterDrawing:
             if not buffer or not bitmap:
                 return
             previous = self.select(buffer, bitmap)
-            self._draw(buffer, width * 2, height * 2, compact, data or {}, demo)
+            self._draw(buffer, width * 2, height * 2, prefs, data or {}, demo)
             self.mode(dc, 4)  # HALFTONE
             self.origin(dc, 0, 0, None)
             self.blit(dc, 0, 0, width, height, buffer, 0, 0, width * 2, height * 2, 0x00CC0020)
@@ -77,13 +120,16 @@ class MeterDrawing:
                 self.end_buffer(buffer)
             self.end(hwnd, ct.byref(paint))
 
-    def _draw(self, dc, width, height, compact, data, demo):
+    def _draw(self, dc, width, height, prefs, data, demo):
+        w, h, radius = dimensions(prefs)
+        colors = dict(zip(('bg', 'edge', 'ink', 'sub', 'track', 'accent', 'other', 'watch', 'danger'),
+                          PALETTES[prefs['palette']][1:]))
         def scale(n):
-            return round(n * height / HEIGHT)
+            return round(n * height / h)
 
         def stroke(color, thickness, points):
             pts = (wt.POINT * len(points))(*(wt.POINT(scale(x), scale(y)) for x, y in points))
-            pen = self.pen(0, scale(thickness), rgb(color))
+            pen = self.pen(0, max(1, scale(thickness)), rgb(colors[color]))
             previous = self.select(dc, pen)
             try:
                 self.line(dc, pts, len(pts))
@@ -91,42 +137,41 @@ class MeterDrawing:
                 self.select(dc, previous)
                 self.free(pen)
 
-        def label(value, x, y, size, color, face, weight):
-            font = self.font(-scale(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face)
+        def label(value, x, y, size, color, bold, align):
+            face = 'Segoe UI' if value.isascii() else 'Microsoft YaHei UI'
+            font = self.font(-scale(size), 0, 0, 0, 600 if bold else 400, 0, 0, 0, 1, 0, 0, 4, 0, face)
             previous = self.select(dc, font)
             try:
-                box = wt.RECT(scale(x), scale(y), scale(x + 53), height)
-                self.set_color(dc, rgb(color))
-                self.text(dc, value, -1, ct.byref(box), 0x20 | 0x800)  # SINGLELINE | NOPREFIX
+                left = 0 if align == 'right' else x - w if align == 'middle' else x
+                right = w if align == 'left' else x + w if align == 'middle' else x
+                box = wt.RECT(scale(left), scale(y - size), scale(right), scale(y + size))
+                self.set_color(dc, rgb(colors[color]))
+                flags = 0x824 | {'middle': 1, 'right': 2, 'left': 0}[align]  # SINGLELINE, VCENTER, NOPREFIX
+                self.text(dc, value, -1, ct.byref(box), flags)
             finally:
                 self.select(dc, previous)
                 self.free(font)
 
-        bg = self.brush(rgb('17253C'))
-        try:
-            self.fill(dc, ct.byref(wt.RECT(0, 0, width, height)), bg)
-        finally:
-            self.free(bg)
+        for color, inset in [('edge', 0), ('bg', max(2, scale(1)))]:
+            brush = self.brush(rgb(colors[color]))
+            try:
+                if inset:
+                    r = max(2, 2 * (scale(radius) - inset))
+                    region = self.rounded(inset, inset, width - inset + 1, height - inset + 1, r, r)
+                    if region:
+                        self.fill_region(dc, region, brush)
+                        self.free(region)
+                else:
+                    self.fill(dc, ct.byref(wt.RECT(0, 0, width, height)), brush)
+            finally:
+                self.free(brush)
         self.set_bg(dc, 1)
-        warn = data.get('level') in ('low', 'commit')
-        accent = 'FFC277' if warn else '5FE0C5'
-
-        def arc(amount, color):
-            points = [(28 + 16 * math.sin(math.tau * t / 100), 28 - 16 * math.cos(math.tau * t / 100))
-                      for t in range(round(amount) + 1)]
-            if len(points) > 1:
-                stroke(color, 3.5, points)
-
-        arc(100, '394B68')
-        arc(data.get('ram', 0), accent)
-        stroke(accent, 1.7, [(20, 28), (24, 28), (27, 22), (30, 34), (33, 28), (36, 28)])
-        items = [('ram', '演练' if demo else '内存', 54)]
-        if not compact:
-            items += [('cpu', 'CPU', 110), ('gpu', 'GPU', 166)]
-            for x in (99, 155):
-                stroke('35465E', 1, [(x, 15), (x, 41)])
-        for key, title, x in items:
-            label(title, x, 8, 12, 'B6C8E3', 'Microsoft YaHei UI', 500)
-            v = data.get(key)
-            label(f'{round(v)}%' if v is not None else '—', x - 1, 23, 17, accent if key == 'ram' else 'F5F9FF',
-                  'Segoe UI', 600)
+        for kind, *args in scene(prefs, data, demo):
+            if kind == 'text':
+                label(*args)
+            elif kind == 'line':
+                stroke(*args)
+            elif kind == 'brand':
+                x, y, n = args
+                if not self.brand or not self.draw_icon(dc, scale(x), scale(y), self.brand, scale(n), scale(n), 0, None, 3):
+                    label('P', x + n / 2, y + n / 2, n * .82, 'accent', True, 'middle')

@@ -31,7 +31,8 @@ assert.strictEqual(PX.guide.find('', 'large')[0].page, 'large');
 assert.strictEqual(PX.guide.find('???不存在的主题').length, 0);
 assert.strictEqual(new Set(PX.guide.find('').map((t) => t.page)).size, 11);
 assert.strictEqual(PX.guide.find('CPU')[0].page, 'resources');
-assert.match(PX.guide.find('悬浮窗')[0].tip, /拖动.*轻量/);
+assert.match(PX.guide.find('悬浮窗')[0].tip, /拖动.*贴边条.*任务栏/);
+assert.match(PX.guide.find('温度')[0].tip, /封装温度/);
 assert.match(PX.guide.find('一键内存清理')[0].tip, /允许.*最小化.*盘序.*受保护/);
 require('./test_activity_ui.cjs');
 require('./test_dup_batch_ui.cjs');
@@ -48,6 +49,7 @@ const spaceViewDone = require('./test_space_view_ui.cjs');
 const spaceIssuesDone = require('./test_space_issues_ui.cjs');
 const spaceHistoryDone = require('./test_space_history_ui.cjs');
 const resourcesDone = require('./test_resources_ui.cjs');
+const meterDone = require('./test_meter_ui.cjs');
 
 PX.sel.restore({ rules: ['same', 'expanded', 'missing', 'busy'], paths: ['mine'] });
 PX.sel.reconcileRules([{ id: 'same', available: true }, { id: 'expanded', available: true, review_changed: true },
@@ -916,6 +918,6 @@ async function earlyCancellation() {
   assert.match(line.textContent, /任务已结束/);
   assert.deepStrictEqual(calls, ['one', 'two', 'two']);
 }
-Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, spaceViewDone, spaceIssuesDone, spaceHistoryDone, resourcesDone, earlyCancellation()]).then(() => {
+Promise.all([updateDone, aiStatusDone, advisorDone, dupPreviewDone, referenceDone, junkDone, deleteDone, recoveryDone, spaceViewDone, spaceIssuesDone, spaceHistoryDone, resourcesDone, meterDone, earlyCancellation()]).then(() => {
   if (!process.exitCode) console.log('ui tests passed');
 });

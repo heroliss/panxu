@@ -25,8 +25,8 @@ const ctx = vm.createContext({ Node, document, window: {}, console, MutationObse
 const load = name => vm.runInContext(fs.readFileSync(require.resolve('../web/' + name), 'utf8'), ctx, { filename: name });
 load('ui.js');
 const PX = ctx.PX = ctx.window.PX;
-const prefs = { idle: 60, interval: 2, widget: false };
-PX.state.init = { settings: { monitor: prefs }, can_light: true };
+const prefs = { idle: 60, interval: 2, widget: false, style: 'strip', metrics: ['gpu', 'gpu_temp', 'battery'] };
+PX.state.init = { settings: { monitor: prefs }, sandbox: true };
 PX.icon = () => new Node('svg');
 let modal = null, confirmed = false, counter = 0, waiting = false, resolveWait;
 const calls = [], runs = [], nav = [], asks = [], errors = [];
@@ -45,7 +45,7 @@ PX.modal = o => {
 PX.fail = error => errors.push(error);
 PX.toast = () => {};
 PX.go = name => nav.push(name);
-PX.ask = (target, label) => asks.push([target, label]);
+PX.ask = (target, label, file, reading) => asks.push([target, label, file, reading]);
 PX.currentPage = () => 'home';
 const MB = 1024 ** 2;
 const base = { name: 'demo.exe', token: 'one', pid: 50, working: 250 * MB, private: 300 * MB, cpu: 0,
@@ -55,7 +55,7 @@ const apps = [base, { ...base, name: 'PanXu.exe', protected: true, pid: 55, toke
 let outcome = null, taskAction = 'close', taskIndex = 0;
 let receiptOnly = null, slowExit = false;
 const status = () => ({ revision: String(++counter), apps: apps.map(r => ({ ...r })), apps_seq: counter, prefs,
-  sample: { total: 1024 * MB, available: 256 * MB, ram: 75, cpu: 4 },
+  sample: { gpu_temp: 68, battery: null, total: 1024 * MB, available: 256 * MB, ram: 75, cpu: 4 },
   history: [[180, 60, 93], [5, 65, 23], [0, 75, 4]],
   advice: ['normal', '余量充足', '无需处理'], outcome });
 PX.api = { async call(name, params) {
@@ -92,6 +92,8 @@ PX.api = { async call(name, params) {
     items: [{ name: base.name, before: base.working, after: 32 * MB, reason: 'ok' }] });
 } };
 load('resource-chart.js');
+load('resource-insights.js');
+load('resource-icons.js');
 load('resource-detail.js');
 load('page-resources.js');
 const content = node => node.flat().map(n => n.textContent).join('');
@@ -103,6 +105,22 @@ const button = (root, text) => {
   return btn[0];
 };
 const chart = PX.resourceChart;
+const tips = PX.resourceInsights;
+assert.equal(tips.metricFor('gpu_temp'), 'gpu');
+assert.equal(tips.metricFor('receive'), 'net');
+assert.equal(tips.metricFor('write'), 'disk');
+assert.equal(tips.metricFor('available'), 'ram');
+const normal = status();
+assert.equal(tips.guide('cpu', normal, 60)[0], 'waiting');
+assert.match(tips.guide('cpu', normal, 300)[1], /CPU.*平均 40%/);
+assert.equal(tips.guide('gpu', normal, 300)[0], 'waiting');
+assert.equal(tips.guide('cpu', { ...normal, history: [[5, 0, 90], [3, 0, 96], [0, 0, 90]] }, 60)[0], 'watch');
+assert.equal(tips.guide('cpu', { ...normal, advice: ['commit', '保存', '提交上限'] }, 300)[0], 'commit');
+assert.match(tips.questions('gpu', { '可读 GPU 最高主温度': '63 °C' })[2], /温度/);
+assert.match(tips.process({ action: 'force' })[0], /没退出/);
+assert.match(tips.process({ protected: true })[0], /保留/);
+assert.equal(tips.readings({ metrics: ['cpu_temp'] }, { cpu_temp_pending: true, cpu_temp: null })[0].value, '等待读数');
+assert.equal(tips.readings({ metrics: ['battery'] }, { battery: 0 })[0].value, '0%');
 assert.equal(chart.format('gpu', null), '—');
 assert.equal(chart.format('gpu', 0), '0%');
 assert.equal(chart.value('disk', { read: 0, write: 0 }), 0);
@@ -138,6 +156,9 @@ module.exports = (async () => {
   await tick();
   const row = name => root.flat().find(n => n.classList.contains('res-row') && content(n).includes(name));
   const metric = key => root.flat().find(n => n.tag === 'button' && n.dataset.metric === key);
+  assert.match(content(find(root, 'res-sensors')), /GPU 温度68.0 °C.*电池电量暂不可用/);
+  assert.ok(find(row('demo.exe'), 'process-badge'));
+  assert.equal(calls.some(([name]) => name === 'resource_icons'), false);
   metric('cpu').click();
   const readings = find(root, 'res-readings');
   assert.match(content(readings), /近 1 分钟峰值23%/);
@@ -214,6 +235,9 @@ module.exports = (async () => {
   assert.deepEqual(JSON.parse(JSON.stringify(asks[0][0])), { type: 'performance', token: 'numbers' });
   find(row('demo.exe'), 'res-process').click(); await tick();
   const askView = modal;
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.filter(c => c[0] === 'resource_preview').at(-1)[1])),
+    { metric: 'ram', seconds: 300 });
+  assert.equal(asks[0][3].about['内存使用率'], '77%');
   await askView.actions.find(a => a.label === 'AI 解读').onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(asks[1][0])), { type: 'process', token: 'task' });
   taskAction = 'force';
@@ -285,4 +309,12 @@ module.exports = (async () => {
   assert.equal(events.visibilitychange, undefined);
   PX.resources.onMeter({ open: 1, prefs }); PX.resources.onMeter({ open: 1, prefs });
   assert.deepEqual(nav, ['resources']);
+  waiting = false;
+  PX.pages.resources.render(new Node('main'), { section: 'advice' });
+  await tick();
+  assert.equal(calls.filter(c => c[0] === 'resource_preview').at(-1)[1].metric, 'gpu');
+  assert.equal(asks.length, 3);
+  assert.match(asks.at(-1)[3].questions[0], /显卡/);
+  assert.equal(runs.length, 1, 'native advice navigation cannot run an AI job');
+  PX.pages.resources.leave();
 })();

@@ -16,8 +16,13 @@ class WindowControls:
         self.running = running or (lambda: [])
         self.minimize_to_tray = minimize_to_tray or (lambda: False)
         self.tray_factory = tray_factory
+        self.close_to_tray = self.exiting = lambda: False
+        self.confirm_exit = lambda: True
+        self._native_closing = False
+        self._tray_failed = False
         self.tray = None
-        self.on_performance = None
+        self.on_performance = self.on_meter_options = None
+        self.numeric_tray = lambda: False
         self.maximized = False
         self.custom = True
         self._frame_ready = False
@@ -29,8 +34,60 @@ class WindowControls:
         window.events.shown += lambda: self._prepare_frame(window)
         window.events.minimized += self._minimized
 
+    def closing(self):
+        # On WinForms we need the close reason, especially during system shutdown.
+        # Other platforms and a failed native setup still guard live jobs.
+        return True if self._native_closing else self.confirm_exit()
+
+    def _form_closing(self, form, event):
+        if event.Cancel:
+            return
+        event.Cancel = True
+        try:
+            if (str(event.CloseReason) == 'UserClosing' and self.tray and not self.tray.quitting
+                    and not self.exiting() and self.close_to_tray()):
+                try:
+                    self.tray.hide(self.maximized)
+                    return
+                except Exception:
+                    self._tray_failed = True
+                    log.warning('Notification icon unavailable. Keeping taskbar access.')
+                    from System.Windows.Forms import FormWindowState
+                    form.Show()
+                    form.WindowState = FormWindowState.Minimized
+                    return
+            event.Cancel = not self.confirm_exit()
+            if event.Cancel and self.tray and self.tray.visible:
+                self.tray.restore()
+        except Exception:
+            log.exception('Native window close cancelled')
+
+    def quit(self):
+        """An explicit Exit bypasses hide-on-close but never the job guard."""
+        window = self.provider()
+        if not window:
+            raise UserError('请在盘序桌面版中退出')
+        if self.tray:
+            from System import Action
+            window.native.BeginInvoke(Action(self.tray.quit))
+        else:
+            window.destroy()
+
+    def complete_transfer(self, ticket):
+        """Last visibility check and close in one UI turn. Restore wins races."""
+        from System import Action
+        native = self.provider().native
+        closed = False
+        def close():
+            nonlocal closed
+            if self.tray and self.tray.owns(ticket) and not native.Visible:
+                native.Close()
+                closed = native.IsDisposed
+        native.Invoke(Action(close))
+        return closed
+
     def _minimized(self):
-        if self.tray and self.minimize_to_tray():
+        if self.tray and not self._tray_failed and self.minimize_to_tray():
             try:
                 self._to_tray(self.provider(), minimized=True)
             except UserError:
@@ -74,7 +131,8 @@ class WindowControls:
 
     def state(self):
         return {'available': self.provider() is not None, 'maximized': self.maximized, 'custom': self.custom,
-                'tray': self.tray is not None}
+                'tray': self.tray is not None, 'tray_failed': self._tray_failed,
+                'idle_ticket': getattr(self.tray, 'idle_ticket', '')}
 
     def hwnd(self):
         if sys.platform != 'win32':
@@ -116,8 +174,12 @@ class WindowControls:
                     try:
                         from .tray import TrayIcon
                         self.tray = (self.tray_factory or TrayIcon)(native, self.running)
+                        self.tray.numeric_tray = self.numeric_tray
+                        self.tray.background = self.background
+                        native.FormClosing += self._form_closing
+                        self._native_closing = True
                         if self.on_performance and hasattr(self.tray, 'monitor_link'):
-                            self.tray.monitor_link(self.on_performance)
+                            self.tray.monitor_link(self.on_performance, self.on_meter_options)
                     except Exception:
                         log.exception('system tray unavailable, keeping taskbar controls')
                 update_max_bounds()
@@ -133,7 +195,7 @@ class WindowControls:
                 log.exception('restoring system frame failed')
 
     def perform(self, action):
-        if action not in ('minimize', 'toggle_maximize', 'close', 'tray'):
+        if action not in ('minimize', 'toggle_maximize', 'close', 'tray', 'quit'):
             raise UserError('未知窗口操作')
         window = self.provider()
         if window is None:
@@ -151,6 +213,8 @@ class WindowControls:
                 self._prepare_frame(window)
                 window.maximize()
             self.maximized = target
+        elif action == 'quit':
+            self.quit()
         elif action == 'close':
             window.destroy()  # emits the existing closing event, including cleanup confirmation
         return self.state()

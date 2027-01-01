@@ -96,8 +96,8 @@ class MetricTests(unittest.TestCase):
     def test_widget_clamps_to_work_area_and_restores_position_across_dpi_changes(self):
         for area in [(0, 0, 1920, 1032), (-2560, -42, 0, 1360), (0, 0, 136, 40)]:
             for dpi in [96, 120, 144, 192, 240]:
-                for compact in [False, True]:
-                    prefs = dict(MONITOR_DEFAULTS, compact=compact)
+                for style in ['strip', 'pill', 'orb', 'board', 'edge']:
+                    prefs = dict(MONITOR_DEFAULTS, style=style)
                     for point in [(-5000, -5000), (240, 602), (9999, 9999)]:
                         data = position(area, dpi, prefs, *point)
                         x, y, w, h = layout(area, dpi, {**prefs, **data})
@@ -111,7 +111,8 @@ class MeterInputTests(unittest.TestCase):
     """Drive the meter's controller without a real desktop, handles or mouse events."""
     def meter(self, light=False):
         monitor = Mock(prefs=dict(MONITOR_DEFAULTS, widget=True))
-        meter = NativeMeter(monitor, demo=True, on_open=None if light else Mock())
+        monitor.meter.return_value = dict(ram=42)
+        meter = NativeMeter(monitor, demo=True, on_open=None if light else Mock(), on_command=Mock())
         meter.hwnd = 99
         for name in ('destroy', 'release', 'move', '_update', 'focus', 'addmenu', 'post', 'rmmenu'):
             setattr(meter, name, Mock())
@@ -148,8 +149,12 @@ class MeterInputTests(unittest.TestCase):
         self.assertIsNone(meter.drag)
 
     def test_context_menu_only_changes_display_or_navigates(self):
-        for choice, change in [(0, None), (1, None), (2, {'compact': True}), (3, {'fullscreen': False}),
-                               (4, {'screen': -1, 'x': 1000, 'y': 1000}), (5, {'widget': False})]:
+        for choice, change in [(0, None), (1, None), (2, {'locked': True}), (3, {'fullscreen': False}),
+                               (4, {'screen': -1, 'x': 1000, 'y': 1000}), (5, {'widget': False}),
+                               (6, None), (7, None), (8, None), (9, None),
+                               (24, {'style': 'edge', 'widget': True}), (25, {'style': 'tray', 'widget': True}),
+                               (41, {'palette': 'frost'}), (61, {'metrics': ['ram', 'gpu'], 'widget': True}),
+                               (80, {'side': 'bottom', 'widget': True}), (93, {'tray_count': 4, 'widget': True})]:
             for light in (False, True):
                 with self.subTest(choice=choice, light=light):
                     meter = self.meter(light)
@@ -157,13 +162,21 @@ class MeterInputTests(unittest.TestCase):
                     meter.track = Mock(return_value=choice)
                     meter._event(99, 0x205, 0, 0)
                     meter.rmmenu.assert_called_once_with(25)
-                    self.assertEqual(meter.destroy.called, choice == 5 or light and choice == 1)
-                    self.assertEqual(meter.open_detail if light else meter.on_open.called, choice == 1)
-                    if change and not (light and choice == 5):
+                    self.assertEqual(meter.destroy.called, light and choice in (1, 6, 7, 8, 9))
+                    if light:
+                        self.assertEqual(meter.open_detail, choice in (1, 7, 8, 9))
+                    else:
+                        self.assertEqual(meter.on_open.called, choice == 1)
+                        if choice in (6, 7, 8, 9):
+                            meter.on_command.assert_called_once_with(
+                                {6: 'quit', 7: 'options', 8: 'restore', 9: 'advice'}[choice])
+                        else:
+                            meter.on_command.assert_not_called()
+                    if change:
                         meter.monitor.configure.assert_called_once_with(change)
                     else:
                         meter.monitor.configure.assert_not_called()
-                    self.assertLessEqual({name for name, *_ in meter.monitor.method_calls}, {'trend', 'configure'})
+                    self.assertLessEqual({name for name, *_ in meter.monitor.method_calls}, {'trend', 'configure', 'meter'})
 
 
 class PolicyTests(unittest.TestCase):
@@ -284,7 +297,7 @@ class MonitorTests(TempDirTest):
 
     def test_settings_are_narrow_and_application_consent_is_never_persisted(self):
         self.monitor.configure({'idle': 30, 'interval': 5, 'start_light': True})
-        self.monitor.configure({'compact': True})
+        self.monitor.configure({'style': 'pill', 'metrics': ['ram']})
         self.assertTrue(self.monitor.prefs['start_light'])
         self.choose()
         for changes in [{'widget': 'true'}, {'idle': 0}, {'interval': True}, {'allow': ['exe']}, {'screen': 120}]:
@@ -294,7 +307,7 @@ class MonitorTests(TempDirTest):
             stored = json.load(f)['monitor']
         self.assertEqual(set(stored), set(MONITOR_DEFAULTS))
         self.assertNotIn('exe', json.dumps(stored))
-        self.assertTrue(Settings(self.tmp).get()['monitor']['compact'])
+        self.assertEqual(Settings(self.tmp).get()['monitor']['metrics'], ['ram'])
 
     def test_one_click_is_exactly_the_displayed_subset_and_never_a_pid(self):
         one = self.choose()
@@ -352,8 +365,8 @@ class MonitorTests(TempDirTest):
         self.monitor._tick(self.clock, False)
         self.source.apps.assert_called_with({2096})
 
-    def test_compact_saves_counters_but_never_bypasses_activity_checks(self):
-        self.monitor.configure({'compact': True})
+    def test_one_ram_field_saves_counters_but_never_bypasses_activity_checks(self):
+        self.monitor.configure({'style': 'pill', 'metrics': ['ram']})
         self.source.ram_only = Mock(wraps=self.source.memory)
         self.monitor.leave()
         self.clock += 5
@@ -487,6 +500,15 @@ class ResourceBridgeTests(TempDirTest):
                 answer = wait(call('ai_ask', target=target, messages=[{'role': 'user', 'content': '内存？'}]))
                 self.assertIn('可用内存', str(answer))
                 self.assertNotIn('Do not send', str(answer))
+                for metric, text in [('cpu', 'CPU 使用率'), ('gpu', '最忙 GPU 引擎'),
+                                     ('disk', '磁盘读写'), ('net', '网络收发')]:
+                    snap = call('resource_preview', metric=metric, seconds=300)
+                    reply = wait(call('ai_ask', target={'type': 'performance', 'token': snap['token']},
+                                      messages=[{'role': 'user', 'content': '温度怎样看？'}]))
+                    self.assertIn(text, reply['answer'])
+                    self.assertNotIn('当前可用内存为', reply['answer'])
+                    if metric in ('cpu', 'gpu'):
+                        self.assertIn('没有对应的温度', reply['answer'])
             call('resource_leave')
 
     def test_non_desktop_backend_declines_host_counters_and_light_restart(self):
@@ -494,8 +516,8 @@ class ResourceBridgeTests(TempDirTest):
         bridge = Bridge(b)
         self.assertFalse(bridge.call('resource_status')['ok'])
         self.assertFalse(bridge.call('resource_light', {'confirm': True})['ok'])
-        b.m_settings_save({'monitor': {'widget': True}})
-        self.assertFalse(b.settings.get()['monitor']['widget'])
+        b.m_settings_save({'monitor': {'widget': False}})
+        self.assertTrue(b.settings.get()['monitor']['widget'])
 
     def test_hidden_native_window_ends_page_lease_even_if_renderer_keeps_polling(self):
         factory = Mock(side_effect=AssertionError('must not open desktop counters'))
@@ -510,29 +532,26 @@ class ResourceBridgeTests(TempDirTest):
         b.window_controls._is_hidden = lambda: False
         self.assertFalse(b.m_activity()['meter']['background'])
 
-    def test_light_switch_cannot_overlap_a_job_or_override_an_exit(self):
+    def test_resident_transfer_cannot_overlap_or_discard_a_job(self):
         signal = threading.Event()
         launcher, window = Mock(), Mock()
         b = Backend(self.tmp, env={'USERPROFILE': self.tmp}, window_provider=lambda: window,
-                    light_launcher=launcher)
+                    resident_launcher=launcher)
         b.meter.enabled = True
+        b.window_controls._is_hidden = lambda: True
+        b.window_controls.tray = tray = Mock(idle_ticket='hidden')
         self.addCleanup(signal.set)
-        with self.assertRaises(UserError):
-            b.m_resource_light(confirm=1)
+        self.addCleanup(b.meter.close)
         b.jobs.start('ai_ask', lambda job: signal.wait(2))
-        with self.assertRaises(UserError):
-            b.m_resource_light(confirm=True)
-        launcher.assert_not_called()
+        self.assertFalse(b.m_window_idle('hidden', 'home', True))
+        tray.rest.assert_not_called()
         signal.set()
         b.jobs.stop(timeout=1)
-        launcher.side_effect = OSError('missing desktop')
-        with self.assertRaises(UserError):
-            b.m_resource_light(confirm=True)
+        self.assertFalse(b.m_window_idle('hidden', 'home', True))
+        tray.rest.assert_called_once_with('hidden')
         window.destroy.assert_not_called()
-        launcher.side_effect = None
-        self.assertTrue(b.m_resource_light(confirm=True))
-        window.destroy.assert_called_once()
-        self.assertTrue(b.going_light)
+        launcher.assert_not_called()
+        self.assertFalse(b.jobs.exiting)
 
     def test_only_meter_does_not_initialize_webview_updates_ai_or_uac(self):
         for invalid in (['--monitor', '--apply-update', 'bad'], ['--monitor', '--finish-update'],

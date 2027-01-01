@@ -10,10 +10,12 @@ import threading
 
 from . import winapi
 
-SETTINGS_VERSION = 6
+SETTINGS_VERSION = 7
 PREVIEW_MODES = ('images', 'rich', 'manual')
 MONITOR_DEFAULTS = {
-    'widget': False, 'start_light': False, 'compact': False, 'fullscreen': True, 'interval': 2,
+    'widget': True, 'start_light': False, 'style': 'strip', 'palette': 'harbor', 'scale': 100,
+    'metrics': ['ram', 'cpu', 'gpu'], 'side': 'bottom', 'tray_count': 1,
+    'locked': False, 'fullscreen': True, 'interval': 2,
     'idle': 60, 'adapt': True, 'screen': -1, 'x': 1000, 'y': 1000,
 }
 
@@ -21,6 +23,17 @@ MONITOR_DEFAULTS = {
 def monitor_setting(key, value):
     if key not in MONITOR_DEFAULTS or type(value) is not type(MONITOR_DEFAULTS[key]):
         return False
+    if key == 'metrics':
+        from .meter_styles import FIELDS
+        return (1 <= len(value) <= len(FIELDS) and all(type(item) is str and item in FIELDS for item in value)
+                and len(set(value)) == len(value))
+    if key in ('style', 'palette', 'side'):
+        from .meter_styles import STYLES, PALETTES, SIDES
+        return value in {'style': STYLES, 'palette': PALETTES, 'side': SIDES}[key]
+    if key == 'tray_count':
+        return 1 <= value <= 4
+    if key == 'scale':
+        return value in (100, 125, 150)
     if key in ('x', 'y'):
         return 0 <= value <= 1000
     if key == 'screen':
@@ -36,6 +49,7 @@ DEFAULTS = {
     'version': SETTINGS_VERSION,
     'theme': 'system',  # system | light | dark
     'minimize_to_tray': False,
+    'close_to_tray': True,
     'monitor': MONITOR_DEFAULTS,
     'admin_on_start': True,  # request UAC once; a refusal still opens the app normally
     'ai_check_on_start': True,
@@ -102,7 +116,7 @@ def merge_settings(base: dict, extra: dict | None) -> dict:
         # of the task center, or erase choices when applying a partial patch.
         if k == 'monitor':
             if isinstance(v, dict):
-                out[k].update({key: value for key, value in v.items() if monitor_setting(key, value)})
+                out[k].update({key: copy.deepcopy(value) for key, value in v.items() if monitor_setting(key, value)})
         elif isinstance(out[k], dict):
             if isinstance(v, dict):
                 out[k] = merge_settings(out[k], v)
@@ -139,7 +153,17 @@ class Settings:
         self._decrypted: dict[str, str] = {}
         self._session_secrets = session_secrets
         os.makedirs(data_dir, exist_ok=True)
-        self._data = merge_settings(DEFAULTS, self._read(self.path))
+        stored = self._read(self.path)
+        # 2.15 wrote every default on any settings save. Migrate that untouched
+        # block once. Keep a customized meter's visibility and placement.
+        old = stored.get('monitor') if isinstance(stored, dict) else None
+        if isinstance(old, dict) and 'style' not in old and 'compact' in old:
+            if old['compact'] is True:
+                old.update(style='pill', metrics=['ram'])
+            elif not any(value != MONITOR_DEFAULTS.get(k) for k, value in old.items()
+                         if k not in ('widget', 'compact')):
+                old.pop('widget', None)
+        self._data = merge_settings(DEFAULTS, stored)
         self._data['version'] = SETTINGS_VERSION
 
     @staticmethod
@@ -160,6 +184,10 @@ class Settings:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+
+    def has_session_secrets(self):
+        with self._lock:
+            return self._session_secrets and any(self._decrypted.values())
 
     def get(self) -> dict:
         with self._lock:

@@ -14,6 +14,8 @@
   const manageUsage = () => ({ label: '管理用量', kind: 'primary', onClick: () => PX.connections.openPage('usage') });
   const autoEnabled = () => PX.state.init.settings.ai_check_on_start === true;
   const autoLabel = () => autoEnabled() ? '启动检测已开启' : '启动检测已关闭';
+  const resumeNote = () => PX.state.init.from_resident && state?.state === 'untested'
+    ? '从桌面监控恢复时不会重复发送测试消息。可手动检测，或在使用 AI 时查看连接结果。' : '';
   const testLabel = () => state?.state === 'untested' ? '现在检测' : '重新检测';
   const privacy = () => PX.state.init.sandbox ? '演练只模拟检测结果，不发送真实请求。'
     : '检测只发固定测试消息，不含文件名或内容，可能消耗少量额度。';
@@ -53,13 +55,13 @@
     if (chip) {
       chip.textContent = state.state === 'ready' && PX.state.init.sandbox ? 'AI 演练可用' : LABELS[state.state] || 'AI 状态';
       chip.dataset.state = state.state;
-      chip.title = `${state.message}。${autoLabel()}。点击查看${PX.state.init.sandbox ? '演练' : ''}连接状态`;
+      chip.title = `${state.message}。${resumeNote()}${autoLabel()}。点击查看${PX.state.init.sandbox ? '演练' : ''}连接状态`;
       chip.setAttribute('aria-label', chip.textContent + '，' + autoLabel() + '，查看连接状态');
     }
     for (const detail of document.querySelectorAll('[data-ai-detail]')) {
       detail.dataset.state = state.state;
       PX.clear(detail).append(h('b', state.message),
-        h('p', state.state === 'untested' ? '连接结果只在本次运行内有效。可以现在检测，也可以在使用 AI 时查看结果。' : state.help));
+        h('p', state.state === 'untested' ? resumeNote() || '连接结果只在本次运行内有效。可以现在检测，也可以在使用 AI 时查看结果。' : state.help));
       if (state.checked_at && state.state !== 'checking') {
         detail.append(h('p.small.muted', '最近连接结果　' + new Date(state.checked_at * 1000).toLocaleTimeString()));
       }
@@ -71,7 +73,7 @@
     }
     for (const el of document.querySelectorAll('[data-ai-health-panel]')) {
       PX.clear(el).append(h('b', state.message), h('p', state.state === 'untested'
-        ? autoLabel() + '。' + privacy() : PX.state.init.sandbox ? privacy() : state.help));
+        ? resumeNote() || autoLabel() + '。' + privacy() : PX.state.init.sandbox ? privacy() : state.help));
       el.dataset.state = state.state;
       if (!el.dataset.inline) el.appendChild(checkButton());
     }
@@ -181,7 +183,8 @@
       finally { if (!manual) render(); }
     },
     async start() {
-      startupPending = autoEnabled();
+      // Restoring a local monitor must not trigger another billable request.
+      startupPending = !PX.state.init.from_resident && autoEnabled();
       try {
         this.update(await PX.api.call(startupPending ? 'ai_health_check' : 'ai_health'));
       } catch (e) { PX.toast('无法检测 AI 状态，可到设置里重新测试连接。', true); }
